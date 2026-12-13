@@ -433,13 +433,14 @@ bool adapterOwnsBootConsole(const NVRMOpenAdapter *adapter, PE_Video *outConsole
         return false;
     }
 
-    const uint64_t cBase = static_cast<uint64_t>(info.v_baseAddr);
+    const uint64_t cBase = static_cast<uint64_t>(info.v_baseAddr) & ~3ULL;
     const bool inBar1 = bar1 != 0 && bar1Len != 0 && cBase >= bar1 && cBase < (bar1 + bar1Len);
     const bool inBar2 = bar2 != 0 && bar2Len >= 0x1000000ULL && cBase == (bar2 + 0x1000000ULL);
     if (!inBar1 && !inBar2) {
         return false;
     }
     if (outConsoleInfo) {
+        info.v_baseAddr = static_cast<unsigned long>(cBase);
         *outConsoleInfo = info;
     }
     return true;
@@ -1928,8 +1929,9 @@ static void bar1Resize(IOPCIDevice *gpu) {
     IOPlatformExpert *pe = IOService::getPlatform();
     PE_Video con {};
     const uint64_t oldBar1Size = 1ULL << (20 + curK);
-    const bool conInBar1 = pe && pe->getConsoleInfo(&con) == kIOReturnSuccess && con.v_baseAddr >= oldBar1 &&
-                           con.v_baseAddr < oldBar1 + oldBar1Size;
+    const bool hasCon = pe && pe->getConsoleInfo(&con) == kIOReturnSuccess;
+    const uint64_t oldConBase = hasCon ? (static_cast<uint64_t>(con.v_baseAddr) & ~3ULL) : 0ULL;
+    const bool conInBar1 = hasCon && oldConBase >= oldBar1 && oldConBase < oldBar1 + oldBar1Size;
     if (conInBar1) {
         pe->setConsoleInfo(nullptr, kPEDisableScreen);
     }
@@ -1937,7 +1939,7 @@ static void bar1Resize(IOPCIDevice *gpu) {
     if (!ok) {
         bar1Program(s, false, false);
         if (conInBar1) {
-            pe->setConsoleInfo(&con, kPEEnableScreen);
+            pe->setConsoleInfo(nullptr, kPEEnableScreen);
         }
         NVRM_LOG("BAR1: readback mismatch, firmware layout restored");
         return;
@@ -1948,9 +1950,11 @@ static void bar1Resize(IOPCIDevice *gpu) {
         }
     }
     if (conInBar1) {
-        con.v_baseAddr = newBar1 + (con.v_baseAddr - oldBar1);
+        // Set bit 0 (physical-address flag) so XNU _initialize_screen() calls io_map() on newBar1
+        // instead of OR'ing the raw physical address with 0xFFFFFF8000000000 (which faults in _vc_progress_set).
+        // Keep the boot progress screen disabled until NVKMS takes over scanout.
+        con.v_baseAddr = static_cast<unsigned long>((newBar1 + (oldConBase - oldBar1)) | 1ULL);
         pe->setConsoleInfo(&con, kPEBaseAddressChange);
-        pe->setConsoleInfo(&con, kPEEnableScreen);
     }
     if (Bar1State *slot = bar1StateFor(gpu, true)) {
         *slot = s;
