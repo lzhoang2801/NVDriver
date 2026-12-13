@@ -21,9 +21,10 @@ int AVD_CreateAVDAccelerator(nvva::avd::Table **out, const nvva::avd::Input *inp
         input->reserved[1])
         return Invalid;
     const auto service = input->services[0];
-    if (!NVVADevice::supportsDecode(service))
+    const uint32_t mask = NVVADevice::decodeMask(service);
+    if (!mask)
         return Invalid;
-    std::unique_ptr<Accelerator> accelerator(new (std::nothrow) Accelerator);
+    std::unique_ptr<Accelerator> accelerator(new (std::nothrow) Accelerator(mask));
     if (!accelerator)
         return NoMemory;
     if (IOObjectRetain(service) != KERN_SUCCESS)
@@ -42,7 +43,7 @@ int AVD_CreateAVDAccelerator(nvva::avd::Table **out, const nvva::avd::Input *inp
                                 Driver::freePixels,
                                 Driver::schedule,
                                 Driver::query,
-                                Driver::unsupported,
+                                Driver::setContext,
                                 Driver::unsupported,
                                 Driver::setDriver,
                                 Driver::getDriver};

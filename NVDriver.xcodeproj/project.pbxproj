@@ -105,6 +105,7 @@
 				include/NVGeForce/NVCommandQueue.hpp,
 				include/NVGeForce/NVDisplayAndMemory.hpp,
 				include/NVGeForce/NVEventMachine.hpp,
+				include/NVGeForce/NOTICE-nvenc-MIT.txt,
 				Info.plist,
 			);
 			target = CCF435E130C6459900B7FB76 /* NVGeForce */;
@@ -134,9 +135,7 @@
 		9B89C75A30CE08FF00249415 /* PBXFileSystemSynchronizedBuildFileExceptionSet */ = {
 			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
 			membershipExceptions = (
-				nvva_device.cpp,
-				nvva_h264.cpp,
-				nvva_vt.mm,
+				NOTICE-nvenc-MIT.txt,
 			);
 			target = 9B89C74130CE07CB00249415 /* NVVADriver */;
 		};
@@ -283,6 +282,9 @@
 			buildRules = (
 			);
 			dependencies = (
+			);
+			fileSystemSynchronizedGroups = (
+				9B89C75630CE08FE00249415 /* nvva */,
 			);
 			name = NVVADriver;
 			packageProductDependencies = (

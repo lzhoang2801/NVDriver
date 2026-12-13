@@ -73,6 +73,15 @@ struct DriverCreate {
     const Table *table;
 };
 
+struct FunctionRequest {
+    uint32_t kind, pad04;
+    uint64_t selector;
+    uint32_t engine, pad14[3];
+    uint32_t width, height, pad28[2];
+    uint32_t pixelFormat, pad34;
+    const FunctionRequest *next;
+};
+
 struct Contexts {
     List<const Function *> functions;
     void **handles;
@@ -143,6 +152,47 @@ struct Picture {
     const Slice *const *slices;
 };
 
+struct HevcRef {
+    uint32_t slot;
+    int32_t poc;
+    uint32_t marking, pad;
+    IOSurfaceRef surface;
+};
+
+struct HevcSlice {
+    const uint8_t *nal;
+    uint32_t zero08, pad0c;
+    uint64_t nalOffset;
+    uint32_t nalLength, headerSize;
+    const void *header;
+    HevcRef l0[16], l1[16];
+};
+
+struct HevcPicture {
+    uint32_t slot;
+    int32_t poc;
+    uint32_t unknown08, pad0c;
+    IOSurfaceRef surface;
+    const uint8_t *sps, *pps;
+    uint32_t sliceCount, pad2c;
+    const HevcSlice *slices;
+    uint8_t passthrough[0x40];
+};
+
+struct Vp9Picture {
+    const uint8_t *frame;
+    uint32_t frameSize, pad0c;
+    uint8_t hdr[0x1240];
+    IOSurfaceRef surface;
+    uint8_t pad1258[8];
+    uint8_t refs[8][0x1258];
+    int32_t refIdx[3];
+    uint32_t pad0a52c;
+    uint32_t tileCount, pad0a534;
+    const void *tiles;
+    uint8_t tilesPresent, pad0a541[7];
+};
+
 struct Output {
     uint32_t width, height, pool, index;
     IOSurfaceRef surface;
@@ -161,6 +211,13 @@ struct Query {
 };
 
 struct Parameter {
+    uint32_t key;
+    const void *value;
+};
+
+struct ContextParam {
+    Function function;
+    void *context;
     uint32_t key;
     const void *value;
 };
@@ -196,7 +253,20 @@ static_assert(offsetof(StreamInfo, alignment) == 0x1c && offsetof(StreamPool, bu
 static_assert(offsetof(PixelInfo, geometry) == 0x28 && sizeof(Pixel) == 0x38 && offsetof(PixelPool, records) == 0x18);
 static_assert(offsetof(Command, payload) == 0x20 && offsetof(Command, next) == 0x30);
 static_assert(offsetof(Picture, sps) == 0x420 && offsetof(Picture, slices) == 0x450);
+static_assert(offsetof(Vp9Picture, hdr) == 0x10 && offsetof(Vp9Picture, surface) == 0x1250 &&
+              offsetof(Vp9Picture, refs) == 0x1260 && offsetof(Vp9Picture, refIdx) == 0xa520 &&
+              offsetof(Vp9Picture, tileCount) == 0xa530 && offsetof(Vp9Picture, tiles) == 0xa538 &&
+              offsetof(Vp9Picture, tilesPresent) == 0xa540 && sizeof(Vp9Picture) == 0xa548);
 static_assert(offsetof(Output, surface) == 0x10 && sizeof(Query) == 0x18);
+static_assert(sizeof(ContextParam) == 0x30 && offsetof(ContextParam, key) == 0x20);
+static_assert(sizeof(FunctionRequest) == 0x40 && offsetof(FunctionRequest, width) == 0x20 &&
+              offsetof(FunctionRequest, pixelFormat) == 0x30 && offsetof(FunctionRequest, next) == 0x38);
+static_assert(sizeof(HevcRef) == 24 && sizeof(HevcSlice) == 0x328 && offsetof(HevcSlice, nalOffset) == 0x10 &&
+              offsetof(HevcSlice, header) == 0x20 && offsetof(HevcSlice, l0) == 0x28 &&
+              offsetof(HevcSlice, l1) == 0x1a8);
+static_assert(offsetof(HevcPicture, surface) == 0x10 && offsetof(HevcPicture, sps) == 0x18 &&
+              offsetof(HevcPicture, sliceCount) == 0x28 && offsetof(HevcPicture, slices) == 0x30 &&
+              sizeof(HevcPicture) == 0x78);
 
 }
 

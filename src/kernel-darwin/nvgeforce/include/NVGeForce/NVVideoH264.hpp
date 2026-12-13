@@ -15,7 +15,7 @@ static constexpr uint16_t kNVVideoDecodeH264 = 0x8002U;
 static constexpr uint16_t kNVVideoRetireH264 = 0x8003U;
 static constexpr uint32_t kNVVideoDepth = 3;
 static constexpr uint32_t kNVVideoOutputCount = 6;
-static constexpr uint32_t kNVVideoMaxStream = 16U << 20;
+static constexpr uint32_t kNVVideoMaxStream = 24U << 20;
 
 struct NVVideoDecode {
     uint32_t inputResource;
@@ -24,6 +24,8 @@ struct NVVideoDecode {
     uint32_t lumaResource;
     uint32_t chromaResource;
     uint32_t fenceIndex;
+    uint32_t codec;
+    uint32_t reserved;
 };
 
 struct NVH264Reference {
@@ -50,7 +52,7 @@ struct NVH264Picture {
     NVH264Reference refs[16];
     uint32_t offsets[256];
 };
-static_assert(sizeof(NVVideoDecode) == 24 && sizeof(NVH264Picture) == 1256);
+static_assert(sizeof(NVVideoDecode) == 32 && sizeof(NVH264Picture) == 1256);
 
 struct NVH264Layout {
     uint32_t pitch;

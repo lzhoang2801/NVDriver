@@ -14,6 +14,8 @@
 #include <pexpert/pexpert.h>
 
 #include "NVGeForce/NVAccelerator.hpp"
+#include "NVGeForce/NVVideoCodecs.hpp"
+#include "NVGeForce/NVVideoRegistry.hpp"
 #include "NVGeForce/NVCommandQueue.hpp"
 #include "NVGeForce/NVEventMachine.hpp"
 #include "NVGeForce/NVDisplayAndMemory.hpp"
@@ -3264,6 +3266,7 @@ void NVAccelerator::applyAcceleratorProperties() {
         vramData->release();
     }
     updateDisplayProperties();
+    setProperty("NVArch", static_cast<uint64_t>(_gpuInfo.arch), 32);
     setProperty("NVSMVersion", static_cast<uint64_t>(_gpuInfo.smVersion), 32);
     setProperty("NVPMCBoot0", static_cast<uint64_t>(_gpuInfo.pmcBoot0), 32);
     const uint32_t turingChip = (_gpuInfo.pmcBoot0 >> 20) & 0x1FFU;
@@ -3281,12 +3284,18 @@ void NVAccelerator::applyAcceleratorProperties() {
     if (_gpuInfo.nvdecEngineCount) {
         setProperty("NVClassNvdec", static_cast<uint64_t>(_gpuInfo.classes.clsNvdec), 32);
         setProperty("NVNvdecEngineCount", static_cast<uint64_t>(_gpuInfo.nvdecEngineCount), 32);
+        nvVideoPublishDecodeProperties(
+            this, _gpuInfo.arch, _gpuInfo.classes.clsCopy ? _gpuInfo.classes.clsNvdec : 0U);
         if (_gpuInfo.classes.clsNvdec && _gpuInfo.classes.clsCopy) {
             // AppleGVA selects NVIDIA's VP4 compatibility route before querying the driver's codec list.
             setProperty("IOVARendererID", 0x1040008ULL, 32);
             setProperty("IODVDBundleName", "NVVADriver");
             setProperty("IOGVACodec", "NVDEC");
         }
+    }
+    if (_gpuInfo.nvencEngineCount) {
+        setProperty("NVClassNvenc", static_cast<uint64_t>(_gpuInfo.classes.clsNvenc), 32);
+        setProperty("NVNvencEngineCount", static_cast<uint64_t>(_gpuInfo.nvencEngineCount), 32);
     }
     if (_pciDevice != nullptr) {
         publishPcieSlot(this, _pciDevice);

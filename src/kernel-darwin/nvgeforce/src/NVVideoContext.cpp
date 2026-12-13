@@ -11,12 +11,24 @@
 #include "NVGeForce/NVDisplayAndMemory.hpp"
 #include "NVGeForce/NVEventMachine.hpp"
 #include "NVGeForce/NVVideoDecode.hpp"
+#include "NVGeForce/NVVideoHEVCDecode.hpp"
+#include "NVGeForce/NVVideoVP9Decode.hpp"
+#include "NVGeForce/NVVideoCodecs.hpp"
 
 OSDefineMetaClassAndStructors(NVVideoContext, super);
 
 template <typename T> static inline T &accelField(void *object, size_t offset) {
     return *reinterpret_cast<T *>(static_cast<uint8_t *>(object) + offset);
 }
+
+struct NVVideoPlaneGeometry {
+    uint32_t surfaceWidth, surfaceHeight;
+    uint32_t copyWidth, copyHeight;
+    uint32_t bps;
+    uint32_t tiledPitch;
+    uint64_t tiledOffset[2];
+    uint32_t tiledHeight[2];
+};
 
 class NVVideoResource {
     IOAccelResource2 *_resource = nullptr;
@@ -47,7 +59,7 @@ public:
 
     IOAccelMemory *memory() const { return accelField<IOAccelMemory *>(_map, 0x18); }
 
-    bool snapshot(const NVVideoDecode &request, NVH264Picture &picture, uint8_t *stream) const {
+    bool snapshot(const NVVideoDecode &request, void *header, size_t headerBytes, uint8_t *stream) const {
         const uint64_t off = request.inputOffset;
         const uint64_t size = request.inputBytes;
         IOMemoryDescriptor *md = nvGetSysMemoryDescriptor(memory());
@@ -64,29 +76,29 @@ public:
         const auto *src = reinterpret_cast<const uint8_t *>(mapping->getVirtualAddress());
         const bool valid = src && mapping->getLength() >= size;
         if (valid) {
-            memcpy(&picture, src, sizeof(picture));
-            memcpy(stream, src + sizeof(picture), size - sizeof(picture));
+            memcpy(header, src, headerBytes);
+            memcpy(stream, src + headerBytes, size - headerBytes);
         }
         mapping->release();
-        return valid && nvValidateH264(picture, stream, static_cast<uint32_t>(size - sizeof(picture)));
+        return valid;
     }
 
-    bool plane(const IOSurface *surface,
-               unsigned index,
-               const NVH264Picture &p,
-               const NVH264Layout &layout,
-               NVPagingTexBlitDesc &d) const {
+    bool plane(const IOSurface *surface, unsigned index, const NVVideoPlaneGeometry &g, NVPagingTexBlitDesc &d) const {
         const size_t offset = surface->getPlaneOffset(index);
         const size_t size = surface->getPlaneSize(index);
         const size_t pitch = surface->getPlaneBytesPerRow(index);
         const size_t base = surface->getClientAlignedOffset();
         const uint64_t length = _map->getLength();
-        if (surface->getPlaneWidth(index) != (p.width >> index) ||
-            surface->getPlaneHeight(index) != (p.height >> index) ||
-            surface->getPlaneBytesPerElement(index) != (1U << index) ||
-            pitch < p.width ||
+        const uint32_t elementBytes = g.bps << index;
+        const uint32_t planeWidth = (g.copyWidth + index) >> index;
+        const uint32_t planeHeight = (g.copyHeight + index) >> index;
+        if (surface->getPlaneWidth(index) != ((g.surfaceWidth + index) >> index) ||
+            surface->getPlaneHeight(index) != ((g.surfaceHeight + index) >> index) ||
+            surface->getPlaneBytesPerElement(index) != elementBytes ||
+            !pitch ||
+            pitch < static_cast<uint64_t>(planeWidth) * elementBytes ||
             pitch > UINT32_MAX ||
-            (p.height >> index) > size / pitch ||
+            planeHeight > size / pitch ||
             offset > surface->getAllocSize() ||
             size > surface->getAllocSize() - offset ||
             base > UINT32_MAX ||
@@ -97,15 +109,15 @@ public:
             return false;
         d.linearOffsetBytes = base + offset;
         d.linearRowPitch = static_cast<uint32_t>(pitch);
-        d.tiledOffsetBytes = p.slot * layout.stride + index * layout.luma;
-        d.tiledRowPitch = layout.pitch;
-        d.tiledFullWidthBytes = layout.pitch;
-        d.tiledFullHeightEl = (16U * p.heightMB) >> index;
+        d.tiledOffsetBytes = g.tiledOffset[index];
+        d.tiledRowPitch = g.tiledPitch;
+        d.tiledFullWidthBytes = g.tiledPitch;
+        d.tiledFullHeightEl = g.tiledHeight[index];
         d.tiledDepthEl = 1;
-        d.lineBytes = p.width;
-        d.heightEl = p.height >> index;
+        d.lineBytes = planeWidth * elementBytes;
+        d.heightEl = planeHeight;
         d.yLog2 = 1;
-        d.blackwellGobKind = static_cast<uint8_t>(index + 1);
+        d.blackwellGobKind = static_cast<uint8_t>(elementBytes == 1 ? 1 : elementBytes == 2 ? 2 : 0);
         return true;
     }
 
@@ -205,6 +217,8 @@ struct NVVideoFlight {
     IOAccelResource2 *planes[2];
     uint32_t stamp;
     uint8_t slot;
+    uint8_t hevc;
+    uint8_t vp9;
 
     void retire(NVChannel *channel) {
         for (auto *&plane : planes) {
@@ -220,6 +234,14 @@ struct NVVideoFlight {
     }
 
     bool valid(uint32_t macroblocks) const {
+        if (hevc) {
+            const auto *picture = static_cast<const volatile NVVideoHevcUpload *>(upload.cpu);
+            return picture->completed == 1 && !picture->status.error_status && !picture->status.slice_header_error_code;
+        }
+        if (vp9) {
+            const auto *picture = static_cast<const volatile NVVideoVp9Upload *>(upload.cpu);
+            return picture->completed == 1 && !picture->status.error_status && !picture->status.slice_header_error_code;
+        }
         const auto *buffer = static_cast<const volatile NVVideoUpload *>(upload.cpu);
         const auto &report = buffer->status;
         return buffer->completed == 1 &&
@@ -248,6 +270,20 @@ struct NVVideoSession {
     NVH264Picture picture;
     NVH264Layout layout;
     NVH264Reference refs[17];
+    uint32_t codec;
+    NVHEVCPicture hevc;
+    NVHEVCLayout hevcLayout;
+    int32_t slotPoc[kNVHEVCMaxSlots];
+    uint16_t hevcWidth, hevcHeight;
+    uint8_t hevcDepth, hevcSlots;
+    NVVP9Picture vp9Pic;
+    NVVP9Tracker vp9, vp9Next;
+    NVVP9Frame vp9Frame, vp9Done;
+    NVVP9Plan vp9Plan, vp9DonePlan;
+    NVVP9Layout vp9Layout;
+    uint32_t vp9Stream;
+    uint16_t vp9Width, vp9Height;
+    uint8_t vp9Depth, vp9Post, dpbVram;
 
     uint32_t resetGeneration() const {
         auto *base = static_cast<uint8_t *>(accel->getStampCpuPtr());
@@ -271,7 +307,7 @@ struct NVVideoSession {
         stop();
         OSSafeReleaseNULL(copy);
         OSSafeReleaseNULL(decode);
-        if (dpb.memory)
+        if (dpb.memory && dpbVram)
             accel->accountVramFree(dpb.size);
         dpb.release(accel, vas);
         for (auto &job : queue)
@@ -326,18 +362,31 @@ struct NVVideoSession {
     }
 
     bool load(const NVVideoDecode &request, const NVVideoResource &input, NVVideoBuffer &upload) {
-        const uint32_t bytes = request.inputBytes - sizeof(picture);
-        const uint32_t padded = NVH264Layout::align(bytes, 256) + 16;
-        const uint32_t allocation = NVH264Layout::align(sizeof(NVVideoUpload) + padded, 4096);
+        const bool isHevc = request.codec == kNVVideoCodecHEVC;
+        const bool isVp9 = request.codec == kNVVideoCodecVP9;
+        const size_t header = isVp9 ? sizeof(vp9Pic) : isHevc ? sizeof(hevc) : sizeof(picture);
+        const uint32_t bytes = request.inputBytes - static_cast<uint32_t>(header);
+        const uint32_t padded = NVH264Layout::align(bytes, 256) + (isVp9 ? 64 : 16);
+        const uint32_t prefix = isVp9 ? sizeof(NVVideoVp9Upload) : isHevc ? sizeof(NVVideoHevcUpload) : sizeof(NVVideoUpload);
+        const uint32_t allocation = NVH264Layout::align(prefix + padded, 4096);
         if (allocation > upload.size) {
             upload.release(accel, vas);
             if (!upload.allocate(accel, vas, allocation, false))
                 return false;
         }
-        auto *stream = static_cast<uint8_t *>(upload.cpu) + sizeof(NVVideoUpload);
-        if (!input.snapshot(request, picture, stream))
+        auto *stream = static_cast<uint8_t *>(upload.cpu) + prefix;
+        void *target = isVp9 ? static_cast<void *>(&vp9Pic) : isHevc ? static_cast<void *>(&hevc) : static_cast<void *>(&picture);
+        if (!input.snapshot(request, target, header, stream))
             return false;
         memset(stream + bytes, 0, padded - bytes);
+        if (isVp9)
+            return loadVp9(stream, bytes, padded);
+        return isHevc ? loadHevc(stream, bytes) : loadH264(stream, bytes);
+    }
+
+    bool loadH264(const uint8_t *stream, uint32_t bytes) {
+        if (!nvValidateH264(picture, stream, bytes))
+            return false;
         if (!dpb.memory) {
             if (!picture.idr || !layout.derive(picture))
                 return false;
@@ -358,8 +407,61 @@ struct NVVideoSession {
         return true;
     }
 
+    bool loadHevc(const uint8_t *stream, uint32_t bytes) {
+        if (!nvValidateHEVC(hevc, stream, bytes))
+            return false;
+        if (!dpb.memory) {
+            if (!nvHEVCIrap(hevc.nalType) ||
+                !hevcLayout.derive(hevc, nvVideoNeedsIntraTop(accel->getGpuInfo().classes.clsNvdec)))
+                return false;
+            hevcWidth = hevc.width;
+            hevcHeight = hevc.height;
+            hevcDepth = hevc.bitDepth;
+            hevcSlots = hevc.slotCount;
+        } else if (hevc.width != hevcWidth ||
+                   hevc.height != hevcHeight ||
+                   hevc.bitDepth != hevcDepth ||
+                   hevc.slotCount != hevcSlots)
+            return false;
+        for (unsigned i = 0; i < kNVHEVCMaxSlots; i++) {
+            if (((hevc.refMask >> i) & 1U) && (!(valid & (1U << i)) || slotPoc[i] != hevc.refPoc[i]))
+                return false;
+        }
+        return true;
+    }
+
+    bool loadVp9(uint8_t *stream, uint32_t bytes, uint32_t padded) {
+        const uint32_t cls = accel->getGpuInfo().classes.clsNvdec;
+        if (frame != retired || !nvValidateVP9Picture(vp9Pic, bytes))
+            return false;
+        if (!dpb.memory) {
+            if (!vp9Layout.derive(vp9Pic.sessionWidth, vp9Pic.sessionHeight, vp9Pic.bitDepth, nvVideoNeedsIntraTop(cls)))
+                return false;
+            vp9Width = vp9Pic.sessionWidth;
+            vp9Height = vp9Pic.sessionHeight;
+            vp9Depth = vp9Pic.bitDepth;
+            vp9.reset();
+        } else if (vp9Pic.sessionWidth != vp9Width || vp9Pic.sessionHeight != vp9Height || vp9Pic.bitDepth != vp9Depth) {
+            return false;
+        }
+        const NVVP9Admit session {vp9Width, vp9Height, vp9Depth, cls == 0xc4b0U ? 65U : 8U};
+        uint32_t tile = 0;
+        if (!nvVP9Admit(vp9Pic, stream, bytes, vp9, vp9Next, session, vp9Frame, vp9Plan, tile))
+            return false;
+        vp9Stream = bytes - tile;
+        memmove(stream, stream + tile, vp9Stream);
+        memset(stream + vp9Stream, 0, padded - vp9Stream);
+        return true;
+    }
+
+    uint64_t sessionBytes() const { return codec == kNVVideoCodecHEVC ? hevcLayout.bytes : layout.bytes; }
+
+    uint8_t currentSlot() const {
+        return codec == kNVVideoCodecVP9 ? vp9Plan.slot : codec == kNVVideoCodecHEVC ? hevc.slot : picture.slot;
+    }
+
     IOReturn clear(vendevtBarrierRec &barrier) {
-        if (!dpb.allocate(accel, vas, layout.bytes, true))
+        if (!dpb.allocate(accel, vas, sessionBytes(), true))
             return kIOReturnNoMemory;
         copy->incrementStamp();
         vendevtCommandRec stamp {};
@@ -374,23 +476,61 @@ struct NVVideoSession {
 
     IOReturn submitDecode(NVVideoBuffer &upload) {
         vendevtBarrierRec barrier {};
-        if (!dpb.memory) {
+        if (!dpb.memory && codec == kNVVideoCodecVP9) {
+            if (!dpb.allocate(accel, vas, vp9Layout.bytes, false))
+                return kIOReturnNoMemory;
+            dpbVram = 0;
+            memset(dpb.cpu, 0, dpb.size);
+        } else if (!dpb.memory) {
             const IOReturn rc = clear(barrier);
             if (rc != kIOReturnSuccess)
                 return rc;
+            dpbVram = 1;
         }
         // A recycled picture slot may still be the source of a copy on the other channel.
         for (uint64_t i = retired; i < frame; ++i) {
             const auto &prev = queue[i % kNVVideoDepth];
-            if (prev.slot == picture.slot) {
+            if (prev.slot == currentSlot()) {
                 barrier.count = 1;
                 barrier.entries[0] = vendevtBarrierEntry {copy->getStampIndex(), prev.stamp};
             }
         }
-        auto *buffer = static_cast<NVVideoUpload *>(upload.cpu);
-        buffer->pack(picture, layout);
-        const uint32_t words = buffer->encode(picture, layout, upload.va, dpb.va, static_cast<uint32_t>(frame));
-        NVGpfifoWireEntry entry {upload.va + offsetof(NVVideoUpload, commands), words, 1};
+        uint32_t words;
+        uint64_t commandVa;
+        if (codec == kNVVideoCodecVP9) {
+            auto *buffer = static_cast<NVVideoVp9Upload *>(upload.cpu);
+            auto *area = static_cast<uint8_t *>(dpb.cpu);
+            const auto &l = vp9Layout;
+            nvVP9PackProbs(*reinterpret_cast<nvdec_vp9EntropyProbs_t *>(area + l.probsOffset), vp9Next.fc, vp9Frame);
+            memset(area + l.countsOffset, 0, sizeof(nvdec_vp9EntropyCounts_t));
+            memset(area + l.tilesOffset, 0, 4096);
+            nvVP9TileSizes(vp9Frame, reinterpret_cast<uint16_t *>(area + l.tilesOffset));
+            if (vp9Plan.clearSeg)
+                memset(area + l.segOffset[vp9Plan.segRead], 0, l.segBytes);
+            buffer->pack(vp9Frame, vp9Next, vp9Plan, l, vp9Stream);
+            words = buffer->encode(vp9Plan,
+                                   l,
+                                   upload.va,
+                                   upload.va + sizeof(NVVideoVp9Upload),
+                                   dpb.va,
+                                   nvVideoNeedsIntraTop(accel->getGpuInfo().classes.clsNvdec));
+            commandVa = upload.va + offsetof(NVVideoVp9Upload, commands);
+        } else if (codec == kNVVideoCodecHEVC) {
+            auto *buffer = static_cast<NVVideoHevcUpload *>(upload.cpu);
+            buffer->pack(hevc, hevcLayout);
+            words = buffer->encode(hevc,
+                                   hevcLayout,
+                                   upload.va,
+                                   dpb.va,
+                                   nvVideoNeedsIntraTop(accel->getGpuInfo().classes.clsNvdec));
+            commandVa = upload.va + offsetof(NVVideoHevcUpload, commands);
+        } else {
+            auto *buffer = static_cast<NVVideoUpload *>(upload.cpu);
+            buffer->pack(picture, layout);
+            words = buffer->encode(picture, layout, upload.va, dpb.va, static_cast<uint32_t>(frame));
+            commandVa = upload.va + offsetof(NVVideoUpload, commands);
+        }
+        NVGpfifoWireEntry entry {commandVa, words, 1};
         IOReturn rc =
             decode->submitGpfifoWithPrologue(&entry, 1, true, &barrier, true, false, false, -1, 0, nullptr, 0);
         if (rc != kIOReturnSuccess)
@@ -422,19 +562,57 @@ struct NVVideoSession {
             return rc;
         }
         job.stamp = stamp.value;
-        job.slot = picture.slot;
+        job.slot = currentSlot();
+        job.hevc = codec == kNVVideoCodecHEVC;
+        job.vp9 = codec == kNVVideoCodecVP9;
         job.output->used = frame + 1;
         job.output->busy = true;
         // Later submissions use speculative DPB state. Check every predecessor before publishing a result.
-        valid = 0;
-        for (unsigned i = 0; i < picture.refCount; i++)
-            valid |= 1U << picture.refs[i].slot;
-        if (picture.reference) {
-            valid |= 1U << picture.slot;
-            refs[picture.slot] = NVH264Reference {picture.top, picture.bottom, picture.frameNum, picture.slot, 0};
+        if (codec == kNVVideoCodecVP9) {
+            vp9 = vp9Next;
+            vp9Done = vp9Frame;
+            vp9DonePlan = vp9Plan;
+            vp9Post = vp9Plan.extend || nvVP9NeedsCounts(vp9Frame);
+        } else if (codec == kNVVideoCodecHEVC) {
+            valid = hevc.refMask | (1U << hevc.slot);
+            slotPoc[hevc.slot] = hevc.poc;
+        } else {
+            valid = 0;
+            for (unsigned i = 0; i < picture.refCount; i++)
+                valid |= 1U << picture.refs[i].slot;
+            if (picture.reference) {
+                valid |= 1U << picture.slot;
+                refs[picture.slot] = NVH264Reference {picture.top, picture.bottom, picture.frameNum, picture.slot, 0};
+            }
         }
         ++frame;
         return kIOReturnSuccess;
+    }
+
+    bool finishVp9() {
+        if (!vp9Post)
+            return true;
+        vp9Post = 0;
+        auto *area = static_cast<uint8_t *>(dpb.cpu);
+        const auto &l = vp9Layout;
+        const auto &f = vp9Done;
+        if (vp9DonePlan.extend) {
+            const bool blackwell = accel->getGpuInfo().arch == NVRM_ARCH_BLACKWELL;
+            uint8_t *base = area + vp9DonePlan.slot * l.stride;
+            const unsigned aw = (f.width + 63U) & ~63U, ah = (f.height + 63U) & ~63U;
+            nvVP9ExtendPlane(base, nvVP9GobKind(blackwell, l.bps), l.pitch, f.width, f.height, aw, ah, l.bps);
+            nvVP9ExtendPlane(base + l.lumaBytes,
+                             nvVP9GobKind(blackwell, 2 * l.bps),
+                             l.pitch,
+                             (f.width + 1) / 2,
+                             (f.height + 1) / 2,
+                             aw / 2,
+                             ah / 2,
+                             2 * l.bps);
+        }
+        if (nvVP9NeedsCounts(f))
+            nvVP9EndFrame(vp9, f, *reinterpret_cast<const nvdec_vp9EntropyCounts_t *>(area + l.countsOffset));
+        return true;
     }
 
     IOReturn retire(uint32_t index, IOAccelEvent *slots) {
@@ -451,7 +629,7 @@ struct NVVideoSession {
         for (; retired <= end; ++retired) {
             const unsigned current = retired % kNVVideoDepth;
             auto &job = queue[current];
-            if (generation != resetGeneration() || !job.valid(widthMB * heightMB)) {
+            if (generation != resetGeneration() || !job.valid(widthMB * heightMB) || (job.vp9 && !finishVp9())) {
                 stop();
                 return kIOReturnIOError;
             }
@@ -463,7 +641,10 @@ struct NVVideoSession {
 };
 
 NVVideoContext *NVVideoContext::withAccelerator(NVAccelerator *accel) {
-    if (!accel || !accel->getGpuInfo().nvdecEngineCount || !accel->getGpuInfo().classes.clsCopy)
+    if (!accel || !accel->getGpuInfo().nvdecEngineCount || !accel->getGpuInfo().classes.clsCopy ||
+        !nvVideoDecodeSupported(accel->getGpuInfo().arch,
+                                accel->getGpuInfo().classes.clsNvdec,
+                                kNVVideoCodecH264))
         return nullptr;
     auto *context = OSTypeAlloc(NVVideoContext);
     if (context)
@@ -525,10 +706,19 @@ IOReturn NVVideoContext::decode(const NVVideoDecode &request) {
     auto *slots = accelField<IOAccelEvent *>(this, 0x6a8);
     if (!task || !task->getRmVASpace() || !events || !slots || (_session && _session->failed))
         return kIOReturnNotReady;
+    const uint32_t codec = request.codec;
+    if (!nvVideoSingleCodec(codec) ||
+        !(codec & kNVVideoImplementedDecode) ||
+        !nvVideoDecodeSupported(_accel->getGpuInfo().arch, _accel->getGpuInfo().classes.clsNvdec, codec) ||
+        request.reserved)
+        return kIOReturnBadArgument;
+    const size_t headerBytes = codec == kNVVideoCodecVP9    ? sizeof(NVVP9Picture)
+                               : codec == kNVVideoCodecHEVC ? sizeof(NVHEVCPicture)
+                                                            : sizeof(NVH264Picture);
     if (request.fenceIndex >= kNVVideoDepth ||
         request.fenceIndex >= accelField<uint32_t>(this, 0x6d8) / sizeof(IOAccelEvent) ||
-        request.inputBytes <= sizeof(NVH264Picture) ||
-        request.inputBytes > sizeof(NVH264Picture) + kNVVideoMaxStream ||
+        request.inputBytes <= headerBytes ||
+        request.inputBytes > headerBytes + kNVVideoMaxStream ||
         (request.inputOffset & 4095U))
         return kIOReturnBadArgument;
 
@@ -561,7 +751,7 @@ IOReturn NVVideoContext::decode(const NVVideoDecode &request) {
     const auto *surface = cache ? accelField<const IOSurface *>(cache, 0x10) : nullptr;
     if (!surface ||
         surface->getPlaneCount() != 2 ||
-        surface->getPixelFormat() != '420v' ||
+        (codec == kNVVideoCodecH264 && surface->getPixelFormat() != '420v') ||
         planes[0].memory() != planes[1].memory() ||
         planes[0].memory() == input.memory())
         return kIOReturnBadArgument;
@@ -570,11 +760,14 @@ IOReturn NVVideoContext::decode(const NVVideoDecode &request) {
         _session = static_cast<NVVideoSession *>(IOMallocZero(sizeof(NVVideoSession)));
         if (!_session)
             return kIOReturnNoMemory;
+        _session->codec = codec;
         if (!_session->init(_accel)) {
             _session->stop();
             return kIOReturnNoResources;
         }
     }
+    if (_session->codec != codec)
+        return kIOReturnBadArgument;
     auto &s = *_session;
     if (s.generation != s.resetGeneration()) {
         s.stop();
@@ -584,11 +777,52 @@ IOReturn NVVideoContext::decode(const NVVideoDecode &request) {
         return kIOReturnBadArgument;
     auto &job = s.queue[request.fenceIndex];
     NVPagingTexBlitDesc blits[2] {};
-    if (!s.load(request, input, job.upload) ||
-        surface->getWidth() != s.picture.width ||
-        surface->getHeight() != s.picture.height ||
-        !planes[0].plane(surface, 0, s.picture, s.layout, blits[0]) ||
-        !planes[1].plane(surface, 1, s.picture, s.layout, blits[1]) ||
+    NVVideoPlaneGeometry geometry {};
+    if (!s.load(request, input, job.upload))
+        return kIOReturnBadArgument;
+    if (codec == kNVVideoCodecHEVC || codec == kNVVideoCodecVP9) {
+        const bool vp9 = codec == kNVVideoCodecVP9;
+        const uint32_t format = surface->getPixelFormat();
+        const bool deep = (vp9 ? s.vp9Depth : s.hevc.bitDepth) > 8;
+        const size_t width = surface->getWidth(), height = surface->getHeight();
+        const uint32_t frameWidth = vp9 ? s.vp9Frame.width : s.hevc.width;
+        const uint32_t frameHeight = vp9 ? s.vp9Frame.height : s.hevc.height;
+        const uint32_t slot = s.currentSlot();
+        const uint32_t bps = vp9 ? s.vp9Layout.bps : s.hevcLayout.bps;
+        const uint32_t pitch = vp9 ? s.vp9Layout.pitch : s.hevcLayout.pitch;
+        const uint64_t stride = vp9 ? s.vp9Layout.stride : s.hevcLayout.stride;
+        const uint64_t lumaBytes = vp9 ? s.vp9Layout.lumaBytes : s.hevcLayout.lumaBytes;
+        const uint32_t alignedH = vp9 ? s.vp9Layout.alignedH : s.hevcLayout.alignedH;
+        if ((deep ? (format != 'x420' && format != 'xf20') : (format != '420v' && format != '420f')) ||
+            width < 16 ||
+            height < 16 ||
+            width > kNVHEVCMaxDimension ||
+            height > kNVHEVCMaxDimension)
+            return kIOReturnBadArgument;
+        geometry.surfaceWidth = static_cast<uint32_t>(width);
+        geometry.surfaceHeight = static_cast<uint32_t>(height);
+        geometry.copyWidth = width < frameWidth ? static_cast<uint32_t>(width) : frameWidth;
+        geometry.copyHeight = height < frameHeight ? static_cast<uint32_t>(height) : frameHeight;
+        geometry.bps = bps;
+        geometry.tiledPitch = pitch;
+        geometry.tiledOffset[0] = slot * stride;
+        geometry.tiledOffset[1] = slot * stride + lumaBytes;
+        geometry.tiledHeight[0] = alignedH;
+        geometry.tiledHeight[1] = alignedH >> 1;
+    } else {
+        if (surface->getWidth() != s.picture.width || surface->getHeight() != s.picture.height)
+            return kIOReturnBadArgument;
+        geometry.surfaceWidth = geometry.copyWidth = s.picture.width;
+        geometry.surfaceHeight = geometry.copyHeight = s.picture.height;
+        geometry.bps = 1;
+        geometry.tiledPitch = s.layout.pitch;
+        for (unsigned i = 0; i < 2; i++) {
+            geometry.tiledOffset[i] = s.picture.slot * s.layout.stride + i * s.layout.luma;
+            geometry.tiledHeight[i] = (16U * s.picture.heightMB) >> i;
+        }
+    }
+    if (!planes[0].plane(surface, 0, geometry, blits[0]) ||
+        !planes[1].plane(surface, 1, geometry, blits[1]) ||
         surface->getPlaneOffset(0) + surface->getPlaneSize(0) > surface->getPlaneOffset(1))
         return kIOReturnBadArgument;
 
