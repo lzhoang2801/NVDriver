@@ -923,6 +923,9 @@ void NVDADisplayFramebuffer::applyTopologySnapshot(const NVDisplayTopologySnapsh
             nextMode = _currentModeId;
         }
         _currentModeId = nextMode;
+        if (_usingBootConsoleFallback && nextMode == _modes[0].modeId) {
+            _currentDepth = 0;
+        }
     } else {
         _currentModeId = kOfflineModeId;
     }
@@ -966,12 +969,14 @@ void NVDADisplayFramebuffer::refreshDisplayState(NvKmsKapiDisplay filterDisplay,
     void *ref = nullptr;
     bool intrEnabled = false;
     bool changed = false;
+    bool bootConsoleFallback = false;
     uint8_t connectedMask = 0;
     bool updateAdapterMask = false;
 
     {
         NVScopedLock fbGuard(_fbLock);
         applyTopologySnapshot(*snap, &changed);
+        bootConsoleFallback = _usingBootConsoleFallback;
         if (!_connected && !_usingBootConsoleFallback) {
             disableNvkmsHeadLocked(td);
         }
@@ -997,6 +1002,7 @@ void NVDADisplayFramebuffer::refreshDisplayState(NvKmsKapiDisplay filterDisplay,
     IOFree(snap, sizeof(NVDisplayTopologySnapshot));
     releaseHeadTeardownHandles(td);
 
+    setProperty("NVBootConsoleFallback", bootConsoleFallback ? kOSBooleanTrue : kOSBooleanFalse);
     if (updateAdapterMask && _adapter != nullptr) {
         if (_adapter->pciDevice != nullptr) {
             _adapter->pciDevice->setProperty("NVDisplayConnectedMask", static_cast<uint64_t>(connectedMask), 32);
@@ -2092,6 +2098,9 @@ IOReturn NVDADisplayFramebuffer::setDisplayMode(IODisplayModeID displayMode, IOI
     const NVDisplayModeEntry *m = findModeLocked(displayMode);
     if (!m) {
         return kIOReturnBadArgument;
+    }
+    if (!m->hasKapiMode && depth != 0) {
+        return kIOReturnUnsupported;
     }
     bool modeMatches = false;
     if (_adapter != nullptr && _headIndex < NVKMS_KAPI_MAX_HEADS) {
