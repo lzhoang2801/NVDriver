@@ -1657,7 +1657,7 @@ bool NVRMOpen::bringupGspRm() {
     }
 
     if (!rm_init_adapter(nullptr, &_adapter->nv)) {
-        NVRM_LOG("rm_init_adapter() failed (verify gsp_tu10x.bin/gsp_ga10x.bin in Contents/Resources)");
+        NVRM_LOG("rm_init_adapter() failed");
         if ((_adapter->nv.flags & NV_FLAG_TRIGGER_FLR) != 0U) {
             for (uint32_t i = 0; i < _adapter->intrCount; ++i) {
                 if (_adapter->intrSources[i] != nullptr) {

@@ -2,8 +2,7 @@
 """Fetch & extract official NVIDIA GSP firmware blobs matching open-gpu-kernel-modules version.mk.
 
 Streams NVIDIA-Linux-x86_64-<VERSION>.run directly from download.nvidia.com without executing the
-Linux installer and extracts firmware/*.bin (gsp_ga10x.bin, gsp_tu10x.bin, ucodes_*.bin if present)
-into <out-dir> so NVDriver.xcodeproj automatically bundles them into NVRMOpen.kext/Contents/Resources/.
+Linux installer and extracts firmware/*.bin into <out-dir>.
 """
 
 from __future__ import annotations
@@ -17,6 +16,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 import urllib.request
 from pathlib import Path
 
@@ -41,11 +41,15 @@ def parse_version_mk(ogkm_root: Path) -> str:
     return m.group(1)
 
 
+def missing_blobs(directory: Path, names: tuple[str, ...]) -> list[str]:
+    return [name for name in names if not (directory / name).is_file() or (directory / name).stat().st_size == 0]
+
+
 def is_cached(out_dir: Path, version: str, required_blobs: tuple[str, ...]) -> bool:
     marker = out_dir / ".version"
     if not marker.exists() or marker.read_text(encoding="utf-8").strip() != version:
         return False
-    return all((out_dir / f).is_file() and (out_dir / f).stat().st_size > 0 for f in required_blobs)
+    return not missing_blobs(out_dir, required_blobs)
 
 
 def skip_makeself_header(stream: io.BufferedIOBase) -> tuple[int, bytes]:
@@ -324,15 +328,20 @@ def main() -> None:
         print(f"[FW  ] Cached NVIDIA {version} GSP firmware in {out_dir} ({', '.join(blobs)})")
         return
 
-    extracted = fetch_and_extract(version, out_dir, required_blobs)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=out_dir) as tmp:
+        staging = Path(tmp)
+        fetch_and_extract(version, staging, required_blobs)
+        missing = missing_blobs(staging, required_blobs)
+        if missing:
+            raise SystemExit(f"FAIL: Missing or empty firmware blobs: {missing}")
 
-    missing = [f for f in required_blobs if not (out_dir / f).is_file()]
-    if missing:
-        raise SystemExit(f"FAIL: Missing required firmware blobs after extraction: {missing}")
-
-    with open(out_dir / ".version", "w", encoding="utf-8", newline="\n") as f:
-        f.write(f"{version}\n")
-    print(f"=== Extracted {len(extracted)} firmware blobs for NVIDIA {version} into {out_dir} ===")
+        marker = out_dir / ".version"
+        marker.unlink(missing_ok=True)
+        for name in required_blobs:
+            (staging / name).replace(out_dir / name)
+        marker.write_text(f"{version}\n", encoding="utf-8")
+    print(f"=== Extracted {len(required_blobs)} firmware blobs for NVIDIA {version} into {out_dir} ===")
 
 
 if __name__ == "__main__":

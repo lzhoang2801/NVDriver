@@ -342,11 +342,11 @@
 			isa = PBXNativeTarget;
 			buildConfigurationList = CCF435D830C6459900B7FB76 /* Build configuration list for PBXNativeTarget "NVRMOpen" */;
 			buildPhases = (
+				CCF435DD30C6459900B7FB76 /* Headers */,
+				CCF435DF30C6459900B7FB76 /* Prepare GSP Firmware */,
 				CCF435DB30C6459900B7FB76 /* Sources */,
 				CCF435DC30C6459900B7FB76 /* Frameworks */,
-				CCF435DD30C6459900B7FB76 /* Headers */,
 				CCF435DE30C6459900B7FB76 /* Resources */,
-				CCF435DF30C6459900B7FB76 /* Copy GSP Firmware */,
 				CCF435E030C6459900B7FB76 /* Archive */,
 			);
 			buildRules = (
@@ -564,21 +564,23 @@
 			shellPath = /bin/bash;
 			shellScript = "set -euo pipefail\nPYTHON_BIN=\"$(command -v python3 || echo /usr/bin/python3)\"\n\"${PYTHON_BIN}\" \"${PROJECT_DIR}/tools/build_ogkm_core.py\" \\\n  --ogkm-root \"${OGKM_ROOT}\" \\\n  --work-dir \"${TARGET_TEMP_DIR}/ogkm\" \\\n  --out-dir \"${OGKM_LIB_DIR}\" \\\n  --deployment-target \"${MACOSX_DEPLOYMENT_TARGET}\" \\\n  --config \"${CONFIGURATION}\"\n";
 		};
-		CCF435DF30C6459900B7FB76 /* Copy GSP Firmware */ = {
+		CCF435DF30C6459900B7FB76 /* Prepare GSP Firmware */ = {
 			isa = PBXShellScriptBuildPhase;
 			alwaysOutOfDate = 1;
 			buildActionMask = 2147483647;
 			files = (
 			);
 			inputPaths = (
+				"$(PROJECT_DIR)/tools/fetch_gsp_firmware.py",
 				"$(OGKM_ROOT)/version.mk",
+				"$(OGKM_ROOT)/kernel-open/common/inc/nv-firmware.h",
 			);
-			name = "Copy GSP Firmware";
+			name = "Prepare GSP Firmware";
 			outputPaths = (
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/bash;
-			shellScript = "set -euo pipefail\nif [ \"${NVRM_SKIP_FIRMWARE:-0}\" = \"1\" ]; then\n  exit 0\nfi\nFW_DIR=\"${PROJECT_DIR}/firmware\"\nPYTHON_BIN=\"$(command -v python3 || echo /usr/bin/python3)\"\n\"${PYTHON_BIN}\" \"${PROJECT_DIR}/tools/fetch_gsp_firmware.py\" \\\n  --ogkm-root \"${OGKM_ROOT}\" \\\n  --out-dir \"${FW_DIR}\"\nRES_DIR=\"${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}\"\nmkdir -p \"${RES_DIR}\"\ncp -f \"${FW_DIR}\"/*.bin \"${RES_DIR}/\"\n";
+			shellScript = "set -euo pipefail\nif [ \"${NVRM_SKIP_FIRMWARE:-0}\" = \"1\" ]; then\n  exit 0\nfi\nFW_DIR=\"${PROJECT_DIR}/firmware\"\nPYTHON_BIN=\"$(command -v python3 || echo /usr/bin/python3)\"\n\"${PYTHON_BIN}\" \"${PROJECT_DIR}/tools/fetch_gsp_firmware.py\" \\\n  --ogkm-root \"${OGKM_ROOT}\" \\\n  --out-dir \"${FW_DIR}\"\n";
 		};
 		CCF435E030C6459900B7FB76 /* Archive */ = {
 			isa = PBXShellScriptBuildPhase;
@@ -1490,6 +1492,7 @@
 					"-Wno-unknown-warning-option",
 					"-Wno-ossharedptr-misuse",
 					"-Wno-vla",
+					"--embed-dir=$(PROJECT_DIR)/firmware",
 				);
 				OTHER_LDFLAGS = (
 					"-static",
@@ -1566,6 +1569,7 @@
 					"-Wno-unknown-warning-option",
 					"-Wno-ossharedptr-misuse",
 					"-Wno-vla",
+					"--embed-dir=$(PROJECT_DIR)/firmware",
 				);
 				OTHER_LDFLAGS = (
 					"-static",

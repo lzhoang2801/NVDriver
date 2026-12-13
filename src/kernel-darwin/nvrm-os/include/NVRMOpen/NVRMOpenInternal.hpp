@@ -118,12 +118,6 @@ struct NVRMKernelMapping {
     NVRMKernelMapping *next;
 };
 
-struct NVRMFirmwareBlob {
-    void *buffer;
-    uint32_t size;
-    char name[64];
-};
-
 struct NVRMEventSlot {
     NVRMEventCallbackFn callback;
     void *context;
@@ -506,9 +500,6 @@ bool classifyTuringThroughBlackwell(uint32_t pmcBoot0,
                                     NVRMGpuClassTable *outClasses,
                                     char *outChipName,
                                     size_t chipNameLen);
-
-NVRMFirmwareBlob *requestKextFirmware(const char *resourceName);
-void releaseKextFirmware(NVRMFirmwareBlob *blob);
 
 void notifyAdapterEvents(NVRMOpenAdapter *adapter, uint32_t engineMask);
 
