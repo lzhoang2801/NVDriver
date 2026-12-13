@@ -57,11 +57,27 @@ struct NVMTLDescPatchEntry {
     uint32_t size;
 };
 
+static CFTypeRef copyIORegProperty(io_service_t port, CFStringRef key) {
+    CFTypeRef val = IORegistryEntryCreateCFProperty(port, key, kCFAllocatorDefault, 0);
+    if (val)
+        return val;
+    CFTypeRef mirror = IORegistryEntryCreateCFProperty(port, CFSTR("NVCLASS"), kCFAllocatorDefault, 0);
+    if (!mirror)
+        return nullptr;
+    if (CFGetTypeID(mirror) == CFDictionaryGetTypeID()) {
+        val = CFDictionaryGetValue(static_cast<CFDictionaryRef>(mirror), key);
+        if (val)
+            CFRetain(val);
+    }
+    CFRelease(mirror);
+    return val;
+}
+
 static uint64_t readIORegU64(io_service_t port, CFStringRef key, uint64_t fallback) {
     if (port == IO_OBJECT_NULL) {
         return fallback;
     }
-    CFTypeRef val = IORegistryEntryCreateCFProperty(port, key, kCFAllocatorDefault, 0);
+    CFTypeRef val = copyIORegProperty(port, key);
     if (!val) {
         return fallback;
     }
@@ -89,7 +105,7 @@ static BOOL readIORegBool(io_service_t port, CFStringRef key, BOOL fallback) {
     if (port == IO_OBJECT_NULL) {
         return fallback;
     }
-    CFTypeRef val = IORegistryEntryCreateCFProperty(port, key, kCFAllocatorDefault, 0);
+    CFTypeRef val = copyIORegProperty(port, key);
     if (!val) {
         return fallback;
     }
@@ -105,7 +121,7 @@ static uint32_t readIORegU32(io_service_t port, CFStringRef key, uint32_t fallba
     if (port == IO_OBJECT_NULL) {
         return fallback;
     }
-    CFTypeRef val = IORegistryEntryCreateCFProperty(port, key, kCFAllocatorDefault, 0);
+    CFTypeRef val = copyIORegProperty(port, key);
     if (!val) {
         return fallback;
     }
@@ -129,7 +145,7 @@ static std::string readIORegString(io_service_t port, CFStringRef key, const cha
     if (port == IO_OBJECT_NULL) {
         return fallback;
     }
-    CFTypeRef val = IORegistryEntryCreateCFProperty(port, key, kCFAllocatorDefault, 0);
+    CFTypeRef val = copyIORegProperty(port, key);
     if (!val) {
         return fallback;
     }

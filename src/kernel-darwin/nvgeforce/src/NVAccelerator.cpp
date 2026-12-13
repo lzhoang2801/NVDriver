@@ -890,6 +890,7 @@ void NVAccelerator::notifyChannelReset() {
     const uint32_t globalGen =
         __atomic_load_n(reinterpret_cast<volatile uint32_t *>(base + kNVGlobalResetGenOff), __ATOMIC_ACQUIRE);
     setProperty("NVChannelResetGen", static_cast<uint64_t>(globalGen), 32);
+    publishPropertyMirror();
     messageClients(kIOMessageServicePropertyChange);
     NVScopedLock guard(_statusLock);
     publishPtimerLocked(0, 0);
@@ -3212,10 +3213,28 @@ void NVAccelerator::rmCompletionCallback(void *context, uint32_t engineMask) {
     }
 }
 
+void NVAccelerator::publishPropertyMirror() {
+    static const char *const keys[] = {
+        "NVChipName", "NVArch", "NVSMVersion", "NVPMCBoot0", "NVHasTensorCores", "NVWcSysmemUncached",
+        "NVBar1Length", "NVBar1WcRingCap", "NVCompressionSupported", "NVChannelResetGen", "NVClassGpfifo",
+        "NVClassEng3D", "NVClassCompute", "NVClassCopy", "NVTPCCount", "NVDisplayConnectedMask", "NVClassNvdec",
+        "NVNvdecEngineCount", "NVClassNvenc", "NVNvencEngineCount",
+    };
+    OSDictionary *mirror = OSDictionary::withCapacity(sizeof(keys) / sizeof(keys[0]));
+    if (!mirror)
+        return;
+    for (const char *key : keys)
+        if (OSObject *value = getProperty(key))
+            mirror->setObject(key, value);
+    setProperty("NVCLASS", mirror);
+    mirror->release();
+}
+
 void NVAccelerator::updateDisplayProperties() {
     const uint8_t connectedMask = __atomic_load_n(&_gpuInfo.displayConnectedMask, __ATOMIC_ACQUIRE);
     const bool hasDisplay = (connectedMask != 0U);
     setProperty("NVDisplayConnectedMask", static_cast<uint64_t>(connectedMask), 32);
+    publishPropertyMirror();
     setProperty("GPUDCCDisplayable", hasDisplay ? kOSBooleanTrue : kOSBooleanFalse);
     if (OSDictionary *pipeCaps = OSDictionary::withCapacity(2)) {
         pipeCaps->setObject("DisplayPipeSupported", hasDisplay ? kOSBooleanTrue : kOSBooleanFalse);
@@ -3303,6 +3322,7 @@ void NVAccelerator::applyAcceleratorProperties() {
             setProperty("NVTPCCount", tpcNum);
         }
     }
+    publishPropertyMirror();
 
     int disableMetal = (_pciDevice != nullptr && _pciDevice->getProperty("disable-metal") != nullptr) ? 1 : 0;
     PE_parse_boot_argn("-nvnomtl", &disableMetal, sizeof(disableMetal));

@@ -76,8 +76,24 @@ struct NVVAAccel {
 
 static NVVAAccel api {};
 
-static bool number(io_service_t svc, CFStringRef key, uint32_t &out) {
+static CFTypeRef copyProperty(io_service_t svc, CFStringRef key) {
     CFTypeRef obj = IORegistryEntryCreateCFProperty(svc, key, nullptr, 0);
+    if (obj)
+        return obj;
+    CFTypeRef mirror = IORegistryEntryCreateCFProperty(svc, CFSTR("NVCLASS"), nullptr, 0);
+    if (!mirror)
+        return nullptr;
+    if (CFGetTypeID(mirror) == CFDictionaryGetTypeID()) {
+        obj = CFDictionaryGetValue(static_cast<CFDictionaryRef>(mirror), key);
+        if (obj)
+            CFRetain(obj);
+    }
+    CFRelease(mirror);
+    return obj;
+}
+
+static bool number(io_service_t svc, CFStringRef key, uint32_t &out) {
+    CFTypeRef obj = copyProperty(svc, key);
     if (!obj)
         return false;
     int64_t value = 0;

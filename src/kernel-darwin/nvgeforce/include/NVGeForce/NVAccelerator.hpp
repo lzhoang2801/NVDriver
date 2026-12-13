@@ -236,6 +236,7 @@ private:
 
     void applyAcceleratorProperties();
     void updateDisplayProperties();
+    void publishPropertyMirror();
     void setPtimerActive(bool active);
     void calibratePtimerLocked();
     void publishPtimerLocked(uint64_t hostNs, uint64_t gpuNs);
