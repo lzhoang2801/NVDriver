@@ -10,7 +10,7 @@ KSDK="$PROJ/MacKernelSDK"
 OGKM="$PROJ/open-gpu-kernel-modules"
 MESA="$PROJ/mesa"
 NAK="$B/NVMesaNAK"
-JOBS=$(sysctl -n hw.ncpu)
+JOBS=${NVDRIVER_JOBS:-$(sysctl -n hw.ncpu 2>/dev/null || echo 1)}
 
 export PATH="$HOME/.cargo/bin:/usr/local/bin:/opt/local/bin:$PATH"
 if [ "${SKIP_DEPS:-0}" != "1" ]; then
@@ -128,6 +128,37 @@ xcrun clang++ -arch x86_64 -mmacosx-version-min=$MINOS -isysroot "$SDKROOT" -dyn
   "$OUT"/obj/*.o "$NAK/libnak.a" "$NAK/libnak_rs.a" "$NAK/libnvidia_headers.a" "$NAK/libnir.a" "$NAK/libmesa_util.a" \
   -o "$OUT/libnvair2nak.dylib"
 
+echo "=== NVVADriver.bundle"
+V="$PROJ/src/userspace/nvva"
+VO="$B/NVVADriver"; VB="$VO/NVVADriver.bundle"
+rm -rf "$VO"; mkdir -p "$VB/Contents/MacOS" "$VO/obj"
+VFLAGS=("${UFLAGS[@]}" -fvisibility=hidden -Wno-nullability-completeness
+  -I"$V" -I"$PROJ/src/kernel-darwin/nvgeforce/include" -I"$PROJ/src/kernel-darwin/nvrm-os/include")
+SRCS=("$V"/*.cpp)
+compile_all "$VO/obj" "${VFLAGS[@]}" -std=gnu++17 -- "${SRCS[@]}"
+SRCS=("$V"/*.mm)
+compile_all "$VO/obj" "${VFLAGS[@]}" -std=gnu++17 -stdlib=libc++ -fobjc-arc -- "${SRCS[@]}"
+xcrun clang++ -arch x86_64 -mmacosx-version-min=$MINOS -isysroot "$SDKROOT" -bundle -stdlib=libc++ -fobjc-arc \
+  -Wl,-dead_strip -framework Foundation -framework VideoToolbox -framework CoreMedia -framework CoreVideo \
+  -framework IOSurface -framework IOKit "$VO"/obj/*.o -o "$VB/Contents/MacOS/NVVADriver"
+cat > "$VO/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleDevelopmentRegion</key><string>en</string>
+<key>CFBundleExecutable</key><string>NVVADriver</string>
+<key>CFBundleIdentifier</key><string>com.lzhoang2801.NVVADriver</string>
+<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+<key>CFBundleName</key><string>NVVADriver</string>
+<key>CFBundlePackageType</key><string>BNDL</string>
+<key>CFBundleShortVersionString</key><string>$VER</string>
+<key>CFBundleVersion</key><string>$VER</string>
+<key>NSHumanReadableCopyright</key><string>Copyright © 2026 lzhoang2801. All rights reserved.</string>
+<key>NSPrincipalClass</key><string></string>
+</dict></plist>
+EOF
+cp -f "$VO/Info.plist" "$VB/Contents/Info.plist"
+
 echo "=== NVMTLDriver.bundle"
 BND="$B/NVMTLDriver/NVMTLDriver.bundle"; rm -rf "$B/NVMTLDriver"
 mkdir -p "$BND/Contents/MacOS" "$BND/Contents/Frameworks" "$B/NVMTLDriver/obj"
@@ -166,4 +197,7 @@ strip -x "$BND/Contents/MacOS/NVMTLDriver"; strip -x "$BND/Contents/Frameworks/l
 codesign -f -s - --timestamp=none "$BND/Contents/Frameworks/libnvair2nak.dylib"
 codesign -f -s - --timestamp=none "$BND"
 rm -rf "$B/dist/NVMTLDriver.bundle"; ditto "$BND" "$B/dist/NVMTLDriver.bundle"
+strip -x "$VB/Contents/MacOS/NVVADriver"
+codesign -f -s - --timestamp=none "$VB"
+rm -rf "$B/dist/NVVADriver.bundle"; ditto "$VB" "$B/dist/NVVADriver.bundle"
 echo "DONE -> $B/dist"; ls -la "$B/dist"
