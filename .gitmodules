@@ -6,3 +6,7 @@
 	path = mesa
 	url = https://gitlab.freedesktop.org/mesa/mesa.git
 	shallow = true
+[submodule "nvenc"]
+	path = nvenc
+	url = https://github.com/mickys/nvenc.git
+	shallow = true
