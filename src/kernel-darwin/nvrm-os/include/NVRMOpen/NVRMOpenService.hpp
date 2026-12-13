@@ -29,6 +29,7 @@ private:
     NVDADisplayFramebuffer *_framebuffers[NVKMS_KAPI_MAX_HEADS] {};
     NVDC *_agdcService = nullptr;
     uint32_t _fbCount = 0;
+    IOLock *_displayStartLock = nullptr;
     IONotifier *_powerSourceMatchNotifier = nullptr;
     IONotifier *_powerSourceInterestNotifier = nullptr;
     IOService *_powerSourceService = nullptr;
@@ -48,6 +49,7 @@ private:
     void teardownGspRm();
     bool bringupNvkmsAndDisplay();
     void populateConnectorTopology();
+    void startDisplayClients(bool initial);
     void stopDisplayClients();
     void teardownNvkmsAndDisplay();
     void publishGpuRegistryProperties();

@@ -3464,8 +3464,8 @@ IOReturn nvkmsDisplayGetHeadForFramebuffer(NVRMOpenAdapter *adapter,
     if (adapter == nullptr || ioFramebuffer == nullptr || outHeadIndex == nullptr) {
         return kIOReturnBadArgument;
     }
-    for (uint32_t h = 0; h < adapter->numHeads && h < NVKMS_KAPI_MAX_HEADS; ++h) {
-        if (static_cast<const void *>(adapter->heads[h].framebuffer) == ioFramebuffer) {
+    for (uint32_t h = 0; h < NVKMS_KAPI_MAX_HEADS; ++h) {
+        if (__atomic_load_n(&adapter->heads[h].framebuffer, __ATOMIC_ACQUIRE) == ioFramebuffer) {
             *outHeadIndex = h;
             return kIOReturnSuccess;
         }

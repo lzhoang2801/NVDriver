@@ -146,6 +146,7 @@ struct NVRMPhysicalPortEntry {
     NvKmsConnectorType connectorType;
     bool hasDp;
     bool hasNonDp;
+    bool internal;
     bool connected;
     NvKmsConnectorSignalFormat activeSignalFormat;
     NvKmsKapiDisplay connectedDisplay;
@@ -522,6 +523,9 @@ void clearKernelKapiCopyinRange();
 
 bool nvkmsAllocQueryClient(NVRMOpenAdapter *adapter);
 void nvkmsFreeQueryClient(NVRMOpenAdapter *adapter);
+bool nvkmsOwnsPanel(NVRMOpenAdapter *adapter, NvKmsKapiDisplay display);
+bool nvkmsProbeBacklight(NVRMOpenAdapter *adapter, NvKmsKapiDisplay display, uint32_t *percent);
+bool nvkmsSetBacklight(NVRMOpenAdapter *adapter, NvKmsKapiDisplay display, uint32_t percent, bool restore);
 bool nvkmsQueryDpyAttribute(NVRMOpenAdapter *adapter,
                             NvKmsKapiDisplay displayHandle,
                             enum NvKmsDpyAttribute attribute,
