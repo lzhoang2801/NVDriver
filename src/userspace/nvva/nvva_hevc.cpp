@@ -413,10 +413,20 @@ bool NVVAHEVC::build(const NVVAHevcInput &in,
     size_t used = 0;
     for (unsigned i = 0; i < in.sliceCount; ++i) {
         const auto &s = in.slices[i];
+        const uint8_t *nal = s.nal;
         size_t n = s.length;
-        if (!s.nal || n < 3)
+        if (!nal || n < 3)
             return false;
-        while (n > 2 && !s.nal[n - 1])
+        if (n > 4 && !nal[0] && !nal[1] && !nal[2] && nal[3] == 1) {
+            nal += 4;
+            n -= 4;
+        } else if (n > 3 && !nal[0] && !nal[1] && nal[2] == 1) {
+            nal += 3;
+            n -= 3;
+        }
+        if (n < 3)
+            return false;
+        while (n > 2 && !nal[n - 1])
             --n;
         if (used + 3 + n > capacity || used + 3 + n > kNVVideoMaxStream)
             return false;
@@ -424,7 +434,7 @@ bool NVVAHEVC::build(const NVVAHevcInput &in,
         stream[used++] = 0;
         stream[used++] = 0;
         stream[used++] = 1;
-        memcpy(stream + used, s.nal, n);
+        memcpy(stream + used, nal, n);
         used += n;
     }
     p.sliceCount = static_cast<uint16_t>(in.sliceCount);

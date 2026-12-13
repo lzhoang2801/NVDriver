@@ -59,8 +59,9 @@ static inline Build build(const avd::Vp9Picture &pic,
     out.frameType = h[hdrFrameType];
     out.showFrame = h[hdrShowFrame];
     out.errorResilient = h[hdrErrorResilient];
-    out.intraOnly = h[hdrIntraOnly];
-    out.refreshFlags = h[hdrRefresh];
+    const bool key = out.frameType == kNVVP9Key;
+    out.intraOnly = key || out.showFrame ? 0 : h[hdrIntraOnly];
+    out.refreshFlags = key ? 0xff : h[hdrRefresh];
     if (out.frameType != kNVVP9Key && !out.intraOnly)
         for (unsigned i = 0; i < 3; ++i)
             out.refIdx[i] = h[hdrRefIdx + i];

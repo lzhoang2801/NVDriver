@@ -1432,6 +1432,12 @@ static void testAppleMapping() {
     CHECK(nvva::vp9::build(*a, stream.data(), 0x1000, 128, 64, 8, out, frame) == nvva::vp9::Build::Ok);
     CHECK(frame == stream.data() + 0x40 && out.width == 100 && out.height == 60 && out.frameBytes == a->frameSize);
     CHECK(out.sessionWidth == 128 && out.refreshFlags == 0xff && !out.refIdx[0]);
+    x[nvva::vp9::hdrIntraOnly] = 236;
+    x[nvva::vp9::hdrRefresh] = 3;
+    CHECK(nvva::vp9::build(*a, stream.data(), 0x1000, 128, 64, 8, out, frame) == nvva::vp9::Build::Ok);
+    CHECK(!out.intraOnly && out.refreshFlags == 0xff);
+    x[nvva::vp9::hdrIntraOnly] = 0;
+    x[nvva::vp9::hdrRefresh] = 0xff;
     NVVP9Tracker t;
     t.reset();
     NVVP9Tracker n;
@@ -1463,7 +1469,8 @@ static void testAppleMapping() {
     CHECK(nvva::vp9::build(*a, stream.data(), 0x1000, 128, 64, 8, out, frame) == nvva::vp9::Build::Ok);
     CHECK(out.refIdx[0] == 3 && out.refIdx[1] == 4 && out.refIdx[2] == 5);
     x[nvva::vp9::hdrIntraOnly] = 1;
-    CHECK(nvva::vp9::build(*a, stream.data(), 0x1000, 128, 64, 8, out, frame) == nvva::vp9::Build::Invalid);
+    CHECK(nvva::vp9::build(*a, stream.data(), 0x1000, 128, 64, 8, out, frame) == nvva::vp9::Build::Ok);
+    CHECK(!out.intraOnly && out.refIdx[0] == 3 && out.refreshFlags == 2);
     x[nvva::vp9::hdrShowFrame] = 0;
     CHECK(nvva::vp9::build(*a, stream.data(), 0x1000, 128, 64, 8, out, frame) == nvva::vp9::Build::Ok && !out.refIdx[0]);
     printf("Apple Picture to kernel request mapping: ok\n");

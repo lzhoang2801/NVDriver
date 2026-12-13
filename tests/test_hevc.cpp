@@ -99,11 +99,16 @@ static Decoded decodePicture(NVVAHEVC &dec,
                              KernelModel &kernel,
                              const apple::Blob &blob,
                              const std::vector<std::vector<uint8_t>> &nals,
-                             bool padZeros) {
+                             bool padZeros,
+                             unsigned startCode = 0) {
     std::vector<std::vector<uint8_t>> copies = nals;
     std::vector<NVVAHevcSlice> views;
     for (auto &c : copies) {
         const size_t real = c.size();
+        if (startCode)
+            c.insert(c.begin(), {0, 0, 0, 1});
+        if (startCode == 3)
+            c.erase(c.begin());
         if (padZeros)
             c.insert(c.end(), 5, 0);
         views.push_back({c.data(), static_cast<uint32_t>(c.size())});
@@ -246,7 +251,7 @@ static void runClip(const std::string &name) {
     KernelModel kernel;
     for (size_t i = 0; i < pictures.size(); ++i) {
         const auto &x = e.pics[i];
-        const Decoded d = decodePicture(dec, kernel, blobs[i], pictures[i], i == 0 || i % 3 == 1);
+        const Decoded d = decodePicture(dec, kernel, blobs[i], pictures[i], i == 0 || i % 3 == 1, i % 3 == 2 ? 0 : 3 + i % 2);
         CHECK(d.p.poc == x.poc && d.p.nalType == x.nal);
         CHECK(d.p.width == e.width && d.p.height == e.height && d.p.bitDepth == e.depth);
         checkReparse(d, x);
