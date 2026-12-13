@@ -1781,7 +1781,18 @@ nir_def *AirToNirConverter::lower_cast(CastKind ck, nir_def *src, uint32_t dst_t
             nir_def *f32 = (fsrc->bit_size == 32u) ? fsrc : nir_f2f32(&b, fsrc);
             return f32_to_bf16(f32);
         }
-        return (fsrc->bit_size == dst_bits) ? fsrc : nir_f2fN(&b, fsrc, dst_bits);
+        if (fsrc->bit_size == dst_bits) {
+            return fsrc;
+        }
+        // Preserve explicit narrowing+widening quantization (e.g. float(half(x))) against
+        // nir_opt_algebraic's (~f2f32 (f2f a)) -> a fold.
+        const uint32_t saved_fp = b.fp_math_ctrl;
+        if (fsrc->bit_size < dst_bits) {
+            b.fp_math_ctrl |= nir_fp_exact;
+        }
+        nir_def *conv = nir_f2fN(&b, fsrc, dst_bits);
+        b.fp_math_ctrl = saved_fp;
+        return conv;
     }
     case CastKind::PtrToInt:
     case CastKind::IntToPtr:

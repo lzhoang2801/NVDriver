@@ -461,6 +461,9 @@ def build_nvrm_core(
         jobs.append((src, obj, [cc, *base_flags, *extra, "-c", str(src), "-o", str(obj)], ()))
 
     jobs.append((nvid_c, obj_dir / "g_nvid_string.o", [cc, *base_flags, "-c", str(nvid_c), "-o", str(obj_dir / "g_nvid_string.o")], ()))
+    tgp_bridge_c = Path(__file__).resolve().parent / "ogkm" / "nvrm_tgp_bridge.c"
+    if tgp_bridge_c.is_file():
+        jobs.append((tgp_bridge_c, obj_dir / "nvrm_tgp_bridge.o", [cc, *base_flags, "-c", str(tgp_bridge_c), "-o", str(obj_dir / "nvrm_tgp_bridge.o")], ()))
     objs = build_jobs("OGKM-NVRM", jobs, jobs_n, verbose)
     archive_objects(ar, ranlib, out_lib, objs)
     return out_lib

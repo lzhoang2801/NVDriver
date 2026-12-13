@@ -32,7 +32,7 @@ namespace nvair {
 static constexpr uint32_t kCacheMagic = 0x4E565343u;
 static constexpr uint32_t kLegacyCacheFormatVersion = 37u;
 static constexpr uint32_t kCacheFormatVersion = 42u;
-static constexpr uint32_t kDiskCacheVersion = 47u;
+static constexpr uint32_t kDiskCacheVersion = 52u;
 
 struct Sha256Ctx {
     uint32_t state[8];

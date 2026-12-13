@@ -1395,7 +1395,16 @@ void AirToNirConverter::lower_call(const AirInst &inst) {
         const bool src_s = cname.find(".s.") != std::string::npos && cname.rfind(".s.") > 12;
         nir_def *res = nullptr;
         if (dst_f && src_f) {
-            res = (src->bit_size == f_dst_bits) ? src : nir_f2fN(&b, src, f_dst_bits);
+            if (src->bit_size == f_dst_bits) {
+                res = src;
+            } else {
+                const uint32_t saved_fp = b.fp_math_ctrl;
+                if (src->bit_size < f_dst_bits) {
+                    b.fp_math_ctrl |= nir_fp_exact;
+                }
+                res = nir_f2fN(&b, src, f_dst_bits);
+                b.fp_math_ctrl = saved_fp;
+            }
         } else if (dst_f && src_s) {
             res = (src->bit_size == 1) ? nir_b2fN(&b, src, f_dst_bits) : nir_i2fN(&b, src, f_dst_bits);
         } else if (dst_f) {

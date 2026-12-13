@@ -3784,10 +3784,16 @@ static unsigned splitDispatchGrid(NVMTLDispatchBox (&boxes)[8], const uint32_t g
     MTLDispatchType _dispatchType;
     NVMTLRootCbuf _cbuf;
     __strong id<MTLBuffer> _csBufObjs[NV_ROOT_CBUF_MAX_BUFFERS];
+    NSUInteger _csBufOffsets[NV_ROOT_CBUF_MAX_BUFFERS];
     __strong id<MTLTexture> _csTexObjs[NV_ROOT_CBUF_MAX_TEXTURES];
     uint64_t _csBufBaseVa[NV_ROOT_CBUF_MAX_BUFFERS];
     uint64_t _csBufLen[NV_ROOT_CBUF_MAX_BUFFERS];
     uint32_t _tgMemLengths[NV_ROOT_CBUF_MAX_TG_BUFFERS];
+    uint8_t _nvcKP[528];
+    uint32_t _nvcKPLen;
+    uint8_t _nvcCP[272];
+    uint32_t _nvcCPLen;
+    BOOL _nvcIn;
     uint32_t _boundBufMask;
     uint64_t _boundTexMask[2];
     NVMTLRangeSet _explicitReadBufRanges;
@@ -3808,6 +3814,50 @@ static unsigned splitDispatchGrid(NVMTLDispatchBox (&boxes)[8], const uint32_t g
 
 - (void)resetHazardTracking {
     [_cmdBuf resetComputeHazardState];
+}
+
+- (NVMTLDevice *)nvConvDevice {
+    return _nvDevice;
+}
+- (NVMTLCommandBuffer *)nvConvCommandBuffer {
+    return _cmdBuf;
+}
+- (nullable NVMTLComputePipelineState *)nvConvPipeline {
+    return _pipeline;
+}
+- (void)nvConvSetPipeline:(nullable NVMTLComputePipelineState *)pipeline {
+    if (pipeline) {
+        [self setComputePipelineState:static_cast<id<MTLComputePipelineState>>(pipeline)];
+    } else {
+        _pipeline = nil;
+    }
+}
+- (nullable id<MTLBuffer>)nvConvBufferAtIndex:(uint32_t)index outOffset:(NSUInteger *)outOffset {
+    if (index >= NV_ROOT_CBUF_MAX_BUFFERS) {
+        return nil;
+    }
+    if (outOffset) {
+        *outOffset = _csBufOffsets[index];
+    }
+    return _csBufObjs[index];
+}
+- (const uint8_t *)nvConvKpBytes {
+    return _nvcKP;
+}
+- (uint32_t)nvConvKpLen {
+    return _nvcKPLen;
+}
+- (const uint8_t *)nvConvCpBytes {
+    return _nvcCP;
+}
+- (uint32_t)nvConvCpLen {
+    return _nvcCPLen;
+}
+- (BOOL)nvConvIn {
+    return _nvcIn;
+}
+- (void)setNvConvIn:(BOOL)inFlight {
+    _nvcIn = inFlight;
 }
 
 - (nullable instancetype)initWithCommandBuffer:(NVMTLCommandBuffer *)commandBuffer
@@ -3831,9 +3881,13 @@ static unsigned splitDispatchGrid(NVMTLDispatchBox (&boxes)[8], const uint32_t g
     _boundTexMask[1] = 0ull;
     memset(&_cbuf, 0, sizeof(_cbuf));
     initRootCbufNullBuffers(_cbuf, _nvDevice.zeroPageGpuVa);
+    memset(_csBufOffsets, 0, sizeof(_csBufOffsets));
     memset(_csBufBaseVa, 0, sizeof(_csBufBaseVa));
     memset(_csBufLen, 0, sizeof(_csBufLen));
     memset(_tgMemLengths, 0, sizeof(_tgMemLengths));
+    _nvcKPLen = 0u;
+    _nvcCPLen = 0u;
+    _nvcIn = NO;
     return self;
 }
 
@@ -3884,6 +3938,7 @@ static unsigned splitDispatchGrid(NVMTLDispatchBox (&boxes)[8], const uint32_t g
         return;
     }
     _csBufObjs[index] = buffer;
+    _csBufOffsets[index] = buffer ? offset : 0u;
     if (buffer) {
         _boundBufMask |= (1u << index);
     } else {
@@ -3904,6 +3959,7 @@ static unsigned splitDispatchGrid(NVMTLDispatchBox (&boxes)[8], const uint32_t g
     if (index >= NV_ROOT_CBUF_MAX_BUFFERS) {
         return;
     }
+    _csBufOffsets[index] = offset;
     const uint64_t baseVa = _csBufBaseVa[index];
     const uint64_t totalLen = _csBufLen[index];
     const uint64_t va = baseVa ? (baseVa + static_cast<uint64_t>(offset)) : _nvDevice.zeroPageGpuVa;
@@ -3943,7 +3999,15 @@ static unsigned splitDispatchGrid(NVMTLDispatchBox (&boxes)[8], const uint32_t g
     if (!bytes || length == 0u || index >= NV_ROOT_CBUF_MAX_BUFFERS) {
         return;
     }
+    if (index == 23u && length <= sizeof(_nvcKP)) {
+        memcpy(_nvcKP, bytes, length);
+        _nvcKPLen = static_cast<uint32_t>(length);
+    } else if (index == 29u && length == sizeof(_nvcCP)) {
+        memcpy(_nvcCP, bytes, length);
+        _nvcCPLen = static_cast<uint32_t>(length);
+    }
     _csBufObjs[index] = nil;
+    _csBufOffsets[index] = 0u;
     _boundBufMask &= ~(1u << index);
     _csBufBaseVa[index] = 0u;
     _csBufLen[index] = 0u;
@@ -4413,6 +4477,10 @@ static unsigned splitDispatchGrid(NVMTLDispatchBox (&boxes)[8], const uint32_t g
 }
 
 - (void)dispatchThreadgroups:(MTLSize)threadgroupsPerGrid threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup {
+    if (!_nvcIn && _pipeline && _pipeline.isNdArrayConvolution2D &&
+        NVMTLTensorConvTryDispatch(self, threadgroupsPerGrid, threadsPerThreadgroup)) {
+        return;
+    }
     MTLSize totalThreads = MTLSizeMake(threadgroupsPerGrid.width * threadsPerThreadgroup.width,
                                        threadgroupsPerGrid.height * threadsPerThreadgroup.height,
                                        threadgroupsPerGrid.depth * threadsPerThreadgroup.depth);

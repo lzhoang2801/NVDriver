@@ -228,6 +228,35 @@ static NV_STATUS rmControl(NvHandle hClient, NvHandle hObject, NvV32 cmd, void *
     return ops.params.control.status;
 }
 
+static void rmPerfBoostCallback(thread_call_param_t param0, thread_call_param_t param1) {
+    (void)param1;
+    auto *adapter = static_cast<NVRMOpenAdapter *>(param0);
+    if (adapter == nullptr) {
+        return;
+    }
+    __atomic_add_fetch(&adapter->perfBoostInFlight, 1U, __ATOMIC_ACQ_REL);
+    if (__atomic_load_n(&adapter->rmClientReady, __ATOMIC_ACQUIRE) &&
+        !__atomic_load_n(&adapter->suspended, __ATOMIC_ACQUIRE) &&
+        !__atomic_load_n(&adapter->perfBoostUnsupported, __ATOMIC_ACQUIRE)) {
+        bool acPlugged = true;
+        bool batteryPresent = false;
+        queryPowerSource(&acPlugged, &batteryPresent, false);
+        if (acPlugged) {
+            NV2080_CTRL_PERF_BOOST_PARAMS boost {};
+            boost.flags = DRF_DEF(2080, _CTRL_PERF_BOOST_FLAGS, _CMD, _BOOST_TO_MAX) |
+                          DRF_DEF(2080, _CTRL_PERF_BOOST_FLAGS, _CUDA, _NO) |
+                          DRF_DEF(2080, _CTRL_PERF_BOOST_FLAGS, _ASYNC, _YES);
+            boost.duration = 2U;
+            const NV_STATUS st =
+                rmControl(adapter->rmClient, adapter->rmSubDevice, NV2080_CTRL_CMD_PERF_BOOST, &boost, sizeof(boost));
+            if (st == NV_ERR_NOT_SUPPORTED) {
+                __atomic_store_n(&adapter->perfBoostUnsupported, true, __ATOMIC_RELEASE);
+            }
+        }
+    }
+    __atomic_sub_fetch(&adapter->perfBoostInFlight, 1U, __ATOMIC_RELEASE);
+}
+
 static NV_STATUS rmFreeObj(NvHandle hRoot, NvHandle hParent, NvHandle hObject) {
     if (hObject == 0) {
         return NV_OK;
@@ -1178,6 +1207,15 @@ bool rmClientInit(NVRMOpenAdapter *adapter) {
     adapter->pmumonClkUnsupported = false;
     adapter->gpumonUtilUnsupported = false;
     adapter->rusdPollUnsupported = false;
+    int noBoost = 0;
+    const bool enableBoost = !PE_parse_boot_argn("-nvnoboost", &noBoost, sizeof(noBoost));
+    __atomic_store_n(&adapter->perfBoostEnabled, enableBoost, __ATOMIC_RELEASE);
+    __atomic_store_n(&adapter->perfBoostUnsupported, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&adapter->lastPerfBoostNs, 0ULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&adapter->perfBoostInFlight, 0U, __ATOMIC_RELEASE);
+    if (enableBoost && adapter->perfBoostCall == nullptr) {
+        adapter->perfBoostCall = thread_call_allocate(&rmPerfBoostCallback, adapter);
+    }
     __atomic_store_n(&adapter->rmClientReady, true, __ATOMIC_RELEASE);
     NVRM_DBG("RMAPI client ready (client=0x%x dev=%u gpfifo=0x%04X usermode=%u vram=%llu MiB bar1Wc=%llu MiB cbc=%u "
              "copyEngines=%u)",
@@ -1197,6 +1235,15 @@ void rmClientShutdown(NVRMOpenAdapter *adapter) {
         return;
     }
     __atomic_store_n(&adapter->rmClientReady, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&adapter->perfBoostEnabled, false, __ATOMIC_RELEASE);
+    if (adapter->perfBoostCall != nullptr) {
+        thread_call_cancel(adapter->perfBoostCall);
+        for (uint32_t w = 0; w < 200U && __atomic_load_n(&adapter->perfBoostInFlight, __ATOMIC_ACQUIRE) != 0U; ++w) {
+            IOSleep(1);
+        }
+        thread_call_free(adapter->perfBoostCall);
+        adapter->perfBoostCall = nullptr;
+    }
     void *rusdMap = nullptr;
     if (adapter->rmTelemetryLock != nullptr) {
         IOLockLock(adapter->rmTelemetryLock);
@@ -2448,7 +2495,6 @@ void rmChannelFree(NVRMOpenAdapter *adapter, NVRMChannelHandle *ch) {
 }
 
 void rmChannelKickDoorbell(NVRMOpenAdapter *adapter, NVRMChannelHandle *ch, uint32_t gpPut) {
-    (void)adapter;
     if (ch == nullptr) {
         return;
     }
@@ -2467,6 +2513,22 @@ void rmChannelKickDoorbell(NVRMOpenAdapter *adapter, NVRMChannelHandle *ch, uint
             }
         }
         *ch->doorbellCpuAddr = token;
+    }
+    if (adapter != nullptr &&
+        adapter->perfBoostCall != nullptr &&
+        __atomic_load_n(&adapter->perfBoostEnabled, __ATOMIC_RELAXED) &&
+        !__atomic_load_n(&adapter->perfBoostUnsupported, __ATOMIC_RELAXED) &&
+        !__atomic_load_n(&adapter->suspended, __ATOMIC_RELAXED)) {
+        uint64_t abstime = 0;
+        uint64_t nowNs = 0;
+        clock_get_uptime(&abstime);
+        absolutetime_to_nanoseconds(abstime, &nowNs);
+        uint64_t prevNs = __atomic_load_n(&adapter->lastPerfBoostNs, __ATOMIC_RELAXED);
+        if ((nowNs - prevNs) >= 1000000000ULL &&
+            __atomic_compare_exchange_n(
+                &adapter->lastPerfBoostNs, &prevNs, nowNs, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+            thread_call_enter(adapter->perfBoostCall);
+        }
     }
 }
 

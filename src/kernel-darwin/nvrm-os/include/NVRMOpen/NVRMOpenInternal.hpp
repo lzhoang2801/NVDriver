@@ -453,6 +453,14 @@ struct NVRMOpenAdapter {
     volatile uint32_t fifoNotifySeq;
     volatile uint64_t bar1WcAllocatedBytes;
     volatile uint64_t bar1AppWcAllocatedBytes;
+    bool tgpBootEnabled;
+    int8_t tgpAppliedState; // -1 = none, 0 = off, 1 = on
+    uint8_t tgpFailCount;
+    thread_call_t perfBoostCall;
+    volatile uint64_t lastPerfBoostNs;
+    volatile uint32_t perfBoostInFlight;
+    volatile bool perfBoostEnabled;
+    volatile bool perfBoostUnsupported;
     char vbiosVersion[32];
 };
 
@@ -514,6 +522,7 @@ void notifyAdapterEvents(NVRMOpenAdapter *adapter, uint32_t engineMask);
 
 void queryPowerSource(bool *outAcPlugged, bool *outBatteryPresent, bool forceRefresh = false);
 bool updatePowerSourceCache(bool acPlugged, bool batteryPresent);
+void syncNotebookTgp(NVRMOpenAdapter *adapter, bool acPlugged, bool batteryPresent, bool force = false);
 
 bool rmClientInit(NVRMOpenAdapter *adapter);
 void rmClientShutdown(NVRMOpenAdapter *adapter);

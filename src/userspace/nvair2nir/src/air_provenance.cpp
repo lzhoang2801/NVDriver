@@ -410,6 +410,7 @@ bool AirToNirConverter::is_known_readonly_decl_name(const std::string &cn) {
            cn.find("air.is_uniform") == 0 ||
            cn.find("air.is_function_constant_defined") == 0 ||
            cn.find("air.normalize_function_constant_predicate") == 0 ||
+           cn.find("air.simdgroup_matrix_8x8_init") == 0 ||
            cn.find("air.simdgroup_matrix_8x8_load") == 0 ||
            cn.find("air.simdgroup_matrix_8x8_multiply") == 0;
 }
@@ -542,6 +543,12 @@ bool AirToNirConverter::fn_may_write_global_memory(const AirFunction &cur_fn,
             const std::string &cn = callee.name;
             if (cn.find("llvm.memcpy.") == 0 || cn.find("llvm.memmove.") == 0 || cn.find("llvm.memset.") == 0) {
                 if (inst.operands.size() < 2 || !is_non_global(inst.operands[1])) {
+                    return true;
+                }
+                continue;
+            }
+            if (cn.find("air.simdgroup_matrix_8x8_store") == 0) {
+                if (inst.operands.size() < 3 || !is_non_global(inst.operands[2])) {
                     return true;
                 }
                 continue;
@@ -964,6 +971,9 @@ bool AirToNirConverter::fn_params_reads_precede_all_global_writes(
             const std::string &cn = callee.name;
             if (cn.find("llvm.memcpy.") == 0 || cn.find("llvm.memmove.") == 0 || cn.find("llvm.memset.") == 0) {
                 return inst.operands.size() < 2 || !is_non_global(inst.operands[1]);
+            }
+            if (cn.find("air.simdgroup_matrix_8x8_store") == 0) {
+                return inst.operands.size() < 3 || !is_non_global(inst.operands[2]);
             }
             if (cn.find("air.atomic.") == 0 || cn.find("air.mem_barrier") == 0) {
                 return true;

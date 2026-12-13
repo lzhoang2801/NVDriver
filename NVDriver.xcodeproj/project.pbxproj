@@ -126,6 +126,8 @@
 			membershipExceptions = (
 				include/nvmtl/nvmtl_hw.h,
 				Info.plist,
+				src/nvconv_lib.h,
+				src/nvconv_tc64_lib.h,
 				src/nvmtl_internal.hpp,
 				src/nvmtl_private_abi.hpp,
 			);

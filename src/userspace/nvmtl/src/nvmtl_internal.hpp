@@ -889,6 +889,7 @@ struct NVMTLStageHwCbufs {
 @property(nonatomic, readonly) NSUInteger threadExecutionWidth;
 @property(nonatomic, readonly) NSUInteger staticThreadgroupMemoryLength;
 @property(nonatomic, readonly) uint64_t icbTemplateGpuVa;
+@property(nonatomic, readonly) BOOL isNdArrayConvolution2D;
 - (uint64_t)icbNoHwCbufTemplateGpuVa;
 - (MTLResourceID)gpuResourceID;
 - (uint64_t)uniqueIdentifier;
@@ -1059,7 +1060,20 @@ MTLRenderPipelineReflection *_Nullable NVMTLBuildRenderPipelineReflection(NVMTLD
                                   dispatchType:(MTLDispatchType)dispatchType;
 - (nullable instancetype)initWithCommandBuffer:(NVMTLCommandBuffer *)commandBuffer
                                     descriptor:(nullable MTLComputePassDescriptor *)descriptor;
+- (NVMTLDevice *)nvConvDevice;
+- (NVMTLCommandBuffer *)nvConvCommandBuffer;
+- (nullable NVMTLComputePipelineState *)nvConvPipeline;
+- (void)nvConvSetPipeline:(nullable NVMTLComputePipelineState *)pipeline;
+- (nullable id<MTLBuffer>)nvConvBufferAtIndex:(uint32_t)index outOffset:(NSUInteger *)outOffset;
+- (const uint8_t *)nvConvKpBytes;
+- (uint32_t)nvConvKpLen;
+- (const uint8_t *)nvConvCpBytes;
+- (uint32_t)nvConvCpLen;
+- (BOOL)nvConvIn;
+- (void)setNvConvIn:(BOOL)inFlight;
 @end
+
+BOOL NVMTLTensorConvTryDispatch(NVMTLComputeCommandEncoder *enc, MTLSize grid, MTLSize tg);
 
 @interface NVMTLBinaryArchive : NSObject
 @property(nonatomic, readonly) id<MTLDevice> device;

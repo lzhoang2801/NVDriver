@@ -2618,6 +2618,11 @@ struct NVMTLComputeVariant {
     NVMTLBuffer *_icbNoHwCbufBuffer;
     uint64_t _icbNoHwCbufTemplateGpuVa;
     BOOL _icbNoHwCbufAttempted;
+    BOOL _isNdArrayConvolution2D;
+}
+
+- (BOOL)isNdArrayConvolution2D {
+    return _isNdArrayConvolution2D;
 }
 
 - (NVMTLDevice *)nvDevice {
@@ -2802,6 +2807,8 @@ struct NVMTLComputeVariant {
     }
     buildComputeBindingSummary(_airResult, &_bindingSummary);
     _shaderBuffer = _codeSlice.backingBuffer;
+    _isNdArrayConvolution2D =
+        (_computeFunction != nil && [_computeFunction.name isEqualToString:@"ndArrayConvolution2D"]);
     _maxTotalThreadsPerThreadgroup = computeMaxThreadsForResult(_airResult, [device maxThreadgroupMemoryLength]);
     if (reqMaxThreads > 0u && _maxTotalThreadsPerThreadgroup > reqMaxThreads) {
         _maxTotalThreadsPerThreadgroup = reqMaxThreads;
