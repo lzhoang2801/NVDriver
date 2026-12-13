@@ -34,7 +34,12 @@ struct NVDisplayInterruptSlot {
     uint32_t inFlight;
 };
 
+class NVPanelParameters;
+
 struct NVDisplayTopologySnapshot {
+    bool internal;
+    bool hasBacklight;
+    uint32_t brightnessPercent;
     bool connected;
     bool vrrSupported;
     NvKmsKapiDisplay displayHandle;
@@ -64,7 +69,9 @@ private:
     };
 
     NVRMOpenAdapter *_adapter = nullptr;
+    IOLock *_refreshLock = nullptr;
     IOLock *_fbLock = nullptr;
+    bool _stopping = false;
     IODeviceMemory *_bootRange = nullptr;
     IODeviceMemory *_offlineRange = nullptr;
     IOSimpleLock *_vblLock = nullptr;
@@ -84,6 +91,14 @@ private:
     uint8_t _edidData[NVKMS_KAPI_EDID_BUFFER_SIZE] {};
     uint32_t _edidLength = 0;
     bool _connected = false;
+    bool _internalPanel = false;
+    bool _hasBacklight = false;
+    bool _brightnessValid = false;
+    bool _restorePending = false;
+    uint32_t _brightness = 0;
+    uint32_t _panelPower = kIODisplayPowerStateOn;
+    NVPanelParameters *_panelHandler = nullptr;
+    friend class NVPanelParameters;
     bool _vrrSupported = false;
     bool _vrrEnabled = false;
     bool _ownsBootConsole = false;
@@ -122,6 +137,9 @@ private:
 
     __attribute__((noinline)) bool probeTopologyFromNvkms(NvKmsKapiDisplay filterDisplay,
                                                           NVDisplayTopologySnapshot *outSnap);
+    void updatePanelHandler(NVPanelParameters *retired = nullptr);
+    IOReturn setPanelLevelLocked(uint32_t brightness, uint32_t power);
+    void restorePanelLevelLocked();
     void applyTopologySnapshot(const NVDisplayTopologySnapshot &snap, bool *outChanged);
     void refreshDisplayState(NvKmsKapiDisplay filterDisplay, bool notifyListeners, bool forceNotify = false);
     const NVDisplayModeEntry *findModeLocked(IODisplayModeID displayMode) const;
@@ -148,6 +166,7 @@ public:
 
     static NVDADisplayFramebuffer *withAdapter(NVRMOpenAdapter *adapter, uint32_t headIndex);
 
+    void prepareDisplay();
     void handleHotplugEvent(NvKmsKapiDisplay changedDisplay = 0);
     void clearTopologyAssignment();
     void handleSystemWake();
@@ -203,6 +222,11 @@ public:
     virtual IOReturn setAttributeForConnection(IOIndex connectIndex,
                                                IOSelect attribute,
                                                uintptr_t value) APPLE_KEXT_OVERRIDE;
+    virtual IOReturn getAppleSense(IOIndex connectIndex,
+                                   UInt32 *senseType,
+                                   UInt32 *primary,
+                                   UInt32 *extended,
+                                   UInt32 *displayType) APPLE_KEXT_OVERRIDE;
     virtual IOReturn connectFlags(IOIndex connectIndex,
                                   IODisplayModeID displayMode,
                                   IOOptionBits *flags) APPLE_KEXT_OVERRIDE;

@@ -61,25 +61,6 @@ static void setDictNumber64(OSDictionary *dict, const char *key, uint64_t value)
     }
 }
 
-static void syncDisplayConnectedMask(NVAccelerator *accel,
-                                     NVRMOpenAdapter *adapter,
-                                     uint8_t *cachedMask,
-                                     NVSharedStatusPage *statusPage,
-                                     bool updateProperty) {
-    if (accel == nullptr || adapter == nullptr || cachedMask == nullptr) {
-        return;
-    }
-    const uint8_t mask = nvrm_kpi_get_display_connected_mask(adapter);
-    const uint8_t prev = __atomic_exchange_n(cachedMask, mask, __ATOMIC_ACQ_REL);
-    if (statusPage != nullptr) {
-        __atomic_store_n(&statusPage->displayConnectedMask, static_cast<uint32_t>(mask), __ATOMIC_RELEASE);
-    }
-    if (updateProperty && mask != prev) {
-        accel->setProperty("NVDisplayConnectedMask", static_cast<uint64_t>(mask), 32);
-        accel->setProperty("GPUDCCDisplayable", (mask != 0U) ? kOSBooleanTrue : kOSBooleanFalse);
-    }
-}
-
 bool NVAccelerator::mapStampMemoryToGpu() {
     if (_stampMem == nullptr || _rmAdapter == nullptr || _stampMemSize == 0) {
         return false;
@@ -630,7 +611,7 @@ bool NVAccelerator::start(IOService *provider) {
     applyAcceleratorProperties();
     nvrm_kpi_register_pm_hooks(
         _rmAdapter, &NVAccelerator::pmPreSuspendCallback, &NVAccelerator::pmPostResumeCallback, this);
-    syncDisplayConnectedMask(this, _rmAdapter, &_gpuInfo.displayConnectedMask, _statusPage, true);
+    syncDisplayConnectedMask(true);
     // Enable the accelerator before publishing so headless GPUs never block in acceleratorWaitEnabled().
     enableAccelerator();
     // IOGraphicsAccelerator2::start() leaves service registration to the concrete subclass.
@@ -3202,11 +3183,24 @@ void NVAccelerator::rmCompletionCallback(void *context, uint32_t engineMask) {
     if ((engineMask & NVRM_EVENT_MASK_DISPLAY_HOTPLUG) != 0 && self->_rmAdapter != nullptr) {
         // DISPLAY_HOTPLUG is dispatched from kernel thread context; skip setProperty if combined with ISR bits.
         const bool threadOnlyEvent = (engineMask == NVRM_EVENT_MASK_DISPLAY_HOTPLUG);
-        syncDisplayConnectedMask(
-            self, self->_rmAdapter, &self->_gpuInfo.displayConnectedMask, self->_statusPage, threadOnlyEvent);
+        self->syncDisplayConnectedMask(threadOnlyEvent);
     }
     if ((engineMask & ~NVRM_EVENT_MASK_DISPLAY_HOTPLUG) != 0 && self->_eventMachine != nullptr) {
         self->_eventMachine->onHardwareInterrupt(engineMask);
+    }
+}
+
+void NVAccelerator::syncDisplayConnectedMask(bool updateProperty) {
+    if (!_rmAdapter) {
+        return;
+    }
+    const uint8_t mask = nvrm_kpi_get_display_connected_mask(_rmAdapter);
+    const uint8_t previous = __atomic_exchange_n(&_gpuInfo.displayConnectedMask, mask, __ATOMIC_ACQ_REL);
+    if (_statusPage) {
+        __atomic_store_n(&_statusPage->displayConnectedMask, static_cast<uint32_t>(mask), __ATOMIC_RELEASE);
+    }
+    if (updateProperty && mask != previous) {
+        updateDisplayProperties();
     }
 }
 
@@ -3410,7 +3404,7 @@ void NVAccelerator::handlePostResume() {
     }
 
     setPtimerActive(true);
-    syncDisplayConnectedMask(this, _rmAdapter, &_gpuInfo.displayConnectedMask, _statusPage, true);
+    syncDisplayConnectedMask(true);
     forEachActiveChannel([](NVChannel *ch) { ch->resumeFromSleep(); });
     if (_eventMachine != nullptr) {
         _eventMachine->signalWaitingStamps();

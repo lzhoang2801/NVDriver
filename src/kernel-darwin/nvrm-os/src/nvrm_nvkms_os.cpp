@@ -557,68 +557,129 @@ void nvkmsFreeQueryClient(NVRMOpenAdapter *adapter) {
     if (adapter == nullptr || adapter->nvkmsQueryOpen == nullptr) {
         return;
     }
+    NVScopedLock guard(getNvkmsLock());
     nvkms_per_open *popen = adapter->nvkmsQueryOpen;
     const NvKmsDeviceHandle devHandle = adapter->nvkmsQueryDevHandle;
     adapter->nvkmsQueryOpen = nullptr;
     adapter->nvkmsQueryDevHandle = 0;
     adapter->nvkmsQueryDispHandle = 0;
-
-    IOLock *kmsLock = getNvkmsLock();
-    if (kmsLock != nullptr) {
-        IOLockLock(kmsLock);
-        if (popen->nvkmsData != nullptr) {
-            if (devHandle != 0) {
-                struct NvKmsFreeDeviceParams freeParams {};
-                freeParams.request.deviceHandle = devHandle;
-                (void)nvKmsIoctl(popen->nvkmsData,
-                                 NVKMS_IOCTL_FREE_DEVICE,
-                                 reinterpret_cast<NvU64>(&freeParams),
-                                 sizeof(freeParams));
-            }
-            nvKmsClose(popen->nvkmsData);
-            popen->nvkmsData = nullptr;
+    if (popen->nvkmsData != nullptr) {
+        if (devHandle != 0) {
+            NvKmsFreeDeviceParams freeParams {};
+            freeParams.request.deviceHandle = devHandle;
+            (void)nvKmsIoctl(
+                popen->nvkmsData, NVKMS_IOCTL_FREE_DEVICE, reinterpret_cast<NvU64>(&freeParams), sizeof(freeParams));
         }
-        IOLockUnlock(kmsLock);
+        nvKmsClose(popen->nvkmsData);
     }
+    guard.unlock();
     IOFree(popen, sizeof(nvkms_per_open));
+}
+
+template <typename Params> static bool displayIoctlLocked(NVRMOpenAdapter *adapter, NvU32 cmd, Params &params) {
+    auto *client = adapter->nvkmsQueryOpen;
+    if (!client ||
+        !client->nvkmsData ||
+        !adapter->nvkmsQueryDevHandle ||
+        !adapter->nvkmsQueryDispHandle ||
+        __atomic_load_n(&adapter->suspended, __ATOMIC_ACQUIRE)) {
+        return false;
+    }
+    params.request.deviceHandle = adapter->nvkmsQueryDevHandle;
+    params.request.dispHandle = adapter->nvkmsQueryDispHandle;
+    return nvKmsIoctl(client->nvkmsData, cmd, reinterpret_cast<NvU64>(&params), sizeof(params));
+}
+
+static bool ownsPanelLocked(NVRMOpenAdapter *adapter, NvKmsKapiDisplay display) {
+    NvKmsQueryDispParams disp {};
+    const auto id = nvNvU32ToDpyId(display);
+    if (!displayIoctlLocked(adapter, NVKMS_IOCTL_QUERY_DISP, disp) || !nvDpyIdIsInDpyIdList(id, disp.reply.validDpys)) {
+        return false;
+    }
+    // Fixed routes have no mux state. A switchable route must positively identify the discrete owner.
+    if (!nvDpyIdIsInDpyIdList(id, disp.reply.muxDpys)) {
+        return true;
+    }
+    NvKmsGetMuxStateParams mux {};
+    mux.request.dpyId = id;
+    return displayIoctlLocked(adapter, NVKMS_IOCTL_GET_MUX_STATE, mux) && mux.reply.state == MUX_STATE_DISCRETE;
+}
+
+bool nvkmsOwnsPanel(NVRMOpenAdapter *adapter, NvKmsKapiDisplay display) {
+    NVScopedLock guard(getNvkmsLock());
+    return ownsPanelLocked(adapter, display);
+}
+
+static bool getDpyAttributeLocked(NVRMOpenAdapter *adapter,
+                                  NvKmsKapiDisplay display,
+                                  NvKmsDpyAttribute attribute,
+                                  int64_t *outValue) {
+    NvKmsGetDpyAttributeParams params {};
+    params.request.dpyId = nvNvU32ToDpyId(display);
+    params.request.attribute = attribute;
+    if (!displayIoctlLocked(adapter, NVKMS_IOCTL_GET_DPY_ATTRIBUTE, params)) {
+        return false;
+    }
+    *outValue = params.reply.value;
+    return true;
 }
 
 bool nvkmsQueryDpyAttribute(NVRMOpenAdapter *adapter,
                             NvKmsKapiDisplay displayHandle,
                             enum NvKmsDpyAttribute attribute,
                             int64_t *outValue) {
-    if (adapter == nullptr ||
-        outValue == nullptr ||
-        displayHandle == 0 ||
-        adapter->nvkmsQueryOpen == nullptr ||
-        adapter->nvkmsQueryDevHandle == 0 ||
-        adapter->nvkmsQueryDispHandle == 0) {
+    IOLock *lock = getNvkmsLock();
+    if (!adapter || !displayHandle || !outValue || !lock) {
         return false;
     }
-    IOLock *kmsLock = getNvkmsLock();
-    if (kmsLock == nullptr) {
-        return false;
-    }
-    struct NvKmsGetDpyAttributeParams params {};
-    params.request.deviceHandle = adapter->nvkmsQueryDevHandle;
-    params.request.dispHandle = adapter->nvkmsQueryDispHandle;
-    params.request.dpyId = nvNvU32ToDpyId(displayHandle);
-    params.request.attribute = attribute;
+    NVScopedLock guard(lock);
+    return getDpyAttributeLocked(adapter, displayHandle, attribute, outValue);
+}
 
-    NvBool ok = NV_FALSE;
-    IOLockLock(kmsLock);
-    if (adapter->nvkmsQueryOpen != nullptr && adapter->nvkmsQueryOpen->nvkmsData != nullptr) {
-        ok = nvKmsIoctl(adapter->nvkmsQueryOpen->nvkmsData,
-                        NVKMS_IOCTL_GET_DPY_ATTRIBUTE,
-                        reinterpret_cast<NvU64>(&params),
-                        sizeof(params));
-    }
-    IOLockUnlock(kmsLock);
-    if (!ok) {
+bool nvkmsProbeBacklight(NVRMOpenAdapter *adapter, NvKmsKapiDisplay display, uint32_t *percent) {
+    NVScopedLock guard(getNvkmsLock());
+    NvKmsGetDpyAttributeValidValuesParams caps {};
+    caps.request.dpyId = nvNvU32ToDpyId(display);
+    caps.request.attribute = NV_KMS_DPY_ATTRIBUTE_BACKLIGHT_BRIGHTNESS;
+    const auto &values = caps.reply.common;
+    int64_t current = 0;
+    if (!ownsPanelLocked(adapter, display) ||
+        !displayIoctlLocked(adapter, NVKMS_IOCTL_GET_DPY_ATTRIBUTE_VALID_VALUES, caps) ||
+        !values.readable ||
+        !values.writable ||
+        values.type != NV_KMS_ATTRIBUTE_TYPE_RANGE ||
+        values.u.range.min != 0 ||
+        values.u.range.max != 100 ||
+        !getDpyAttributeLocked(adapter, display, caps.request.attribute, &current) ||
+        current < 0 ||
+        current > 100) {
         return false;
     }
-    *outValue = static_cast<int64_t>(params.reply.value);
+    *percent = static_cast<uint32_t>(current);
     return true;
+}
+
+bool nvkmsSetBacklight(NVRMOpenAdapter *adapter, NvKmsKapiDisplay display, uint32_t percent, bool restore) {
+    NVScopedLock guard(getNvkmsLock());
+    NvKmsSetDpyAttributeParams params {};
+    params.request.dpyId = nvNvU32ToDpyId(display);
+    params.request.attribute = NV_KMS_DPY_ATTRIBUTE_BACKLIGHT_BRIGHTNESS;
+    params.request.value = percent;
+    if (percent > 100 || !ownsPanelLocked(adapter, display)) {
+        return false;
+    }
+    if (restore) {
+        int64_t current = 0;
+        if (!getDpyAttributeLocked(adapter, display, params.request.attribute, &current) ||
+            current < 0 ||
+            current > 100) {
+            return false;
+        }
+        if (current == percent) {
+            return true;
+        }
+    }
+    return displayIoctlLocked(adapter, NVKMS_IOCTL_SET_DPY_ATTRIBUTE, params);
 }
 
 }

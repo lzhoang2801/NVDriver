@@ -1108,6 +1108,7 @@ bool NVRMOpen::start(IOService *provider) {
     _adapter->mmapLock = IOLockAlloc();
     _adapter->displayFlipLock = IOLockAlloc();
     _adapter->displayTopologyLock = IOLockAlloc();
+    _displayStartLock = IOLockAlloc();
     _adapter->rmTelemetryLock = IOLockAlloc();
     _adapter->eventLock = IOSimpleLockAlloc();
     _adapter->nvkmsDeviceLock = IOSimpleLockAlloc();
@@ -1127,6 +1128,7 @@ bool NVRMOpen::start(IOService *provider) {
         _adapter->mmapLock == nullptr ||
         _adapter->displayFlipLock == nullptr ||
         _adapter->displayTopologyLock == nullptr ||
+        _displayStartLock == nullptr ||
         _adapter->rmTelemetryLock == nullptr ||
         _adapter->eventLock == nullptr ||
         _adapter->nvkmsDeviceLock == nullptr ||
@@ -1247,6 +1249,7 @@ bool NVRMOpen::start(IOService *provider) {
     publishGpuRegistryProperties();
 
     // With registered framebuffers IOAccelerator needs a VRAM descriptor to reenable clients after a mode change.
+    NVScopedLock startGuard(_displayStartLock);
     bool canMatch = _fbCount == 0;
     for (uint32_t i = 0; i < _fbCount && !canMatch; ++i) {
         IODeviceMemory *range = _framebuffers[i]->getVRAMRange();
@@ -1255,6 +1258,7 @@ bool NVRMOpen::start(IOService *provider) {
             range->release();
         }
     }
+    startGuard.unlock();
     if (canMatch) {
         _pciDevice->setProperty("LoadAccelerator", kOSBooleanTrue);
         _pciDevice->registerService();
@@ -1315,6 +1319,10 @@ void NVRMOpen::teardown() {
             IOLockFree(_adapter->rmTelemetryLock);
             _adapter->rmTelemetryLock = nullptr;
         }
+        if (_displayStartLock) {
+            IOLockFree(_displayStartLock);
+            _displayStartLock = nullptr;
+        }
         if (_adapter->displayTopologyLock != nullptr) {
             IOLockFree(_adapter->displayTopologyLock);
             _adapter->displayTopologyLock = nullptr;
@@ -1366,7 +1374,11 @@ IOReturn NVRMOpen::setPowerState(unsigned long powerStateOrdinal, IOService *wha
         if (powerStateOrdinal == 0) {
             (void)NVRMOpenRegistry::suspendAdapter(_adapter);
         } else {
-            (void)NVRMOpenRegistry::resumeAdapter(_adapter);
+            if (NVRMOpenRegistry::resumeAdapter(_adapter) == kIOReturnSuccess &&
+                !__atomic_load_n(&_adapter->numHeads, __ATOMIC_ACQUIRE) &&
+                __atomic_load_n(&_adapter->numHwHeads, __ATOMIC_ACQUIRE)) {
+                startDisplayClients(false);
+            }
             if (_powerSourceService != nullptr) {
                 refreshPowerSourceFromService(_powerSourceService, true);
             }
@@ -1703,7 +1715,8 @@ void NVRMOpen::nvkmsEventCallback(const struct NvKmsKapiEvent *event) {
     if (event == nullptr || event->privateData == nullptr) {
         return;
     }
-    auto *adapter = static_cast<NVRMOpenAdapter *>(event->privateData);
+    auto *self = static_cast<NVRMOpen *>(event->privateData);
+    auto *adapter = self->_adapter;
     if (event->type == NVKMS_EVENT_TYPE_FLIP_OCCURRED) {
         const uint32_t headIdx = event->u.flipOccurred.head;
         const uint32_t layerIdx = event->u.flipOccurred.layer;
@@ -1751,6 +1764,9 @@ void NVRMOpen::nvkmsEventCallback(const struct NvKmsKapiEvent *event) {
         changed = event->u.dynamicDisplayConnected.display;
     } else if (event->type != NVKMS_EVENT_TYPE_DYNAMIC_DPY_DISCONNECTED) {
         return;
+    }
+    if (!__atomic_load_n(&adapter->numHeads, __ATOMIC_ACQUIRE)) {
+        self->startDisplayClients(false);
     }
     // A dynamic disconnect has no display payload, so refresh every head.
     const uint32_t numHeads = __atomic_load_n(&adapter->numHeads, __ATOMIC_ACQUIRE);
@@ -1860,7 +1876,7 @@ bool NVRMOpen::bringupNvkmsAndDisplay() {
         if (kapiOk) {
             struct NvKmsKapiAllocateDeviceParams devParams {};
             devParams.gpuId = _adapter->nv.gpu_id;
-            devParams.privateData = _adapter;
+            devParams.privateData = this;
             devParams.eventCallback = &NVRMOpen::nvkmsEventCallback;
             _adapter->nvkmsKapiDevice = _adapter->nvkmsKapiTable.allocateDevice(&devParams);
             {
@@ -1900,15 +1916,8 @@ bool NVRMOpen::bringupNvkmsAndDisplay() {
     }
 
     const uint32_t hwHeadCount = headCount;
-    _adapter->numHwHeads = hwHeadCount;
-
-    // Always publish at least one offline framebuffer so IOAcceleratorFamily2 and OpenGL can bind
-    // an offline renderer on headless or display-less GPUs without creating a phantom desktop.
-    if (headCount == 0) {
-        headCount = 1;
-    }
-
     _adapter->info.displayConnectedMask = 0;
+    __atomic_store_n(&_adapter->numHwHeads, hwHeadCount, __ATOMIC_RELEASE);
 
     if (hwHeadCount > 0 &&
         _adapter->nvkmsKapiReady &&
@@ -1923,26 +1932,50 @@ bool NVRMOpen::bringupNvkmsAndDisplay() {
         _adapter->flipEventsEnabled = enabled;
     }
 
-    // Attach all heads; heads without a connected display stay in kOfflineModeId until hotplug.
-    _adapter->numHeads = headCount;
-    for (uint32_t h = 0; h < headCount && h < NVKMS_KAPI_MAX_HEADS; ++h) {
-        NVDADisplayFramebuffer *fb = NVDADisplayFramebuffer::withAdapter(_adapter, h);
-        if (fb != nullptr) {
-            if (fb->attach(this)) {
-                if (fb->start(this)) {
-                    _framebuffers[_fbCount++] = fb;
-                    _adapter->heads[h].framebuffer = fb;
-                } else {
-                    fb->detach(this);
-                    fb->release();
-                }
-            } else {
-                fb->release();
-            }
-        }
+    startDisplayClients(true);
+    return _adapter->nvkmsKapiReady;
+}
+
+void NVRMOpen::startDisplayClients(bool initial) {
+    NVScopedLock guard(_displayStartLock);
+    const uint32_t hwHeadCount = __atomic_load_n(&_adapter->numHwHeads, __ATOMIC_ACQUIRE);
+    if (_adapter->numHeads || (!initial && !hwHeadCount) || __atomic_load_n(&_adapter->suspended, __ATOMIC_ACQUIRE)) {
+        return;
     }
 
-    if (hwHeadCount > 0 && _pciDevice != nullptr) {
+    // CGL and OpenCL need an offline framebuffer for renderer discovery even without a hardware head.
+    const uint32_t headCount = hwHeadCount ? hwHeadCount : 1U;
+    uint8_t connectedMask = 0;
+    for (uint32_t h = 0; h < headCount; ++h) {
+        auto *fb = NVDADisplayFramebuffer::withAdapter(_adapter, h);
+        if (!fb) {
+            continue;
+        }
+        fb->prepareDisplay();
+        if (fb->attach(this)) {
+            // IOFramebuffer can match a display pipe during start.
+            __atomic_store_n(&_adapter->heads[h].framebuffer, fb, __ATOMIC_RELEASE);
+            if (fb->start(this)) {
+                _framebuffers[_fbCount++] = fb;
+                if (fb->isDisplayConnected()) {
+                    connectedMask |= static_cast<uint8_t>(1U << h);
+                }
+                continue;
+            }
+            __atomic_store_n(
+                &_adapter->heads[h].framebuffer, static_cast<NVDADisplayFramebuffer *>(nullptr), __ATOMIC_RELEASE);
+            fb->detach(this);
+        }
+        fb->clearTopologyAssignment();
+        fb->release();
+    }
+    if (!_fbCount) {
+        return;
+    }
+    __atomic_store_n(&_adapter->info.displayConnectedMask, connectedMask, __ATOMIC_RELEASE);
+    _pciDevice->setProperty("NVDisplayConnectedMask", static_cast<uint64_t>(connectedMask), 32);
+    __atomic_store_n(&_adapter->numHeads, headCount, __ATOMIC_RELEASE);
+    if (hwHeadCount > 0 && _adapter->physicalPortCount && _fbCount == headCount && _pciDevice != nullptr) {
         NVDC *agdc = NVDC::withAdapter(_adapter);
         if (agdc != nullptr) {
             // Suppress AppleGraphicsDevicePolicy before AppleGraphicsDeviceControl::start().
@@ -1968,11 +2001,15 @@ bool NVRMOpen::bringupNvkmsAndDisplay() {
              _fbCount,
              (_agdcService != nullptr) ? 1U : 0U,
              _adapter->info.displayConnectedMask);
-    return _adapter->nvkmsKapiReady;
+    guard.unlock();
+    if (!initial) {
+        NVRMOpenRegistry::notifyAdapterEvents(_adapter, NVRM_EVENT_MASK_DISPLAY_HOTPLUG);
+    }
 }
 
 void NVRMOpen::stopDisplayClients() {
     NVRMOpenRegistry::stopDisplayEvents(_adapter);
+    NVScopedLock guard(_displayStartLock);
 
     if (_agdcService != nullptr) {
         if (_adapter != nullptr) {

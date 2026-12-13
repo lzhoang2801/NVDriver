@@ -7,7 +7,6 @@
 
 #include <stdint.h>
 #include <string.h>
-#include <libkern/c++/OSNumber.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IORangeAllocator.h>
@@ -822,10 +821,13 @@ bool NVDisplayPipe::init(IOGraphicsAccelerator2 *accel,
                          IOAccelDisplayMachine *dm,
                          IOFramebuffer *fb,
                          unsigned int pipeIndex) {
-    _accel = OSDynamicCast(NVAccelerator, accel);
-    if (_accel == nullptr) {
+    auto *owner = OSDynamicCast(NVAccelerator, accel);
+    NVRMOpenAdapter *adapter = owner ? owner->getRmAdapter() : nullptr;
+    // Dependent indices are local to a controller and can coincide on different GPUs.
+    if (!adapter || !fb || nvrm_kpi_display_get_head_for_framebuffer(adapter, fb, &_headIndex) != kIOReturnSuccess) {
         return false;
     }
+    _accel = owner;
     _flipLock = IOLockAlloc();
     if (_flipLock == nullptr) {
         _accel = nullptr;
@@ -833,7 +835,6 @@ bool NVDisplayPipe::init(IOGraphicsAccelerator2 *accel,
     }
     _fb = fb;
     _pipeIndex = pipeIndex;
-    _headIndex = pipeIndex;
     _displayStampIndex = _accel->allocStampIndex(true);
     if (!super::init(accel, dm, fb, pipeIndex)) {
         if (_displayStampIndex >= 0) {
@@ -847,27 +848,10 @@ bool NVDisplayPipe::init(IOGraphicsAccelerator2 *accel,
         return false;
     }
 
-    NVRMOpenAdapter *adapter = _accel->getRmAdapter();
-    uint32_t resolvedHead = pipeIndex;
-    bool headFound = false;
-    if (adapter != nullptr && fb != nullptr) {
-        if (nvrm_kpi_display_get_head_for_framebuffer(adapter, fb, &resolvedHead) == kIOReturnSuccess) {
-            headFound = true;
-        }
-    }
-    if (!headFound && fb != nullptr) {
-        if (OSNumber *idxNum = OSDynamicCast(OSNumber, fb->getProperty("IOFBDependentIndex"))) {
-            resolvedHead = idxNum->unsigned32BitValue();
-        }
-    }
-    _headIndex = resolvedHead;
-
-    if (adapter != nullptr) {
-        if (nvrm_kpi_display_register_head_cb(adapter, _headIndex, &NVDisplayPipe::headEventCallback, this) ==
-            kIOReturnSuccess) {
-            _callbackAdapter = adapter;
-            __atomic_store_n(&_callbackRegistered, true, __ATOMIC_RELEASE);
-        }
+    if (nvrm_kpi_display_register_head_cb(adapter, _headIndex, &NVDisplayPipe::headEventCallback, this) ==
+        kIOReturnSuccess) {
+        _callbackAdapter = adapter;
+        __atomic_store_n(&_callbackRegistered, true, __ATOMIC_RELEASE);
     }
     return true;
 }
