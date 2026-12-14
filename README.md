@@ -40,7 +40,7 @@ Supported GSP-RM NVIDIA GPU architectures:
    1. `Lilu.kext`
    2. `AMFIAnchor.kext`
    3. [`NVDriverAnchor.kext`](./assets/NVDriverAnchor.zip)
-2. From the extracted release folder, install the kexts and GPU bundles. The bundles go into `CoreTypes.bundle/Contents/Library` and are linked from `/Library/GPUBundles`, because Safari's sandboxed GPU process only loads code from system locations; without this Safari decodes video on the CPU. `AMDRadeonVADriver2.bundle` holds only a relative link to `NVVADriver`. Apple's HEVC encoder (AppleGVAHEVCEncoder) loads it from `/Library/GPUBundles`, which enables hardware HEVC encoding in VideoToolbox. It must sit next to the `NVVADriver.bundle` link:
+2. From the extracted release folder, install the kexts and GPU bundles. The bundles go into `CoreTypes.bundle/Contents/Library` and are linked from `/Library/GPUBundles`, because Safari's sandboxed GPU process only loads code from system locations; without this Safari decodes video on the CPU. The two `AMDRadeonVADriver2.bundle` lines create a bundle in `/Library/GPUBundles` that only holds a relative link to `NVVADriver`. Apple's HEVC encoder (AppleGVAHEVCEncoder) loads it from there, which enables hardware HEVC encoding in VideoToolbox:
    ```sh
    L=/System/Library/CoreServices/CoreTypes.bundle/Contents/Library
    sudo rm -rf /Library/Extensions/NVRMOpen.kext /Library/Extensions/NVGeForce.kext /Library/GPUBundles/NVMTLDriver.bundle /Library/GPUBundles/NVVADriver.bundle /Library/GPUBundles/AMDRadeonVADriver2.bundle "$L/NVMTLDriver.bundle" "$L/NVVADriver.bundle"
@@ -51,7 +51,8 @@ Supported GSP-RM NVIDIA GPU architectures:
    sudo mkdir -p /Library/GPUBundles
    sudo ln -s "$L/NVMTLDriver.bundle" /Library/GPUBundles/NVMTLDriver.bundle
    sudo ln -s "$L/NVVADriver.bundle" /Library/GPUBundles/NVVADriver.bundle
-   sudo ditto AMDRadeonVADriver2.bundle /Library/GPUBundles/AMDRadeonVADriver2.bundle
+   sudo mkdir -p /Library/GPUBundles/AMDRadeonVADriver2.bundle/Contents/MacOS
+   sudo ln -s ../../../NVVADriver.bundle/Contents/MacOS/NVVADriver /Library/GPUBundles/AMDRadeonVADriver2.bundle/Contents/MacOS/AMDRadeonVADriver2
    sudo chown -R root:wheel /Library/Extensions/NVRMOpen.kext /Library/Extensions/NVGeForce.kext "$L/NVMTLDriver.bundle" "$L/NVVADriver.bundle"
    sudo chmod -R 755 /Library/Extensions/NVRMOpen.kext /Library/Extensions/NVGeForce.kext "$L/NVMTLDriver.bundle" "$L/NVVADriver.bundle"
    sudo xattr -cr /Library/Extensions/NVRMOpen.kext /Library/Extensions/NVGeForce.kext "$L/NVMTLDriver.bundle" "$L/NVVADriver.bundle"
