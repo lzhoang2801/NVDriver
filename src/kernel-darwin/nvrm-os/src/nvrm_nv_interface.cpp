@@ -18,6 +18,11 @@
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOTimerEventSource.h>
+#include <IOKit/acpi/IOACPIPlatformDevice.h>
+#include <libkern/c++/OSArray.h>
+#include <libkern/c++/OSData.h>
+#include <libkern/c++/OSNumber.h>
+#include <libkern/c++/OSString.h>
 #include <kern/clock.h>
 #include <kern/thread_call.h>
 #include <machine/machine_routines.h>
@@ -797,19 +802,153 @@ NV_STATUS NV_API_CALL nv_acpi_d3cold_dsm_for_upstream_port(nv_state_t *nv, NvU8 
     (void)d;
     return NV_ERR_NOT_SUPPORTED;
 }
-NV_STATUS NV_API_CALL
-nv_acpi_dsm_method(nv_state_t *nv, NvU8 *a, NvU32 b, NvBool c, NvU32 d, void *e, NvU16 f, NvU32 *g, void *h, NvU16 *i) {
-    (void)nv;
-    (void)a;
-    (void)b;
-    (void)c;
-    (void)d;
-    (void)e;
-    (void)f;
-    (void)g;
-    (void)h;
-    (void)i;
+static NV_STATUS nvrmExtractAcpiObject(const OSObject *obj, void *outBuf, uint32_t bufSize, uint32_t *outSize) {
+    if (!obj || !outSize) {
+        return NV_ERR_INVALID_ARGUMENT;
+    }
+    if (const auto *num = OSDynamicCast(OSNumber, obj)) {
+        const uint64_t val = num->unsigned64BitValue();
+        const uint32_t need = (val & ~0xFFFFFFFFULL) ? 8U : 4U;
+        *outSize = need;
+        if (!outBuf || bufSize < need) {
+            return NV_ERR_BUFFER_TOO_SMALL;
+        }
+        memcpy(outBuf, &val, need);
+        return NV_OK;
+    }
+    if (const auto *data = OSDynamicCast(OSData, obj)) {
+        const uint32_t len = data->getLength();
+        *outSize = len;
+        if (len == 0U) {
+            return NV_OK;
+        }
+        if (!outBuf || bufSize < len) {
+            return NV_ERR_BUFFER_TOO_SMALL;
+        }
+        memcpy(outBuf, data->getBytesNoCopy(), len);
+        return NV_OK;
+    }
+    if (const auto *arr = OSDynamicCast(OSArray, obj)) {
+        uint32_t total = 0U;
+        uint8_t *dst = static_cast<uint8_t *>(outBuf);
+        const unsigned int count = arr->getCount();
+        for (unsigned int idx = 0U; idx < count; ++idx) {
+            uint32_t elemSize = 0U;
+            const NV_STATUS st =
+                nvrmExtractAcpiObject(arr->getObject(idx), dst ? (dst + total) : nullptr, bufSize - total, &elemSize);
+            if (st != NV_OK) {
+                return st;
+            }
+            total += elemSize;
+        }
+        *outSize = total;
+        return NV_OK;
+    }
     return NV_ERR_NOT_SUPPORTED;
+}
+
+} // extern "C"
+
+namespace NVRMOpenRegistry {
+IOACPIPlatformDevice *findPciAcpiDevice(IOPCIDevice *pci) {
+    if (!pci) {
+        return nullptr;
+    }
+    const IORegistryPlane *acpiPlane = IORegistryEntry::getPlane("IOACPIPlane");
+    if (acpiPlane) {
+        if (OSObject *prop = pci->copyProperty("acpi-path")) {
+            IOACPIPlatformDevice *found = nullptr;
+            if (auto *str = OSDynamicCast(OSString, prop)) {
+                const char *path = str->getCStringNoCopy();
+                if (path && *path) {
+                    if (IORegistryEntry *entry = IORegistryEntry::fromPath(path, acpiPlane)) {
+                        if (entry->metaCast("IOACPIPlatformDevice")) {
+                            found = static_cast<IOACPIPlatformDevice *>(entry);
+                        } else {
+                            entry->release();
+                        }
+                    }
+                }
+            }
+            prop->release();
+            if (found) {
+                return found;
+            }
+        }
+    }
+    if (OSObject *prop = pci->copyProperty("acpi-device")) {
+        if (prop->metaCast("IOACPIPlatformDevice")) {
+            return static_cast<IOACPIPlatformDevice *>(prop);
+        }
+        prop->release();
+    }
+    return nullptr;
+}
+} // namespace NVRMOpenRegistry
+
+extern "C" {
+
+NV_STATUS NV_API_CALL
+nv_acpi_dsm_method(nv_state_t *nv, NvU8 *pAcpiDsmGuid, NvU32 acpiDsmRev, NvBool acpiNvpcfDsmFunction, NvU32 acpiDsmSubFunction, void *pInParams, NvU16 inParamSize, NvU32 *outStatus, void *pOutData, NvU16 *pSize) {
+    // Whitelist NBCI and NVHG display/backlight DSMs only; avoid JT/NVOP power-off DSMs on Hackintosh.
+    static constexpr uint8_t kNbciGuid[16] = {
+        0x75, 0x0B, 0xA5, 0xD4, 0xC7, 0x65, 0xF7, 0x46, 0xBF, 0xB7, 0x41, 0x51, 0x4C, 0xEA, 0x02, 0x44};
+    static constexpr uint8_t kNvhgGuid[16] = {
+        0xA0, 0xA0, 0x95, 0x9D, 0x60, 0x00, 0x48, 0x4D, 0xB3, 0x4D, 0x7E, 0x5F, 0xEA, 0x12, 0x9F, 0xD4};
+    if (!nv || !pAcpiDsmGuid || !pOutData || !pSize || acpiNvpcfDsmFunction || inParamSize > 4096U) {
+        return NV_ERR_NOT_SUPPORTED;
+    }
+    if (memcmp(pAcpiDsmGuid, kNbciGuid, 16) != 0 && memcmp(pAcpiDsmGuid, kNvhgGuid, 16) != 0) {
+        return NV_ERR_NOT_SUPPORTED;
+    }
+    auto *adapter = static_cast<NVRMOpenAdapter *>(nv->os_state);
+    if (!adapter || !adapter->pciDevice) {
+        return NV_ERR_NOT_SUPPORTED;
+    }
+    IOACPIPlatformDevice *acpiDev = NVRMOpenRegistry::findPciAcpiDevice(adapter->pciDevice);
+    if (!acpiDev) {
+        return NV_ERR_NOT_SUPPORTED;
+    }
+    OSData *arg0 = OSData::withBytes(pAcpiDsmGuid, 16);
+    OSNumber *arg1 = OSNumber::withNumber(static_cast<uint64_t>(acpiDsmRev), 32);
+    OSNumber *arg2 = OSNumber::withNumber(static_cast<uint64_t>(acpiDsmSubFunction), 32);
+    OSData *arg3 = (pInParams && inParamSize > 0U) ? OSData::withBytes(pInParams, inParamSize) : OSData::withCapacity(0);
+    if (!arg0 || !arg1 || !arg2 || !arg3) {
+        OSSafeReleaseNULL(arg0);
+        OSSafeReleaseNULL(arg1);
+        OSSafeReleaseNULL(arg2);
+        OSSafeReleaseNULL(arg3);
+        acpiDev->release();
+        return NV_ERR_NO_MEMORY;
+    }
+    OSObject *params[4] = {arg0, arg1, arg2, arg3};
+    OSObject *result = nullptr;
+    const IOReturn rc = acpiDev->evaluateObject("_DSM", &result, params, 4);
+    arg0->release();
+    arg1->release();
+    arg2->release();
+    arg3->release();
+    acpiDev->release();
+    if (rc != kIOReturnSuccess || !result) {
+        OSSafeReleaseNULL(result);
+        return NV_ERR_NOT_SUPPORTED;
+    }
+    if (outStatus) {
+        if (auto *data = OSDynamicCast(OSData, result); data && data->getLength() >= 4U) {
+            const auto *b = static_cast<const uint8_t *>(data->getBytesNoCopy());
+            *outStatus = static_cast<uint32_t>(b[0]) | (static_cast<uint32_t>(b[1]) << 8) |
+                         (static_cast<uint32_t>(b[2]) << 16) | (static_cast<uint32_t>(b[3]) << 24);
+        } else if (auto *num = OSDynamicCast(OSNumber, result)) {
+            *outStatus = num->unsigned32BitValue();
+        }
+    }
+    uint32_t extracted = 0U;
+    const NV_STATUS st = nvrmExtractAcpiObject(result, pOutData, *pSize, &extracted);
+    if (st == NV_OK) {
+        *pSize = static_cast<NvU16>(extracted);
+    }
+    result->release();
+    return st;
 }
 NV_STATUS NV_API_CALL nv_acpi_ddc_method(nv_state_t *nv, void *pEdid, NvU32 *pLen, NvBool bRead) {
     (void)nv;
@@ -819,10 +958,31 @@ NV_STATUS NV_API_CALL nv_acpi_ddc_method(nv_state_t *nv, void *pEdid, NvU32 *pLe
     return NV_ERR_NOT_SUPPORTED;
 }
 NV_STATUS NV_API_CALL nv_acpi_dod_method(nv_state_t *nv, NvU32 *pOut, NvU32 *pLen) {
-    (void)nv;
-    (void)pOut;
-    (void)pLen;
-    return NV_ERR_NOT_SUPPORTED;
+    if (!nv || !pOut || !pLen) {
+        return NV_ERR_INVALID_ARGUMENT;
+    }
+    auto *adapter = static_cast<NVRMOpenAdapter *>(nv->os_state);
+    if (!adapter || !adapter->pciDevice) {
+        return NV_ERR_NOT_SUPPORTED;
+    }
+    IOACPIPlatformDevice *acpiDev = NVRMOpenRegistry::findPciAcpiDevice(adapter->pciDevice);
+    if (!acpiDev) {
+        return NV_ERR_NOT_SUPPORTED;
+    }
+    OSObject *result = nullptr;
+    const IOReturn rc = acpiDev->evaluateObject("_DOD", &result);
+    acpiDev->release();
+    if (rc != kIOReturnSuccess || !result) {
+        OSSafeReleaseNULL(result);
+        return NV_ERR_NOT_SUPPORTED;
+    }
+    uint32_t extracted = 0U;
+    const NV_STATUS st = nvrmExtractAcpiObject(result, pOut, *pLen, &extracted);
+    if (st == NV_OK) {
+        *pLen = extracted;
+    }
+    result->release();
+    return st;
 }
 NV_STATUS NV_API_CALL nv_acpi_rom_method(nv_state_t *nv, NvU32 *pOut, NvU32 *pLen) {
     (void)nv;

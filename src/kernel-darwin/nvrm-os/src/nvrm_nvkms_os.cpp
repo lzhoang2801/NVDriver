@@ -15,6 +15,9 @@
 #include <libkern/copyio.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
+#include <IOKit/acpi/IOACPIPlatformDevice.h>
+#include <libkern/c++/OSArray.h>
+#include <libkern/c++/OSNumber.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
 #include <kern/thread_call.h>
@@ -636,36 +639,306 @@ bool nvkmsQueryDpyAttribute(NVRMOpenAdapter *adapter,
     return getDpyAttributeLocked(adapter, displayHandle, attribute, outValue);
 }
 
-bool nvkmsProbeBacklight(NVRMOpenAdapter *adapter, NvKmsKapiDisplay display, uint32_t *percent) {
-    NVScopedLock guard(getNvkmsLock());
-    NvKmsGetDpyAttributeValidValuesParams caps {};
-    caps.request.dpyId = nvNvU32ToDpyId(display);
-    caps.request.attribute = NV_KMS_DPY_ATTRIBUTE_BACKLIGHT_BRIGHTNESS;
-    const auto &values = caps.reply.common;
-    int64_t current = 0;
-    if (!ownsPanelLocked(adapter, display) ||
-        !displayIoctlLocked(adapter, NVKMS_IOCTL_GET_DPY_ATTRIBUTE_VALID_VALUES, caps) ||
-        !values.readable ||
-        !values.writable ||
-        values.type != NV_KMS_ATTRIBUTE_TYPE_RANGE ||
-        values.u.range.min != 0 ||
-        values.u.range.max != 100 ||
-        !getDpyAttributeLocked(adapter, display, caps.request.attribute, &current) ||
-        current < 0 ||
-        current > 100) {
+static bool probeEdpAuxBacklight(NVRMOpenAdapter *adapter, NvKmsKapiDisplay display, uint32_t *percent) {
+    uint8_t cap[4] {};
+    uint32_t len = sizeof(cap);
+    if (rmDisplayDpAuxNative(adapter, display, 0x0700U, false, cap, &len) != kIOReturnSuccess || len < 4U) {
         return false;
     }
-    *percent = static_cast<uint32_t>(current);
+    // VESA eDP 1.2+: rev >= 1, 0x701 bit 0 = TCON_BKLGHT_ADJUST_CAP, 0x702 bit 1 = BRIGHT_AUX_SET_CAP.
+    if (cap[0] < 0x01U || (cap[1] & 0x01U) == 0U || (cap[2] & 0x02U) == 0U) {
+        return false;
+    }
+    const bool is16Bit = ((cap[2] & 0x04U) != 0U);
+    const bool auxEnCap = ((cap[1] & 0x04U) != 0U);
+    uint8_t regs[5] {};
+    len = sizeof(regs);
+    if (rmDisplayDpAuxNative(adapter, display, 0x0720U, false, regs, &len) != kIOReturnSuccess || len < 4U) {
+        return false;
+    }
+    uint8_t ctrl = regs[0];    // 0x720 EDP_DISPLAY_CTL
+    uint8_t modeSet = regs[1]; // 0x721 EDP_BKLGHT_MODE_SET
+    uint32_t maxVal = is16Bit ? 65535U : 255U;
+    if (is16Bit && len >= 5U && (cap[3] & 0x06U) == 0x04U) {
+        const uint32_t pwmBits = regs[4] & 0x1FU; // 0x724 EDP_PWMGEN_BIT_CNT (LSB-aligned)
+        if (pwmBits >= 8U && pwmBits < 16U) {
+            maxVal = (1U << pwmBits) - 1U;
+        }
+    }
+    uint32_t curVal = is16Bit ? ((static_cast<uint32_t>(regs[2]) << 8) | regs[3]) : regs[2];
+    if (curVal > maxVal) {
+        curVal = maxVal;
+    }
+    uint32_t curPct = (curVal * 100U + maxVal / 2U) / maxVal;
+    if (curPct == 0U) {
+        curPct = 80U;
+    } else if (curPct > 100U) {
+        curPct = 100U;
+    }
+    // Select DPCD AUX brightness control mode (bits [1:0] = 0x2) while preserving upper bits.
+    if ((modeSet & 0x03U) != 0x02U && (modeSet & 0x03U) != 0x03U) {
+        modeSet = static_cast<uint8_t>((modeSet & ~0x03U) | 0x02U);
+        uint8_t wMode = modeSet;
+        uint32_t wLen = 1U;
+        if (rmDisplayDpAuxNative(adapter, display, 0x0721U, true, &wMode, &wLen) != kIOReturnSuccess) {
+            return false;
+        }
+    }
+    if (auxEnCap && (ctrl & 0x01U) == 0U) {
+        ctrl |= 0x01U; // BACKLIGHT_ENABLE
+        uint8_t wCtrl = ctrl;
+        uint32_t wLen = 1U;
+        (void)rmDisplayDpAuxNative(adapter, display, 0x0720U, true, &wCtrl, &wLen);
+    }
+    adapter->backlight.backend = kNVRMBacklightEdpAux;
+    adapter->backlight.display = display;
+    adapter->backlight.edpAux16Bit = is16Bit;
+    adapter->backlight.edpAuxEnCap = auxEnCap;
+    adapter->backlight.edpAuxCtrl = ctrl;
+    adapter->backlight.edpAuxModeSet = modeSet;
+    adapter->backlight.edpAuxMaxVal = maxVal;
+    adapter->backlight.lastPercent = curPct;
+    *percent = curPct;
+    NVRM_LOG("backlight: using eDP DPCD AUX (display=0x%x rev=0x%02x cap=0x%02x/0x%02x/0x%02x 16bit=%u max=%u current=%u%%)",
+             display,
+             cap[0],
+             cap[1],
+             cap[2],
+             cap[3],
+             is16Bit ? 1U : 0U,
+             maxVal,
+             curPct);
     return true;
 }
 
+static bool setEdpAuxBacklight(NVRMOpenAdapter *adapter, uint32_t percent) {
+    const NvKmsKapiDisplay display = adapter->backlight.display;
+    const bool is16Bit = adapter->backlight.edpAux16Bit;
+    const uint32_t maxVal = adapter->backlight.edpAuxMaxVal ? adapter->backlight.edpAuxMaxVal : (is16Bit ? 65535U : 255U);
+    uint8_t modeSet = static_cast<uint8_t>((adapter->backlight.edpAuxModeSet & ~0x03U) | 0x02U);
+    uint32_t mLen = 1U;
+    (void)rmDisplayDpAuxNative(adapter, display, 0x0721U, true, &modeSet, &mLen);
+
+    uint8_t valBuf[2] {};
+    uint32_t vLen = is16Bit ? 2U : 1U;
+    const uint32_t raw = (percent * maxVal + 50U) / 100U;
+    if (is16Bit) {
+        valBuf[0] = static_cast<uint8_t>((raw >> 8) & 0xFFU);
+        valBuf[1] = static_cast<uint8_t>(raw & 0xFFU);
+    } else {
+        valBuf[0] = static_cast<uint8_t>(raw & 0xFFU);
+    }
+    if (rmDisplayDpAuxNative(adapter, display, 0x0722U, true, valBuf, &vLen) != kIOReturnSuccess) {
+        return false;
+    }
+    if (adapter->backlight.edpAuxEnCap) {
+        uint8_t ctrl = adapter->backlight.edpAuxCtrl;
+        if (percent == 0U) {
+            ctrl &= ~0x01U;
+        } else {
+            ctrl |= 0x01U;
+        }
+        uint32_t cLen = 1U;
+        (void)rmDisplayDpAuxNative(adapter, display, 0x0720U, true, &ctrl, &cLen);
+        adapter->backlight.edpAuxCtrl = ctrl;
+    }
+    adapter->backlight.lastPercent = percent;
+    return true;
+}
+
+static bool probeAcpiLcdBacklight(NVRMOpenAdapter *adapter, NvKmsKapiDisplay display, uint32_t *percent) {
+    if (!adapter->pciDevice) {
+        return false;
+    }
+    IOACPIPlatformDevice *gpuAcpi = findPciAcpiDevice(adapter->pciDevice);
+    if (!gpuAcpi) {
+        return false;
+    }
+    IOACPIPlatformDevice *lcdDev = nullptr;
+    const IORegistryPlane *acpiPlane = IORegistryEntry::getPlane("IOACPIPlane");
+    if (acpiPlane) {
+        if (OSIterator *iter = gpuAcpi->getChildIterator(acpiPlane)) {
+            while (OSObject *obj = iter->getNextObject()) {
+                if (obj->metaCast("IOACPIPlatformDevice")) {
+                    auto *child = static_cast<IOACPIPlatformDevice *>(obj);
+                    if (child->validateObject("_BCL") == kIOReturnSuccess &&
+                        child->validateObject("_BCM") == kIOReturnSuccess) {
+                        lcdDev = child;
+                        lcdDev->retain();
+                        break;
+                    }
+                }
+            }
+            iter->release();
+        }
+    }
+    gpuAcpi->release();
+    if (!lcdDev) {
+        return false;
+    }
+    OSObject *bclObj = nullptr;
+    if (lcdDev->evaluateObject("_BCL", &bclObj) != kIOReturnSuccess || !bclObj) {
+        OSSafeReleaseNULL(bclObj);
+        lcdDev->release();
+        return false;
+    }
+    auto *arr = OSDynamicCast(OSArray, bclObj);
+    uint32_t levels[101] {};
+    uint32_t count = 0U;
+    if (arr && arr->getCount() > 2U) {
+        const unsigned int total = arr->getCount();
+        for (unsigned int i = 2U; i < total && count < 101U; ++i) {
+            if (auto *num = OSDynamicCast(OSNumber, arr->getObject(i))) {
+                levels[count++] = num->unsigned32BitValue();
+            }
+        }
+    }
+    bclObj->release();
+    if (count < 2U) {
+        lcdDev->release();
+        return false;
+    }
+    // Sort ascending so index 0 is minimum and count-1 is maximum.
+    for (uint32_t i = 0U; i < count; ++i) {
+        for (uint32_t j = i + 1U; j < count; ++j) {
+            if (levels[j] < levels[i]) {
+                const uint32_t tmp = levels[i];
+                levels[i] = levels[j];
+                levels[j] = tmp;
+            }
+        }
+    }
+    uint32_t curPct = 80U;
+    UInt32 bqcVal = 0U;
+    if (lcdDev->evaluateInteger("_BQC", &bqcVal) == kIOReturnSuccess) {
+        const uint32_t lo = levels[0];
+        const uint32_t hi = levels[count - 1U];
+        if (hi > lo) {
+            const uint32_t clamped = (bqcVal < lo) ? lo : ((bqcVal > hi) ? hi : bqcVal);
+            curPct = ((clamped - lo) * 100U + (hi - lo) / 2U) / (hi - lo);
+        }
+    }
+    OSSafeReleaseNULL(adapter->backlight.acpiLcdDev);
+    adapter->backlight.acpiLcdDev = lcdDev;
+    adapter->backlight.acpiLevelCount = count;
+    memcpy(adapter->backlight.acpiLevels, levels, count * sizeof(uint32_t));
+    adapter->backlight.backend = kNVRMBacklightAcpiLcd;
+    adapter->backlight.display = display;
+    adapter->backlight.lastPercent = curPct;
+    *percent = curPct;
+    NVRM_LOG("backlight: using ACPI %s (_BCL/_BCM levels=%u range=%u..%u current=%u%%)",
+             lcdDev->getName() ? lcdDev->getName() : "LCD0",
+             count,
+             levels[0],
+             levels[count - 1U],
+             curPct);
+    return true;
+}
+
+static bool setAcpiLcdBacklight(NVRMOpenAdapter *adapter, uint32_t percent) {
+    IOACPIPlatformDevice *lcdDev = adapter->backlight.acpiLcdDev;
+    const uint32_t count = adapter->backlight.acpiLevelCount;
+    if (!lcdDev || count < 2U) {
+        return false;
+    }
+    const uint32_t lo = adapter->backlight.acpiLevels[0];
+    const uint32_t hi = adapter->backlight.acpiLevels[count - 1U];
+    const uint32_t target = lo + ((hi - lo) * percent + 50U) / 100U;
+    uint32_t best = adapter->backlight.acpiLevels[0];
+    uint32_t bestDiff = (target > best) ? (target - best) : (best - target);
+    for (uint32_t i = 1U; i < count; ++i) {
+        const uint32_t lv = adapter->backlight.acpiLevels[i];
+        const uint32_t diff = (target > lv) ? (target - lv) : (lv - target);
+        if (diff < bestDiff) {
+            best = lv;
+            bestDiff = diff;
+        }
+    }
+    OSNumber *arg = OSNumber::withNumber(static_cast<uint64_t>(best), 32);
+    if (!arg) {
+        return false;
+    }
+    OSObject *params[1] = {arg};
+    const IOReturn rc = lcdDev->evaluateObject("_BCM", nullptr, params, 1);
+    arg->release();
+    if (rc == kIOReturnSuccess) {
+        adapter->backlight.lastPercent = percent;
+        return true;
+    }
+    return false;
+}
+
+bool nvkmsProbeBacklight(NVRMOpenAdapter *adapter, NvKmsKapiDisplay display, uint32_t *percent) {
+    if (!adapter || !display || !percent) {
+        return false;
+    }
+    bool ownsPanel = false;
+    {
+        NVScopedLock guard(getNvkmsLock());
+        ownsPanel = ownsPanelLocked(adapter, display);
+        if (ownsPanel) {
+            NvKmsGetDpyAttributeValidValuesParams caps {};
+            caps.request.dpyId = nvNvU32ToDpyId(display);
+            caps.request.attribute = NV_KMS_DPY_ATTRIBUTE_BACKLIGHT_BRIGHTNESS;
+            const auto &values = caps.reply.common;
+            int64_t current = 0;
+            if (displayIoctlLocked(adapter, NVKMS_IOCTL_GET_DPY_ATTRIBUTE_VALID_VALUES, caps) &&
+                values.readable &&
+                values.writable &&
+                values.type == NV_KMS_ATTRIBUTE_TYPE_RANGE &&
+                values.u.range.min == 0 &&
+                values.u.range.max == 100 &&
+                getDpyAttributeLocked(adapter, display, caps.request.attribute, &current) &&
+                current >= 0 &&
+                current <= 100) {
+                adapter->backlight.backend = kNVRMBacklightNvkms;
+                adapter->backlight.display = display;
+                adapter->backlight.lastPercent = static_cast<uint32_t>(current);
+                *percent = static_cast<uint32_t>(current);
+                NVRM_LOG("backlight: using NVKMS backend (display=0x%x current=%u%%)", display, *percent);
+                return true;
+            }
+        }
+    }
+    if (!ownsPanel) {
+        return false;
+    }
+    if (probeEdpAuxBacklight(adapter, display, percent)) {
+        return true;
+    }
+    if (probeAcpiLcdBacklight(adapter, display, percent)) {
+        return true;
+    }
+    NVRM_LOG("backlight: probe failed on display=0x%x (NVKMS, eDP-AUX, and ACPI _BCL unavailable)", display);
+    return false;
+}
+
 bool nvkmsSetBacklight(NVRMOpenAdapter *adapter, NvKmsKapiDisplay display, uint32_t percent, bool restore) {
+    if (!adapter || percent > 100U) {
+        return false;
+    }
+    const NVRMBacklightBackend backend = adapter->backlight.backend;
+    if (backend == kNVRMBacklightEdpAux) {
+        if (restore && adapter->backlight.lastPercent == percent) {
+            return true;
+        }
+        return setEdpAuxBacklight(adapter, percent);
+    }
+    if (backend == kNVRMBacklightAcpiLcd) {
+        if (restore && adapter->backlight.lastPercent == percent) {
+            return true;
+        }
+        return setAcpiLcdBacklight(adapter, percent);
+    }
+    if (backend != kNVRMBacklightNvkms) {
+        return false;
+    }
     NVScopedLock guard(getNvkmsLock());
     NvKmsSetDpyAttributeParams params {};
     params.request.dpyId = nvNvU32ToDpyId(display);
     params.request.attribute = NV_KMS_DPY_ATTRIBUTE_BACKLIGHT_BRIGHTNESS;
     params.request.value = percent;
-    if (percent > 100 || !ownsPanelLocked(adapter, display)) {
+    if (!ownsPanelLocked(adapter, display)) {
         return false;
     }
     if (restore) {

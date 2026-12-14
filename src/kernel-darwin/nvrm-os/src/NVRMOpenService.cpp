@@ -1229,6 +1229,7 @@ void NVRMOpen::teardown() {
     clearPciBars();
 
     if (_adapter != nullptr) {
+        OSSafeReleaseNULL(_adapter->backlight.acpiLcdDev);
         if (_adapter->workQueue != nullptr) {
             _adapter->nv.queue = nullptr;
             NVRMOpenRegistry::freeWorkQueue(_adapter->workQueue);
