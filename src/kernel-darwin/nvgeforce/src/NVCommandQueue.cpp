@@ -216,6 +216,8 @@ static constexpr uint32_t kHostMethodNonStallIntr = 0x0020U;
 static constexpr uint32_t kHostMethodMemOpA = 0x0028U;
 static constexpr uint32_t kHostMethodSemAddrLo = 0x005CU;
 static constexpr uint32_t kHostMethodWfi = 0x0078U;
+static constexpr uint32_t k3dMethodInvalShCachesNoWfi = 0x0DA4U;
+static constexpr uint32_t k3dMethodInvalTexDataNoWfi = 0x1288U;
 static constexpr uint32_t kCompMethodInvalTexDataNoWfi = 0x1288U;
 static constexpr uint32_t kCompMethodInvalShCachesNoWfi = 0x1698U;
 static constexpr uint32_t kCompInvalGlobalAndConst = (1U << 4) | (1U << 12);
@@ -869,7 +871,7 @@ IOReturn NVChannel::emitPrologueAndBarrierLocked(const vendevtBarrierRec *barrie
     const uint32_t barrierCount = barrier ? barrier->count : 0U;
     const uint64_t startTsVa = getTimestampStartGpuVa(startTsSlot);
     const bool hasStartTs = (startTsVa != 0);
-    const uint32_t maxDwords = 6U + 1U + (barrierCount * 6U) + 2U + 5U + (hasStartTs ? 6U : 0U);
+    const uint32_t maxDwords = 6U + 1U + (barrierCount * 6U) + 4U + 5U + (hasStartTs ? 6U : 0U);
     if (maxDwords > _usablePushbufDwords) {
         return kIOReturnBadArgument;
     }
@@ -937,11 +939,16 @@ IOReturn NVChannel::emitPrologueAndBarrierLocked(const vendevtBarrierRec *barrie
     }
 
     if ((barrierCount > 0 || forceCacheInval) &&
-        (_engineType == NVRM_ENGINE_GR || _engineType == NVRM_ENGINE_ASYNC_COMPUTE) &&
-        _accel->getGpuInfo().classes.clsCompute != 0) {
-        // Cross-channel/queue producers write through L2; invalidate SM L1 data/const/texture caches without WFI.
-        pb[n++] = makeImmdMethodHeader(1, kCompMethodInvalShCachesNoWfi, kCompInvalGlobalAndConst);
-        pb[n++] = makeImmdMethodHeader(1, kCompMethodInvalTexDataNoWfi, 0U);
+        (_engineType == NVRM_ENGINE_GR || _engineType == NVRM_ENGINE_ASYNC_COMPUTE)) {
+        // Cross-channel/queue producers write through L2; invalidate both 3D and Compute SM L1 data/const/texture caches.
+        if (_engineType == NVRM_ENGINE_GR && _accel->getGpuInfo().classes.clsEng3D != 0) {
+            pb[n++] = makeImmdMethodHeader(0, k3dMethodInvalShCachesNoWfi, kCompInvalGlobalAndConst);
+            pb[n++] = makeImmdMethodHeader(0, k3dMethodInvalTexDataNoWfi, 0U);
+        }
+        if (_accel->getGpuInfo().classes.clsCompute != 0) {
+            pb[n++] = makeImmdMethodHeader(1, kCompMethodInvalShCachesNoWfi, kCompInvalGlobalAndConst);
+            pb[n++] = makeImmdMethodHeader(1, kCompMethodInvalTexDataNoWfi, 0U);
+        }
     }
 
     if (needSysmemRead || forceCacheInval) {
@@ -961,8 +968,9 @@ IOReturn NVChannel::emitPrologueAndBarrierLocked(const vendevtBarrierRec *barrie
     IOReturn rc = kIOReturnSuccess;
     if (n > 0) {
         const uint64_t segGpuVa = _chanInfo.pushbufGpuVa + static_cast<uint64_t>(startDword) * sizeof(uint32_t);
-        rc = appendGpfifoLocked(
-            segGpuVa, n, (barrierCount > 0 || needSysmemRead || forceCacheInval || boundSubch || needInterSegmentWfi));
+        // L2_SYSMEM_INVALIDATE executes synchronously in PFIFO order; avoid stalling the entire 3D
+        // pipeline via GP_ENTRY1_SYNC_WAIT when only needSysmemRead is set.
+        rc = appendGpfifoLocked(segGpuVa, n, (barrierCount > 0 || forceCacheInval || boundSubch || needInterSegmentWfi));
         if (rc == kIOReturnSuccess) {
             _pbPutTotal = baseTotal + static_cast<uint64_t>(n);
             if (boundSubch) {
