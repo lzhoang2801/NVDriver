@@ -142,6 +142,7 @@ struct Driver {
     uint8_t *stream = nullptr;
     uint32_t bytes = 0;
     uint32_t width = 0, height = 0, count = 0;
+    void *mbData[32] {};
     Completion pending[32];
     uint64_t serial = 0;
 
@@ -153,9 +154,17 @@ struct Driver {
 
     ~Driver() {
         device.reset();
+        releaseMbData();
         free(stream);
         if (service)
             IOObjectRelease(service);
+    }
+
+    void releaseMbData() {
+        for (auto &p : mbData) {
+            free(p);
+            p = nullptr;
+        }
     }
 
     static int create(Driver **out, const DriverCreate *in) {
@@ -289,6 +298,7 @@ struct Driver {
         d->vp9Width = d->vp9Height = d->vp9Depth = 0;
         for (auto &entry : d->pending)
             entry.release();
+        d->releaseMbData();
         d->count = 0;
         return Success;
     }
@@ -521,9 +531,19 @@ struct Driver {
                     !matches(pool->records[i].format, raw) ||
                     !pool->records[i].addresses)
                     return Invalid;
+            const size_t blocks = size_t((d->width + 15) / 16) * ((d->height + 15) / 16);
+            const size_t size = (blocks * 64 + 64 + 4095) & ~size_t(4095);
+            for (unsigned i = 0; i < pool->count; ++i) {
+                if (posix_memalign(&d->mbData[i], 4096, size)) {
+                    d->mbData[i] = nullptr;
+                    d->releaseMbData();
+                    return NoMemory;
+                }
+                memset(d->mbData[i], 0, size);
+            }
             for (unsigned i = 0; i < pool->count; ++i) {
                 pool->records[i].planes = 1;
-                pool->records[i].addresses[0] = nullptr;
+                pool->records[i].addresses[0] = d->mbData[i];
             }
             d->count = pool->count;
             return Success;
@@ -559,6 +579,7 @@ struct Driver {
             std::lock_guard guard(d->lock);
             if (d->device && !d->encoding)
                 return Invalid;
+            d->releaseMbData();
             d->count = 0;
             return Success;
         }

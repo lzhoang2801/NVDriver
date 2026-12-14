@@ -72,7 +72,9 @@ static void pools(bool hevc, uint32_t depth, bool tu) {
         void *ptr = nullptr;
         Pixel pixel {raw, 0, {}, &ptr};
         PixelPool slots {14, 0, r.width, r.height, 1, &pixel};
-        assert(Driver::allocatePixels(&d, &slots) == Success && pixel.planes == 1);
+        assert(Driver::allocatePixels(&d, &slots) == Success && pixel.planes == 1 && ptr);
+        const size_t blocks = size_t((r.width + 15) / 16) * ((r.height + 15) / 16);
+        memset(static_cast<uint8_t *>(ptr) + 0x1c, 0x33, blocks * 64);
         assert(Driver::allocatePixels(&d, &slots) == Invalid);
         assert(Driver::freePixels(&d, 14) == Success);
     }
