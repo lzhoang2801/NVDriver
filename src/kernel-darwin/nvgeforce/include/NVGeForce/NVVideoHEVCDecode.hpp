@@ -132,6 +132,7 @@ struct NVVideoHevcUpload {
         s.num_delta_pocs_of_rps_idx = p.numDeltaPocsRps;
         s.long_term_ref_pics_present_flag = p.longTermPresent;
         s.num_bits_short_term_ref_pics_in_slice = p.stRpsBits;
+        s.v1.hevc_main10_444_ext.log2MaxTransformSkipSize = 2;
         s.v1.hevc_main10_444_ext.HevcFltAboveOffset = static_cast<unsigned>(l.fltAbove >> 8);
         s.v1.hevc_main10_444_ext.HevcSaoAboveOffset = static_cast<unsigned>(l.fltSaoAbove >> 8);
         s.v3.HevcSliceEdgeOffset = static_cast<unsigned>(l.fltEdge >> 8);
