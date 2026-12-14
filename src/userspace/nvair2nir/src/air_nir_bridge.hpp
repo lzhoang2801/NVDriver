@@ -12,11 +12,12 @@
 
 #include "compiler/nir/nir.h"
 #include "nouveau/compiler/nak.h"
-#include "nouveau/headers/nv_device_info.h"
+#include "../../nv_device_profile.h"
 
 struct NVAirCompiler {
     struct nv_device_info dev;
     struct nak_compiler *nak;
+    uint8_t matrix_k;
 };
 
 namespace nvair {
@@ -64,7 +65,9 @@ NVAirStatus translate_air_to_nir(const AirModule &mod,
 NVAirStatus nvair_validate_nir_for_nak(const nir_shader *nir,
                                        const struct nv_device_info *dev,
                                        bool post_lower,
-                                       std::string &out_err);
+                                       std::string &out_err,
+                                       uint8_t matrix_k,
+                                       bool *requires_matrix = nullptr);
 
 NVAirStatus nvair_validate_qmd_for_nak(const struct nv_device_info *dev,
                                        const struct nak_shader_info *info,
@@ -92,6 +95,8 @@ struct FixedCbufReads {
     void apply(NVAirReflection &refl) const;
 };
 
+void nvair_opt_predicate_zero_loads(nir_shader *shader, const NVAirReflection &refl, const FixedCbufReads &reads);
+void nvair_opt_pipeline_tiles(nir_shader *shader);
 void nvair_opt_strip_mine_reads(nir_shader *nir);
 void nvair_mark_dont_unroll_barrier_loops(nir_shader *nir);
 bool nir_has_loops(const nir_shader *nir);
@@ -100,7 +105,7 @@ bool nvair_opt_fuse_dp4a(nir_shader *nir);
 bool nvair_opt_canonicalize_disjoint_ior_addr(nir_shader *nir);
 bool nvair_opt_fold_ldsm_movm(nir_shader *nir);
 bool nvair_opt_fuse_hmma_m16(nir_shader *nir);
-bool nvair_opt_fuse_hmma_k16(nir_shader *nir, uint8_t sm);
+bool nvair_opt_fuse_hmma_k16(nir_shader *nir);
 
 bool lower_nvair_sysval_intrin(nir_builder *b, nir_intrinsic_instr *intrin, void *cb_data);
 ResultHolder *alloc_error_result(NVAirStatus st, uint8_t sm, const std::string &err);

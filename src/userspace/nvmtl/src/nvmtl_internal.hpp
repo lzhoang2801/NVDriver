@@ -190,7 +190,6 @@ struct NVMTLGpuSlabAlloc {
 @property(nonatomic, readonly) uint64_t tscPoolGeneration;
 @property(nonatomic, readonly) uint64_t channelResetGeneration;
 @property(nonatomic, readonly) uint64_t liveChannelResetGeneration;
-@property(nonatomic, readonly) BOOL disableTensorCores;
 @property(nonatomic, readonly) uint64_t bar1WcRingCap;
 - (BOOL)reserveBar1Bytes:(uint64_t)bytes;
 - (void)releaseBar1Bytes:(uint64_t)bytes;
@@ -896,7 +895,8 @@ struct NVMTLStageHwCbufs {
 
 MTLComputePipelineReflection *_Nullable NVMTLBuildComputePipelineReflection(NVMTLDevice *device,
                                                                             id<MTLFunction> computeFunction,
-                                                                            MTLPipelineOption options);
+                                                                            MTLPipelineOption options,
+                                                                            NVMTLComputePipelineState *pso);
 
 MTLRenderPipelineReflection *_Nullable NVMTLBuildRenderPipelineReflection(NVMTLDevice *device,
                                                                           MTLRenderPipelineDescriptor *descriptor,

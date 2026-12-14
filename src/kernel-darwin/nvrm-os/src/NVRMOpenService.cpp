@@ -20,6 +20,7 @@
 #include <IOKit/acpi/IOACPIPlatformDevice.h>
 #include <pexpert/pexpert.h>
 
+#include "../../../NVGpuCapabilities.h"
 #include "NVRMOpen/NVRMOpenService.hpp"
 #include "NVRMOpen/NVDisplayFramebuffer.hpp"
 #include "NVRMOpen/NVAGDC.hpp"
@@ -511,106 +512,34 @@ nv_state_t *getControlState() {
     return &gControlState;
 }
 
-// Prefer NV_PMC_BOOT_42 ([29:24] arch, [23:20] impl) with fallback to NV_PMC_BOOT_0; reject pre-Turing.
-bool classifyTuringThroughBlackwell(uint32_t pmcBoot0,
-                                    uint32_t pmcBoot42,
-                                    uint16_t pciDeviceId,
-                                    NVRMGpuArch *outArch,
-                                    uint8_t *outSmVersion,
-                                    NVRMGpuClassTable *outClasses,
-                                    char *outChipName,
-                                    size_t chipNameLen) {
-    uint32_t archField = 0;
-    uint32_t implField = 0;
-    if (pmcBoot42 != 0 && pmcBoot42 != 0xFFFFFFFFU) {
-        archField = (pmcBoot42 >> 24) & 0x3FU;
-        implField = (pmcBoot42 >> 20) & 0x0FU;
-    } else if (pmcBoot0 != 0 && pmcBoot0 != 0xFFFFFFFFU) {
-        archField = (pmcBoot0 >> 24) & 0x1FU;
-        implField = (pmcBoot0 >> 20) & 0x0FU;
-    } else {
+static bool identifyGpu(uint32_t pmcBoot0, uint32_t pmcBoot42, NVRMGpuInfo &info) {
+    // BOOT_42 carries the full chip ID. Keep BOOT_0 available independently for existing registry clients.
+    const bool hasBoot42 = pmcBoot42 != 0 && pmcBoot42 != UINT32_MAX;
+    const bool hasBoot0 = pmcBoot0 != 0 && pmcBoot0 != UINT32_MAX;
+    if (!hasBoot42 && !hasBoot0)
         return false;
-    }
-
-    NVRMGpuClassTable cls {};
-    NVRMGpuArch arch;
-    uint8_t sm;
-    const char *familyStr;
-
-    switch (archField) {
-    case 0x16:
-        arch = NVRM_ARCH_TURING;
-        sm = 75;
-        cls.clsGpfifo = 0xC46F;
-        cls.clsUsermode = 0xC461;
-        cls.clsEng3D = 0xC597;
-        cls.clsCompute = 0xC5C0;
-        cls.clsCopy = 0xC5B5;
-        cls.clsDisplay = 0xC570;
-        familyStr = "Turing";
-        break;
-
-    case 0x17:
-        arch = NVRM_ARCH_AMPERE;
-        sm = (implField == 0) ? 80 : 86;
-        cls.clsGpfifo = 0xC56F;
-        cls.clsUsermode = 0xC561;
-        cls.clsEng3D = (implField == 0) ? 0xC697 : 0xC797;
-        cls.clsCompute = (implField == 0) ? 0xC6C0 : 0xC7C0;
-        cls.clsCopy = (implField == 0) ? 0xC6B5 : 0xC7B5;
-        cls.clsDisplay = 0xC670;
-        familyStr = "Ampere";
-        break;
-
-    case 0x19:
-        arch = NVRM_ARCH_ADA;
-        sm = 89;
-        cls.clsGpfifo = 0xC56F;
-        cls.clsUsermode = 0xC561;
-        cls.clsEng3D = 0xC997;
-        cls.clsCompute = 0xC9C0;
-        cls.clsCopy = 0xC7B5;
-        cls.clsDisplay = 0xC770;
-        familyStr = "Ada Lovelace";
-        break;
-
-    case 0x1A:
-        arch = NVRM_ARCH_BLACKWELL;
-        sm = 100;
-        cls.clsGpfifo = 0xC96F;
-        cls.clsUsermode = 0xC661;
-        cls.clsEng3D = 0xCD97;
-        cls.clsCompute = 0xCDC0;
-        cls.clsCopy = 0xC9B5;
-        cls.clsDisplay = 0xCB70;
-        familyStr = "Blackwell";
-        break;
-
-    case 0x1B:
-        arch = NVRM_ARCH_BLACKWELL;
-        sm = 120;
-        cls.clsGpfifo = 0xCA6F;
-        cls.clsUsermode = 0xC761;
-        cls.clsEng3D = 0xCE97;
-        cls.clsCompute = 0xCEC0;
-        cls.clsCopy = 0xCAB5;
-        cls.clsDisplay = 0xCB70;
-        familyStr = "Blackwell";
-        break;
-
-    default:
+    const uint16_t chipset = hasBoot42 ? (pmcBoot42 >> 20) & 0x3ffu : (pmcBoot0 >> 20) & 0x1ffu;
+    const auto *profile = nv_gpu_profile_for_chipset(chipset);
+    if (!profile)
         return false;
-    }
 
-    if (outArch)
-        *outArch = arch;
-    if (outSmVersion)
-        *outSmVersion = sm;
-    if (outClasses)
-        *outClasses = cls;
-    if (outChipName && chipNameLen > 0) {
-        snprintf(outChipName, chipNameLen, "NVIDIA %s (0x%04X, SM%u)", familyStr, pciDeviceId, sm);
-    }
+    info.pmcBoot0 = hasBoot0 ? pmcBoot0 : pmcBoot42;
+    info.chipset = chipset;
+    const uint16_t arch = chipset >> 4;
+    info.arch = arch == 0x1a ? NVRM_ARCH_BLACKWELL : static_cast<NVRMGpuArch>(arch);
+    info.smVersion = profile->sm;
+    info.classes.clsGpfifo = profile->classes.gpfifo;
+    info.classes.clsUsermode = profile->classes.usermode;
+    info.classes.clsEng3D = profile->classes.eng3d;
+    info.classes.clsCompute = profile->classes.compute;
+    info.classes.clsCopy = profile->classes.copy;
+    info.classes.clsDisplay = profile->classes.display;
+    snprintf(info.chipName,
+             sizeof(info.chipName),
+             "NVIDIA %s (0x%04X, SM%u)",
+             profile->family,
+             info.pciDeviceId,
+             profile->sm);
     return true;
 }
 
@@ -1194,15 +1123,7 @@ bool NVRMOpen::start(IOService *provider) {
         return false;
     }
 
-    _adapter->info.pmcBoot0 = (pmcBoot0 != 0 && pmcBoot0 != 0xFFFFFFFFU) ? pmcBoot0 : pmcBoot42;
-    if (!NVRMOpenRegistry::classifyTuringThroughBlackwell(pmcBoot0,
-                                                          pmcBoot42,
-                                                          deviceId,
-                                                          &_adapter->info.arch,
-                                                          &_adapter->info.smVersion,
-                                                          &_adapter->info.classes,
-                                                          _adapter->info.chipName,
-                                                          sizeof(_adapter->info.chipName))) {
+    if (!NVRMOpenRegistry::identifyGpu(pmcBoot0, pmcBoot42, _adapter->info)) {
         NVRM_LOG("Skipping unsupported non-GSP GPU PCI 10DE:%04X (PMC_BOOT_0=0x%08X, PMC_BOOT_42=0x%08X)",
                  deviceId,
                  pmcBoot0,

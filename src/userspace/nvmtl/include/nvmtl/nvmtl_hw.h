@@ -188,6 +188,7 @@ typedef enum NVMTLBorderColor {
 
 typedef struct NVMTLDeviceInfo {
     uint8_t sm;
+    uint8_t matrix_k;
     uint16_t chipset;
     uint16_t cls_gpfifo;
     uint16_t cls_eng3d;
@@ -195,7 +196,7 @@ typedef struct NVMTLDeviceInfo {
     uint16_t cls_copy;
     uint16_t cls_eng2d;
     uint16_t cls_m2mf;
-    uint32_t qmd_size;
+    uint32_t metal_shared_bytes;
     uint32_t tpc_count;
     uint64_t vram_bytes;
     char chip_name[64];
@@ -575,7 +576,7 @@ bool nvmtl_device_info_init(uint8_t sm,
                             const char *chip_name,
                             NVMTLDeviceInfo *out);
 
-void nvmtl_device_info_set_tpc_count(NVMTLDeviceInfo *dev, uint32_t tpc_count);
+bool nvmtl_device_info_from_desc(const NVAirDeviceDesc *desc, const char *chip_name, NVMTLDeviceInfo *out);
 
 bool nvmtl_compute_slm_layout(const NVMTLDeviceInfo *dev,
                               uint32_t slm_bytes_per_lane,

@@ -647,15 +647,79 @@ void AirToNirConverter::lower_simdgroup_matrix_call(const AirInst &inst, const s
         return false;
     };
 
-    if (cname.find("air.simdgroup_matrix_8x8_load") == 0 && inst.operands.size() >= 5) {
+    const bool matrix_load = cname.find("air.simdgroup_matrix_8x8_load") == 0;
+    const bool matrix_store = cname.find("air.simdgroup_matrix_8x8_store") == 0;
+    nir_def *strides = nullptr;
+    nir_def *origin = nullptr;
+    if (matrix_load || matrix_store) {
+        const size_t first = matrix_load ? 1u : 2u;
+        if (inst.operands.size() != first + 4u) {
+            err = "invalid simdgroup matrix memory operands";
+            fatal_status = NVAIR_ERR_UNSUPPORTED_IR;
+            return;
+        }
+        for (size_t i = first + 1u; i < inst.operands.size(); ++i) {
+            const AirValue *value = get_value(mod, &fn, inst.operands[i]);
+            uint32_t type = value ? value->type_id : kInvalidId;
+            if (type < mod.types.size() && mod.types[type].kind == TypeKind::Vector) {
+                type = mod.types[type].elem_type;
+            }
+            if (type >= mod.types.size() || mod.types[type].kind != TypeKind::Integer) {
+                err = "expected integer simdgroup matrix layout";
+                fatal_status = NVAIR_ERR_UNSUPPORTED_IR;
+                return;
+            }
+        }
+        const unsigned pbits = is_32bit_addrspace(get_ptr_space(inst.operands[first])) ? 32u : 64u;
+        nir_def *shape_or_pitch = arg(first);
+        nir_def *strides_or_origin = arg(first + 1u);
+        nir_def *origin_or_transpose = arg(first + 2u);
+        if (shape_or_pitch->num_components == 2u &&
+            strides_or_origin->num_components == 2u &&
+            origin_or_transpose->num_components == 2u) {
+            // The source extent can include pitch padding beyond the 8x8 tile.
+            for (unsigned i = 0; i < 2; ++i) {
+                uint64_t extent = 0;
+                if (try_get_const_u64(shape_or_pitch, i, extent) && extent < 8u) {
+                    err = "simdgroup matrix extent smaller than tile";
+                    fatal_status = NVAIR_ERR_UNSUPPORTED_IR;
+                    return;
+                }
+            }
+            strides = coerce_bits(&b, strides_or_origin, pbits, false);
+            origin = coerce_bits(&b, origin_or_transpose, pbits, false);
+        } else if (shape_or_pitch->num_components == 1u &&
+                   strides_or_origin->num_components == 2u &&
+                   origin_or_transpose->num_components == 1u) {
+            // Older AIR supplies a row stride, an untransposed origin and a transpose flag.
+            nir_def *pitch = coerce_bits(&b, shape_or_pitch, pbits, false);
+            nir_def *one = nir_imm_intN_t(&b, 1, pbits);
+            strides = nir_vec2(&b, one, pitch);
+            origin = coerce_bits(&b, strides_or_origin, pbits, false);
+            uint64_t transpose = 0;
+            const bool fixed = try_get_const_u64(origin_or_transpose, 0, transpose);
+            if (!fixed || transpose) {
+                nir_def *swapped = nir_vec2(&b, nir_channel(&b, origin, 1), nir_channel(&b, origin, 0));
+                nir_def *column_major = nir_vec2(&b, pitch, one);
+                nir_def *cond =
+                    origin_or_transpose->bit_size == 1u ? origin_or_transpose : nir_ine_imm(&b, origin_or_transpose, 0);
+                strides = fixed ? column_major : nir_bcsel(&b, cond, column_major, strides);
+                origin = fixed ? swapped : nir_bcsel(&b, cond, swapped, origin);
+            }
+        } else {
+            err = "unsupported simdgroup matrix memory layout";
+            fatal_status = NVAIR_ERR_UNSUPPORTED_IR;
+            return;
+        }
+    }
+
+    if (matrix_load) {
         const uint32_t ptr_vid = inst.operands[1];
         const uint32_t aspace = get_ptr_space(ptr_vid);
         const unsigned bits = scalar_bit_size(mod, inst.type_id);
         const uint64_t elem_bytes = std::max<uint64_t>(1, bits / 8);
         const unsigned pbits = is_32bit_addrspace(aspace) ? 32u : 64u;
         nir_def *base_ptr = coerce_bits(&b, get_val(ptr_vid), pbits, false);
-        nir_def *strides = coerce_bits(&b, arg(2), pbits, false);
-        nir_def *origin = coerce_bits(&b, arg(3), pbits, false);
 
         nir_def *lane = nir_load_subgroup_invocation(&b);
         nir_def *sx = nir_channel(&b, strides, 0);
@@ -667,6 +731,23 @@ void AirToNirConverter::lower_simdgroup_matrix_call(const AirInst &inst, const s
         const bool sx_is_1 = try_get_const_u64(strides, 0, sx_const) && sx_const == 1ULL;
         const bool sy_is_1 = try_get_const_u64(strides, 1, sy_const) && sy_const == 1ULL;
         const uint32_t base_align = get_known_ptr_align(ptr_vid);
+
+        auto bind_tile = [&](nir_def *tile) {
+            uint64_t pitch = 0;
+            if (aspace == kAddrSpaceThreadgroup &&
+                sx_is_1 &&
+                (bits == 32u || is_bfloat_type(inst.type_id)) &&
+                try_get_const_u64(strides, 1, pitch) &&
+                pitch >= 8 &&
+                pitch <= UINT32_MAX / elem_bytes &&
+                !(pitch & 1)) {
+                nir_builder at = nir_builder_at(nir_before_instr(nir_def_instr(tile)));
+                auto *offset = nir_iadd(&at, ox, nir_imul(&at, oy, sy));
+                auto *base = nir_iadd(&at, base_ptr, nir_imul_imm(&at, offset, elem_bytes));
+                shared_matrix_tiles.emplace(tile, SharedMatrixTile {base, static_cast<uint32_t>(pitch * elem_bytes)});
+            }
+            bind_val(inst.result_val, tile);
+        };
 
         // Hardware LDSM.16.M88/MT88 for 16B-aligned FP16 threadgroup 8x8 tiles on TC-capable GPUs.
         if (aspace == kAddrSpaceThreadgroup &&
@@ -693,7 +774,7 @@ void AirToNirConverter::lower_simdgroup_matrix_call(const AirInst &inst, const s
                 nir_intrinsic_set_base(ldsm, 0);
                 nir_def_init(&ldsm->instr, &ldsm->def, 2, 16);
                 nir_builder_instr_insert(&b, &ldsm->instr);
-                bind_val(inst.result_val, &ldsm->def);
+                bind_tile(&ldsm->def);
                 return;
             }
         }
@@ -725,7 +806,7 @@ void AirToNirConverter::lower_simdgroup_matrix_call(const AirInst &inst, const s
             return emit_load_global(&b, comps, bits, a, al, is_ro);
         };
         if (can_vec2) {
-            bind_val(inst.result_val, load_n(2, addr0, vec_align));
+            bind_tile(load_n(2, addr0, vec_align));
             return;
         }
         nir_def *col1 = nir_iadd_imm(&b, col0, 1);
@@ -737,7 +818,7 @@ void AirToNirConverter::lower_simdgroup_matrix_call(const AirInst &inst, const s
         return;
     }
 
-    if (cname.find("air.simdgroup_matrix_8x8_store") == 0 && inst.operands.size() >= 6) {
+    if (matrix_store) {
         nir_def *mat = resize_vec(&b, arg(0), 2);
         const uint32_t ptr_vid = inst.operands[2];
         const uint32_t aspace = get_ptr_space(ptr_vid);
@@ -745,8 +826,6 @@ void AirToNirConverter::lower_simdgroup_matrix_call(const AirInst &inst, const s
         const uint64_t elem_bytes = std::max<uint64_t>(1, bits / 8);
         const unsigned pbits = is_32bit_addrspace(aspace) ? 32u : 64u;
         nir_def *base_ptr = coerce_bits(&b, get_val(ptr_vid), pbits, false);
-        nir_def *strides = coerce_bits(&b, arg(3), pbits, false);
-        nir_def *origin = coerce_bits(&b, arg(4), pbits, false);
 
         nir_def *lane = nir_load_subgroup_invocation(&b);
         nir_def *row = coerce_bits(&b, nir_ushr_imm(&b, lane, 2), pbits, false);
@@ -846,6 +925,30 @@ void AirToNirConverter::lower_simdgroup_matrix_call(const AirInst &inst, const s
 
         // Software warp-shuffle 8x8x8 outer-product fallback (FP32, BF16, or non-Tensor-Core SKUs).
         const unsigned acc_bits = (a_is_bf16 || b_is_bf16 || dst_is_bf16) ? 32u : dst_bits;
+        auto shared_pair = [&](nir_def *tile, unsigned index, bool left) -> nir_def * {
+            auto it = shared_matrix_tiles.find(tile);
+            if (it == shared_matrix_tiles.end() || nir_def_instr(tile)->block != nir_cursor_current_block(b.cursor))
+                return nullptr;
+            auto &src = it->second;
+            auto &value = left ? src.left[index] : src.right[index];
+            if (value)
+                return value;
+
+            // Take the snapshot at the load. The application may reuse the tile before the multiply.
+            nir_builder read = nir_builder_at(nir_after_instr(nir_def_instr(tile)));
+            auto *lane = nir_load_subgroup_invocation(&read);
+            auto *pair = left ? nir_imm_int(&read, index) : nir_iand_imm(&read, lane, 3);
+            auto *row = left ? nir_ushr_imm(&read, lane, 2) : nir_imm_int(&read, index);
+            // LDSM takes one address per row. Ordinary vector loads take one per pair.
+            const bool matrix = nir_def_as_intrinsic(tile)->intrinsic == nir_intrinsic_cmat_load_shared_nv;
+            auto *owner = matrix ? row : nir_iadd(&read, nir_ishl_imm(&read, row, 2), pair);
+            auto *base = emit_shuffle(&read, nir_intrinsic_shuffle, src.base, owner);
+            auto *addr = nir_iadd(&read, base, nir_imul_imm(&read, row, src.row_bytes));
+            const unsigned bytes = 2u * tile->bit_size / 8u;
+            addr = nir_iadd(&read, addr, nir_imul_imm(&read, pair, bytes));
+            value = emit_load_shared(&read, 2, tile->bit_size, addr, bytes);
+            return value;
+        };
         auto quad_bcast_vec2 = [&](nir_def *v2, unsigned quad_lane) -> nir_def * {
             nir_def *ql = nir_imm_int(&b, static_cast<int>(quad_lane));
             if (v2->bit_size == 16u) {
@@ -861,7 +964,9 @@ void AirToNirConverter::lower_simdgroup_matrix_call(const AirInst &inst, const s
         nir_def *acc =
             dst_is_bf16 ? bf16_to_f32(mat_c) : ((mat_c->bit_size != acc_bits) ? nir_f2fN(&b, mat_c, acc_bits) : mat_c);
         for (unsigned p = 0; p < 4u; ++p) {
-            nir_def *a_pair = quad_bcast_vec2(mat_a, p);
+            nir_def *a_pair = shared_pair(mat_a, p, true);
+            if (!a_pair)
+                a_pair = quad_bcast_vec2(mat_a, p);
             for (unsigned sub = 0; sub < 2u; ++sub) {
                 const unsigned k = (p << 1) | sub;
                 nir_def *a_k = nir_channel(&b, a_pair, sub);
@@ -870,8 +975,11 @@ void AirToNirConverter::lower_simdgroup_matrix_call(const AirInst &inst, const s
                 } else if (a_k->bit_size != acc_bits) {
                     a_k = nir_f2fN(&b, a_k, acc_bits);
                 }
-                nir_def *b_lane = (k == 0u) ? t : nir_iadd_imm(&b, t, static_cast<int>(k * 4u));
-                nir_def *b_pair = shfl_vec2(mat_b, b_lane);
+                nir_def *b_pair = shared_pair(mat_b, k, false);
+                if (!b_pair) {
+                    auto *b_lane = k == 0u ? t : nir_iadd_imm(&b, t, static_cast<int>(k * 4u));
+                    b_pair = shfl_vec2(mat_b, b_lane);
+                }
                 if (b_is_bf16) {
                     b_pair = bf16_to_f32(b_pair);
                 } else if (b_pair->bit_size != acc_bits) {

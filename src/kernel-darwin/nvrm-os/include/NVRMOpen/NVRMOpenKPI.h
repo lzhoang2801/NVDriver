@@ -20,7 +20,7 @@ extern "C" {
 #define NVRM_EXPORT __attribute__((visibility("default")))
 #endif
 
-#define NVRM_OPEN_KPI_VERSION 9U
+#define NVRM_OPEN_KPI_VERSION 10U
 
 #define NVRM_EVENT_MASK_FIFO_COMPLETE (1U << 0)
 #define NVRM_EVENT_MASK_DISPLAY_HOTPLUG (1U << 1)
@@ -78,6 +78,7 @@ typedef struct NVRMGpuInfo {
     uint8_t nvencEngineCount;
     NVRMGpuClassTable classes;
     char chipName[64];
+    uint16_t chipset;
 } NVRMGpuInfo;
 
 typedef struct NVRMOpenAdapter NVRMOpenAdapter;

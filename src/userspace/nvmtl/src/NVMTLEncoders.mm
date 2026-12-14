@@ -3786,6 +3786,38 @@ static unsigned splitDispatchGrid(NVMTLDispatchBox (&boxes)[8], const uint32_t g
     return count;
 }
 
+static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
+                                    NSUInteger threads,
+                                    uint32_t mask,
+                                    const NSUInteger *lengths,
+                                    uint32_t &previousMask,
+                                    NVMTLRootCbuf &root,
+                                    uint32_t &bytes) {
+    if (threads == 0u || threads > 1024u || mask >> NV_ROOT_CBUF_MAX_TG_BUFFERS) {
+        return false;
+    }
+    const uint64_t scratch = ((threads + 31u) & ~31ull) * res->smem_scratch_per_thread;
+    uint64_t cursor = ((scratch > res->smem_size ? scratch : res->smem_size) + 15u) & ~15ull;
+    // Clear slots from the previous pipeline even when the new shader has no dynamic storage.
+    uint32_t slots = mask | previousMask;
+    while (slots) {
+        const unsigned i = __builtin_ctz(slots);
+        slots &= slots - 1u;
+        const NSUInteger length = (mask & (1u << i)) ? lengths[i] : 0u;
+        if (length > UINT32_MAX || cursor > UINT32_MAX) {
+            return false;
+        }
+        root.tg_offsets[i] = length ? static_cast<uint32_t>(cursor) : 0u;
+        cursor += (length + 15u) & ~15ull;
+    }
+    if (cursor > UINT32_MAX) {
+        return false;
+    }
+    previousMask = mask;
+    bytes = static_cast<uint32_t>(cursor);
+    return true;
+}
+
 @implementation NVMTLComputeCommandEncoder {
     NVMTLCommandBuffer *_cmdBuf;
     NVMTLDevice *_nvDevice;
@@ -3796,7 +3828,7 @@ static unsigned splitDispatchGrid(NVMTLDispatchBox (&boxes)[8], const uint32_t g
     __strong id<MTLTexture> _csTexObjs[NV_ROOT_CBUF_MAX_TEXTURES];
     uint64_t _csBufBaseVa[NV_ROOT_CBUF_MAX_BUFFERS];
     uint64_t _csBufLen[NV_ROOT_CBUF_MAX_BUFFERS];
-    uint32_t _tgMemLengths[NV_ROOT_CBUF_MAX_TG_BUFFERS];
+    NSUInteger _tgMemLengths[NV_ROOT_CBUF_MAX_TG_BUFFERS];
     uint32_t _boundBufMask;
     uint64_t _boundTexMask[2];
     NVMTLRangeSet _explicitReadBufRanges;
@@ -3806,7 +3838,7 @@ static unsigned splitDispatchGrid(NVMTLDispatchBox (&boxes)[8], const uint32_t g
     bool _hasExplicitRanges;
     bool _explicitUnknownWrite;
     bool _nullBufferBindsEnabled;
-    bool _tgOffsetsDirty;
+    uint32_t _tgOffsetMask;
     NSMutableArray *_sampleBufRefs;
     std::vector<NVMTLEndSampleOp> _endSampleOps;
 }
@@ -3834,7 +3866,7 @@ static unsigned splitDispatchGrid(NVMTLDispatchBox (&boxes)[8], const uint32_t g
     _hasExplicitRanges = false;
     _explicitUnknownWrite = false;
     _nullBufferBindsEnabled = false;
-    _tgOffsetsDirty = false;
+    _tgOffsetMask = 0u;
     _boundBufMask = 0u;
     _boundTexMask[0] = 0ull;
     _boundTexMask[1] = 0ull;
@@ -4049,7 +4081,7 @@ static unsigned splitDispatchGrid(NVMTLDispatchBox (&boxes)[8], const uint32_t g
     if (index >= NV_ROOT_CBUF_MAX_TG_BUFFERS) {
         return;
     }
-    _tgMemLengths[index] = static_cast<uint32_t>((length + 15u) & ~static_cast<NSUInteger>(15u));
+    _tgMemLengths[index] = length;
 }
 
 - (void)dispatchGridGroups:(MTLSize)groups gridThreads:(MTLSize)gridThreads threadsPerGroup:(MTLSize)threadsPerGroup {
@@ -4176,25 +4208,11 @@ static unsigned splitDispatchGrid(NVMTLDispatchBox (&boxes)[8], const uint32_t g
         }
     }
 
-    const uint32_t dynScratchSmem = res->smem_scratch_per_thread
-                                        ? (((static_cast<uint32_t>(totalTgThreads) + 31u) & ~31u) *
-                                           static_cast<uint32_t>(res->smem_scratch_per_thread))
-                                        : 0u;
-    const uint32_t tgBindMask = summary->tgBindMask;
-    uint32_t smemCursor = ((res->smem_size > dynScratchSmem ? res->smem_size : dynScratchSmem) + 15u) & ~15u;
-    if (tgBindMask != 0u) {
-        for (uint32_t i = 0u; i < NV_ROOT_CBUF_MAX_TG_BUFFERS; ++i) {
-            if ((tgBindMask & (1u << i)) != 0u && _tgMemLengths[i] > 0u) {
-                _cbuf.tg_offsets[i] = smemCursor;
-                smemCursor += _tgMemLengths[i];
-            } else {
-                _cbuf.tg_offsets[i] = 0u;
-            }
-        }
-        _tgOffsetsDirty = true;
-    } else if (_tgOffsetsDirty) {
-        memset(_cbuf.tg_offsets, 0, sizeof(_cbuf.tg_offsets));
-        _tgOffsetsDirty = false;
+    uint32_t smemCursor = 0u;
+    if (!layoutThreadgroupMemory(
+            res, totalTgThreads, summary->tgBindMask, _tgMemLengths, _tgOffsetMask, _cbuf, smemCursor)) {
+        [_cmdBuf markComputePipelineError];
+        return;
     }
 
     _cbuf.rodata_va = slice.rodataGpuVa;
@@ -4468,6 +4486,12 @@ static unsigned splitDispatchGrid(NVMTLDispatchBox (&boxes)[8], const uint32_t g
     }
     [_cmdBuf trackResource:prepSlice.backingBuffer access:kNVMTLResAccessRead];
 
+    if (threadsPerThreadgroup.width > 1024u ||
+        threadsPerThreadgroup.height > 1024u ||
+        threadsPerThreadgroup.depth > 64u) {
+        [_cmdBuf markComputePipelineError];
+        return;
+    }
     const NSUInteger totalTgThreads = (threadsPerThreadgroup.width ? threadsPerThreadgroup.width : 1u) *
                                       (threadsPerThreadgroup.height ? threadsPerThreadgroup.height : 1u) *
                                       (threadsPerThreadgroup.depth ? threadsPerThreadgroup.depth : 1u);
@@ -4495,29 +4519,11 @@ static unsigned splitDispatchGrid(NVMTLDispatchBox (&boxes)[8], const uint32_t g
             [_cmdBuf trackResource:_csTexObjs[i] access:kNVMTLResAccessReadWrite];
     }
 
-    const uint32_t totalIndTgThreads =
-        static_cast<uint32_t>((threadsPerThreadgroup.width ? threadsPerThreadgroup.width : 1u) *
-                              (threadsPerThreadgroup.height ? threadsPerThreadgroup.height : 1u) *
-                              (threadsPerThreadgroup.depth ? threadsPerThreadgroup.depth : 1u));
-    const uint32_t dynIndScratchSmem =
-        res->smem_scratch_per_thread
-            ? (((totalIndTgThreads + 31u) & ~31u) * static_cast<uint32_t>(res->smem_scratch_per_thread))
-            : 0u;
-    const uint32_t indTgBindMask = summary->tgBindMask;
-    uint32_t smemCursor = ((res->smem_size > dynIndScratchSmem ? res->smem_size : dynIndScratchSmem) + 15u) & ~15u;
-    if (indTgBindMask != 0u) {
-        for (uint32_t i = 0u; i < NV_ROOT_CBUF_MAX_TG_BUFFERS; ++i) {
-            if ((indTgBindMask & (1u << i)) != 0u && _tgMemLengths[i] > 0u) {
-                _cbuf.tg_offsets[i] = smemCursor;
-                smemCursor += _tgMemLengths[i];
-            } else {
-                _cbuf.tg_offsets[i] = 0u;
-            }
-        }
-        _tgOffsetsDirty = true;
-    } else if (_tgOffsetsDirty) {
-        memset(_cbuf.tg_offsets, 0, sizeof(_cbuf.tg_offsets));
-        _tgOffsetsDirty = false;
+    uint32_t smemCursor = 0u;
+    if (!layoutThreadgroupMemory(
+            res, totalTgThreads, summary->tgBindMask, _tgMemLengths, _tgOffsetMask, _cbuf, smemCursor)) {
+        [_cmdBuf markComputePipelineError];
+        return;
     }
 
     _cbuf.rodata_va = targetSlice.rodataGpuVa;

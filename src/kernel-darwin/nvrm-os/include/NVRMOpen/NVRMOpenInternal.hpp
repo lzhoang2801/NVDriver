@@ -497,15 +497,6 @@ nv_state_t *getControlState();
 bool adapterOwnsBootConsole(const NVRMOpenAdapter *adapter, PE_Video *outConsoleInfo);
 bool isBootConsoleHandedOff();
 
-bool classifyTuringThroughBlackwell(uint32_t pmcBoot0,
-                                    uint32_t pmcBoot42,
-                                    uint16_t pciDeviceId,
-                                    NVRMGpuArch *outArch,
-                                    uint8_t *outSmVersion,
-                                    NVRMGpuClassTable *outClasses,
-                                    char *outChipName,
-                                    size_t chipNameLen);
-
 void notifyAdapterEvents(NVRMOpenAdapter *adapter, uint32_t engineMask);
 
 void queryPowerSource(bool *outAcPlugged, bool *outBatteryPresent, bool forceRefresh = false);

@@ -430,6 +430,7 @@ struct CacheRecord {
     uint8_t num_control_barriers = 0;
     uint32_t max_warps_per_sm = 0;
     uint32_t num_instrs = 0;
+    uint8_t matrix_usage = NVAIR_MATRIX_NONE;
     uint64_t num_static_cycles = 0;
     uint32_t slm_size = 0;
     uint32_t crs_size = 0;

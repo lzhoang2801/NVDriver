@@ -14,6 +14,7 @@
 #include <kern/sched_prim.h>
 #include <pexpert/pexpert.h>
 
+#include "../../../NVGpuCapabilities.h"
 #include "NVGeForce/NVAccelerator.hpp"
 #include "NVGeForce/NVCommandQueue.hpp"
 #include "NVGeForce/NVEventMachine.hpp"
@@ -3195,8 +3196,10 @@ void NVAccelerator::applyAcceleratorProperties() {
     updateDisplayProperties();
     setProperty("NVSMVersion", static_cast<uint64_t>(_gpuInfo.smVersion), 32);
     setProperty("NVPMCBoot0", static_cast<uint64_t>(_gpuInfo.pmcBoot0), 32);
-    const uint32_t turingChip = (_gpuInfo.pmcBoot0 >> 20) & 0x1FFU;
-    const bool hasTensorCores = !(_gpuInfo.smVersion == 75U && (turingChip == 0x167U || turingChip == 0x168U));
+    const uint16_t chipset = _gpuInfo.chipset;
+    setProperty("NVChipset", static_cast<uint64_t>(chipset), 32);
+    const auto *profile = nv_gpu_profile_for_chipset(chipset);
+    const bool hasTensorCores = profile && profile->sm == _gpuInfo.smVersion && nv_gpu_matrix_k(profile, chipset);
     setProperty("NVHasTensorCores", hasTensorCores ? kOSBooleanTrue : kOSBooleanFalse);
     setProperty("NVBar1Length", static_cast<uint64_t>(_gpuInfo.bar1Length), 64);
     setProperty("NVBar1WcRingCap", static_cast<uint64_t>(_gpuInfo.bar1WcBudgetBytes), 64);

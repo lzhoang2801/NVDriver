@@ -9,6 +9,7 @@
 #import <IOKit/IOKitKeys.h>
 #import <objc/message.h>
 
+#include "../../../NVGpuCapabilities.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
@@ -219,22 +220,6 @@ static void attachRuntimeMetalProtocols(void) {
     attachProtocolByName("NVMTLPipelineLibrary", "MTLPipelineLibrarySPI");
 }
 
-static NSString *familyNameForSM(uint8_t sm) {
-    if (sm >= 100u) {
-        return @"GeForce Blackwell";
-    }
-    if (sm >= 89u) {
-        return @"GeForce Ada Lovelace";
-    }
-    if (sm >= 80u) {
-        return @"GeForce Ampere";
-    }
-    if (sm >= 75u) {
-        return @"GeForce Turing";
-    }
-    return @"GeForce";
-}
-
 struct NVMTLComputeUpload {
     NSData *code;
     NVMTLShaderCodeSlice slice;
@@ -259,7 +244,6 @@ struct NVMTLComputeUpload {
     id _architecture;
     id _targetDeviceArchitecture;
     BOOL _metalAssertionsEnabled;
-    BOOL _disableTensorCores;
     bool _staticBar1;
     uint64_t _bar1WcRingCap;
     std::atomic<uint64_t> _internalBar1Bytes;
@@ -344,8 +328,9 @@ struct NVMTLComputeUpload {
     (void)nvmtl_get_abi();
 
     uint32_t sm = readIORegU32(acceleratorPort, CFSTR("NVSMVersion"), 0u);
-    uint32_t boot0 = readIORegU32(acceleratorPort, CFSTR("NVPMCBoot0"), 0u);
-    uint16_t chipset = boot0 ? static_cast<uint16_t>((boot0 >> 20) & 0x1ffu) : 0u;
+    uint32_t chipset = readIORegU32(acceleratorPort, CFSTR("NVChipset"), 0u);
+    if (!chipset)
+        chipset = (readIORegU32(acceleratorPort, CFSTR("NVPMCBoot0"), 0u) >> 20) & 0x1ffu;
     uint32_t clsGpfifo = readIORegU32(acceleratorPort, CFSTR("NVClassGpfifo"), 0u);
     uint32_t clsEng3D = readIORegU32(acceleratorPort, CFSTR("NVClassEng3D"), 0u);
     uint32_t clsCompute = readIORegU32(acceleratorPort, CFSTR("NVClassCompute"), 0u);
@@ -370,31 +355,33 @@ struct NVMTLComputeUpload {
             _displayStatePort = acceleratorPort;
         }
     }
-    _disableTensorCores = (sm == 75u && !readIORegBool(_acceleratorPort, CFSTR("NVHasTensorCores"), NO));
     _staticBar1 = readIORegU64(_displayStatePort, CFSTR("NVBar1StaticBytes"), 0u) != 0u;
     _bar1WcRingCap = readIORegU64(_acceleratorPort, CFSTR("NVBar1WcRingCap"), 0u);
     _internalBar1Bytes.store(0u, std::memory_order_relaxed);
     _compressionSupported = readIORegBool(_acceleratorPort, CFSTR("NVCompressionSupported"), NO);
 
-    if (!vramMb) {
+    if (!vramMb ||
+        sm > UINT8_MAX ||
+        chipset > UINT16_MAX ||
+        clsGpfifo > UINT16_MAX ||
+        clsEng3D > UINT16_MAX ||
+        clsCompute > UINT16_MAX ||
+        clsCopy > UINT16_MAX ||
+        tpcCount > UINT16_MAX)
         return nil;
-    }
     const uint64_t vramBytes = static_cast<uint64_t>(vramMb) << 20;
-
-    if (!nvmtl_device_info_init(static_cast<uint8_t>(sm),
-                                chipset,
-                                static_cast<uint16_t>(clsGpfifo),
-                                static_cast<uint16_t>(clsEng3D),
-                                static_cast<uint16_t>(clsCompute),
-                                static_cast<uint16_t>(clsCopy),
-                                vramBytes,
-                                chip.c_str(),
-                                &_hwInfo)) {
+    NVAirDeviceDesc airDesc {};
+    airDesc.sm = static_cast<uint8_t>(sm);
+    airDesc.chipset = static_cast<uint16_t>(chipset);
+    airDesc.cls_gpfifo = static_cast<uint16_t>(clsGpfifo);
+    airDesc.cls_eng3d = static_cast<uint16_t>(clsEng3D);
+    airDesc.cls_compute = static_cast<uint16_t>(clsCompute);
+    airDesc.cls_copy = static_cast<uint16_t>(clsCopy);
+    airDesc.tpc_count = static_cast<uint16_t>(tpcCount);
+    airDesc.vram_bytes = vramBytes;
+    airDesc.disable_tensor_cores = !chipset || !readIORegBool(acceleratorPort, CFSTR("NVHasTensorCores"), NO);
+    if (!nvmtl_device_info_from_desc(&airDesc, chip.c_str(), &_hwInfo))
         return nil;
-    }
-    if (tpcCount > 0u) {
-        nvmtl_device_info_set_tpc_count(&_hwInfo, tpcCount);
-    }
 
     const NVMTLDynamicABI *abi = nvmtl_get_abi();
     if (abi->ivarSegmentByteThreshold >= 0) {
@@ -410,7 +397,7 @@ struct NVMTLComputeUpload {
     }
 
     _deviceName = [NSString stringWithUTF8String:_hwInfo.chip_name];
-    _familyName = familyNameForSM(_hwInfo.sm);
+    _familyName = [NSString stringWithFormat:@"GeForce %s", nv_gpu_profile(_hwInfo.sm)->family];
     _metalAssertionsEnabled = NO;
     if ([self respondsToSelector:@selector(setDeviceProfile:)]) {
         // Profile 10002 advertises Mac2 + Metal3 feature support in Metal.framework.
@@ -457,15 +444,6 @@ struct NVMTLComputeUpload {
         }
     }
 
-    NVAirDeviceDesc airDesc {};
-    airDesc.sm = _hwInfo.sm;
-    airDesc.chipset = _hwInfo.chipset;
-    airDesc.cls_gpfifo = _hwInfo.cls_gpfifo;
-    airDesc.cls_eng3d = _hwInfo.cls_eng3d;
-    airDesc.cls_compute = _hwInfo.cls_compute;
-    airDesc.cls_copy = _hwInfo.cls_copy;
-    airDesc.tpc_count = _hwInfo.tpc_count;
-    airDesc.vram_bytes = _hwInfo.vram_bytes;
     _airCompiler = nvair_compiler_create_for_device(&airDesc);
     if (!_airCompiler) {
         return nil;
@@ -789,9 +767,6 @@ static IOAccelResourceRef resolveDeviceResourceRef(MTLIOAccelResource *res) {
         return __atomic_load_n(&_statusPage->channelResetGen, __ATOMIC_ACQUIRE);
     }
     return (_acceleratorPort != IO_OBJECT_NULL) ? readIORegU32(_acceleratorPort, CFSTR("NVChannelResetGen"), 0u) : 0u;
-}
-- (BOOL)disableTensorCores {
-    return _disableTensorCores;
 }
 - (uint64_t)bar1WcRingCap {
     return _bar1WcRingCap;
@@ -1887,7 +1862,7 @@ static bool copySurfaceRows(IOSurfaceRef surface,
     return YES;
 }
 - (BOOL)supportsSIMDGroupMatrix {
-    return !_disableTensorCores;
+    return _hwInfo.matrix_k != 0u;
 }
 - (BOOL)supportsSIMDShuffleAndFill {
     return YES;
@@ -1978,7 +1953,7 @@ static bool copySurfaceRows(IOSurfaceRef surface,
 }
 
 - (NSUInteger)maxThreadgroupMemoryLength {
-    return (_hwInfo.sm >= 80u) ? 65536u : 49152u;
+    return _hwInfo.metal_shared_bytes;
 }
 - (NSUInteger)maxComputeThreadgroupMemory {
     return [self maxThreadgroupMemoryLength];
@@ -2979,11 +2954,15 @@ static NVAirStage airStageFromMtlFunctionType(MTLFunctionType fnType) {
                                 options:(MTLPipelineOption)options
                              reflection:(MTLAutoreleasedComputePipelineReflection *_Nullable)reflection
                                   error:(NSError *_Nullable *_Nullable)error {
-    id<MTLComputePipelineState> pso = [self newComputePipelineStateWithFunction:computeFunction error:error];
+    NVMTLComputePipelineState *pso = [[NVMTLComputePipelineState alloc] initWithDevice:self
+                                                                              function:computeFunction
+                                                                            descriptor:nil
+                                                                               options:options
+                                                                                 error:error];
     if (reflection) {
-        *reflection = pso ? NVMTLBuildComputePipelineReflection(self, computeFunction, options) : nil;
+        *reflection = pso ? NVMTLBuildComputePipelineReflection(self, computeFunction, options, pso) : nil;
     }
-    return pso;
+    return static_cast<id<MTLComputePipelineState>>(pso);
 }
 
 - (nullable id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor
@@ -2999,16 +2978,15 @@ static NVAirStage airStageFromMtlFunctionType(MTLFunctionType fnType) {
                                   options:(MTLPipelineOption)options
                                reflection:(MTLAutoreleasedComputePipelineReflection *_Nullable)reflection
                                     error:(NSError *_Nullable *_Nullable)error {
-    id<MTLComputePipelineState> pso = static_cast<id<MTLComputePipelineState>>([[NVMTLComputePipelineState alloc]
-        initWithDevice:self
-              function:descriptor.computeFunction
-            descriptor:descriptor
-               options:options
-                 error:error]);
+    NVMTLComputePipelineState *pso = [[NVMTLComputePipelineState alloc] initWithDevice:self
+                                                                              function:descriptor.computeFunction
+                                                                            descriptor:descriptor
+                                                                               options:options
+                                                                                 error:error];
     if (reflection) {
-        *reflection = pso ? NVMTLBuildComputePipelineReflection(self, descriptor.computeFunction, options) : nil;
+        *reflection = pso ? NVMTLBuildComputePipelineReflection(self, descriptor.computeFunction, options, pso) : nil;
     }
-    return pso;
+    return static_cast<id<MTLComputePipelineState>>(pso);
 }
 
 - (void)newComputePipelineStateWithFunction:(id<MTLFunction>)computeFunction

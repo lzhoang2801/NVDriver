@@ -1034,7 +1034,7 @@ NVAirStatus nvair_compile_builtin_shader(NVAirCompiler *compiler,
     }
 
     std::string verr;
-    NVAirStatus vst = nvair::nvair_validate_nir_for_nak(nir, &compiler->dev, false, verr);
+    NVAirStatus vst = nvair::nvair_validate_nir_for_nak(nir, &compiler->dev, false, verr, compiler->matrix_k);
     if (vst != NVAIR_OK) {
         ralloc_free(nir);
         *out_result = &nvair::alloc_error_result(vst, compiler->dev.sm, verr)->pub;
@@ -1053,7 +1053,7 @@ NVAirStatus nvair_compile_builtin_shader(NVAirCompiler *compiler,
     nak_lower_nir_before_linking(nir, compiler->nak);
     nir->info.io_lowered = true;
 
-    vst = nvair::nvair_validate_nir_for_nak(nir, &compiler->dev, true, verr);
+    vst = nvair::nvair_validate_nir_for_nak(nir, &compiler->dev, true, verr, compiler->matrix_k);
     if (vst == NVAIR_OK && nir->info.stage != MESA_SHADER_COMPUTE) {
         vst = nvair::nvair_validate_sph_for_nak(&compiler->dev, nir, verr);
     }
