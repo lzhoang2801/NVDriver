@@ -75,6 +75,7 @@ build_kext() {
   kext_info_c "$bid" "$obj/${name}_info.c"
   compile_all "$obj" "${KFLAGS[@]}" -std=gnu11 -- "$obj/${name}_info.c"
   compile_all "$obj" "${KFLAGS[@]}" -std=gnu++17 "$@" -- "${SRCS[@]}"
+  [ ${#CSRCS[@]} -eq 0 ] || compile_all "$obj" "${KFLAGS[@]}" -std=gnu11 "$@" -- "${CSRCS[@]}"
   xcrun clang++ -arch x86_64 -mmacosx-version-min=$MINOS -isysroot "$SDKROOT" -nostdlib -fapple-kext -static \
     -Xlinker -kext "$obj"/*.o "$KSDK/Library/x86_64/libkmod.a" ${LINKLIBS[@]+"${LINKLIBS[@]}"} \
     -o "$out/$name.kext/Contents/MacOS/$name"
@@ -84,6 +85,7 @@ build_kext() {
 echo "=== NVRMOpen.kext"
 for f in NVOGKMCore/libnv_kernel.a NVOGKMCore/libnv_modeset_kernel.a; do [ -f "$B/$f" ] || { echo "missing $B/$f"; exit 1; }; done
 SRCS=("$PROJ"/src/kernel-darwin/nvrm-os/src/*.cpp)
+CSRCS=("$PROJ"/src/kernel-darwin/nvrm-os/src/*.c)
 LINKLIBS=("$B/NVOGKMCore/libnv_kernel.a" "$B/NVOGKMCore/libnv_modeset_kernel.a")
 O="$OGKM"
 build_kext NVRMOpen "$PROJ/src/kernel-darwin/nvrm-os/src" \
@@ -92,9 +94,8 @@ build_kext NVRMOpen "$PROJ/src/kernel-darwin/nvrm-os/src" \
   -I"$O/src/nvidia/inc" -I"$O/src/nvidia/inc/os" -I"$O/src/nvidia/arch/nvalloc/unix/include" \
   -I"$O/src/common/unix/common/inc" -I"$O/src/nvidia-modeset/interface" -I"$O/src/nvidia-modeset/kapi/interface" \
   -DMODULE_VERSION=$VER -DPRODUCT_NAME=NVRMOpen -DNVRM -DNV_UNIX=1 -DNV_KERNEL_INTERFACE_LAYER=1 \
-  -include "$O/src/common/sdk/nvidia/inc/cpuopsys.h"
-mkdir -p "$B/NVRMOpen/NVRMOpen.kext/Contents/Resources"
-if ls "$PROJ"/firmware/*.bin >/dev/null 2>&1; then cp -f "$PROJ"/firmware/*.bin "$B/NVRMOpen/NVRMOpen.kext/Contents/Resources/"; else echo "WARNING: no GSP firmware in $PROJ/firmware"; fi
+  -include "$O/src/common/sdk/nvidia/inc/cpuopsys.h" --embed-dir="$PROJ/firmware"
+CSRCS=()
 
 echo "=== NVGeForce.kext"
 SRCS=("$PROJ"/src/kernel-darwin/nvgeforce/src/*.cpp)
