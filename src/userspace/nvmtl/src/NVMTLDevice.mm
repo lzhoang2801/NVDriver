@@ -3018,7 +3018,7 @@ static NVAirStage airStageFromMtlFunctionType(MTLFunctionType fnType) {
                                                                                options:options
                                                                                  error:error];
     if (reflection) {
-        *reflection = pso ? NVMTLBuildComputePipelineReflection(self, descriptor.computeFunction, options, pso) : nil;
+        *reflection = [pso reflectionWithOptions:options];
     }
     return static_cast<id<MTLComputePipelineState>>(pso);
 }

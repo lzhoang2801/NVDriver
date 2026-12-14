@@ -77,6 +77,7 @@ static enum pipe_format mtl_to_pipe_format(uint64_t fmt) {
         return PIPE_FORMAT_R16G16_FLOAT;
 
     case 70:
+    case NVMTL_PIXEL_FORMAT_ARGB8_UNORM:
         return PIPE_FORMAT_R8G8B8A8_UNORM;
     case 71:
         return PIPE_FORMAT_R8G8B8A8_SRGB;
@@ -219,7 +220,7 @@ bool nvmtl_format_lookup_for_device(const NVMTLDeviceInfo *dev, uint64_t mtl_pix
         if (nil_format_supports_depth_stencil(nvdev, pf)) {
             out->zs_format = nil_format_to_depth_stencil(pf);
         }
-    } else if (!out->is_compressed) {
+    } else if (!out->is_compressed && mtl_pixel_format != NVMTL_PIXEL_FORMAT_ARGB8_UNORM) {
         if (nil_format_supports_color_targets(nvdev, pf)) {
             out->rt_format = nil_format_to_color_target(pf);
         }

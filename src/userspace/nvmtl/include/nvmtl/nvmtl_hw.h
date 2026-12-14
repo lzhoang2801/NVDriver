@@ -203,6 +203,8 @@ typedef struct NVMTLDeviceInfo {
     uint64_t nv_dev_raw[40];
 } NVMTLDeviceInfo;
 
+#define NVMTL_PIXEL_FORMAT_ARGB8_UNORM 84u
+
 typedef struct NVMTLFormatInfo {
     uint64_t mtl_format;
     uint32_t pipe_format;

@@ -188,21 +188,18 @@ void AirToNirConverter::populate_entry_args() {
     }
     analyze_hw_cbuf_args(by_arg);
 
-    const bool nonuniform = ep.stage == NVAIR_STAGE_COMPUTE && opts && opts->nonuniform_dispatch;
-    auto dispatchSize = [&]() {
-        if (!nonuniform) {
-            return nir_load_workgroup_size(&b);
-        }
-        return emit_ldc(&b, 3, 32, NV_ROOT_CBUF_INDEX, nir_imm_int(&b, NV_ROOT_CBUF_DISPATCH_TG_OFFSET), 4);
-    };
-    auto groupPosition = [&]() {
-        nir_def *group = nir_load_workgroup_id(&b);
-        if (!nonuniform) {
-            return group;
-        }
-        nir_def *origin = emit_ldc(&b, 3, 32, NV_ROOT_CBUF_INDEX, nir_imm_int(&b, NV_ROOT_CBUF_GROUP_ORIGIN_OFFSET), 4);
-        return nir_iadd(&b, group, origin);
-    };
+    if (opts && opts->opencl_mode) {
+        NVAirBinding &dispatch = refl.bindings[refl.num_bindings++];
+        dispatch.kind = NVAIR_BINDING_BUFFER;
+        dispatch.access = NVAIR_ACCESS_READ;
+        dispatch.slot = NVAIR_CL_DISPATCH_SLOT;
+        dispatch.array_size = 1;
+        dispatch.address_space = kAddrSpaceConstant;
+        dispatch.elem_size = 16;
+        dispatch.alignment = 4;
+        dispatch.arg_index = kInvalidId;
+        std::snprintf(dispatch.name, sizeof(dispatch.name), "dispatch");
+    }
 
     std::unordered_map<uint32_t, uint32_t> entry_aspaces;
     for (uint32_t i = 0; i < fn.arg_vals.size(); ++i) {
@@ -288,6 +285,9 @@ void AirToNirConverter::populate_entry_args() {
                 rb.array_size = ad ? ad->array_size : 1;
                 rb.address_space = ptr_addrspace[vid];
                 rb.elem_size = ad ? ad->elem_size : 0;
+                if (ad && opts && opts->opencl_mode) {
+                    rb.alignment = ad->alignment;
+                }
                 rb.arg_index = i;
                 if (ad) {
                     std::snprintf(rb.name, sizeof(rb.name), "%s", ad->name.c_str());
@@ -314,6 +314,10 @@ void AirToNirConverter::populate_entry_args() {
                 const AirTexBindingTypeInfo tinfo = parse_air_tex_binding_type(mod, ty_id, ad);
                 rb.is_depth_texture = tinfo.is_depth;
                 rb.tex_data_type = tinfo.data_type;
+                if (ad && opts && opts->opencl_mode) {
+                    const auto &type = ad->type_name;
+                    rb.texture_dimension = type.find("texture3d") == 0 ? 3 : type.find("texture1d") == 0 ? 1 : 2;
+                }
             }
             break;
         }
@@ -364,6 +368,9 @@ void AirToNirConverter::populate_entry_args() {
                 rb.slot = slot;
                 rb.array_size = 1;
                 rb.address_space = kAddrSpaceThreadgroup;
+                if (ad && opts && opts->opencl_mode) {
+                    rb.alignment = ad->alignment;
+                }
                 rb.arg_index = i;
                 if (ad) {
                     std::snprintf(rb.name, sizeof(rb.name), "%s", ad->name.c_str());
@@ -391,11 +398,7 @@ void AirToNirConverter::populate_entry_args() {
             break;
         }
         case ArgSemantic::ThreadPosInGrid: {
-            // A short edge group starts at the nominal stride but local indices use its physical size.
-            nir_def *position =
-                nonuniform
-                    ? nir_iadd(&b, nir_imul(&b, groupPosition(), dispatchSize()), nir_load_local_invocation_id(&b))
-                    : nir_load_global_invocation_id(&b, 32);
+            nir_def *position = global_position();
             arg_def = coerce_bits(&b, resize_vec(&b, position, comps), bits, false);
             break;
         }
@@ -403,7 +406,7 @@ void AirToNirConverter::populate_entry_args() {
             arg_def = coerce_bits(&b, resize_vec(&b, nir_load_local_invocation_id(&b), comps), bits, false);
             break;
         case ArgSemantic::ThreadgroupPosInGrid:
-            arg_def = coerce_bits(&b, resize_vec(&b, groupPosition(), comps), bits, false);
+            arg_def = coerce_bits(&b, resize_vec(&b, group_position(), comps), bits, false);
             break;
         case ArgSemantic::ThreadIndexInThreadgroup:
             arg_def = coerce_bits(&b, nir_load_local_invocation_index(&b), bits, false);
@@ -441,7 +444,7 @@ void AirToNirConverter::populate_entry_args() {
             break;
         }
         case ArgSemantic::DispatchThreadsPerThreadgroup:
-            arg_def = coerce_bits(&b, resize_vec(&b, dispatchSize(), comps), bits, false);
+            arg_def = coerce_bits(&b, resize_vec(&b, dispatch_size(), comps), bits, false);
             break;
         case ArgSemantic::ThreadsPerThreadgroup: {
             nir_def *g = nir_load_workgroup_size(&b);

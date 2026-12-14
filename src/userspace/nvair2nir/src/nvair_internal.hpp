@@ -357,6 +357,7 @@ struct AirArgDesc {
     uint32_t gl_binding = 0;
     bool has_gl_binding = false;
     bool has_explicit_location = false;
+    uint32_t alignment = 0;
     bool is_gl_default_uniform = false;
     bool is_gl_uniform = false;
     bool is_gl_tf_buffer = false;

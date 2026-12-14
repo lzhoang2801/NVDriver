@@ -849,6 +849,7 @@ struct NVMTLStageHwCbufs {
 @end
 
 @interface NVMTLComputePipelineState : _MTLComputePipelineState
+- (nullable MTLComputePipelineReflection *)reflectionWithOptions:(MTLPipelineOption)options;
 @property(nonatomic, readonly) NVMTLDevice *nvDevice;
 @property(nonatomic, readonly) const NVAirShaderResult *airResult;
 @property(nonatomic, readonly) NVMTLShaderCodeSlice codeSlice;
@@ -862,7 +863,7 @@ struct NVMTLStageHwCbufs {
 - (uint64_t)uniqueIdentifier;
 
 - (const NVAirShaderResult *_Nullable)
-    airResultForThreadsPerGroup:(NSUInteger)totalThreads
+    airResultForThreadsPerGroup:(MTLSize)threads
                      nonuniform:(BOOL)nonuniform
                    outCodeSlice:(NVMTLShaderCodeSlice *)outSlice
                 outShaderBuffer:(NVMTLBuffer *__autoreleasing _Nullable *_Nullable)outBuffer

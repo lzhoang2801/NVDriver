@@ -660,6 +660,11 @@ struct AirToNirConverter {
     bool try_inline_module_call(const AirInst &inst, const std::string &cname);
     void lower_simdgroup_matrix_call(const AirInst &inst, const std::string &cname);
     void lower_memory_call(const AirInst &inst, bool fill, bool move);
+    nir_def *dispatch_size();
+    nir_def *group_position();
+    nir_def *global_position();
+    nir_def *opencl_channel(uint32_t handle, bool order);
+    bool lower_opencl_call(const AirInst &inst, const std::string &name);
     void lower_call(const AirInst &inst);
     void lower_instruction(const AirInst &inst);
     void emit_phi_edge_copies(uint32_t from_bb, uint32_t to_bb);
