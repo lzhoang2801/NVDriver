@@ -391,8 +391,7 @@ struct NVVideoSession {
         buffer->pack(picture, layout);
         const uint32_t words = buffer->encode(picture, layout, upload.va, dpb.va, static_cast<uint32_t>(frame));
         NVGpfifoWireEntry entry {upload.va + offsetof(NVVideoUpload, commands), words, 1};
-        IOReturn rc =
-            decode->submitGpfifoWithPrologue(&entry, 1, true, &barrier, true, false, false, -1, 0, nullptr, 0);
+        IOReturn rc = decode->submitGpfifoWithPrologue(&entry, 1, true, &barrier, true, false, false, -1, 0);
         if (rc != kIOReturnSuccess)
             return rc;
         decode->incrementStamp();

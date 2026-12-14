@@ -257,12 +257,6 @@ static constexpr uint32_t kSemExecReleaseNoWfi32 =
     0x1U; // OPERATION_RELEASE | RELEASE_WFI_DIS | PAYLOAD_SIZE_32BIT (Hopper+)
 static constexpr uint32_t kSemExecReleaseTimestamp32 =
     0x1U | (1U << 25); // OPERATION_RELEASE | PAYLOAD_SIZE_32BIT | RELEASE_TIMESTAMP_EN | RELEASE_WFI_DIS
-static constexpr uint32_t kSemExecReleaseWfi64 =
-    0x1U | (1U << 20) | (1U << 24); // OPERATION_RELEASE | RELEASE_WFI_EN | PAYLOAD_SIZE_64BIT
-static constexpr uint32_t kSemExecReleaseNoWfi64 =
-    0x1U | (1U << 24); // OPERATION_RELEASE | RELEASE_WFI_DIS | PAYLOAD_SIZE_64BIT (Hopper+)
-static constexpr uint32_t kSemExecAcqStrictGeq64 =
-    0x2U | (1U << 12) | (1U << 24); // OPERATION_ACQ_STRICT_GEQ | ACQUIRE_SWITCH_TSG_EN | PAYLOAD_SIZE_64BIT
 static constexpr uint32_t kSemExecAcqCircGeq32 =
     0x3U | (1U << 12); // OPERATION_ACQ_CIRC_GEQ | ACQUIRE_SWITCH_TSG_EN | PAYLOAD_SIZE_32BIT
 
@@ -374,13 +368,17 @@ void NVChannel::shutdown() {
                 drainRc = waitForLastStampLocked(true);
             }
             bool notify = drainRc != kIOReturnSuccess && _resetGeneration == startGen;
-            if (notify) {
-                _accel->recordChannelReset(_stampIndex);
-            }
-            if (notify && _rmChannel != nullptr && _accel->getRmAdapter() != nullptr) {
-                uint32_t hwGpGet = 0;
-                (void)nvrm_kpi_channel_reset(_accel->getRmAdapter(), _rmChannel, 0U, &hwGpGet);
-                ++_resetGeneration;
+            _sleeping = true;
+            if (notify || _unfenced || _stopUnconfirmed) {
+                notify = true;
+                if (!resetLocked()) {
+                    // The registry retains this channel and its stamp until a confirmed stop.
+                    __atomic_store_n(&_shutdownDone, false, __ATOMIC_RELEASE);
+                    IOLockUnlock(_ringLock);
+                    _accel->notifyChannelReset();
+                    _accel->wakeAllChannels();
+                    return;
+                }
             }
             uint32_t targetStamp = _lastSubmittedStamp;
             bool hasTarget = _hasSubmittedStamp;
@@ -402,16 +400,14 @@ void NVChannel::shutdown() {
             }
             _accel->signalStampsUpdated();
         }
-        _accel->unblockHwEventSemsForFaultedChannel(_stampIndex);
         _accel->unregisterChannelForStamp(_stampIndex, this);
     }
-    wakeWaiters();
+    if (_accel) {
+        _accel->wakeAllChannels();
+    }
 }
 
 void NVChannel::free() {
-    if (_accel != nullptr && _stampIndex >= 0 && !__atomic_load_n(&_shutdownDone, __ATOMIC_ACQUIRE)) {
-        _accel->unblockHwEventSemsForFaultedChannel(_stampIndex);
-    }
     if (_rmChannel != nullptr && _accel != nullptr && _accel->getRmAdapter() != nullptr) {
         nvrm_kpi_channel_free(_accel->getRmAdapter(), _rmChannel);
         _rmChannel = nullptr;
@@ -448,12 +444,6 @@ void NVChannel::unlockSharedSubmit() {
     }
 }
 
-void NVChannel::wakeWaiters() {
-    if (_ringLock != nullptr && __atomic_load_n(&_waitersCount, __ATOMIC_ACQUIRE) > 0) {
-        IOLockWakeup(_ringLock, &_waitEvent, false);
-    }
-}
-
 void NVChannel::sweepRetiredPushbufLocked() {
     if (_accel == nullptr || _stampIndex < 0 || _pbFenceHead == _pbFenceTail) {
         return;
@@ -482,6 +472,9 @@ IOReturn NVChannel::waitForGpfifoSpaceLocked(uint32_t neededSlots) {
     if (_chanInfo.gpfifoEntries == 0) {
         return kIOReturnSuccess;
     }
+    if (!_accel) {
+        return kIOReturnNotReady;
+    }
     const uint32_t entries = _chanInfo.gpfifoEntries;
     const uint32_t mask = entries - 1U;
     if (neededSlots >= entries) {
@@ -495,6 +488,7 @@ IOReturn NVChannel::waitForGpfifoSpaceLocked(uint32_t neededSlots) {
     clock_interval_to_deadline(2000U, kMillisecondScale, &finalDeadline);
 
     for (;;) {
+        const uint64_t epoch = _accel->channelWaitEpoch();
         if (_sleeping) {
             return kIOReturnNotReady;
         }
@@ -537,26 +531,18 @@ IOReturn NVChannel::waitForGpfifoSpaceLocked(uint32_t neededSlots) {
             sliceDeadline = finalDeadline;
         }
 
-        __atomic_fetch_add(&_waitersCount, 1U, __ATOMIC_ACQ_REL);
-        if (_accel != nullptr) {
-            _accel->beginChannelWait();
-        }
-        (void)IOLockSleepDeadline(_ringLock, &_waitEvent, sliceDeadline, THREAD_UNINT);
-        if (_accel != nullptr) {
-            _accel->endChannelWait();
-        }
-        __atomic_fetch_sub(&_waitersCount, 1U, __ATOMIC_RELEASE);
+        _accel->waitForChannelProgress(_ringLock, epoch, sliceDeadline);
     }
 }
 
 IOReturn NVChannel::waitForStampValueLocked(uint32_t targetStamp, bool allowWhileSleeping) {
-    if (_accel == nullptr || _rmChannel == nullptr || _stampIndex < 0) {
-        return kIOReturnSuccess;
+    if (_stopUnconfirmed || _accel == nullptr || _rmChannel == nullptr || _stampIndex < 0) {
+        return kIOReturnNotReady;
     }
     const uint32_t off = _accel->getStampOffset(_stampIndex);
     auto *base = static_cast<volatile uint8_t *>(_accel->getStampCpuPtr());
     if (base == nullptr || off == UINT32_MAX) {
-        return kIOReturnSuccess;
+        return kIOReturnNotReady;
     }
 
     auto stampReached = [&]() -> bool {
@@ -570,6 +556,7 @@ IOReturn NVChannel::waitForStampValueLocked(uint32_t targetStamp, bool allowWhil
     clock_interval_to_deadline(5000U, kMillisecondScale, &finalDeadline);
 
     for (;;) {
+        const uint64_t epoch = _accel->channelWaitEpoch();
         if (!allowWhileSleeping && _sleeping) {
             return kIOReturnNotReady;
         }
@@ -600,23 +587,7 @@ IOReturn NVChannel::waitForStampValueLocked(uint32_t targetStamp, bool allowWhil
             sliceDeadline = finalDeadline;
         }
 
-        __atomic_fetch_add(&_waitersCount, 1U, __ATOMIC_ACQ_REL);
-        if (_accel != nullptr) {
-            _accel->beginChannelWait();
-        }
-        if (stampReached()) {
-            if (_accel != nullptr) {
-                _accel->endChannelWait();
-            }
-            __atomic_fetch_sub(&_waitersCount, 1U, __ATOMIC_RELEASE);
-            sweepRetiredPushbufLocked();
-            return kIOReturnSuccess;
-        }
-        (void)IOLockSleepDeadline(_ringLock, &_waitEvent, sliceDeadline, THREAD_UNINT);
-        if (_accel != nullptr) {
-            _accel->endChannelWait();
-        }
-        __atomic_fetch_sub(&_waitersCount, 1U, __ATOMIC_RELEASE);
+        _accel->waitForChannelProgress(_ringLock, epoch, sliceDeadline);
     }
 }
 
@@ -646,32 +617,30 @@ IOReturn NVChannel::reservePushbufSpaceLocked(uint32_t dwords, uint32_t *outStar
         if (_resetGeneration != startGen) {
             return kIOReturnAborted;
         }
-        const uint32_t off = static_cast<uint32_t>(_pbPutTotal % cap);
-        const uint64_t skip = (off + dwords > cap) ? static_cast<uint64_t>(cap - off) : 0ULL;
-        const uint64_t need = skip + static_cast<uint64_t>(dwords);
         sweepRetiredPushbufLocked();
-        if ((_pbPutTotal - _pbRetiredTotal) + need <= static_cast<uint64_t>(cap)) {
-            const uint64_t baseTotal = _pbPutTotal + skip;
-            *outBaseTotal = baseTotal;
-            *outStartDword = static_cast<uint32_t>(baseTotal % cap);
+        const uint32_t off = static_cast<uint32_t>(_pbPutTotal % cap);
+        const uint64_t skip = dwords > cap - off ? cap - off : 0U;
+        if (_pbRetiredTotal == _pbPutTotal && skip) {
+            // An empty ring can discard padding without waiting for a new stamp.
+            _pbPutTotal += skip;
+            _pbRetiredTotal = _pbPutTotal;
+            *outBaseTotal = _pbPutTotal;
+            *outStartDword = 0;
             return kIOReturnSuccess;
         }
-        if (_pbFenceHead != _pbFenceTail) {
-            // Wait only for the oldest unretired fence so newer in-flight work keeps pipelining.
-            const uint32_t oldestStamp = _pbFences[_pbFenceHead & (kPbFenceRingSize - 1U)].stampValue;
-            const IOReturn rc = waitForStampValueLocked(oldestStamp);
-            if (rc != kIOReturnSuccess) {
-                return rc;
-            }
-        } else {
-            const IOReturn rc = waitForLastStampLocked();
-            if (rc != kIOReturnSuccess) {
-                return rc;
-            }
-            if (_resetGeneration != startGen) {
-                return kIOReturnAborted;
-            }
-            _pbRetiredTotal = _pbPutTotal;
+        if ((_pbPutTotal - _pbRetiredTotal) + skip + dwords <= cap) {
+            *outBaseTotal = _pbPutTotal + skip;
+            *outStartDword = skip ? 0U : off;
+            return kIOReturnSuccess;
+        }
+        if (_pbFenceHead == _pbFenceTail) {
+            // An earlier stamp cannot retire a subsequently appended prologue.
+            return kIOReturnNoSpace;
+        }
+        const uint32_t oldestStamp = _pbFences[_pbFenceHead & (kPbFenceRingSize - 1U)].stampValue;
+        const IOReturn rc = waitForStampValueLocked(oldestStamp);
+        if (rc != kIOReturnSuccess) {
+            return rc;
         }
     }
 }
@@ -705,6 +674,7 @@ IOReturn NVChannel::appendGpfifoLocked(uint64_t gpuVa, uint32_t dwordCount, bool
         static_cast<uint32_t>((gpuVa >> 32) & 0xFFULL) | ((dwordCount & 0x1FFFFFU) << 10) | (sync ? (1U << 31) : 0U);
     ring[_gpPut & mask] = static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32);
     _gpPut = (_gpPut + 1U) & mask;
+    _unfenced = true;
     return kIOReturnSuccess;
 }
 
@@ -765,17 +735,6 @@ uint64_t NVChannel::resolveStampGpuVa(int stampIndex) const {
         return 0;
     }
     const uint32_t off = _accel->getStampOffset(stampIndex);
-    if (off == UINT32_MAX) {
-        return 0;
-    }
-    return _stampBaseVa + static_cast<uint64_t>(off);
-}
-
-uint64_t NVChannel::resolveHwEventSemGpuVa(int semSlot) const {
-    if (_accel == nullptr || _stampBaseVa == 0) {
-        return 0;
-    }
-    const uint32_t off = _accel->getHwEventSemOffset(semSlot);
     if (off == UINT32_MAX) {
         return 0;
     }
@@ -874,14 +833,27 @@ void NVChannel::detachOwnerQueue(NVCommandQueue *queue) {
     IOLockUnlock(_ringLock);
 }
 
+bool NVChannel::validBarrier(const vendevtBarrierRec *barrier) const {
+    if (!barrier) {
+        return true;
+    }
+    if (barrier->count > 8U) {
+        return false;
+    }
+    for (uint32_t i = 0; i < barrier->count; ++i) {
+        if (!resolveStampGpuVa(barrier->entries[i].stampIndex)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 IOReturn NVChannel::emitPrologueAndBarrierLocked(const vendevtBarrierRec *barrier,
                                                  bool needSysmemRead,
                                                  bool needInterSegmentWfi,
                                                  bool forceCacheInval,
                                                  int32_t startTsSlot,
-                                                 uint32_t startTsTag,
-                                                 const NVHwEventWaitEntry *hwWaits,
-                                                 uint32_t hwWaitCount) {
+                                                 uint32_t startTsTag) {
     if (_rmChannel == nullptr ||
         _accel == nullptr ||
         _chanInfo.pushbufCpuAddr == nullptr ||
@@ -891,20 +863,19 @@ IOReturn NVChannel::emitPrologueAndBarrierLocked(const vendevtBarrierRec *barrie
         return kIOReturnNotReady;
     }
 
-    const uint32_t barrierCount = (barrier != nullptr && barrier->count <= 8U) ? barrier->count : 0U;
-    const uint32_t waitCount = (hwWaits != nullptr && hwWaitCount <= 8U) ? hwWaitCount : 0U;
+    if (!validBarrier(barrier)) {
+        return kIOReturnBadArgument;
+    }
+    const uint32_t barrierCount = barrier ? barrier->count : 0U;
     const uint64_t startTsVa = getTimestampStartGpuVa(startTsSlot);
     const bool hasStartTs = (startTsVa != 0);
-    // Subchannel bind (6) + WFI (1) + barriers (6 each) + 64-bit event waits (6 each) + L1/Tex (2) + L2 (5) + start TS
-    // (6).
-    const uint32_t maxDwords = 6U + 1U + (barrierCount * 6U) + (waitCount * 6U) + 2U + 5U + (hasStartTs ? 6U : 0U);
+    const uint32_t maxDwords = 6U + 1U + (barrierCount * 6U) + 2U + 5U + (hasStartTs ? 6U : 0U);
     if (maxDwords > _usablePushbufDwords) {
         return kIOReturnBadArgument;
     }
 
     if (!_needSubchBind &&
         barrierCount == 0 &&
-        waitCount == 0 &&
         !needSysmemRead &&
         !needInterSegmentWfi &&
         !forceCacheInval &&
@@ -914,7 +885,7 @@ IOReturn NVChannel::emitPrologueAndBarrierLocked(const vendevtBarrierRec *barrie
 
     uint32_t startDword = 0;
     uint64_t baseTotal = 0;
-    const IOReturn spaceRc = reservePushbufSpaceLocked(maxDwords, &startDword, &baseTotal);
+    const IOReturn spaceRc = reservePushbufSpaceLocked(maxDwords + 24U, &startDword, &baseTotal);
     if (spaceRc != kIOReturnSuccess) {
         return spaceRc;
     }
@@ -957,9 +928,6 @@ IOReturn NVChannel::emitPrologueAndBarrierLocked(const vendevtBarrierRec *barrie
 
     for (uint32_t i = 0; i < barrierCount; ++i) {
         const uint64_t semVa = resolveStampGpuVa(barrier->entries[i].stampIndex);
-        if (semVa == 0) {
-            continue;
-        }
         pb[n++] = makeIncMethodHeader(0, kHostMethodSemAddrLo, 5);
         pb[n++] = static_cast<uint32_t>(semVa & 0xFFFFFFFFULL);
         pb[n++] = static_cast<uint32_t>(semVa >> 32);
@@ -968,20 +936,7 @@ IOReturn NVChannel::emitPrologueAndBarrierLocked(const vendevtBarrierRec *barrie
         pb[n++] = kSemExecAcqCircGeq32;
     }
 
-    for (uint32_t i = 0; i < waitCount; ++i) {
-        const uint64_t semVa = resolveHwEventSemGpuVa(hwWaits[i].semSlot);
-        if (semVa == 0) {
-            continue;
-        }
-        pb[n++] = makeIncMethodHeader(0, kHostMethodSemAddrLo, 5);
-        pb[n++] = static_cast<uint32_t>(semVa & 0xFFFFFFFFULL);
-        pb[n++] = static_cast<uint32_t>(semVa >> 32);
-        pb[n++] = static_cast<uint32_t>(hwWaits[i].waitValue & 0xFFFFFFFFULL);
-        pb[n++] = static_cast<uint32_t>(hwWaits[i].waitValue >> 32);
-        pb[n++] = kSemExecAcqStrictGeq64;
-    }
-
-    if ((barrierCount > 0 || waitCount > 0 || forceCacheInval) &&
+    if ((barrierCount > 0 || forceCacheInval) &&
         (_engineType == NVRM_ENGINE_GR || _engineType == NVRM_ENGINE_ASYNC_COMPUTE) &&
         _accel->getGpuInfo().classes.clsCompute != 0) {
         // Cross-channel/queue producers write through L2; invalidate SM L1 data/const/texture caches without WFI.
@@ -1006,14 +961,8 @@ IOReturn NVChannel::emitPrologueAndBarrierLocked(const vendevtBarrierRec *barrie
     IOReturn rc = kIOReturnSuccess;
     if (n > 0) {
         const uint64_t segGpuVa = _chanInfo.pushbufGpuVa + static_cast<uint64_t>(startDword) * sizeof(uint32_t);
-        rc = appendGpfifoLocked(segGpuVa,
-                                n,
-                                (barrierCount > 0 ||
-                                 waitCount > 0 ||
-                                 needSysmemRead ||
-                                 forceCacheInval ||
-                                 boundSubch ||
-                                 needInterSegmentWfi));
+        rc = appendGpfifoLocked(
+            segGpuVa, n, (barrierCount > 0 || needSysmemRead || forceCacheInval || boundSubch || needInterSegmentWfi));
         if (rc == kIOReturnSuccess) {
             _pbPutTotal = baseTotal + static_cast<uint64_t>(n);
             if (boundSubch) {
@@ -1021,31 +970,6 @@ IOReturn NVChannel::emitPrologueAndBarrierLocked(const vendevtBarrierRec *barrie
             }
         }
     }
-    return rc;
-}
-
-IOReturn NVChannel::emitPrologueAndBarrier(const vendevtBarrierRec *barrier,
-                                           bool needSysmemRead,
-                                           bool needInterSegmentWfi,
-                                           bool forceCacheInval,
-                                           int32_t startTsSlot,
-                                           uint32_t startTsTag,
-                                           const NVHwEventWaitEntry *hwWaits,
-                                           uint32_t hwWaitCount) {
-    if (_submitLock == nullptr || _ringLock == nullptr) {
-        return kIOReturnNotReady;
-    }
-    IOLockLock(_submitLock);
-    IOLockLock(_ringLock);
-    if (_sleeping) {
-        IOLockUnlock(_ringLock);
-        IOLockUnlock(_submitLock);
-        return kIOReturnNotReady;
-    }
-    const IOReturn rc = emitPrologueAndBarrierLocked(
-        barrier, needSysmemRead, needInterSegmentWfi, forceCacheInval, startTsSlot, startTsTag, hwWaits, hwWaitCount);
-    IOLockUnlock(_ringLock);
-    IOLockUnlock(_submitLock);
     return rc;
 }
 
@@ -1058,9 +982,11 @@ IOReturn NVChannel::submitGpfifoWithPrologue(const NVGpfifoWireEntry *entries,
                                              bool forceCacheInval,
                                              int32_t startTsSlot,
                                              uint32_t startTsTag,
-                                             const NVHwEventWaitEntry *hwWaits,
-                                             uint32_t hwWaitCount,
-                                             bool kickDoorbell) {
+                                             bool kickDoorbell,
+                                             bool *outEmitted) {
+    if (outEmitted) {
+        *outEmitted = false;
+    }
     if (entries == nullptr || count == 0 || _rmChannel == nullptr || _chanInfo.gpfifoCpuAddr == nullptr) {
         return kIOReturnBadArgument;
     }
@@ -1077,15 +1003,10 @@ IOReturn NVChannel::submitGpfifoWithPrologue(const NVGpfifoWireEntry *entries,
     }
     const uint32_t startGen = _resetGeneration;
     IOReturn rc = kIOReturnSuccess;
+    const uint32_t startPut = _gpPut;
     if (emitPrologue) {
-        rc = emitPrologueAndBarrierLocked(barrier,
-                                          needSysmemRead,
-                                          needInterSegmentWfi,
-                                          forceCacheInval,
-                                          startTsSlot,
-                                          startTsTag,
-                                          hwWaits,
-                                          hwWaitCount);
+        rc = emitPrologueAndBarrierLocked(
+            barrier, needSysmemRead, needInterSegmentWfi, forceCacheInval, startTsSlot, startTsTag);
         if (rc != kIOReturnSuccess) {
             IOLockUnlock(_ringLock);
             IOLockUnlock(_submitLock);
@@ -1107,6 +1028,9 @@ IOReturn NVChannel::submitGpfifoWithPrologue(const NVGpfifoWireEntry *entries,
             break;
         }
         ++submitted;
+    }
+    if (outEmitted && _resetGeneration == startGen) {
+        *outEmitted = submitted > 0 || _gpPut != startPut;
     }
     if (submitted > 0 && kickDoorbell && _resetGeneration == startGen && !_sleeping) {
         nvrm_kpi_channel_kick_doorbell(_accel->getRmAdapter(), _rmChannel, _gpPut);
@@ -1133,22 +1057,35 @@ IOReturn NVChannel::waitForStampValue(uint32_t targetStamp) {
         return kIOReturnNotReady;
     }
     IOLockLock(_ringLock);
-    const IOReturn rc = waitForStampValueLocked(targetStamp);
+    const IOReturn rc = waitForStampValueLocked(targetStamp, true);
     IOLockUnlock(_ringLock);
-    return rc;
+    if (rc != kIOReturnSuccess) {
+        return rc;
+    }
+    return stampCompletedByHardware(targetStamp) ? kIOReturnSuccess : kIOReturnAborted;
+}
+
+bool NVChannel::stampCompletedByHardware(uint32_t stamp) const {
+    auto *em = _accel ? _accel->getEventMachine() : nullptr;
+    if (!em || _stampIndex < 0) {
+        return false;
+    }
+    alignas(8) IOAccelEvent event {};
+    em->initEvent(&event);
+    event.entries[0].stampIndex = _stampIndex;
+    event.entries[0].targetStamp = stamp;
+    return em->isEventHardwareComplete(&event);
 }
 
 void NVChannel::recordOwnStampFenceLocked(uint32_t stampValue) {
     _lastSubmittedStamp = stampValue;
     _hasSubmittedStamp = true;
     _lastStampGpPut = _gpPut;
+    _unfenced = false;
     sweepRetiredPushbufLocked();
     if ((_pbFenceTail - _pbFenceHead) >= kPbFenceRingSize) {
-        const uint32_t oldest = _pbFences[_pbFenceHead & (kPbFenceRingSize - 1U)].stampValue;
-        (void)waitForStampValueLocked(oldest);
-        if ((_pbFenceTail - _pbFenceHead) >= kPbFenceRingSize) {
-            ++_pbFenceHead;
-        }
+        // A later fence covers the previous tail. Never drop the oldest live range.
+        --_pbFenceTail;
     }
     NVPbFence &slot = _pbFences[_pbFenceTail & (kPbFenceRingSize - 1U)];
     slot.stampValue = stampValue;
@@ -1173,8 +1110,14 @@ IOReturn NVChannel::emitBarrierAndStamp(const vendevtBarrierRec *barrier,
         return kIOReturnNotReady;
     }
 
-    const uint32_t barrierCount = (barrier != nullptr && barrier->count <= 8U) ? barrier->count : 0U;
-    const bool hasStamp = (stamp != nullptr && stamp->stampIndex >= 0);
+    if (!validBarrier(barrier)) {
+        return kIOReturnBadArgument;
+    }
+    const uint32_t barrierCount = barrier ? barrier->count : 0U;
+    if (stamp && (stamp->stampIndex < 0 || !resolveStampGpuVa(stamp->stampIndex))) {
+        return kIOReturnBadArgument;
+    }
+    const bool hasStamp = stamp != nullptr;
     const uint64_t endTsVa = getTimestampEndGpuVa(endTsSlot);
     const bool hasEndTs = (endTsVa != 0);
     if (barrierCount == 0 && !hasStamp && !hasEndTs) {
@@ -1209,9 +1152,6 @@ IOReturn NVChannel::emitBarrierAndStamp(const vendevtBarrierRec *barrier,
 
     for (uint32_t i = 0; i < barrierCount; ++i) {
         const uint64_t semVa = resolveStampGpuVa(barrier->entries[i].stampIndex);
-        if (semVa == 0) {
-            continue;
-        }
         pb[n++] = makeIncMethodHeader(0, kHostMethodSemAddrLo, 5);
         pb[n++] = static_cast<uint32_t>(semVa & 0xFFFFFFFFULL);
         pb[n++] = static_cast<uint32_t>(semVa >> 32);
@@ -1280,188 +1220,6 @@ IOReturn NVChannel::emitBarrierAndStamp(const vendevtBarrierRec *barrier,
     return rc;
 }
 
-IOReturn NVChannel::emitHwEventSignal64(int semSlot, uint64_t value, bool flushL2, const vendevtCommandRec *stamp) {
-    if (_rmChannel == nullptr ||
-        _accel == nullptr ||
-        _submitLock == nullptr ||
-        _ringLock == nullptr ||
-        _chanInfo.pushbufCpuAddr == nullptr ||
-        _chanInfo.pushbufGpuVa == 0 ||
-        _chanInfo.gpfifoCpuAddr == nullptr ||
-        _chanInfo.gpfifoEntries == 0) {
-        return kIOReturnNotReady;
-    }
-    const uint64_t semVa = resolveHwEventSemGpuVa(semSlot);
-    if (semVa == 0) {
-        return kIOReturnBadArgument;
-    }
-
-    const bool hasStamp = (stamp != nullptr && stamp->stampIndex >= 0);
-    const uint32_t maxDwords = 18U + (hasStamp ? 8U : 0U);
-    if (maxDwords > _usablePushbufDwords) {
-        return kIOReturnBadArgument;
-    }
-
-    IOLockLock(_submitLock);
-    IOLockLock(_ringLock);
-    if (_sleeping) {
-        IOLockUnlock(_ringLock);
-        IOLockUnlock(_submitLock);
-        return kIOReturnNotReady;
-    }
-
-    uint32_t startDword = 0;
-    uint64_t baseTotal = 0;
-    const IOReturn spaceRc = reservePushbufSpaceLocked(maxDwords, &startDword, &baseTotal);
-    if (spaceRc != kIOReturnSuccess) {
-        IOLockUnlock(_ringLock);
-        IOLockUnlock(_submitLock);
-        return spaceRc;
-    }
-
-    uint32_t *pb = _chanInfo.pushbufCpuAddr + startDword;
-    uint32_t n = 0;
-    bool emittedWfi = false;
-    if (flushL2) {
-        pb[n++] = makeImmdMethodHeader(0, kHostMethodWfi, 1U);
-        emittedWfi = true;
-        emitHostMemOp(pb, n, 0U, kMemOpDOpL2FlushDirty);
-        emitHostMemOp(pb, n, 0U, kMemOpDOpMembar);
-    } else if (_chanInfo.clsGpfifo >= kClsGpfifoHopperA) {
-        pb[n++] = makeImmdMethodHeader(0, kHostMethodWfi, 1U);
-        emittedWfi = true;
-    }
-    pb[n++] = makeIncMethodHeader(0, kHostMethodSemAddrLo, 5);
-    pb[n++] = static_cast<uint32_t>(semVa & 0xFFFFFFFFULL);
-    pb[n++] = static_cast<uint32_t>(semVa >> 32);
-    pb[n++] = static_cast<uint32_t>(value & 0xFFFFFFFFULL);
-    pb[n++] = static_cast<uint32_t>(value >> 32);
-    pb[n++] = (emittedWfi || _chanInfo.clsGpfifo >= kClsGpfifoHopperA) ? kSemExecReleaseNoWfi64 : kSemExecReleaseWfi64;
-
-    bool trackOwnStamp = false;
-    if (hasStamp) {
-        const uint64_t stampVa = resolveStampGpuVa(stamp->stampIndex);
-        if (stampVa != 0) {
-            pb[n++] = makeIncMethodHeader(0, kHostMethodSemAddrLo, 5);
-            pb[n++] = static_cast<uint32_t>(stampVa & 0xFFFFFFFFULL);
-            pb[n++] = static_cast<uint32_t>(stampVa >> 32);
-            pb[n++] = stamp->value;
-            pb[n++] = 0U;
-            pb[n++] = kSemExecReleaseNoWfi32;
-            pb[n++] = makeImmdMethodHeader(0, kHostMethodNonStallIntr, 0U);
-            if (stamp->stampIndex == _stampIndex) {
-                trackOwnStamp = true;
-            }
-        }
-    }
-
-    const uint64_t segGpuVa = _chanInfo.pushbufGpuVa + static_cast<uint64_t>(startDword) * sizeof(uint32_t);
-    const IOReturn rc = appendGpfifoLocked(segGpuVa, n, flushL2);
-    if (rc == kIOReturnSuccess) {
-        _pbPutTotal = baseTotal + static_cast<uint64_t>(n);
-        if (trackOwnStamp) {
-            recordOwnStampFenceLocked(stamp->value);
-        }
-        nvrm_kpi_channel_kick_doorbell(_accel->getRmAdapter(), _rmChannel, _gpPut);
-    }
-    IOLockUnlock(_ringLock);
-    IOLockUnlock(_submitLock);
-    return rc;
-}
-
-IOReturn NVChannel::emitHwEventWaitsAndStamp(const NVHwEventWaitEntry *hwWaits,
-                                             uint32_t hwWaitCount,
-                                             const vendevtCommandRec *stamp) {
-    if (_rmChannel == nullptr ||
-        _accel == nullptr ||
-        _submitLock == nullptr ||
-        _ringLock == nullptr ||
-        _chanInfo.pushbufCpuAddr == nullptr ||
-        _chanInfo.pushbufGpuVa == 0 ||
-        _chanInfo.gpfifoCpuAddr == nullptr ||
-        _chanInfo.gpfifoEntries == 0) {
-        return kIOReturnNotReady;
-    }
-    const uint32_t waitCount = (hwWaits != nullptr && hwWaitCount <= 8U) ? hwWaitCount : 0U;
-    const bool hasStamp = (stamp != nullptr && stamp->stampIndex >= 0);
-    if (waitCount == 0 && !hasStamp) {
-        return kIOReturnSuccess;
-    }
-
-    const uint32_t maxDwords = (waitCount * 6U) + (hasStamp ? 8U : 0U);
-    if (maxDwords > _usablePushbufDwords) {
-        return kIOReturnBadArgument;
-    }
-
-    IOLockLock(_submitLock);
-    IOLockLock(_ringLock);
-    if (_sleeping) {
-        IOLockUnlock(_ringLock);
-        IOLockUnlock(_submitLock);
-        return kIOReturnNotReady;
-    }
-
-    uint32_t startDword = 0;
-    uint64_t baseTotal = 0;
-    const IOReturn spaceRc = reservePushbufSpaceLocked(maxDwords, &startDword, &baseTotal);
-    if (spaceRc != kIOReturnSuccess) {
-        IOLockUnlock(_ringLock);
-        IOLockUnlock(_submitLock);
-        return spaceRc;
-    }
-
-    uint32_t *pb = _chanInfo.pushbufCpuAddr + startDword;
-    uint32_t n = 0;
-    for (uint32_t i = 0; i < waitCount; ++i) {
-        const uint64_t semVa = resolveHwEventSemGpuVa(hwWaits[i].semSlot);
-        if (semVa == 0) {
-            continue;
-        }
-        pb[n++] = makeIncMethodHeader(0, kHostMethodSemAddrLo, 5);
-        pb[n++] = static_cast<uint32_t>(semVa & 0xFFFFFFFFULL);
-        pb[n++] = static_cast<uint32_t>(semVa >> 32);
-        pb[n++] = static_cast<uint32_t>(hwWaits[i].waitValue & 0xFFFFFFFFULL);
-        pb[n++] = static_cast<uint32_t>(hwWaits[i].waitValue >> 32);
-        pb[n++] = kSemExecAcqStrictGeq64;
-    }
-
-    bool trackOwnStamp = false;
-    if (hasStamp) {
-        const uint64_t semVa = resolveStampGpuVa(stamp->stampIndex);
-        if (semVa != 0) {
-            if (_chanInfo.clsGpfifo >= kClsGpfifoHopperA) {
-                pb[n++] = makeImmdMethodHeader(0, kHostMethodWfi, 1U);
-            }
-            pb[n++] = makeIncMethodHeader(0, kHostMethodSemAddrLo, 5);
-            pb[n++] = static_cast<uint32_t>(semVa & 0xFFFFFFFFULL);
-            pb[n++] = static_cast<uint32_t>(semVa >> 32);
-            pb[n++] = stamp->value;
-            pb[n++] = 0U;
-            pb[n++] = (_chanInfo.clsGpfifo >= kClsGpfifoHopperA) ? kSemExecReleaseNoWfi32 : kSemExecReleaseWfi32;
-            pb[n++] = makeImmdMethodHeader(0, kHostMethodNonStallIntr, 0U);
-            if (stamp->stampIndex == _stampIndex) {
-                trackOwnStamp = true;
-            }
-        }
-    }
-
-    IOReturn rc = kIOReturnSuccess;
-    if (n > 0) {
-        const uint64_t segGpuVa = _chanInfo.pushbufGpuVa + static_cast<uint64_t>(startDword) * sizeof(uint32_t);
-        rc = appendGpfifoLocked(segGpuVa, n, true);
-        if (rc == kIOReturnSuccess) {
-            _pbPutTotal = baseTotal + static_cast<uint64_t>(n);
-            if (trackOwnStamp) {
-                recordOwnStampFenceLocked(stamp->value);
-            }
-            nvrm_kpi_channel_kick_doorbell(_accel->getRmAdapter(), _rmChannel, _gpPut);
-        }
-    }
-    IOLockUnlock(_ringLock);
-    IOLockUnlock(_submitLock);
-    return rc;
-}
-
 static inline uint32_t encodeBlockSizeWord(uint8_t yLog2, uint8_t zLog2, uint8_t bwKind, bool isBlackwell) {
     // GOB height is always Fermi 8 (1 << 12); Blackwell adds KIND_BPP at bits [17:16].
     uint32_t v =
@@ -1490,8 +1248,14 @@ IOReturn NVChannel::emitPagingZero(uint64_t dstGpuVa,
         return kIOReturnBadArgument;
     }
 
-    const uint32_t barrierCount = (barrier != nullptr && barrier->count <= 8U) ? barrier->count : 0U;
-    const bool hasStamp = (stamp != nullptr && stamp->stampIndex >= 0);
+    if (!validBarrier(barrier)) {
+        return kIOReturnBadArgument;
+    }
+    const uint32_t barrierCount = barrier ? barrier->count : 0U;
+    if (stamp && (stamp->stampIndex < 0 || !resolveStampGpuVa(stamp->stampIndex))) {
+        return kIOReturnBadArgument;
+    }
+    const bool hasStamp = stamp != nullptr;
 
     IOLockLock(_submitLock);
     IOLockLock(_ringLock);
@@ -1532,9 +1296,6 @@ IOReturn NVChannel::emitPagingZero(uint64_t dstGpuVa,
 
     for (uint32_t i = 0; i < barrierCount; ++i) {
         const uint64_t semVa = resolveStampGpuVa(barrier->entries[i].stampIndex);
-        if (semVa == 0) {
-            continue;
-        }
         pb[n++] = makeIncMethodHeader(0, kHostMethodSemAddrLo, 5);
         pb[n++] = static_cast<uint32_t>(semVa & 0xFFFFFFFFULL);
         pb[n++] = static_cast<uint32_t>(semVa >> 32);
@@ -1708,8 +1469,14 @@ IOReturn NVChannel::emitPagingZeroRanges(uint64_t dstBaseVa,
         return kIOReturnBadArgument;
     }
 
-    const uint32_t barrierCount = (barrier != nullptr && barrier->count <= 8U) ? barrier->count : 0U;
-    const bool hasStamp = (stamp != nullptr && stamp->stampIndex >= 0);
+    if (!validBarrier(barrier)) {
+        return kIOReturnBadArgument;
+    }
+    const uint32_t barrierCount = barrier ? barrier->count : 0U;
+    if (stamp && (stamp->stampIndex < 0 || !resolveStampGpuVa(stamp->stampIndex))) {
+        return kIOReturnBadArgument;
+    }
+    const bool hasStamp = stamp != nullptr;
     const uint32_t maxDwords =
         4U + (barrierCount * 6U) + 8U + static_cast<uint32_t>(totalFills) * 8U + (hasStamp ? 18U : 0U);
     if (maxDwords > _usablePushbufDwords) {
@@ -1744,9 +1511,6 @@ IOReturn NVChannel::emitPagingZeroRanges(uint64_t dstBaseVa,
 
     for (uint32_t i = 0; i < barrierCount; ++i) {
         const uint64_t semVa = resolveStampGpuVa(barrier->entries[i].stampIndex);
-        if (semVa == 0) {
-            continue;
-        }
         pb[n++] = makeIncMethodHeader(0, kHostMethodSemAddrLo, 5);
         pb[n++] = static_cast<uint32_t>(semVa & 0xFFFFFFFFULL);
         pb[n++] = static_cast<uint32_t>(semVa >> 32);
@@ -1877,8 +1641,14 @@ IOReturn NVChannel::emitPagingCopyLinearMulti(uint64_t srcBaseVa,
         return kIOReturnBadArgument;
     }
 
-    const uint32_t barrierCount = (barrier != nullptr && barrier->count <= 8U) ? barrier->count : 0U;
-    const bool hasStamp = (stamp != nullptr && stamp->stampIndex >= 0);
+    if (!validBarrier(barrier)) {
+        return kIOReturnBadArgument;
+    }
+    const uint32_t barrierCount = barrier ? barrier->count : 0U;
+    if (stamp && (stamp->stampIndex < 0 || !resolveStampGpuVa(stamp->stampIndex))) {
+        return kIOReturnBadArgument;
+    }
+    const bool hasStamp = stamp != nullptr;
 
     static constexpr uint32_t kLineBytes = 1U << 17; // 128 KiB
     static constexpr uint32_t kMaxLines = 1U << 15;  // 32768 lines -> 4 GiB per LAUNCH_DMA
@@ -1927,9 +1697,6 @@ IOReturn NVChannel::emitPagingCopyLinearMulti(uint64_t srcBaseVa,
 
     for (uint32_t i = 0; i < barrierCount; ++i) {
         const uint64_t semVa = resolveStampGpuVa(barrier->entries[i].stampIndex);
-        if (semVa == 0) {
-            continue;
-        }
         pb[n++] = makeIncMethodHeader(0, kHostMethodSemAddrLo, 5);
         pb[n++] = static_cast<uint32_t>(semVa & 0xFFFFFFFFULL);
         pb[n++] = static_cast<uint32_t>(semVa >> 32);
@@ -2050,8 +1817,18 @@ IOReturn NVChannel::emitPagingCopyTexture(uint64_t linearBaseVa,
         return kIOReturnBadArgument;
     }
 
-    const uint32_t barrierCount = (barrier != nullptr && barrier->count <= 8U) ? barrier->count : 0U;
-    const bool hasStamp = (stamp != nullptr && stamp->stampIndex >= 0);
+    if (!validBarrier(barrier)) {
+        return kIOReturnBadArgument;
+    }
+    const uint32_t barrierCount = barrier ? barrier->count : 0U;
+    const uint64_t stampVa = stamp && stamp->stampIndex >= 0 ? resolveStampGpuVa(stamp->stampIndex) : 0;
+    // The mapping lifetime is covered by one terminal stamp. Reserve the entire transfer before publishing any work.
+    const uint32_t overhead = 34U + barrierCount * 6U;
+    static constexpr uint32_t kDwordsPerBlit = 20U;
+    if (!stampVa || _usablePushbufDwords < overhead || blitCount > (_usablePushbufDwords - overhead) / kDwordsPerBlit) {
+        return kIOReturnBadArgument;
+    }
+    const uint32_t maxDwords = overhead + blitCount * kDwordsPerBlit;
     // Blackwell 8/16-bpp GOB kind bits in SET_DST/SRC_BLOCK_SIZE apply to BLACKWELL_DMA_COPY_B (GB20x, 0xCAB5+).
     const bool isBlackwellB = (_accel->getGpuInfo().classes.clsCopy >= kClsCopyBlackwellB);
 
@@ -2062,42 +1839,10 @@ IOReturn NVChannel::emitPagingCopyTexture(uint64_t linearBaseVa,
         IOLockUnlock(_submitLock);
         return kIOReturnNotReady;
     }
-    const uint32_t startGen = _resetGeneration;
-
-    // Chunk blits when array*mips is large so each submission fits inside the channel pushbuffer.
-    static constexpr uint32_t kDwordsPerBlit = 20U;
-    uint32_t idx = 0;
-    IOReturn rc = kIOReturnSuccess;
-    while (idx < blitCount) {
-        if (_sleeping) {
-            rc = kIOReturnNotReady;
-            break;
-        }
-        if (_resetGeneration != startGen) {
-            rc = kIOReturnAborted;
-            break;
-        }
-        const bool isFirst = (idx == 0);
-        const uint32_t overhead = 4U + (isFirst ? (barrierCount * 6U + 6U) : 0U) + 24U;
-        const uint32_t avail = (_usablePushbufDwords > overhead) ? (_usablePushbufDwords - overhead) : 0U;
-        uint32_t batchCount = avail / kDwordsPerBlit;
-        if (batchCount == 0) {
-            rc = kIOReturnBadArgument;
-            break;
-        }
-        if (batchCount > (blitCount - idx)) {
-            batchCount = blitCount - idx;
-        }
-        const bool isLast = (idx + batchCount >= blitCount);
-        const uint32_t maxDwords = overhead + batchCount * kDwordsPerBlit;
-
-        uint32_t startDword = 0;
-        uint64_t baseTotal = 0;
-        rc = reservePushbufSpaceLocked(maxDwords, &startDword, &baseTotal);
-        if (rc != kIOReturnSuccess) {
-            break;
-        }
-
+    uint32_t startDword = 0;
+    uint64_t baseTotal = 0;
+    IOReturn rc = reservePushbufSpaceLocked(maxDwords, &startDword, &baseTotal);
+    if (rc == kIOReturnSuccess) {
         uint32_t *pb = _chanInfo.pushbufCpuAddr + startDword;
         uint32_t n = 0;
 
@@ -2107,34 +1852,29 @@ IOReturn NVChannel::emitPagingCopyTexture(uint64_t linearBaseVa,
             pb[n++] = _accel->getGpuInfo().classes.clsCopy;
         }
 
-        if (isFirst) {
-            for (uint32_t i = 0; i < barrierCount; ++i) {
-                const uint64_t semVa = resolveStampGpuVa(barrier->entries[i].stampIndex);
-                if (semVa == 0) {
-                    continue;
-                }
-                pb[n++] = makeIncMethodHeader(0, kHostMethodSemAddrLo, 5);
-                pb[n++] = static_cast<uint32_t>(semVa & 0xFFFFFFFFULL);
-                pb[n++] = static_cast<uint32_t>(semVa >> 32);
-                pb[n++] = barrier->entries[i].value;
-                pb[n++] = 0U;
-                pb[n++] = kSemExecAcqCircGeq32;
-            }
-            if (srcIsSysmem) {
-                emitHostMemOp(pb, n, 0U, kMemOpDOpL2SysmemInvalidate);
-            }
+        for (uint32_t i = 0; i < barrierCount; ++i) {
+            const uint64_t semVa = resolveStampGpuVa(barrier->entries[i].stampIndex);
+            pb[n++] = makeIncMethodHeader(0, kHostMethodSemAddrLo, 5);
+            pb[n++] = static_cast<uint32_t>(semVa & 0xFFFFFFFFULL);
+            pb[n++] = static_cast<uint32_t>(semVa >> 32);
+            pb[n++] = barrier->entries[i].value;
+            pb[n++] = 0U;
+            pb[n++] = kSemExecAcqCircGeq32;
+        }
+        if (srcIsSysmem) {
+            emitHostMemOp(pb, n, 0U, kMemOpDOpL2SysmemInvalidate);
         }
 
-        uint32_t lastValidBlit = batchCount;
-        for (uint32_t b = batchCount; b > 0; --b) {
-            const NVPagingTexBlitDesc &d = blits[idx + b - 1];
+        uint32_t lastValidBlit = blitCount;
+        for (uint32_t b = blitCount; b > 0; --b) {
+            const NVPagingTexBlitDesc &d = blits[b - 1];
             if (d.lineBytes > 0 && d.heightEl > 0) {
                 lastValidBlit = b - 1;
                 break;
             }
         }
-        for (uint32_t b = 0; b < batchCount; ++b) {
-            const NVPagingTexBlitDesc &d = blits[idx + b];
+        for (uint32_t b = 0; b < blitCount; ++b) {
+            const NVPagingTexBlitDesc &d = blits[b];
             if (d.lineBytes == 0 || d.heightEl == 0) {
                 continue;
             }
@@ -2178,55 +1918,41 @@ IOReturn NVChannel::emitPagingCopyTexture(uint64_t linearBaseVa,
             }
 
             const uint32_t layoutBits = toTiled ? kLaunchDmaSrcPitch : kLaunchDmaDstPitch;
-            const bool isFinalBlit = (isLast && b == lastValidBlit);
+            const bool isFinalBlit = (b == lastValidBlit);
             const uint32_t xferFlags =
                 isFinalBlit ? (kLaunchDmaNonPipelined | kLaunchDmaFlushEnable) : kLaunchDmaPipelined;
             pb[n++] =
                 makeImmdMethodHeader(kCopySubch, kCopyMethodLaunchDma, xferFlags | kLaunchDmaMultiLine | layoutBits);
         }
 
-        bool trackOwnStamp = false;
-        if (isLast && hasStamp) {
-            const uint64_t semVa = resolveStampGpuVa(stamp->stampIndex);
-            if (semVa != 0) {
-                if (dstIsSysmem) {
-                    pb[n++] = makeImmdMethodHeader(0, kHostMethodWfi, 1U);
-                    emitHostMemOp(pb, n, 0U, kMemOpDOpL2FlushDirty);
-                    emitHostMemOp(pb, n, 0U, kMemOpDOpMembar);
-                } else if (_chanInfo.clsGpfifo >= kClsGpfifoHopperA) {
-                    pb[n++] = makeImmdMethodHeader(0, kHostMethodWfi, 1U);
-                }
-                pb[n++] = makeIncMethodHeader(0, kHostMethodSemAddrLo, 5);
-                pb[n++] = static_cast<uint32_t>(semVa & 0xFFFFFFFFULL);
-                pb[n++] = static_cast<uint32_t>(semVa >> 32);
-                pb[n++] = stamp->value;
-                pb[n++] = 0U;
-                pb[n++] = (_chanInfo.clsGpfifo >= kClsGpfifoHopperA) ? kSemExecReleaseNoWfi32 : kSemExecReleaseWfi32;
-                pb[n++] = makeImmdMethodHeader(0, kHostMethodNonStallIntr, 0U);
-                if (stamp->stampIndex == _stampIndex) {
-                    trackOwnStamp = true;
-                }
-            }
+        if (dstIsSysmem) {
+            pb[n++] = makeImmdMethodHeader(0, kHostMethodWfi, 1U);
+            emitHostMemOp(pb, n, 0U, kMemOpDOpL2FlushDirty);
+            emitHostMemOp(pb, n, 0U, kMemOpDOpMembar);
+        } else if (_chanInfo.clsGpfifo >= kClsGpfifoHopperA) {
+            pb[n++] = makeImmdMethodHeader(0, kHostMethodWfi, 1U);
         }
+        pb[n++] = makeIncMethodHeader(0, kHostMethodSemAddrLo, 5);
+        pb[n++] = static_cast<uint32_t>(stampVa & 0xFFFFFFFFULL);
+        pb[n++] = static_cast<uint32_t>(stampVa >> 32);
+        pb[n++] = stamp->value;
+        pb[n++] = 0U;
+        pb[n++] = (_chanInfo.clsGpfifo >= kClsGpfifoHopperA) ? kSemExecReleaseNoWfi32 : kSemExecReleaseWfi32;
+        pb[n++] = makeImmdMethodHeader(0, kHostMethodNonStallIntr, 0U);
 
         const uint64_t segGpuVa = _chanInfo.pushbufGpuVa + static_cast<uint64_t>(startDword) * sizeof(uint32_t);
-        rc = appendGpfifoLocked(segGpuVa, n, isFirst || isLast);
-        if (rc != kIOReturnSuccess) {
-            break;
-        }
-        _pbPutTotal = baseTotal + static_cast<uint64_t>(n);
-        if (boundSubch) {
-            __atomic_store_n(&_needSubchBind, false, __ATOMIC_RELEASE);
-        }
-        if (trackOwnStamp) {
-            recordOwnStampFenceLocked(stamp->value);
-        }
-        if (isLast) {
+        rc = appendGpfifoLocked(segGpuVa, n, true);
+        if (rc == kIOReturnSuccess) {
+            _pbPutTotal = baseTotal + n;
+            if (boundSubch) {
+                __atomic_store_n(&_needSubchBind, false, __ATOMIC_RELEASE);
+            }
+            if (stamp->stampIndex == _stampIndex) {
+                recordOwnStampFenceLocked(stamp->value);
+            }
             nvrm_kpi_channel_kick_doorbell(_accel->getRmAdapter(), _rmChannel, _gpPut);
         }
-        idx += batchCount;
     }
-
     IOLockUnlock(_ringLock);
     IOLockUnlock(_submitLock);
     return rc;
@@ -2311,7 +2037,6 @@ void NVChannel::recoverIfFaulted() {
             guiltyQueue->affectedByHardwareReset(true, mapRcErrorToMetalError(errCode));
             guiltyQueue->release();
         }
-        _accel->unblockHwEventSemsForFaultedChannel(_stampIndex);
         restart();
     }
 }
@@ -2323,7 +2048,9 @@ void NVChannel::quiesceForSleep() {
     IOLockLock(_ringLock);
     if (!_sleeping) {
         _sleeping = true;
-        wakeWaiters();
+        if (_accel) {
+            _accel->wakeAllChannels();
+        }
         (void)waitForLastStampLocked(true);
     }
     IOLockUnlock(_ringLock);
@@ -2336,7 +2063,7 @@ void NVChannel::resumeFromSleep() {
     IOLockLock(_ringLock);
     _extBaseValid = false;
     __atomic_store_n(&_needSubchBind, true, __ATOMIC_RELEASE);
-    _sleeping = false;
+    _sleeping = _offline || _stopUnconfirmed;
     IOLockUnlock(_ringLock);
 }
 
@@ -2350,8 +2077,8 @@ void NVChannel::abortUnsentStamp(uint32_t stampValue) {
     if (_accel == nullptr || _stampIndex < 0 || _ringLock == nullptr) {
         return;
     }
-    bool needRestart = false;
     IOLockLock(_ringLock);
+    bool needRestart = _unfenced || _stopUnconfirmed;
     const uint32_t startGen = _resetGeneration;
     if (_hasSubmittedStamp && hasPendingStamp()) {
         const IOReturn drainRc = waitForLastStampLocked(true);
@@ -2376,7 +2103,7 @@ void NVChannel::abortUnsentStamp(uint32_t stampValue) {
         _accel->notifyChannelReset();
     }
     _accel->signalStampsUpdated();
-    wakeWaiters();
+    _accel->wakeAllChannels();
 }
 
 void NVChannel::restart() {
@@ -2389,7 +2116,6 @@ void NVChannel::restart() {
     if (PE_parse_boot_argn("-nvrmdbg", &debug, sizeof(debug))) {
         const uint32_t preHwGet = (_chanInfo.userdCpuAddr != nullptr) ? _chanInfo.userdCpuAddr[0x22] : 0xDEADU;
         const uint32_t preHwPut = (_chanInfo.userdCpuAddr != nullptr) ? _chanInfo.userdCpuAddr[0x23] : 0xDEADU;
-        const uint32_t liveTok = (_chanInfo.workSubmitTokenNotif != nullptr) ? *_chanInfo.workSubmitTokenNotif : 0U;
         uint32_t errCode = 0;
         const bool hasErr = (_accel != nullptr && _rmChannel != nullptr && _accel->getRmAdapter() != nullptr)
                                 ? nvrm_kpi_channel_get_error(_accel->getRmAdapter(), _rmChannel, &errCode)
@@ -2398,7 +2124,7 @@ void NVChannel::restart() {
         if (_accel != nullptr && _accel->getRmAdapter() != nullptr) {
             (void)nvrm_kpi_read_ptimer(_accel->getRmAdapter(), &gpuTs);
         }
-        NVGFX_LOG("NVChannel::restart pre-reset: stamp=%d eng=%u swPut=%u hwGet=%u hwPut=%u tok=0x%x liveTok=0x%x "
+        NVGFX_LOG("NVChannel::restart pre-reset: stamp=%d eng=%u swPut=%u hwGet=%u hwPut=%u tok=0x%x "
                   "db=%u stampVal=%u lastStamp=%u err=%u:0x%x ptimer=%llu",
                   _stampIndex,
                   _engineType,
@@ -2406,7 +2132,6 @@ void NVChannel::restart() {
                   preHwGet,
                   preHwPut,
                   _chanInfo.doorbellToken,
-                  liveTok,
                   (_chanInfo.doorbellCpuAddr != nullptr) ? 1U : 0U,
                   getCompletedStamp(),
                   _lastSubmittedStamp,
@@ -2415,28 +2140,14 @@ void NVChannel::restart() {
                   gpuTs);
     }
 #endif
-    uint32_t hwGpGet = 0;
-    if (_accel != nullptr && _rmChannel != nullptr && _accel->getRmAdapter() != nullptr) {
-        const IOReturn resetRc = nvrm_kpi_channel_reset(_accel->getRmAdapter(), _rmChannel, 0U, &hwGpGet);
-        if (resetRc != kIOReturnSuccess) {
-            NVGFX_LOG("NVChannel: nvrm_kpi_channel_reset failed (0x%x) on stamp %d", resetRc, _stampIndex);
+    if (!resetLocked()) {
+        IOLockUnlock(_ringLock);
+        if (_accel) {
+            _accel->notifyChannelReset();
+            _accel->wakeAllChannels();
         }
+        return;
     }
-    const uint32_t mask = (_chanInfo.gpfifoEntries > 0) ? (_chanInfo.gpfifoEntries - 1U) : 0U;
-    _gpPut = hwGpGet & mask;
-    _retiredGpGet = _gpPut;
-    _lastStampGpPut = _gpPut;
-    _pbPutTotal = 0;
-    _pbRetiredTotal = 0;
-    _pbFenceHead = 0;
-    _pbFenceTail = 0;
-    _extBaseValid = false;
-    __atomic_store_n(&_needSubchBind, true, __ATOMIC_RELEASE);
-    ++_resetGeneration;
-    if (_accel != nullptr) {
-        _accel->recordChannelReset(_stampIndex);
-    }
-
     // Advance the channel's stamp slot to cover all submitted and written stamps so waiters unwind cleanly.
     if (_accel != nullptr && _stampIndex >= 0) {
         uint32_t targetStamp = _lastSubmittedStamp;
@@ -2462,8 +2173,41 @@ void NVChannel::restart() {
     if (_accel != nullptr) {
         _accel->notifyChannelReset();
         _accel->signalStampsUpdated();
+        _accel->wakeAllChannels();
     }
-    wakeWaiters();
+}
+
+bool NVChannel::resetLocked() {
+    uint32_t hwGpGet = 0;
+    const auto rc = _offline ? kIOReturnOffline
+                             : (_accel && _rmChannel && _accel->getRmAdapter()
+                                    ? nvrm_kpi_channel_reset(_accel->getRmAdapter(), _rmChannel, 0U, &hwGpGet)
+                                    : kIOReturnNotReady);
+    ++_resetGeneration;
+    if (_accel) {
+        _accel->recordChannelReset(_stampIndex);
+    }
+    _offline = rc == kIOReturnOffline;
+    _stopUnconfirmed = rc != kIOReturnSuccess && !_offline;
+    if (rc != kIOReturnSuccess) {
+        _sleeping = true;
+        NVGFX_LOG("NVChannel: recovery status 0x%x on stamp %d", rc, _stampIndex);
+    }
+    if (_stopUnconfirmed) {
+        return false;
+    }
+    _unfenced = false;
+    const uint32_t mask = (_chanInfo.gpfifoEntries > 0) ? (_chanInfo.gpfifoEntries - 1U) : 0U;
+    _gpPut = hwGpGet & mask;
+    _retiredGpGet = _gpPut;
+    _lastStampGpPut = _gpPut;
+    _pbPutTotal = 0;
+    _pbRetiredTotal = 0;
+    _pbFenceHead = 0;
+    _pbFenceTail = 0;
+    _extBaseValid = false;
+    __atomic_store_n(&_needSubchBind, true, __ATOMIC_RELEASE);
+    return true;
 }
 
 OSDefineMetaClassAndStructors(NVCommandQueue, super);
@@ -2495,7 +2239,6 @@ void NVCommandQueue::teardownChannel(NVChannel *&ch, bool isShared) {
 void NVCommandQueue::free() {
     flushCoalescedBatch();
     _activeChannel = nullptr;
-    _lastSubmittedChannel = nullptr;
     _currentCbFence = nullptr;
     _cbTsChannel = nullptr;
     _cbTsSlot = -1;
@@ -2503,7 +2246,6 @@ void NVCommandQueue::free() {
     _needPostWaitCacheInval = false;
     _lastQueueStampIdx = -1;
     _lastQueueStampVal = 0;
-    _pendingHwWaitCount = 0;
     teardownChannel(_copyChannel, false);
     teardownChannel(_computeChannel, false);
     teardownChannel(_channel, _channelIsShared);
@@ -2648,11 +2390,8 @@ bool NVCommandQueue::commandQueueStart() {
 
 void NVCommandQueue::commandQueueStop() {
     flushCoalescedBatch();
-    releasePendingAndSubmittedHwWaits();
     _inCoalescedBatch = false;
     _activeChannel = nullptr;
-    _lastSubmittedChannel = nullptr;
-    _lastSubmittedNeedSysmemWrite = false;
     _currentCbFence = nullptr;
     _cbTsChannel = nullptr;
     _cbTsSlot = -1;
@@ -2670,90 +2409,11 @@ void NVCommandQueue::commandQueueStop() {
     super::commandQueueStop();
 }
 
-void NVCommandQueue::commitSubmittedHwWaits(NVChannel *ch) {
-    if (_accel != nullptr) {
-        for (uint32_t i = 0; i < _submittedHwWaitCount; ++i) {
-            if (ch != nullptr) {
-                _accel->commitHwEventSemWait(_submittedHwWaitSlots[i], ch);
-            } else {
-                _accel->unpinHwEventSemWait(_submittedHwWaitSlots[i]);
-            }
-        }
-    }
-    _submittedHwWaitCount = 0;
-}
-
-void NVCommandQueue::releasePendingAndSubmittedHwWaits() {
-    if (_accel != nullptr) {
-        for (uint32_t i = 0; i < _pendingHwWaitCount; ++i) {
-            _accel->unpinHwEventSemWait(_pendingHwWaits[i].semSlot);
-        }
-        for (uint32_t i = 0; i < _submittedHwWaitCount; ++i) {
-            _accel->unpinHwEventSemWait(_submittedHwWaitSlots[i]);
-        }
-    }
-    _pendingHwWaitCount = 0;
-    _submittedHwWaitCount = 0;
-}
-
-void NVCommandQueue::flushPendingHwWaitsIfNeeded() {
-    if (_pendingHwWaitCount == 0) {
-        return;
-    }
-    NVChannel *ch = (_lastSubmittedChannel != nullptr) ? _lastSubmittedChannel : ensureGrChannel();
-    if (ch == nullptr) {
-        if (_accel != nullptr) {
-            for (uint32_t i = 0; i < _pendingHwWaitCount; ++i) {
-                _accel->unpinHwEventSemWait(_pendingHwWaits[i].semSlot);
-            }
-        }
-        _pendingHwWaitCount = 0;
-        return;
-    }
-    const bool usingShared = (_channelIsShared && ch == _channel);
-    if (usingShared) {
-        ch->lockSharedSubmit();
-    }
-    auto *raw = reinterpret_cast<uint8_t *>(this);
-    ch->incrementStamp();
-    ch->setEventStamp(reinterpret_cast<IOAccelEvent *>(raw + 0x668));
-    vendevtCommandRec stampRec {};
-    stampRec.stampIndex = -1;
-    ch->writeStampCommand(nullptr, &stampRec);
-    const IOReturn rc = ch->emitHwEventWaitsAndStamp(_pendingHwWaits, _pendingHwWaitCount, &stampRec);
-    if (usingShared) {
-        ch->unlockSharedSubmit();
-    }
-    if (_accel != nullptr) {
-        for (uint32_t i = 0; i < _pendingHwWaitCount; ++i) {
-            if (rc == kIOReturnSuccess) {
-                _accel->commitHwEventSemWait(_pendingHwWaits[i].semSlot, ch);
-            } else {
-                _accel->unpinHwEventSemWait(_pendingHwWaits[i].semSlot);
-            }
-        }
-    }
-    _pendingHwWaitCount = 0;
-    _lastSubmittedChannel = ch;
-    if (rc == kIOReturnSuccess && stampRec.stampIndex >= 0) {
-        _lastQueueStampIdx = stampRec.stampIndex;
-        _lastQueueStampVal = stampRec.value;
-    }
-    if (rc != kIOReturnSuccess) {
-        if (stampRec.stampIndex >= 0) {
-            ch->abortUnsentStamp(stampRec.value);
-        }
-        NVGFX_LOG("NVCommandQueue: hardware event wait submission failed (0x%x)", rc);
-        setSubmissionError(1U);
-    }
-}
-
 void NVCommandQueue::flushCoalescedBatch() {
     NVChannel *ch = _coalescedChannel;
     if (ch != nullptr) {
         auto *raw = reinterpret_cast<uint8_t *>(this);
-        const uint32_t submissionStatus = *reinterpret_cast<const uint32_t *>(raw + 0x610);
-        if (submissionStatus == 0 && _coalescedSubmitted) {
+        if (_coalescedSubmitted) {
             ch->incrementStamp();
             ch->setEventStamp(reinterpret_cast<IOAccelEvent *>(raw + 0x668));
             vendevtCommandRec stampRec {};
@@ -2761,13 +2421,10 @@ void NVCommandQueue::flushCoalescedBatch() {
             ch->writeStampCommand(nullptr, &stampRec);
             const int32_t endTsSlot = (_cbTsChannel == ch) ? _cbTsSlot : -1;
             const uint32_t endTsTag = (endTsSlot >= 0) ? _cbTsTag : 0U;
-            IOReturn stampRc = kIOReturnSuccess;
+            IOReturn stampRc = kIOReturnError;
             if (stampRec.stampIndex >= 0) {
                 stampRc = ch->emitBarrierAndStamp(nullptr, &stampRec, _coalescedNeedSysmemWrite, endTsSlot, endTsTag);
             }
-            commitSubmittedHwWaits(stampRc == kIOReturnSuccess ? ch : nullptr);
-            _lastSubmittedChannel = ch;
-            _lastSubmittedNeedSysmemWrite = _coalescedNeedSysmemWrite;
             if (stampRc == kIOReturnSuccess && stampRec.stampIndex >= 0) {
                 _lastQueueStampIdx = stampRec.stampIndex;
                 _lastQueueStampVal = stampRec.value;
@@ -2775,17 +2432,12 @@ void NVCommandQueue::flushCoalescedBatch() {
             if (stampRc != kIOReturnSuccess) {
                 if (stampRec.stampIndex >= 0) {
                     ch->abortUnsentStamp(stampRec.value);
+                } else {
+                    ch->restart();
                 }
                 NVGFX_LOG("NVCommandQueue: coalesced stamp submission failed (0x%x)", stampRc);
-                setSubmissionError(1U);
+                failSubmission(stampRc);
             }
-        } else if (_coalescedSubmitted) {
-            ch->flushDoorbell();
-            commitSubmittedHwWaits(nullptr);
-            _lastSubmittedChannel = ch;
-            _lastSubmittedNeedSysmemWrite = _coalescedNeedSysmemWrite;
-        } else {
-            commitSubmittedHwWaits(nullptr);
         }
         for (uint32_t k = 0; k < _coalescedResListCount; ++k) {
             IOAccelSegmentResourceList *rl = _coalescedResLists[k];
@@ -2827,13 +2479,10 @@ void NVCommandQueue::processCommandBuffer(unsigned int segShmemId, unsigned int 
     _cbTsSlot = -1;
     _cbTsTag = 0;
     _cbNeedStartTimestamp = false;
-    releasePendingAndSubmittedHwWaits();
 
     super::processCommandBuffer(segShmemId, cmdShmemId);
 
     flushCoalescedBatch();
-    flushPendingHwWaitsIfNeeded();
-    releasePendingAndSubmittedHwWaits();
     _currentCbFence = nullptr;
     _cbTsChannel = nullptr;
     _cbTsSlot = -1;
@@ -2842,94 +2491,17 @@ void NVCommandQueue::processCommandBuffer(unsigned int segShmemId, unsigned int 
 }
 
 void NVCommandQueue::processKernelCommand(const IOAccelKernelCommand *cmdStart, const IOAccelKernelCommand *cmdEnd) {
-    if (cmdStart == nullptr || cmdEnd == nullptr || cmdStart >= cmdEnd || _accel == nullptr) {
-        super::processKernelCommand(cmdStart, cmdEnd);
-        return;
-    }
-    const uint64_t availBytes =
-        static_cast<uint64_t>(reinterpret_cast<const uint8_t *>(cmdEnd) - reinterpret_cast<const uint8_t *>(cmdStart));
-
-    // Family command 4 = Signal IOSurfaceSharedEvent; 5/11 = Wait/TimedWait IOSurfaceSharedEvent.
-    if (cmdStart->type == 4U && availBytes >= 24ULL) {
-        flushPendingHwWaitsIfNeeded();
-        flushCoalescedBatch();
-        const auto *rawCmd = reinterpret_cast<const uint8_t *>(cmdStart);
-        const uint32_t portName = *reinterpret_cast<const uint32_t *>(rawCmd + 0x08U);
-        const uint64_t signalVal = *reinterpret_cast<const uint64_t *>(rawCmd + 0x10U);
-        if (IOSurfaceSharedEvent *ev = IOSurfaceSharedEvent::retainFromTask(getOwningTask(), portName)) {
-            const uint64_t traceId = ev->getTraceID();
-            const uint64_t completedVal = ev->getCompletedValue();
-            const int semSlot = _accel->allocOrLookupHwEventSem(traceId, completedVal, true);
-            NVChannel *sigCh = (_lastSubmittedChannel != nullptr) ? _lastSubmittedChannel : ensureGrChannel();
-            if (semSlot >= 0 && sigCh != nullptr) {
-                const bool usingShared = (_channelIsShared && sigCh == _channel);
-                if (usingShared) {
-                    sigCh->lockSharedSubmit();
-                }
-                auto *raw = reinterpret_cast<uint8_t *>(this);
-                sigCh->incrementStamp();
-                sigCh->setEventStamp(reinterpret_cast<IOAccelEvent *>(raw + 0x668));
-                vendevtCommandRec stampRec {};
-                stampRec.stampIndex = -1;
-                sigCh->writeStampCommand(nullptr, &stampRec);
-                const bool flushL2 = _lastSubmittedNeedSysmemWrite;
-                const IOReturn sigRc = sigCh->emitHwEventSignal64(semSlot, signalVal, flushL2, &stampRec);
-                if (usingShared) {
-                    sigCh->unlockSharedSubmit();
-                }
-                if (sigRc == kIOReturnSuccess) {
-                    _accel->recordHwEventSemSignal(semSlot, signalVal, sigCh->getStampIndex());
-                    _lastSubmittedChannel = sigCh;
-                    _lastSubmittedNeedSysmemWrite = false;
-                    if (stampRec.stampIndex >= 0) {
-                        _lastQueueStampIdx = stampRec.stampIndex;
-                        _lastQueueStampVal = stampRec.value;
-                    }
-                } else if (stampRec.stampIndex >= 0) {
-                    sigCh->abortUnsentStamp(stampRec.value);
-                }
-            }
-            ev->release();
-        }
-        // Still attach IOAccelSharedEventFence so CPU signaledValue and MTLSharedEventListener wake cleanly.
-        super::processKernelCommand(cmdStart, cmdEnd);
-        return;
-    }
-
-    if (cmdStart->type == 5U && availBytes >= 24ULL) {
-        const auto *rawCmd = reinterpret_cast<const uint8_t *>(cmdStart);
-        const uint32_t portName = *reinterpret_cast<const uint32_t *>(rawCmd + 0x08U);
-        const uint64_t waitVal = *reinterpret_cast<const uint64_t *>(rawCmd + 0x10U);
-        if (IOSurfaceSharedEvent *ev = IOSurfaceSharedEvent::retainFromTask(getOwningTask(), portName)) {
-            const uint64_t completedVal = ev->getCompletedValue();
-            if (completedVal >= waitVal) {
-                // Producer already completed on another engine/CPU; invalidate caches before next read.
-                _needPostWaitCacheInval = true;
-                ev->release();
+    // IOAccel owns shared-event timelines and timed waits, including cross-process producers.
+    if (cmdStart && cmdEnd && cmdStart < cmdEnd) {
+        const bool wait = cmdStart->type == 5U || cmdStart->type == 11U;
+        if (wait || cmdStart->type == 4U) {
+            flushCoalescedBatch();
+            if (submissionStatus() != 0) {
                 return;
             }
-            const uint64_t traceId = ev->getTraceID();
-            // Atomically verify maxSubmittedSignal >= waitVal and pin slot against LRU reuse until GPU wait retires.
-            const int semSlot = _accel->tryPinHwEventSemWait(traceId, completedVal, waitVal);
-            if (semSlot >= 0) {
-                flushCoalescedBatch();
-                if (_pendingHwWaitCount >= kMaxPendingHwWaits) {
-                    flushPendingHwWaitsIfNeeded();
-                }
-                _pendingHwWaits[_pendingHwWaitCount].semSlot = semSlot;
-                _pendingHwWaits[_pendingHwWaitCount].waitValue = waitVal;
-                ++_pendingHwWaitCount;
-                ev->release();
-                return;
-            }
-            ev->release();
+            _needPostWaitCacheInval |= wait;
         }
-        flushCoalescedBatch();
-        flushPendingHwWaitsIfNeeded();
-        super::processKernelCommand(cmdStart, cmdEnd);
-        return;
     }
-
     super::processKernelCommand(cmdStart, cmdEnd);
 }
 
@@ -2949,68 +2521,6 @@ IOAccelSegmentResourceList *NVCommandQueue::parseSegmentList(IOAccelShared2 *sha
         return nullptr;
     }
     return resList;
-}
-
-void nvMergeResourceEventsIntoBarrier(
-    NVChannel *channel, IOAccelResource2 *res, IOAccelEvent *merged, bool isWrite, uint32_t depth) {
-    if (channel == nullptr || res == nullptr || merged == nullptr || depth > 2U) {
-        return;
-    }
-    // IOAccelChannel2::mergeEventExcluding takes (src, dst).
-    const auto *raw = reinterpret_cast<const uint8_t *>(res);
-    if ((raw[0x0e] & 0x10U) != 0) {
-        auto *ev = *reinterpret_cast<IOAccelEvent *const *>(raw + 0x20);
-        if (ev != nullptr) {
-            channel->mergeEventExcluding(ev, merged);
-        }
-    } else {
-        auto *aux = *reinterpret_cast<uint8_t *const *>(raw + 0x40);
-        if (aux != nullptr && (aux[0x10] & 0x04U) != 0) {
-            channel->mergeEventExcluding(reinterpret_cast<IOAccelEvent *>(aux + 0x38), merged);
-        }
-    }
-
-    const uint8_t resType = raw[0x14];
-    if ((resType & 0x0FU) == 0 || resType == 0x0AU) {
-        if ((raw[0x0f] & 0x10U) != 0 && (raw[0x98] & 0x02U) == 0) {
-            auto *evBase = *reinterpret_cast<uint8_t *const *>(raw + 0x90);
-            if (evBase != nullptr) {
-                if (isWrite) {
-                    channel->mergeEventExcluding(reinterpret_cast<IOAccelEvent *>(evBase), merged);
-                }
-                channel->mergeEventExcluding(reinterpret_cast<IOAccelEvent *>(evBase + 0x40), merged);
-            }
-        } else {
-            auto *evArr = *reinterpret_cast<uint8_t *const *>(raw + 0x38);
-            if (evArr != nullptr) {
-                const uint8_t rIdx = raw[0x15];
-                const uint8_t wIdx = raw[0x16];
-                if (isWrite && rIdx < 4U) {
-                    channel->mergeEventExcluding(
-                        reinterpret_cast<IOAccelEvent *>(evArr + (static_cast<size_t>(rIdx) << 6)), merged);
-                }
-                if (wIdx < 4U && (!isWrite || wIdx != rIdx)) {
-                    channel->mergeEventExcluding(
-                        reinterpret_cast<IOAccelEvent *>(evArr + (static_cast<size_t>(wIdx) << 6)), merged);
-                }
-            }
-        }
-    } else if (resType == 0x82U) {
-        auto *backing = *reinterpret_cast<IOAccelResource2 *const *>(raw + 0xe0);
-        if (backing != nullptr && backing != res) {
-            nvMergeResourceEventsIntoBarrier(channel, backing, merged, isWrite, depth + 1U);
-        }
-    } else if (resType == 0x04U) {
-        auto *backing = *reinterpret_cast<IOAccelResource2 *const *>(raw + 0xe8);
-        if (backing != nullptr && backing != res) {
-            nvMergeResourceEventsIntoBarrier(channel, backing, merged, isWrite, depth + 1U);
-        }
-    } else if (resType == 0x01U) {
-        auto *backing = *reinterpret_cast<IOAccelResource2 *const *>(raw + 0xf8);
-        if (backing != nullptr && backing != res) {
-            nvMergeResourceEventsIntoBarrier(channel, backing, merged, isWrite, depth + 1U);
-        }
-    }
 }
 
 void NVCommandQueue::processSegmentKernelCommands(IOAccelSegmentResourceList *resourceList,
@@ -3064,10 +2574,7 @@ void NVCommandQueue::processSegmentKernelCommands(IOAccelSegmentResourceList *re
 
     if (_inCoalescedBatch &&
         _coalescedChannel != nullptr &&
-        (_coalescedChannel != activeCh ||
-         hasKernelSyncCmd ||
-         _coalescedResListCount >= kMaxCoalescedResLists ||
-         (_submittedHwWaitCount + _pendingHwWaitCount) > kMaxSubmittedHwWaits)) {
+        (_coalescedChannel != activeCh || hasKernelSyncCmd || _coalescedResListCount >= kMaxCoalescedResLists)) {
         flushCoalescedBatch();
     }
 
@@ -3114,17 +2621,12 @@ void NVCommandQueue::processSegmentKernelCommands(IOAccelSegmentResourceList *re
                 for (uint32_t i = 0; i < resCount; ++i) {
                     if (resources[i] != nullptr) {
                         const bool isWrite = (nvResList != nullptr) ? nvResList->isResourceWrite(i) : true;
-                        if (em != nullptr) {
-                            nvMergeResourceEventsIntoBarrier(activeCh, resources[i], &_pendingBarrierEvent, isWrite);
-                        }
+                        auto *storageRes = nvMergeResourceEventsIntoBarrier(
+                            activeCh, resources[i], em ? &_pendingBarrierEvent : nullptr, isWrite);
                         resources[i]->addToChannel(activeCh, isWrite ? 1U : 0U);
-                        IOAccelResource2 *storageRes = NVResource::resolveStorageResource(resources[i]);
                         if (auto *nvRes = OSDynamicCast(NVResource, storageRes)) {
-                            bool gpuCached = false;
-                            if (nvRes->isGpuBackedBySysmem(&gpuCached)) {
-                                if (gpuCached) {
-                                    _segNeedSysmemRead = true;
-                                }
+                            if (nvRes->isGpuBackedBySysmem()) {
+                                _segNeedSysmemRead = true;
                                 if (isWrite) {
                                     _segNeedSysmemWrite = true;
                                 }
@@ -3148,7 +2650,6 @@ void NVCommandQueue::processSegmentKernelCommands(IOAccelSegmentResourceList *re
             activeCh->writeEventBarrierCommand(nullptr, &_pendingBarrierEvent, &_pendingBarrier);
         }
         _needSegmentPrologue = (_pendingBarrier.count > 0 ||
-                                _pendingHwWaitCount > 0 ||
                                 _cbNeedStartTimestamp ||
                                 _segNeedSysmemRead ||
                                 _segNeedInterSegWfi ||
@@ -3161,11 +2662,9 @@ void NVCommandQueue::processSegmentKernelCommands(IOAccelSegmentResourceList *re
 
     if (activeCh != nullptr) {
         auto *raw = reinterpret_cast<uint8_t *>(this);
-        const uint32_t submissionStatus = *reinterpret_cast<const uint32_t *>(raw + 0x610);
-        if (!usingSharedCh && _inCoalescedBatch && !hasKernelSyncCmd && submissionStatus == 0 && _segmentSubmitted) {
+        if (!usingSharedCh && _inCoalescedBatch && !hasKernelSyncCmd && submissionStatus() == 0 && _segmentSubmitted) {
             _coalescedChannel = activeCh;
             _coalescedSubmitted = true;
-            _lastSubmittedChannel = activeCh;
             if (_segNeedSysmemWrite) {
                 _coalescedNeedSysmemWrite = true;
             }
@@ -3187,7 +2686,7 @@ void NVCommandQueue::processSegmentKernelCommands(IOAccelSegmentResourceList *re
                     }
                 }
                 flushCoalescedBatch();
-            } else if (submissionStatus == 0 && _segmentSubmitted) {
+            } else if (_segmentSubmitted) {
                 // Advance this channel's stamp before removeFromChannel() so both the command buffer
                 // completion event (+0x668) and every resource mapping carry the new hardware stamp.
                 activeCh->incrementStamp();
@@ -3197,14 +2696,11 @@ void NVCommandQueue::processSegmentKernelCommands(IOAccelSegmentResourceList *re
                 activeCh->writeStampCommand(nullptr, &stampRec);
                 const int32_t endTsSlot = (_cbTsChannel == activeCh) ? _cbTsSlot : -1;
                 const uint32_t endTsTag = (endTsSlot >= 0) ? _cbTsTag : 0U;
-                IOReturn stampRc = kIOReturnSuccess;
+                IOReturn stampRc = kIOReturnError;
                 if (stampRec.stampIndex >= 0) {
                     stampRc =
                         activeCh->emitBarrierAndStamp(nullptr, &stampRec, _segNeedSysmemWrite, endTsSlot, endTsTag);
                 }
-                commitSubmittedHwWaits(stampRc == kIOReturnSuccess ? activeCh : nullptr);
-                _lastSubmittedChannel = activeCh;
-                _lastSubmittedNeedSysmemWrite = _segNeedSysmemWrite;
                 if (stampRc == kIOReturnSuccess && stampRec.stampIndex >= 0) {
                     _lastQueueStampIdx = stampRec.stampIndex;
                     _lastQueueStampVal = stampRec.value;
@@ -3212,17 +2708,12 @@ void NVCommandQueue::processSegmentKernelCommands(IOAccelSegmentResourceList *re
                 if (stampRc != kIOReturnSuccess) {
                     if (stampRec.stampIndex >= 0) {
                         activeCh->abortUnsentStamp(stampRec.value);
+                    } else {
+                        activeCh->restart();
                     }
                     NVGFX_LOG("NVCommandQueue: hardware stamp submission failed (0x%x)", stampRc);
-                    setSubmissionError(1U);
+                    failSubmission(stampRc);
                 }
-            } else if (_segmentSubmitted) {
-                activeCh->flushDoorbell();
-                commitSubmittedHwWaits(nullptr);
-                _lastSubmittedChannel = activeCh;
-                _lastSubmittedNeedSysmemWrite = _segNeedSysmemWrite;
-            } else {
-                commitSubmittedHwWaits(nullptr);
             }
             if (resources != nullptr) {
                 for (uint32_t i = 0; i < resCount; ++i) {
@@ -3246,6 +2737,90 @@ void NVCommandQueue::processSegmentKernelCommands(IOAccelSegmentResourceList *re
     _segNeedInterSegWfi = false;
 }
 
+uint32_t &NVCommandQueue::submissionStatus() {
+    return *reinterpret_cast<uint32_t *>(reinterpret_cast<uint8_t *>(this) + 0x610);
+}
+
+void NVCommandQueue::failSubmission(IOReturn status) {
+    // IOAccel tests queue status between packets. The error setter only marks the fence.
+    submissionStatus() = static_cast<uint32_t>(status);
+    setSubmissionError(submissionStatus());
+}
+
+IOReturn NVCommandQueue::syncResource(IOAccelSegmentResourceList *resourceList,
+                                      NVChannel *channel,
+                                      const NVKernelCmdSyncResource &pkt) {
+    auto *list = OSDynamicCast(NVSegmentResourceList, resourceList);
+    auto *em = _accel ? _accel->getEventMachine() : nullptr;
+    if (!list || !em) {
+        return kIOReturnBadArgument;
+    }
+    auto *view = list->findResourceById(pkt.resourceId);
+    if (!view) {
+        return kIOReturnBadArgument;
+    }
+
+    auto *completion = reinterpret_cast<IOAccelEvent *>(reinterpret_cast<uint8_t *>(this) + 0x668);
+    IOAccelEvent waitEv {};
+    IOAccelEvent syncEv {};
+    em->initEvent(&waitEv);
+    em->initEvent(&syncEv);
+    if (_segmentSubmitted) {
+        // The paging channel must wait for work already emitted on the producer channel.
+        channel->incrementStamp();
+        channel->setEventStamp(completion);
+        channel->setEventStamp(&waitEv);
+        vendevtCommandRec stamp {};
+        stamp.stampIndex = -1;
+        channel->writeStampCommand(nullptr, &stamp);
+        if (stamp.stampIndex < 0) {
+            channel->restart();
+            return kIOReturnError;
+        }
+        const int32_t slot = (_cbTsChannel == channel) ? _cbTsSlot : -1;
+        const IOReturn rc =
+            channel->emitBarrierAndStamp(nullptr, &stamp, _segNeedSysmemWrite, slot, slot >= 0 ? _cbTsTag : 0U);
+        if (rc != kIOReturnSuccess) {
+            channel->abortUnsentStamp(stamp.value);
+            return rc;
+        }
+        _lastQueueStampIdx = stamp.stampIndex;
+        _lastQueueStampVal = stamp.value;
+        _segmentSubmitted = false;
+    } else {
+        em->mergeEvent(completion, &waitEv);
+        if (_lastQueueStampIdx >= 0) {
+            IOAccelEvent prior {};
+            em->initEvent(&prior);
+            prior.entries[0].stampIndex = _lastQueueStampIdx;
+            prior.entries[0].targetStamp = _lastQueueStampVal;
+            em->mergeEvent(&prior, &waitEv);
+        }
+    }
+    auto *paging = _accel->getPagingChannel();
+    auto *storage = nvMergeResourceEventsIntoBarrier(paging ? paging : channel, view, &waitEv, true);
+    auto *resource = OSDynamicCast(NVResource, storage);
+    if (!resource) {
+        return kIOReturnBadArgument;
+    }
+    const auto result = resource->syncResourceAsync(
+        pkt.op, pkt.flags, pkt.slice, pkt.level, pkt.reserved, pkt.offset, pkt.length, &waitEv, &syncEv);
+    if (result == NVResource::SyncResult::Shared) {
+        return kIOReturnSuccess;
+    }
+    if (syncEv.entries[0].stampIndex < 0) {
+        return kIOReturnError;
+    }
+    // A racing CPU write invalidates the result, but the issued copy must still retire.
+    em->mergeEvent(&syncEv, completion);
+    _lastQueueStampIdx = syncEv.entries[0].stampIndex;
+    _lastQueueStampVal = syncEv.entries[0].targetStamp;
+    channel->mergeEventExcluding(&syncEv, &_pendingBarrierEvent);
+    channel->writeEventBarrierCommand(nullptr, &_pendingBarrierEvent, &_pendingBarrier);
+    _needSegmentPrologue = true;
+    return result == NVResource::SyncResult::Submitted ? kIOReturnSuccess : kIOReturnError;
+}
+
 void NVCommandQueue::processSegmentKernelCommand(IOAccelSegmentResourceList *resourceList,
                                                  const IOAccelKernelCommand *cmdStart,
                                                  const IOAccelKernelCommand *cmdEnd) {
@@ -3260,7 +2835,7 @@ void NVCommandQueue::processSegmentKernelCommand(IOAccelSegmentResourceList *res
 
     NVChannel *activeCh = (_activeChannel != nullptr) ? _activeChannel : ensureGrChannel();
     if (activeCh == nullptr) {
-        setSubmissionError(1U);
+        failSubmission(kIOReturnNoResources);
         return;
     }
 
@@ -3272,20 +2847,19 @@ void NVCommandQueue::processSegmentKernelCommand(IOAccelSegmentResourceList *res
             const auto *pkt = reinterpret_cast<const NVKernelCmdGpfifoSubmit *>(cmdStart);
             const uint64_t maxEntries =
                 (cmdStart->size - offsetof(NVKernelCmdGpfifoSubmit, entries)) / sizeof(NVGpfifoWireEntry);
-            const uint32_t count =
-                (pkt->entryCount <= maxEntries) ? pkt->entryCount : static_cast<uint32_t>(maxEntries);
+            const uint32_t count = pkt->entryCount;
+            if (count > maxEntries) {
+                failSubmission(kIOReturnBadArgument);
+                return;
+            }
             if (count > 0) {
                 const bool emitPro = _needSegmentPrologue;
                 const int32_t startTsSlot =
                     (emitPro && _cbNeedStartTimestamp && _cbTsChannel == activeCh) ? _cbTsSlot : -1;
                 const uint32_t startTsTag = (startTsSlot >= 0) ? _cbTsTag : 0U;
                 const bool forceCacheInval = emitPro && _needPostWaitCacheInval;
-                const uint32_t waitCount = emitPro ? _pendingHwWaitCount : 0U;
-                int32_t waitSlots[kMaxPendingHwWaits] {};
-                for (uint32_t wi = 0; wi < waitCount; ++wi) {
-                    waitSlots[wi] = _pendingHwWaits[wi].semSlot;
-                }
                 // Fuse prologue + user GPFIFO into one _ringLock critical section; defer doorbell until epilogue.
+                bool emitted = false;
                 const IOReturn rc = activeCh->submitGpfifoWithPrologue(pkt->entries,
                                                                        count,
                                                                        emitPro,
@@ -3295,38 +2869,27 @@ void NVCommandQueue::processSegmentKernelCommand(IOAccelSegmentResourceList *res
                                                                        forceCacheInval,
                                                                        startTsSlot,
                                                                        startTsTag,
-                                                                       _pendingHwWaits,
-                                                                       waitCount,
-                                                                       false);
+                                                                       false,
+                                                                       &emitted);
                 if (emitPro) {
                     _needSegmentPrologue = false;
                     _cbNeedStartTimestamp = false;
                     _needPostWaitCacheInval = false;
                     _pendingBarrier.count = 0;
-                    _pendingHwWaitCount = 0;
                     if (_accel != nullptr && _accel->getEventMachine() != nullptr) {
                         _accel->getEventMachine()->initEvent(&_pendingBarrierEvent);
                     }
                     _segNeedInterSegWfi = false;
                 }
                 if (rc != kIOReturnSuccess) {
-                    if (_accel != nullptr) {
-                        for (uint32_t wi = 0; wi < waitCount; ++wi) {
-                            _accel->unpinHwEventSemWait(waitSlots[wi]);
-                        }
-                    }
                     NVGFX_LOG("NVCommandQueue: submitGpfifoWithPrologue failed (0x%x)", rc);
-                    setSubmissionError(1U);
+                    failSubmission(rc);
+                }
+                // Ring pressure can publish a prefix before a later entry fails.
+                if (!emitted && rc != kIOReturnSuccess) {
+                    return;
                 } else {
-                    for (uint32_t wi = 0; wi < waitCount; ++wi) {
-                        if (_submittedHwWaitCount < kMaxSubmittedHwWaits) {
-                            _submittedHwWaitSlots[_submittedHwWaitCount++] = waitSlots[wi];
-                        } else if (_accel != nullptr) {
-                            _accel->unpinHwEventSemWait(waitSlots[wi]);
-                        }
-                    }
                     _segmentSubmitted = true;
-                    _lastSubmittedChannel = activeCh;
                     // Mark written dual-backed resources dirty chronologically after prior SYS_TO_VID syncs.
                     if (resourceList != nullptr) {
                         auto *nvResList = OSDynamicCast(NVSegmentResourceList, resourceList);
@@ -3347,86 +2910,15 @@ void NVCommandQueue::processSegmentKernelCommand(IOAccelSegmentResourceList *res
                 }
             }
         } else {
-            setSubmissionError(static_cast<unsigned int>(kIOReturnBadArgument));
+            failSubmission(kIOReturnBadArgument);
         }
     } else if (cmdStart->type == kNVKernelCmdSyncResource) {
+        IOReturn rc = kIOReturnBadArgument;
         if (cmdStart->size >= sizeof(NVKernelCmdSyncResource) && cmdStart->size <= availBytes) {
-            const auto *pkt = reinterpret_cast<const NVKernelCmdSyncResource *>(cmdStart);
-            auto *nvResList = OSDynamicCast(NVSegmentResourceList, resourceList);
-            if (nvResList != nullptr && _accel != nullptr) {
-                IOAccelResource2 *foundRes =
-                    NVResource::resolveStorageResource(nvResList->findResourceById(pkt->resourceId));
-                NVResource *nvRes = OSDynamicCast(NVResource, foundRes);
-                if (nvRes != nullptr) {
-                    NVEventMachine *em = _accel->getEventMachine();
-                    IOAccelEvent waitEv {};
-                    IOAccelEvent syncEv {};
-                    if (em != nullptr) {
-                        em->initEvent(&waitEv);
-                        em->initEvent(&syncEv);
-                    }
-                    // If prior GPFIFO work ran in this segment, stamp activeCh first so _pagingChannel HW-waits on it.
-                    if (_segmentSubmitted) {
-                        activeCh->incrementStamp();
-                        auto *raw = reinterpret_cast<uint8_t *>(this);
-                        activeCh->setEventStamp(reinterpret_cast<IOAccelEvent *>(raw + 0x668));
-                        if (em != nullptr) {
-                            activeCh->setEventStamp(&waitEv);
-                        }
-                        vendevtCommandRec stampRec {};
-                        stampRec.stampIndex = -1;
-                        activeCh->writeStampCommand(nullptr, &stampRec);
-                        if (stampRec.stampIndex >= 0) {
-                            const int32_t endTsSlot = (_cbTsChannel == activeCh) ? _cbTsSlot : -1;
-                            const uint32_t endTsTag = (endTsSlot >= 0) ? _cbTsTag : 0U;
-                            const IOReturn stRc = activeCh->emitBarrierAndStamp(
-                                nullptr, &stampRec, _segNeedSysmemWrite, endTsSlot, endTsTag);
-                            commitSubmittedHwWaits(stRc == kIOReturnSuccess ? activeCh : nullptr);
-                            if (stRc != kIOReturnSuccess) {
-                                activeCh->abortUnsentStamp(stampRec.value);
-                                setSubmissionError(static_cast<unsigned int>(stRc));
-                                return;
-                            }
-                            _lastQueueStampIdx = stampRec.stampIndex;
-                            _lastQueueStampVal = stampRec.value;
-                        } else {
-                            commitSubmittedHwWaits(nullptr);
-                        }
-                        _lastSubmittedNeedSysmemWrite = _segNeedSysmemWrite;
-                        _segmentSubmitted = false;
-                    } else if (em != nullptr) {
-                        auto *raw = reinterpret_cast<uint8_t *>(this);
-                        em->mergeEvent(reinterpret_cast<IOAccelEvent *>(raw + 0x668), &waitEv);
-                    }
-                    if (em != nullptr) {
-                        nvMergeResourceEventsIntoBarrier(
-                            _accel->getPagingChannel() ? _accel->getPagingChannel() : activeCh, nvRes, &waitEv, true);
-                    }
-                    if (nvRes->syncResourceAsync(pkt->op,
-                                                 pkt->flags,
-                                                 pkt->slice,
-                                                 pkt->level,
-                                                 pkt->reserved,
-                                                 pkt->offset,
-                                                 pkt->length,
-                                                 &waitEv,
-                                                 &syncEv) &&
-                        em != nullptr) {
-                        auto *raw = reinterpret_cast<uint8_t *>(this);
-                        em->mergeEvent(&syncEv, reinterpret_cast<IOAccelEvent *>(raw + 0x668));
-                        if (syncEv.entries[0].stampIndex >= 0) {
-                            _lastQueueStampIdx = syncEv.entries[0].stampIndex;
-                            _lastQueueStampVal = syncEv.entries[0].targetStamp;
-                        }
-                        // Merge paging event into any pre-existing cross-queue barrier for subsequent GPFIFO work.
-                        activeCh->mergeEventExcluding(&syncEv, &_pendingBarrierEvent);
-                        activeCh->writeEventBarrierCommand(nullptr, &_pendingBarrierEvent, &_pendingBarrier);
-                        _needSegmentPrologue = true;
-                    }
-                }
-            }
-        } else {
-            setSubmissionError(static_cast<unsigned int>(kIOReturnBadArgument));
+            rc = syncResource(resourceList, activeCh, *reinterpret_cast<const NVKernelCmdSyncResource *>(cmdStart));
+        }
+        if (rc != kIOReturnSuccess) {
+            failSubmission(rc);
         }
     } else if (cmdStart->type == kNVKernelCmdStampRelease) {
         if (cmdStart->size >= sizeof(NVKernelCmdStampRelease) && cmdStart->size <= availBytes) {
@@ -3437,12 +2929,12 @@ void NVCommandQueue::processSegmentKernelCommand(IOAccelSegmentResourceList *res
             const IOReturn rc = activeCh->emitBarrierAndStamp(nullptr, &rec, _segNeedSysmemWrite);
             if (rc != kIOReturnSuccess) {
                 NVGFX_LOG("NVCommandQueue: emitBarrierAndStamp failed (0x%x)", rc);
-                setSubmissionError(static_cast<unsigned int>(rc));
+                failSubmission(rc);
             } else {
                 _segmentSubmitted = true;
             }
         } else {
-            setSubmissionError(static_cast<unsigned int>(kIOReturnBadArgument));
+            failSubmission(kIOReturnBadArgument);
         }
     }
 }

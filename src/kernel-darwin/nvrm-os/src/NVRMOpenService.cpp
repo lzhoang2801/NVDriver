@@ -1250,6 +1250,7 @@ bool NVRMOpen::start(IOService *provider) {
         NVRM_LOG("NVKMS display initialization warning (continuing headless/fallback)");
     }
 
+    NVRMOpenRegistry::rmSetUploadBudget(_adapter);
     publishGpuRegistryProperties();
 
     // With registered framebuffers IOAccelerator needs a VRAM descriptor to reenable clients after a mode change.
@@ -1575,9 +1576,13 @@ struct Bar1State {
 static Bar1State gBar1States[kNVRMMaxAdapters] {};
 
 static inline uint32_t bar1Cfg32(IOPCIDevice *d, uint32_t off) { return d->configRead32(static_cast<UInt8>(off)); }
-static inline void bar1Cfg32W(IOPCIDevice *d, uint32_t off, uint32_t v) { d->configWrite32(static_cast<UInt8>(off), v); }
+static inline void bar1Cfg32W(IOPCIDevice *d, uint32_t off, uint32_t v) {
+    d->configWrite32(static_cast<UInt8>(off), v);
+}
 static inline uint16_t bar1Cfg16(IOPCIDevice *d, uint32_t off) { return d->configRead16(static_cast<UInt8>(off)); }
-static inline void bar1Cfg16W(IOPCIDevice *d, uint32_t off, uint16_t v) { d->configWrite16(static_cast<UInt8>(off), v); }
+static inline void bar1Cfg16W(IOPCIDevice *d, uint32_t off, uint16_t v) {
+    d->configWrite16(static_cast<UInt8>(off), v);
+}
 
 static Bar1State *bar1StateFor(IOPCIDevice *gpu, bool create) {
     for (uint32_t i = 0; i < kNVRMMaxAdapters; ++i) {
@@ -1654,7 +1659,11 @@ static bool bar1RangeBusy(IOPCIDevice *gpu, IOPCIDevice *port, uint64_t lo, uint
             }
         }
         if (busy) {
-            NVRM_LOG("BAR1: 0x%llx-0x%llx is used by %02x:%02x.%x", lo, hi, d->getBusNumber(), d->getDeviceNumber(),
+            NVRM_LOG("BAR1: 0x%llx-0x%llx is used by %02x:%02x.%x",
+                     lo,
+                     hi,
+                     d->getBusNumber(),
+                     d->getDeviceNumber(),
                      d->getFunctionNumber());
             break;
         }
@@ -1707,7 +1716,8 @@ static bool bar1Matches(const Bar1State &s, bool wantNew) {
         }
     }
     const uint32_t *pf = wantNew ? s.newPf : s.oldPf;
-    return (bar1Cfg32(s.port, 0x24) & 0xFFF0FFF0U) == (pf[0] & 0xFFF0FFF0U) && bar1Cfg32(s.port, 0x28) == pf[1] &&
+    return (bar1Cfg32(s.port, 0x24) & 0xFFF0FFF0U) == (pf[0] & 0xFFF0FFF0U) &&
+           bar1Cfg32(s.port, 0x28) == pf[1] &&
            bar1Cfg32(s.port, 0x2C) == pf[2];
 }
 
@@ -1790,7 +1800,9 @@ static void bar1Resize(IOPCIDevice *gpu) {
     IORegistryEntry *bridge = gpu->getParentEntry(gIOServicePlane);
     s.port = bridge ? OSDynamicCast(IOPCIDevice, bridge->getParentEntry(gIOServicePlane)) : nullptr;
     UInt8 pcie = 0;
-    if (!s.port || !s.port->findPCICapability(static_cast<UInt8>(kIOPCICapabilityIDPCIExpress), &pcie) || !pcie ||
+    if (!s.port ||
+        !s.port->findPCICapability(static_cast<UInt8>(kIOPCICapabilityIDPCIExpress), &pcie) ||
+        !pcie ||
         ((bar1Cfg16(s.port, pcie + 2) >> 4) & 0xFU) != 4U) {
         NVRM_LOG("BAR1: parent is not a PCIe root port");
         return;
@@ -1842,7 +1854,7 @@ static void bar1Resize(IOPCIDevice *gpu) {
                     continue;
                 }
                 Bar1Move &m = s.moves[s.count];
-                m = {};
+                m = Bar1Move {};
                 m.dev = f;
                 m.reg = static_cast<uint8_t>(reg - 4);
                 m.oldLo = lo;
@@ -1920,7 +1932,8 @@ static void bar1Resize(IOPCIDevice *gpu) {
         }
     }
     const uint64_t pfLimit = base + span - 1;
-    s.newPf[0] = static_cast<uint32_t>((base >> 16) & 0xFFF0U) | static_cast<uint32_t>(pfLimit & 0xFFF00000U) |
+    s.newPf[0] = static_cast<uint32_t>((base >> 16) & 0xFFF0U) |
+                 static_cast<uint32_t>(pfLimit & 0xFFF00000U) |
                  (s.oldPf[0] & 0x000F000FU);
     s.newPf[1] = static_cast<uint32_t>(base >> 32);
     s.newPf[2] = static_cast<uint32_t>(pfLimit >> 32);
@@ -1928,7 +1941,9 @@ static void bar1Resize(IOPCIDevice *gpu) {
     IOPlatformExpert *pe = IOService::getPlatform();
     PE_Video con {};
     const uint64_t oldBar1Size = 1ULL << (20 + curK);
-    const bool conInBar1 = pe && pe->getConsoleInfo(&con) == kIOReturnSuccess && con.v_baseAddr >= oldBar1 &&
+    const bool conInBar1 = pe &&
+                           pe->getConsoleInfo(&con) == kIOReturnSuccess &&
+                           con.v_baseAddr >= oldBar1 &&
                            con.v_baseAddr < oldBar1 + oldBar1Size;
     if (conInBar1) {
         pe->setConsoleInfo(nullptr, kPEDisableScreen);
@@ -1956,8 +1971,12 @@ static void bar1Resize(IOPCIDevice *gpu) {
         *slot = s;
     }
     gpu->setProperty("NVRMBar1SizeMiB", newSize >> 20, 32);
-    NVRM_LOG("BAR1: %llu MiB -> %llu MiB at 0x%llx, root port window 0x%llx-0x%llx", oldBar1Size >> 20, newSize >> 20,
-             newBar1, base, pfLimit);
+    NVRM_LOG("BAR1: %llu MiB -> %llu MiB at 0x%llx, root port window 0x%llx-0x%llx",
+             oldBar1Size >> 20,
+             newSize >> 20,
+             newBar1,
+             base,
+             pfLimit);
 }
 
 static void bar1Reapply(IOPCIDevice *gpu) {
@@ -2570,6 +2589,7 @@ void NVRMOpen::publishGpuRegistryProperties() {
         _pciDevice->setProperty("NVTPCCount", static_cast<uint64_t>(_adapter->tpcCount), 32);
     }
     _pciDevice->setProperty("NVDisplayConnectedMask", static_cast<uint64_t>(_adapter->info.displayConnectedMask), 32);
+    _pciDevice->setProperty("NVBar1StaticBytes", _adapter->bar1StaticBytes, 64);
     _pciDevice->setProperty("NVRMArch", static_cast<uint64_t>(_adapter->info.arch), 32);
     _pciDevice->setProperty("NVRMSMVersion", static_cast<uint64_t>(_adapter->info.smVersion), 32);
     _pciDevice->setProperty("NVRMGspActive", _adapter->info.gspRmActive ? kOSBooleanTrue : kOSBooleanFalse);

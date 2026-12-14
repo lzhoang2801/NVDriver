@@ -18,8 +18,10 @@ class NVAccelerator;
 class NVChannel;
 class NVCommandQueue;
 
-void nvMergeResourceEventsIntoBarrier(
-    NVChannel *channel, IOAccelResource2 *res, IOAccelEvent *merged, bool isWrite, uint32_t depth = 0);
+IOAccelResource2 *nvMergeResourceEventsIntoBarrier(NVChannel *channel,
+                                                   IOAccelResource2 *res,
+                                                   IOAccelEvent *merged,
+                                                   bool isWrite);
 
 // Vendor-private IOAccelKernelCommand types start at 0x10000.
 static constexpr uint32_t kNVKernelCmdGpfifoSubmit = 0x00010000U;
@@ -36,11 +38,6 @@ static constexpr uint32_t kNVSubmitFlagNeedSysmemRead = (1U << 1);
 static constexpr uint32_t kNVSubmitFlagNeedSysmemWrite = (1U << 2);
 static constexpr uint32_t kNVSubmitFlagAsyncCopy = (1U << 3);
 static constexpr uint32_t kNVSubmitFlagComputeOnly = (1U << 4);
-
-struct NVHwEventWaitEntry {
-    int32_t semSlot;
-    uint64_t waitValue;
-};
 
 class NVBlockFence : public IOAccelBlockFence {
     OSDeclareDefaultStructors(NVBlockFence);
@@ -194,9 +191,11 @@ private:
     uint32_t _lastSubmittedStamp = 0;
     uint32_t _resetGeneration = 0;
     bool _sleeping = false;
+    bool _unfenced = false;
+    bool _stopUnconfirmed = false;
+    bool _offline = false;
+    bool resetLocked();
     bool _shutdownDone = false;
-    volatile uint32_t _waitersCount = 0;
-    uint32_t _waitEvent = 0;
     IOAccelEvent _pendingEvent {};
 
     void sweepRetiredPushbufLocked();
@@ -206,8 +205,8 @@ private:
     IOReturn reservePushbufSpaceLocked(uint32_t dwords, uint32_t *outStartDword, uint64_t *outBaseTotal);
     IOReturn appendGpfifoLocked(uint64_t gpuVa, uint32_t dwordCount, bool sync);
     void recordOwnStampFenceLocked(uint32_t stampValue);
+    bool validBarrier(const vendevtBarrierRec *barrier) const;
     uint64_t resolveStampGpuVa(int stampIndex) const;
-    uint64_t resolveHwEventSemGpuVa(int semSlot) const;
     uint64_t getTimestampStartGpuVa(int32_t slot) const;
     uint64_t getTimestampEndGpuVa(int32_t slot) const;
 
@@ -233,14 +232,13 @@ public:
     void attachOwnerQueue(NVCommandQueue *queue);
     void detachOwnerQueue(NVCommandQueue *queue);
     IOReturn waitForStampValue(uint32_t targetStamp);
+    bool stampCompletedByHardware(uint32_t stamp) const;
     IOReturn emitPrologueAndBarrierLocked(const vendevtBarrierRec *barrier,
                                           bool needSysmemRead,
                                           bool needInterSegmentWfi,
                                           bool forceCacheInval,
                                           int32_t startTsSlot,
-                                          uint32_t startTsTag,
-                                          const NVHwEventWaitEntry *hwWaits,
-                                          uint32_t hwWaitCount);
+                                          uint32_t startTsTag);
     IOReturn submitGpfifoEntries(const NVGpfifoWireEntry *entries, uint32_t count, bool kickDoorbell = true);
     IOReturn submitGpfifoWithPrologue(const NVGpfifoWireEntry *entries,
                                       uint32_t count,
@@ -251,30 +249,14 @@ public:
                                       bool forceCacheInval,
                                       int32_t startTsSlot,
                                       uint32_t startTsTag,
-                                      const NVHwEventWaitEntry *hwWaits,
-                                      uint32_t hwWaitCount,
-                                      bool kickDoorbell = false);
+                                      bool kickDoorbell = false,
+                                      bool *outEmitted = nullptr);
     void flushDoorbell();
-    IOReturn emitPrologueAndBarrier(const vendevtBarrierRec *barrier,
-                                    bool needSysmemRead = true,
-                                    bool needInterSegmentWfi = false,
-                                    bool forceCacheInval = false,
-                                    int32_t startTsSlot = -1,
-                                    uint32_t startTsTag = 0,
-                                    const NVHwEventWaitEntry *hwWaits = nullptr,
-                                    uint32_t hwWaitCount = 0);
     IOReturn emitBarrierAndStamp(const vendevtBarrierRec *barrier,
                                  const vendevtCommandRec *stamp,
                                  bool needSysmemWrite = true,
                                  int32_t endTsSlot = -1,
                                  uint32_t endTsTag = 0);
-    IOReturn emitHwEventSignal64(int semSlot,
-                                 uint64_t value,
-                                 bool flushL2 = true,
-                                 const vendevtCommandRec *stamp = nullptr);
-    IOReturn emitHwEventWaitsAndStamp(const NVHwEventWaitEntry *hwWaits,
-                                      uint32_t hwWaitCount,
-                                      const vendevtCommandRec *stamp);
     IOReturn emitPagingZero(uint64_t dstGpuVa,
                             uint64_t sizeBytes,
                             const vendevtBarrierRec *barrier,
@@ -307,7 +289,6 @@ public:
                                    bool dstIsSysmem,
                                    const vendevtBarrierRec *barrier,
                                    const vendevtCommandRec *stamp);
-    void wakeWaiters();
     void abortUnsentStamp(uint32_t stampValue);
     void recoverIfFaulted();
     void quiesceForSleep();
@@ -328,16 +309,12 @@ class NVCommandQueue : public IOAccelCommandQueue {
 
 private:
     static constexpr uint32_t kMaxCoalescedResLists = 32U;
-    static constexpr uint32_t kMaxPendingHwWaits = 8U;
-    static constexpr uint32_t kMaxSubmittedHwWaits = 32U;
 
     NVAccelerator *_accel = nullptr;
     NVChannel *_channel = nullptr;
     NVChannel *_computeChannel = nullptr;
     NVChannel *_copyChannel = nullptr;
     NVChannel *_activeChannel = nullptr;
-    NVChannel *_lastSubmittedChannel = nullptr;
-    bool _lastSubmittedNeedSysmemWrite = false;
     bool _channelIsShared = false;
     bool _computeChannelTried = false;
     bool _copyChannelTried = false;
@@ -364,19 +341,17 @@ private:
     bool _needPostWaitCacheInval = false;
     int32_t _lastQueueStampIdx = -1;
     uint32_t _lastQueueStampVal = 0;
-    NVHwEventWaitEntry _pendingHwWaits[kMaxPendingHwWaits] {};
-    uint32_t _pendingHwWaitCount = 0;
-    int32_t _submittedHwWaitSlots[kMaxSubmittedHwWaits] {};
-    uint32_t _submittedHwWaitCount = 0;
 
     NVChannel *ensureGrChannel();
     NVChannel *ensureComputeChannel();
     NVChannel *ensureCopyChannel();
     void teardownChannel(NVChannel *&ch, bool isShared);
-    void commitSubmittedHwWaits(NVChannel *ch);
-    void releasePendingAndSubmittedHwWaits();
-    void flushPendingHwWaitsIfNeeded();
     void flushCoalescedBatch();
+    uint32_t &submissionStatus();
+    void failSubmission(IOReturn status);
+    IOReturn syncResource(IOAccelSegmentResourceList *resourceList,
+                          NVChannel *channel,
+                          const NVKernelCmdSyncResource &pkt);
 
 public:
     static NVCommandQueue *withAccelerator(NVAccelerator *accel);

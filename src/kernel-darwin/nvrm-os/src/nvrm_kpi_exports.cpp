@@ -59,6 +59,8 @@ NVRM_EXPORT IOReturn nvrm_kpi_vaspace_alloc(NVRMOpenAdapter *adapter,
     return NVRMOpenRegistry::rmVaspaceAlloc(adapter, vaBase, vaSize, outVaspace);
 }
 
+NVRM_EXPORT void nvrm_kpi_vaspace_retain(NVRMVASpaceHandle *vaspace) { NVRMOpenRegistry::rmVaspaceRetain(vaspace); }
+
 NVRM_EXPORT void nvrm_kpi_vaspace_free(NVRMOpenAdapter *adapter, NVRMVASpaceHandle *vaspace) {
     NVRMOpenRegistry::rmVaspaceFree(adapter, vaspace);
 }
@@ -173,11 +175,9 @@ NVRM_EXPORT IOReturn nvrm_kpi_get_telemetry(NVRMOpenAdapter *adapter, NVRMGpuTel
 }
 
 #ifdef DEBUG
-NVRM_EXPORT bool nvrm_kpi_get_bar1_usage(NVRMOpenAdapter *adapter,
-                                         uint64_t *reserved,
-                                         uint64_t *total,
-                                         uint64_t *available) {
-    return NVRMOpenRegistry::rmGetBar1Usage(adapter, reserved, total, available);
+NVRM_EXPORT bool nvrm_kpi_get_bar1_usage(
+    NVRMOpenAdapter *adapter, uint64_t *reserved, uint64_t *total, uint64_t *available, uint64_t *largest) {
+    return NVRMOpenRegistry::rmGetBar1Usage(adapter, reserved, total, available, largest);
 }
 #endif
 

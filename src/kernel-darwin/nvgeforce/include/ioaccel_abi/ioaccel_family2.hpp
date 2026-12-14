@@ -912,6 +912,8 @@ public:
     virtual void _RESERVEDIOAccelVidMemory4();
     virtual void _RESERVEDIOAccelVidMemory5();
 
+    bool requirePageoff();
+
 protected:
     uint8_t _ioaccel_opaque_IOAccelVidMemory[96];
 };
