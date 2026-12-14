@@ -10,6 +10,8 @@
 
 #include <stdint.h>
 #include <IOKit/IOLocks.h>
+#include <IOKit/IOLib.h>
+#include <string.h>
 
 #include "ioaccel_abi/ioaccel_family2.hpp"
 #include "NVRMOpen/NVRMOpenKPI.h"
@@ -232,6 +234,50 @@ struct NVDirtyTexRect {
     uint16_t h;
 };
 
+template <typename T, uint32_t InlineCount = 16U> class NVDirtyStorage {
+public:
+    NVDirtyStorage() = default;
+    NVDirtyStorage(const NVDirtyStorage &) = delete;
+    NVDirtyStorage &operator=(const NVDirtyStorage &) = delete;
+    ~NVDirtyStorage() {
+        if (_heap) {
+            IOFree(_heap, sizeof(T) * _capacity);
+        }
+    }
+
+    T *data() { return _heap ? _heap : _local; }
+    T &operator[](uint32_t i) { return data()[i]; }
+
+    bool reserve(uint32_t required, uint32_t used = 0) {
+        if (required <= _capacity) {
+            return true;
+        }
+        if (required > 4096U) {
+            return false;
+        }
+        uint32_t capacity = 2U * _capacity;
+        if (capacity < required || capacity > 4096U) {
+            capacity = required;
+        }
+        auto *items = static_cast<T *>(IOMalloc(sizeof(T) * capacity));
+        if (!items) {
+            return false;
+        }
+        memcpy(items, data(), sizeof(T) * used);
+        if (_heap) {
+            IOFree(_heap, sizeof(T) * _capacity);
+        }
+        _heap = items;
+        _capacity = capacity;
+        return true;
+    }
+
+private:
+    T _local[InlineCount];
+    T *_heap = nullptr;
+    uint32_t _capacity = InlineCount;
+};
+
 bool nvClassifyIOSurfaceForVram(const IOSurface *surface,
                                 uint32_t smVersion,
                                 uint32_t *outBpp,
@@ -245,9 +291,6 @@ class NVResource : public IOAccelResource2 {
     typedef IOAccelResource2 super;
 
 private:
-    static constexpr uint32_t kMaxDirtyRanges = 16U;
-    static constexpr uint32_t kMaxDirtyTexRects = 16U;
-
     NVAccelerator *_accel = nullptr;
     IOLock *_dirtyLock = nullptr;
     IOMemoryDescriptor *_apertureDesc = nullptr;
@@ -269,12 +312,17 @@ private:
     uint32_t _framebufferFormat = NVRM_DISPLAY_FMT_A8R8G8B8;
     bool _framebuffer = false;
     bool _fallenBackToSysMem = false;
-    NVDirtyRange _dirtyRanges[kMaxDirtyRanges] {};
+    NVDirtyStorage<NVDirtyRange> _dirtyRanges;
     uint32_t _dirtyRangeCount = 0;
-    NVDirtyTexRect _dirtyTexRects[kMaxDirtyTexRects] {};
+    NVDirtyStorage<NVDirtyTexRect> _dirtyTexRects;
     uint32_t _dirtyTexRectCount = 0;
     bool _dirtyFull = false;
+    bool _dirtyCoverageLost = false;
     bool _fullPageonRequired = false;
+    bool _pageonFailed = false;
+    bool _pageoffFailed = false;
+    bool _zeroFailed = false;
+    uint64_t _dirtyGeneration = 0;
 
     void releaseBar1UserMapping();
     void releaseStatusUserMapping();
@@ -310,14 +358,19 @@ private:
                                                               const IOAccelEvent *waitEv,
                                                               IOAccelEvent *copyEv);
     bool hasPendingLinearShadowDirtyLocked() const {
-        return (_linearShadowInfo != nullptr) && (_dirtyFull || _dirtyTexRectCount > 0 || _fullPageonRequired);
+        return (_linearShadowInfo != nullptr) &&
+               (_dirtyFull || _dirtyCoverageLost || _dirtyTexRectCount > 0 || _fullPageonRequired);
     }
     void clearDirtyStateLocked() {
+        ++_dirtyGeneration;
         _dirtyRangeCount = 0;
         _dirtyTexRectCount = 0;
         _dirtyFull = false;
+        _dirtyCoverageLost = false;
         _fullPageonRequired = false;
     }
+    friend class NVVidMemory;
+    bool prepareForEviction();
     void markClientSharedSysDirty();
     void clearDirtyTracking();
     void releaseSysPagingMappings();
@@ -350,16 +403,17 @@ public:
     void gatherResourceEvents(IOAccelEvent *outEv) const;
     void recordPagingEventOnResource(const IOAccelEvent *ev);
     bool isFallenBackToSysMem() const { return _fallenBackToSysMem; }
-    bool isGpuBackedBySysmem(bool *outGpuCached) const;
-    bool syncResourceAsync(uint32_t op,
-                           uint32_t flags,
-                           uint32_t slice,
-                           uint32_t level,
-                           uint32_t zDepth,
-                           uint64_t offset,
-                           uint64_t length,
-                           const IOAccelEvent *waitEv,
-                           IOAccelEvent *outEv);
+    bool isGpuBackedBySysmem() const;
+    enum class SyncResult : uint8_t { Failed, Shared, Submitted };
+    SyncResult syncResourceAsync(uint32_t op,
+                                 uint32_t flags,
+                                 uint32_t slice,
+                                 uint32_t level,
+                                 uint32_t zDepth,
+                                 uint64_t offset,
+                                 uint64_t length,
+                                 const IOAccelEvent *waitEv,
+                                 IOAccelEvent *outEv);
 
     virtual void free() APPLE_KEXT_OVERRIDE;
     virtual bool initSurfaceBuffer(IOAccelSurface *surface,
@@ -374,12 +428,14 @@ public:
     virtual bool prepare() APPLE_KEXT_OVERRIDE;
     virtual void complete() APPLE_KEXT_OVERRIDE;
     virtual void unload() APPLE_KEXT_OVERRIDE;
+    virtual void pageonIfNeeded() APPLE_KEXT_OVERRIDE;
+    virtual void pageoffIfNeeded(unsigned int faces, unsigned int levels) APPLE_KEXT_OVERRIDE;
     virtual bool fallback() APPLE_KEXT_OVERRIDE;
     virtual bool getResourceInfo(IOAccelGetResourceInfoReturnData *out, unsigned int *outSize) APPLE_KEXT_OVERRIDE;
     virtual void pageon(IOAccelEvent *ev, bool fromLinear) APPLE_KEXT_OVERRIDE;
     virtual void pageon(IOAccelEvent *ev, bool fromLinear, unsigned long long ktraceId) APPLE_KEXT_OVERRIDE;
-    virtual void pageoff(IOAccelEvent *ev, bool inLinear, bool *outDidPageoff) APPLE_KEXT_OVERRIDE;
-    virtual void pageoff(IOAccelEvent *ev, bool inLinear, bool *outDidPageoff, unsigned long long ktraceId)
+    virtual void pageoff(IOAccelEvent *ev, bool inLinear, bool *outLinear) APPLE_KEXT_OVERRIDE;
+    virtual void pageoff(IOAccelEvent *ev, bool inLinear, bool *outLinear, unsigned long long ktraceId)
         APPLE_KEXT_OVERRIDE;
     virtual void zeroVidMemory(IOAccelEvent *ev, unsigned long long ktraceId) APPLE_KEXT_OVERRIDE;
     virtual void dirtyFaceLevels(unsigned int face, unsigned int levelMask) APPLE_KEXT_OVERRIDE;
@@ -443,7 +499,24 @@ class NVVidMemory : public IOAccelVidMemory {
 private:
     NVAccelerator *_accel = nullptr;
     IOLock *_mapLock = nullptr;
-    NVMemoryMap *_boundMapsHead = nullptr;
+    struct Binding {
+        NVMemoryMap *map;
+        NVRMVASpaceHandle *vas;
+        uint64_t gpuVa;
+    };
+    static constexpr uint32_t kInlineBindings = 4U;
+    Binding _localBindings[kInlineBindings] {};
+    Binding *_bindings = _localBindings;
+    uint32_t _bindingCapacity = kInlineBindings;
+    uint32_t _bindingCount = 0;
+    uint32_t _bindingOps = 0;
+    bool _retiring = false;
+    bool _bindingFault = false;
+
+    bool growBindingsLocked();
+    bool bindTask(NVMemoryMap *map, NVRMVASpaceHandle *vas, uint64_t gpuVa, uint64_t length);
+    bool unbindTask(NVMemoryMap *map);
+    void finishBindingOpLocked();
     NVRMMemoryHandle *_rmMem = nullptr;
     NVRMMemoryDesc _rmMemDesc {};
     NVRMMemoryHandle *_pagingMappedRm = nullptr;
@@ -467,7 +540,6 @@ public:
 
     NVRMMemoryHandle *getRmMemory() const { return _rmMem; }
     NVRMMemoryHandle *retainRmMemory();
-    NVRMMemoryHandle *retainRmMemoryWithOffset(uint64_t *outSubOffset);
     bool isScanout() const { return (_nvResFlags & kNVResFlagScanout) != 0; }
     NVRMDisplaySurfaceHandle *acquireDisplaySurface(NVRMOpenAdapter *adapter, const NVRMDisplaySurfaceDesc &desc);
     const NVRMMemoryDesc &getRmMemoryDesc() const { return _rmMemDesc; }
@@ -485,8 +557,6 @@ public:
 
     void lockMaps();
     void unlockMaps();
-    void attachMapLocked(NVMemoryMap *map);
-    void detachMapLocked(NVMemoryMap *map);
 
     virtual void unwire() APPLE_KEXT_OVERRIDE;
     virtual void free() APPLE_KEXT_OVERRIDE;
@@ -513,11 +583,10 @@ private:
     NVAccelerator *_accel = nullptr;
     NVRMMemoryHandle *_rmMem = nullptr;
     NVVidMemory *_boundVidObj = nullptr;
-    NVRMMemoryHandle *_boundVidMem = nullptr;
     NVRMVASpaceHandle *_boundVaspace = nullptr;
     uint64_t _mappedGpuVa = 0;
-    NVMemoryMap *_vidMemPrev = nullptr;
-    NVMemoryMap *_vidMemNext = nullptr;
+    bool _updateFailed = false;
+    bool _detachFailed = false;
 
 public:
     static NVMemoryMap *withAccelerator(NVAccelerator *accel);

@@ -317,6 +317,7 @@ typedef struct NVAirReflection {
     bool writes_depth;
     uint8_t num_hw_cbufs;
     uint8_t hw_cbuf_slots[NV_MAX_HW_CBUFS];
+    uint8_t prefer_unsplit_single_warp;
     uint32_t hw_cbuf_max_bytes[NV_MAX_HW_CBUFS];
 } NVAirReflection;
 
@@ -330,9 +331,16 @@ typedef struct NVAirMetallibEntry {
     uint8_t sha256[32];
 } NVAirMetallibEntry;
 
+enum {
+    NVAIR_MATRIX_NONE = 0,
+    NVAIR_MATRIX_REQUIRED = 1,
+    NVAIR_MATRIX_UNKNOWN = 2,
+};
+
 typedef struct NVAirShaderResult {
     NVAirStatus status;
     uint8_t sm;
+    uint8_t matrix_usage;
     NVAirStage stage;
     uint8_t num_gprs;
     uint8_t num_control_barriers;
@@ -395,6 +403,7 @@ typedef struct NVAirDeviceDesc {
     uint16_t cls_compute;
     uint16_t cls_copy;
     uint16_t tpc_count;
+    bool disable_tensor_cores;
     uint64_t vram_bytes;
 } NVAirDeviceDesc;
 
@@ -520,6 +529,7 @@ NVAIR_API NVAirStatus nvair_result_serialize(const NVAirShaderResult *result,
 NVAIR_API NVAirStatus nvair_result_deserialize(
     const void *data, size_t size, const uint8_t *expected_key, uint8_t expected_sm, NVAirShaderResult **out_result);
 
+NVAIR_API uint8_t nvair_blob_matrix_usage(const void *data, size_t size);
 NVAIR_API void nvair_free_blob(void *blob);
 
 NVAIR_API uint64_t nvair_visible_function_id(const char *name,

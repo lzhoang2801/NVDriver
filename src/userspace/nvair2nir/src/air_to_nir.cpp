@@ -1692,7 +1692,14 @@ nir_def *AirToNirConverter::lower_binop(BinOpKind op, nir_def *lhs, nir_def *rhs
         res = nir_ishl(&b, lhs, coerce_bits(&b, rhs, 32, false));
         break;
     case BinOpKind::LShr:
-        res = nir_ushr(&b, lhs, coerce_bits(&b, rhs, 32, false));
+        if (lhs->bit_size == 64 &&
+            lhs->num_components == 1 &&
+            nir_src_is_const(nir_src_for_ssa(rhs)) &&
+            nir_src_as_uint(nir_src_for_ssa(rhs)) == 32) {
+            res = nir_u2u64(&b, nir_unpack_64_2x32_split_y(&b, lhs));
+        } else {
+            res = nir_ushr(&b, lhs, coerce_bits(&b, rhs, 32, false));
+        }
         break;
     case BinOpKind::AShr:
         res = nir_ishr(&b, lhs, coerce_bits(&b, rhs, 32, false));
@@ -2143,6 +2150,72 @@ nir_def *AirToNirConverter::lower_gep(const AirInst &inst) {
         }
     }
     return addr;
+}
+
+static bool extend_load_guard(nir_builder &b, nir_if *guard, nir_def *aligned) {
+    nir_block *join = nir_cursor_current_block(b.cursor);
+    if (!guard ||
+        nir_cf_node_prev(&join->cf_node) != &guard->cf_node ||
+        !nir_cursors_equal(b.cursor, nir_after_block(join))) {
+        return false;
+    }
+
+    // Only independent address calculations may move above the preceding load. Keep local writes after the join.
+    constexpr unsigned limit = 4u;
+    nir_variable *written[limit];
+    unsigned writes = 0u, loads = 0u;
+    nir_foreach_instr(instr, join) {
+        if (instr->type == nir_instr_type_phi) {
+            if (++loads >= limit) {
+                return false;
+            }
+            continue;
+        }
+        if (instr->type == nir_instr_type_intrinsic) {
+            auto *op = nir_instr_as_intrinsic(instr);
+            if ((op->intrinsic != nir_intrinsic_load_deref && op->intrinsic != nir_intrinsic_store_deref) ||
+                nir_intrinsic_access(op)) {
+                return false;
+            }
+            auto *var = nir_intrinsic_get_var(op, 0);
+            if (!var || var->data.mode != nir_var_function_temp) {
+                return false;
+            }
+            if (op->intrinsic == nir_intrinsic_store_deref) {
+                if (writes == limit) {
+                    return false;
+                }
+                written[writes++] = var;
+                continue;
+            }
+            if (std::find(written, written + writes, var) != written + writes) {
+                return false;
+            }
+        } else if (instr->type != nir_instr_type_alu &&
+                   instr->type != nir_instr_type_load_const &&
+                   instr->type != nir_instr_type_deref) {
+            return false;
+        }
+        if (!nir_foreach_src(
+                instr,
+                [](nir_src *src, void *data) {
+                    nir_instr *def = nir_def_instr(src->ssa);
+                    return def->block != data || def->type != nir_instr_type_phi;
+                },
+                join)) {
+            return false;
+        }
+    }
+    nir_foreach_instr_safe(instr, join) {
+        if (instr->type != nir_instr_type_phi &&
+            !(instr->type == nir_instr_type_intrinsic &&
+              nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_store_deref)) {
+            nir_instr_move(nir_before_cf_node(&guard->cf_node), instr);
+        }
+    }
+    b.cursor = nir_before_cf_node(&guard->cf_node);
+    nir_src_rewrite(&guard->condition, nir_iand(&b, guard->condition.ssa, aligned));
+    return true;
 }
 
 void AirToNirConverter::lower_instruction(const AirInst &inst) {
@@ -2657,8 +2730,36 @@ void AirToNirConverter::lower_instruction(const AirInst &inst) {
         } else {
             const bool is_ro =
                 !is_vol && !is_atomic_ld && ((aspace == kAddrSpaceConstant) || (readonly_ptrs.count(ptr_vid) > 0));
-            val =
-                emit_load_global(&b, comps, bits, coerce_bits(&b, addr, 64, false), align, is_ro, is_atomic_ld, is_vol);
+            addr = coerce_bits(&b, addr, 64, false);
+            const unsigned bytes = comps * bits / 8u;
+            if (aspace == kAddrSpaceDevice &&
+                !is_vol &&
+                !is_atomic_ld &&
+                comps == 4u &&
+                (bits == 16u || bits == 32u) &&
+                inst.align >= bytes &&
+                align <= bits / 8u) {
+                // A dynamic element offset can weaken the alignment promised by a vector cast.
+                nir_def *mask = nir_iand_imm(&b, nir_u2u32(&b, addr), bytes - 1u);
+                nir_def *aligned = nir_ieq_imm(&b, mask, 0);
+                const bool merged =
+                    nir->info.stage == MESA_SHADER_COMPUTE && extend_load_guard(b, last_load_guard, aligned);
+                if (!merged) {
+                    last_load_guard = nir_push_if(&b, aligned);
+                }
+                // A reorderable constant load could escape the alignment guard.
+                b.cursor = nir_after_block(nir_if_last_then_block(last_load_guard));
+                nir_def *wide = emit_load_global(&b, comps, bits, addr, bytes, false);
+                b.cursor = nir_after_block(nir_if_last_else_block(last_load_guard));
+                nir_def *narrow = emit_load_global(&b, comps, bits, addr, align, is_ro);
+                b.cursor = nir_after_cf_node_and_phis(&last_load_guard->cf_node);
+                val = nir_if_phi(&b, wide, narrow);
+                if (merged) {
+                    b.cursor = nir_after_block(nir_cursor_current_block(b.cursor));
+                }
+            } else {
+                val = emit_load_global(&b, comps, bits, addr, align, is_ro, is_atomic_ld, is_vol);
+            }
         }
         if (is_atomic_ld) {
             emit_atomic_ordering_post_barrier(inst.atomic_ordering, aspace);

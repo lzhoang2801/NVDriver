@@ -181,11 +181,9 @@ static IOAccelResourceRef resolveIOAccelResourceRef(MTLIOAccelResource *res) {
     BOOL _isVramBacked;
     BOOL _isDualBackedManaged;
     BOOL _isBar1Vram;
-    BOOL _appBar1;
     uint64_t _bar1Charge;
     void *_bar1CpuPtr;
     const NVSharedStatusPage *_statusPagePtr;
-    BOOL _isWriteCombinedSysmem;
 }
 
 - (BOOL)isVramBacked {
@@ -196,9 +194,6 @@ static IOAccelResourceRef resolveIOAccelResourceRef(MTLIOAccelResource *res) {
 }
 - (BOOL)isBar1Vram {
     return _isBar1Vram;
-}
-- (BOOL)isWriteCombinedSysmem {
-    return _parentHeap ? _parentHeap.isWriteCombinedSysmem : _isWriteCombinedSysmem;
 }
 - (nullable NVMTLHeap *)parentHeap {
     return _parentHeap;
@@ -273,34 +268,14 @@ static IOAccelResourceRef resolveIOAccelResourceRef(MTLIOAccelResource *res) {
     return self;
 }
 
-- (nullable instancetype)initBar1VramWithDevice:(NVMTLDevice *)device length:(NSUInteger)length {
-    return [self initBar1VramWithDevice:device length:length forApplication:NO];
-}
-
-// The buffer initializer needs private storage to request VRAM. Publish Shared WC at resource creation.
-- (nullable instancetype)initWithDevice:(MTLIOAccelDevice *)device
-                                options:(MTLResourceOptions)options
-                                   args:(IOAccelNewResourceArgs *)args
-                               argsSize:(uint32_t)argsSize {
-    if (args && argsSize >= sizeof(NVAccelNewResourceArgs)) {
-        const auto *ext = reinterpret_cast<const NVAccelNewResourceArgs *>(args);
-        if (ext->nvMagic == kNVResArgsMagic && (ext->nvFlags & kNVResFlagAppBar1)) {
-            options = MTLResourceStorageModeShared | MTLResourceCPUCacheModeWriteCombined;
-        }
-    }
-    return [super initWithDevice:device options:options args:args argsSize:argsSize];
-}
-
 - (void)dealloc {
     if (_bar1Charge) {
-        [_nvDevice releaseBar1Bytes:_bar1Charge forApplication:_appBar1];
+        [_nvDevice releaseBar1Bytes:_bar1Charge];
     }
 }
 
-- (nullable instancetype)initBar1VramWithDevice:(NVMTLDevice *)device
-                                         length:(NSUInteger)length
-                                 forApplication:(BOOL)app {
-    if (!device || length == 0u || device.bar1WcRingCap == 0u) {
+- (nullable instancetype)initBar1VramWithDevice:(NVMTLDevice *)device length:(NSUInteger)length {
+    if (!device || length == 0u || length > UINT64_MAX - 65535u || device.bar1WcRingCap == 0u) {
         return nil;
     }
     const NVMTLDynamicABI *abi = nvmtl_get_abi();
@@ -316,9 +291,9 @@ static IOAccelResourceRef resolveIOAccelResourceRef(MTLIOAccelResource *res) {
     args.base.data.virtual_size = alignedLen;
     args.base.data.resident_size = alignedLen;
     args.nvMagic = kNVResArgsMagic;
-    args.nvFlags = kNVResFlagBar1CpuVisible | (app ? kNVResFlagAppBar1 : 0u);
+    args.nvFlags = kNVResFlagBar1CpuVisible;
     const uint64_t charge = (length + 65535ULL) & ~65535ULL;
-    if (!charge || ![device reserveBar1Bytes:charge forApplication:app]) {
+    if (!charge || ![device reserveBar1Bytes:charge]) {
         return nil;
     }
 
@@ -332,15 +307,11 @@ static IOAccelResourceRef resolveIOAccelResourceRef(MTLIOAccelResource *res) {
                         argsSize:sizeof(args)
                      deallocator:nil];
     if (!self) {
-        [device releaseBar1Bytes:charge forApplication:app];
+        [device releaseBar1Bytes:charge];
         return nil;
     }
     _nvDevice = device;
     _bar1Charge = charge;
-    _appBar1 = app;
-    if (app && (self.storageMode != MTLStorageModeShared || self.cpuCacheMode != MTLCPUCacheModeWriteCombined)) {
-        return nil;
-    }
 
     IOAccelResourceRef resRef = resolveIOAccelResourceRef(self);
     NVResourceInfoReturn info {};
@@ -430,8 +401,6 @@ static IOAccelResourceRef resolveIOAccelResourceRef(MTLIOAccelResource *res) {
     _nvDevice = device;
     _isVramBacked = useVidMem;
     _isDualBackedManaged = (isManaged && useVidMem);
-    _isWriteCombinedSysmem =
-        (!useVidMem && (options & MTLResourceCPUCacheModeMask) == MTLResourceCPUCacheModeWriteCombined);
     if (_isDualBackedManaged) {
         (void)[device ensureDirtyRingReady];
     }
@@ -625,7 +594,6 @@ static bool validLockedSurfaceRegion(const NVMTLTextureLayout &layout,
     BOOL _isVramBacked;
     BOOL _isDualBackedManaged;
     BOOL _isCompressedVram;
-    BOOL _isWriteCombinedSysmem;
     MTLPixelFormat _ticPixelFormat;
     MTLTextureType _ticTextureType;
     uint32_t _ticBaseLevel;
@@ -702,13 +670,6 @@ static bool validLockedSurfaceRegion(const NVMTLTextureLayout &layout,
     if (_parentHeap)
         return NO;
     return _isCompressedVram;
-}
-- (BOOL)isWriteCombinedSysmem {
-    if (_parentTex)
-        return _parentTex.isWriteCombinedSysmem;
-    if (_parentHeap)
-        return _parentHeap.isWriteCombinedSysmem;
-    return _isWriteCombinedSysmem;
 }
 - (nullable NVMTLHeap *)parentHeap {
     return _parentHeap;
@@ -1169,8 +1130,6 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
     _layout = layout;
     _isVramBacked = useVidMem;
     _isDualBackedManaged = (isManaged && useVidMem);
-    _isWriteCombinedSysmem = (!useVidMem && (descriptor.resourceOptions & MTLResourceCPUCacheModeMask) ==
-                                                MTLResourceCPUCacheModeWriteCombined);
     _baseGpuVa = [super gpuAddress];
     if (_isDualBackedManaged) {
         (void)[device ensureDirtyRingReady];
@@ -2238,7 +2197,6 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
     void *_backingCpuBase;
     BOOL _isVramBacked;
     BOOL _isDualBackedManaged;
-    BOOL _isWriteCombinedSysmem;
 }
 
 - (NVMTLDevice *)nvDevice {
@@ -2255,9 +2213,6 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
 }
 - (BOOL)isDualBackedManaged {
     return _isDualBackedManaged;
-}
-- (BOOL)isWriteCombinedSysmem {
-    return _isWriteCombinedSysmem;
 }
 
 - (uint64_t)gpuAddress {
@@ -2321,8 +2276,6 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
     _nvDevice = device;
     _isVramBacked = useVidMem;
     _isDualBackedManaged = (isManaged && useVidMem);
-    _isWriteCombinedSysmem = (!useVidMem && (descriptor.resourceOptions & MTLResourceCPUCacheModeMask) ==
-                                                MTLResourceCPUCacheModeWriteCombined);
     if (_isDualBackedManaged) {
         (void)[device ensureDirtyRingReady];
     }

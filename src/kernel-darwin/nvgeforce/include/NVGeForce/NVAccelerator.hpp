@@ -98,8 +98,6 @@ class NVAccelerator : public IOGraphicsAccelerator2 {
 
 public:
     static constexpr uint32_t kNVNumStamps = 128U;
-    static constexpr uint32_t kNVEventSemBaseOffset = 0x0800U;
-    static constexpr uint32_t kNVMaxHwEventSems = 512U;
     static constexpr uint32_t kNVStampResetGenOffset = 0x3000U;
     static constexpr uint32_t kNVGlobalResetGenOff = 0x3200U;
     static constexpr uint32_t kNVTsSlotsPerChannel = 64U;
@@ -173,6 +171,7 @@ private:
         uint32_t initStamp;
         uint32_t scrubStamp;
         bool active;
+        bool initFailed;
         bool initInFlight;
         bool scrubInFlight;
         bool scrubSubmitted;
@@ -191,19 +190,18 @@ private:
     struct NVPagingRetireOp {
         bool active;
         uint32_t stampValue;
-        uint64_t seq;
         uint64_t stageEndTotal;
         NVPagingSlot slots[2];
     };
     NVPagingRetireOp _pagingRetireRing[kPagingRetireRingSize] {};
     uint64_t _pagingRetireHead = 0;
     uint64_t _pagingRetireTail = 0;
-    uint64_t _pagingRetireNextSeq = 0;
     uint64_t _lastPagingTag = 0;
     IOLock *_sysPagingCacheLock = nullptr;
     NVSysMemory *_sysPagingCacheHead = nullptr;
     NVSysMemory *_sysPagingCacheTail = nullptr;
     uint32_t _sysPagingCacheCount = 0;
+    uint32_t _sysPagingPressureMisses = 0;
     uint64_t _sysPagingCacheBytes = 0;
 #ifdef DEBUG
     uint64_t _sysPagingCacheHits = 0;
@@ -211,7 +209,8 @@ private:
 #endif
     bool _sysPagingCacheEnabled = false;
     volatile uint64_t _vramAllocatedBytes = 0;
-    volatile uint32_t _totalChannelWaiters = 0;
+    uint64_t _channelWaitEpoch = 0;
+    uint32_t _totalChannelWaiters = 0;
     IOLock *_pmLock = nullptr;
     bool _pmQuiesced = false;
 
@@ -219,18 +218,6 @@ private:
     uint64_t _ptimerCalibGpuNs = 0;
     bool _ptimerSuspended = false;
 
-    struct NVHwEventSemSlot {
-        uint64_t traceId;
-        uint64_t maxSubmittedSignal;
-        uint64_t lastUseEpoch;
-        uint64_t signalStampMask[2];
-        uint32_t pendingWaitPins;
-        bool hasWaitEvent;
-        IOAccelEvent lastWaitEvent;
-    };
-    IOLock *_eventSemLock = nullptr;
-    NVHwEventSemSlot *_hwEventSems = nullptr;
-    uint64_t _eventSemEpoch = 0;
     IOLock *_vramSlabLock = nullptr;
     NVVramSlab *_vramSlabs = nullptr;
 
@@ -256,18 +243,19 @@ private:
     void releasePagingRetireEntries(NVPagingRetireOp *ops, uint32_t count);
     void flushCompletedPagingOpsLocked();
     __attribute__((noinline)) bool waitForPagingRetireProgressLocked(const char *opLabel);
-    void waitForPendingPagingMemLocked(IOAccelMemory *mem);
+    enum class StagedUpload : uint8_t { Fallback, Submitted, Failed };
+    bool waitForPendingPagingMemLocked(IOAccelMemory *mem);
     bool reservePagingStageLocked(uint32_t bytes, uint32_t *outRingOff, uint64_t *outEndTotal);
-    __attribute__((noinline)) bool trySubmitStagedLinearUpload(IOAccelMemory *srcMem,
-                                                               IOAccelMemory *dstMem,
-                                                               NVRMMemoryHandle *dstVidRm,
-                                                               uint64_t dstTotalBytes,
-                                                               uint64_t minSrcOff,
-                                                               uint64_t maxSrcEnd,
-                                                               const NVPagingLinearCopyRange *ranges,
-                                                               uint32_t rangeCount,
-                                                               const IOAccelEvent *waitEv,
-                                                               IOAccelEvent *outStampEv);
+    __attribute__((noinline)) StagedUpload trySubmitStagedLinearUpload(IOAccelMemory *srcMem,
+                                                                       IOAccelMemory *dstMem,
+                                                                       NVRMMemoryHandle *dstVidRm,
+                                                                       uint64_t dstTotalBytes,
+                                                                       uint64_t minSrcOff,
+                                                                       uint64_t maxSrcEnd,
+                                                                       const NVPagingLinearCopyRange *ranges,
+                                                                       uint32_t rangeCount,
+                                                                       const IOAccelEvent *waitEv,
+                                                                       IOAccelEvent *outStampEv);
     __attribute__((noinline)) bool emitPagingLinearCopy(const NVPagingSlot &srcSlot,
                                                         const NVPagingSlot &dstSlot,
                                                         const NVPagingLinearCopyRange *ranges,
@@ -276,16 +264,16 @@ private:
                                                         bool dstIsSysmem,
                                                         const IOAccelEvent *waitEv,
                                                         IOAccelEvent *outStampEv);
-    __attribute__((noinline)) bool trySubmitStagedTextureUpload(IOAccelMemory *linearMem,
-                                                                IOAccelMemory *tiledMem,
-                                                                NVRMMemoryHandle *tiledVidRm,
-                                                                uint64_t tiledBytes,
-                                                                uint64_t minLinOff,
-                                                                uint64_t maxLinEnd,
-                                                                const NVPagingTexBlitDesc *blits,
-                                                                uint32_t blitCount,
-                                                                const IOAccelEvent *waitEv,
-                                                                IOAccelEvent *outStampEv);
+    __attribute__((noinline)) StagedUpload trySubmitStagedTextureUpload(IOAccelMemory *linearMem,
+                                                                        IOAccelMemory *tiledMem,
+                                                                        NVRMMemoryHandle *tiledVidRm,
+                                                                        uint64_t tiledBytes,
+                                                                        uint64_t minLinOff,
+                                                                        uint64_t maxLinEnd,
+                                                                        const NVPagingTexBlitDesc *blits,
+                                                                        uint32_t blitCount,
+                                                                        const IOAccelEvent *waitEv,
+                                                                        IOAccelEvent *outStampEv);
     __attribute__((noinline)) bool emitPagingTextureCopy(const NVPagingSlot &linearSlot,
                                                          const NVPagingSlot &tiledSlot,
                                                          const NVPagingTexBlitDesc *blits,
@@ -295,7 +283,7 @@ private:
                                                          bool tiledIsSysmem,
                                                          const IOAccelEvent *waitEv,
                                                          IOAccelEvent *outStampEv);
-    void linkSysPagingMruLocked(NVSysMemory *sysMem);
+    void linkSysPagingLocked(NVSysMemory *sysMem, bool reused);
     void unlinkSysPagingLocked(NVSysMemory *sysMem);
     bool isSysPagingCached(NVSysMemory *sysMem);
     bool getOrCacheSysPagingSlot(NVSysMemory *sysMem, uint64_t fullBytes, NVPagingSlot *outSlot);
@@ -341,8 +329,8 @@ public:
     bool registerChannelForStamp(int stampIndex, NVChannel *channel);
     void unregisterChannelForStamp(int stampIndex, NVChannel *channel);
     NVChannel *lookupChannelForStamp(int stampIndex);
-    void beginChannelWait();
-    void endChannelWait();
+    uint64_t channelWaitEpoch() const;
+    void waitForChannelProgress(IOLock *ringLock, uint64_t epoch, uint64_t deadline);
     void wakeAllChannels();
     void recordChannelReset(int stampIndex);
     void notifyChannelReset();
@@ -350,13 +338,6 @@ public:
     void scheduleRcRecovery();
     bool gpuPtimerRangeToHostTicks(uint64_t startNs, uint64_t endNs, uint64_t &startTicks, uint64_t &endTicks);
     IOAccelFenceMachine *getFenceMachine() const;
-    uint32_t getHwEventSemOffset(int slot) const;
-    int allocOrLookupHwEventSem(uint64_t traceId, uint64_t completedVal, bool createIfMissing);
-    int tryPinHwEventSemWait(uint64_t traceId, uint64_t completedVal, uint64_t waitVal);
-    void commitHwEventSemWait(int slot, NVChannel *waitChannel);
-    void unpinHwEventSemWait(int slot);
-    void recordHwEventSemSignal(int slot, uint64_t signalVal, int32_t stampIndex);
-    void unblockHwEventSemsForFaultedChannel(int32_t stampIndex);
     bool canAdmitVramAllocation(uint64_t bytes) const;
     void accountVramAlloc(uint64_t bytes);
     void accountVramFree(uint64_t bytes);
@@ -410,10 +391,10 @@ public:
                                  IOAccelEvent *outStampEv,
                                  NVRMMemoryHandle *linearVidRm = nullptr);
     uint64_t allocatePagingTag() { return __atomic_add_fetch(&_lastPagingTag, 1ULL, __ATOMIC_RELAXED); }
-    void drainPagingForTag(uint64_t tag, NVRMMemoryHandle *rmMem);
-    void drainPagingForRmMemory(NVRMMemoryHandle *rmMem) { drainPagingForTag(0, rmMem); }
-    void drainPagingForAccelMem(IOAccelMemory *mem);
-    void drainAllPagingOps();
+    bool drainPagingForTag(uint64_t tag, NVRMMemoryHandle *rmMem);
+    bool drainPagingForRmMemory(NVRMMemoryHandle *rmMem) { return rmMem && drainPagingForTag(0, rmMem); }
+    bool drainPagingForAccelMem(IOAccelMemory *mem);
+    bool drainAllPagingOps();
     void evictSysPagingCacheEntry(NVSysMemory *sysMem, bool closeCache);
     void finishSysPagingPromotion(NVSysMemory *sysMem, IOAccelSysMemory *shadow);
     void reopenSysPagingCacheEntry(NVSysMemory *sysMem);

@@ -118,12 +118,6 @@ struct NVRMKernelMapping {
     NVRMKernelMapping *next;
 };
 
-struct NVRMFirmwareBlob {
-    void *buffer;
-    uint32_t size;
-    char name[64];
-};
-
 struct NVRMEventSlot {
     NVRMEventCallbackFn callback;
     void *context;
@@ -452,7 +446,12 @@ struct NVRMOpenAdapter {
     uint32_t tpcCount;
     volatile uint32_t fifoNotifySeq;
     volatile uint64_t bar1WcAllocatedBytes;
-    volatile uint64_t bar1AppWcAllocatedBytes;
+    uint64_t bar1StaticOffset;
+    uint64_t bar1StaticBytes;
+    uint64_t bar1DynamicBytes;
+#ifdef DEBUG
+    uint64_t bar1LastTransitionBytes;
+#endif
     char vbiosVersion[32];
 };
 
@@ -498,18 +497,6 @@ nv_state_t *getControlState();
 bool adapterOwnsBootConsole(const NVRMOpenAdapter *adapter, PE_Video *outConsoleInfo);
 bool isBootConsoleHandedOff();
 
-bool classifyTuringThroughBlackwell(uint32_t pmcBoot0,
-                                    uint32_t pmcBoot42,
-                                    uint16_t pciDeviceId,
-                                    NVRMGpuArch *outArch,
-                                    uint8_t *outSmVersion,
-                                    NVRMGpuClassTable *outClasses,
-                                    char *outChipName,
-                                    size_t chipNameLen);
-
-NVRMFirmwareBlob *requestKextFirmware(const char *resourceName);
-void releaseKextFirmware(NVRMFirmwareBlob *blob);
-
 void notifyAdapterEvents(NVRMOpenAdapter *adapter, uint32_t engineMask);
 
 void queryPowerSource(bool *outAcPlugged, bool *outBatteryPresent, bool forceRefresh = false);
@@ -520,6 +507,8 @@ void rmClientShutdown(NVRMOpenAdapter *adapter);
 NvHandle rmAllocHandle(NVRMOpenAdapter *adapter);
 
 IOReturn rmVaspaceAlloc(NVRMOpenAdapter *adapter, uint64_t vaBase, uint64_t vaSize, NVRMVASpaceHandle **outVaspace);
+void rmSetUploadBudget(NVRMOpenAdapter *adapter);
+void rmVaspaceRetain(NVRMVASpaceHandle *vaspace);
 void rmVaspaceFree(NVRMOpenAdapter *adapter, NVRMVASpaceHandle *vaspace);
 
 void releaseSgtImport(NVRMSgtImport *imp);
@@ -603,7 +592,8 @@ IOReturn rmChannelSetPriority(NVRMOpenAdapter *adapter, NVRMChannelHandle *chann
 bool rmChannelGetError(NVRMOpenAdapter *adapter, NVRMChannelHandle *channel, uint32_t *outErrorCode);
 IOReturn rmReadPtimer(NVRMOpenAdapter *adapter, uint64_t *outGpuNs);
 #ifdef DEBUG
-bool rmGetBar1Usage(NVRMOpenAdapter *adapter, uint64_t *reserved, uint64_t *total, uint64_t *available);
+bool rmGetBar1Usage(
+    NVRMOpenAdapter *adapter, uint64_t *reserved, uint64_t *total, uint64_t *available, uint64_t *largest);
 #endif
 IOReturn rmRegisterVblankCallback(NVRMOpenAdapter *adapter,
                                   uint32_t headIndex,

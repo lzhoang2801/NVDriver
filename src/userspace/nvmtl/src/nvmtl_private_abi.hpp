@@ -63,7 +63,6 @@ static constexpr uint32_t kNVResFlagDepthZ32F = (1u << 5);
 static constexpr uint32_t kNVResFlagDepthZ32FS8 = (1u << 6);
 static constexpr uint32_t kNVResFlagStencilS8 = (1u << 7);
 static constexpr uint32_t kNVResFlagStatusPage = (1u << 8);
-static constexpr uint32_t kNVResFlagAppBar1 = (1U << 12);
 
 static constexpr uint32_t kNVStatusPageMagic = 0x4E565350u;
 static constexpr uint32_t kNVStatusPageVersion = 1u;

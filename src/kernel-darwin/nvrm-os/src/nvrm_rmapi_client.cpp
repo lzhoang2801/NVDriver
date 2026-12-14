@@ -60,6 +60,7 @@ extern NvBool NV_API_CALL os_is_administrator(void);
 #include <ctrl/ctrl2080/ctrl2080ce.h>
 #include <ctrl/ctrl2080/ctrl2080event.h>
 #include <ctrl/ctrl2080/ctrl2080fb.h>
+#include <ctrl/ctrl2080/ctrl2080fifo.h>
 #include <ctrl/ctrl2080/ctrl2080gpu.h>
 #include <ctrl/ctrl2080/ctrl2080gr.h>
 #include <ctrl/ctrl2080/ctrl2080perf.h>
@@ -116,6 +117,7 @@ struct NVRMMemoryHandle {
     uint32_t pteKind;
     volatile SInt32 refCount;
     bool cpuMapped;
+    bool uncachedImport;
 };
 
 struct NVRMChannelHandle {
@@ -331,13 +333,47 @@ static uint64_t monotonicNowNs() {
     return ns;
 }
 
+static bool queryDynamicBar1(NVRMOpenAdapter *adapter, uint64_t &available, uint64_t &largest) {
+    auto *params =
+        static_cast<NV2080_CTRL_FB_GET_INFO_V2_PARAMS *>(IOMallocZero(sizeof(NV2080_CTRL_FB_GET_INFO_V2_PARAMS)));
+    if (!params) {
+        return false;
+    }
+    params->fbInfoListSize = 2;
+    params->fbInfoList[0].index = NV2080_CTRL_FB_INFO_INDEX_BAR1_AVAIL_SIZE;
+    params->fbInfoList[1].index = NV2080_CTRL_FB_INFO_INDEX_BAR1_MAX_CONTIGUOUS_AVAIL_SIZE;
+    const bool ok =
+        rmControl(adapter->rmClient, adapter->rmSubDevice, NV2080_CTRL_CMD_FB_GET_INFO_V2, params, sizeof(*params)) ==
+        NV_OK;
+    if (ok) {
+        available = static_cast<uint64_t>(params->fbInfoList[0].data) << 10;
+        largest = static_cast<uint64_t>(params->fbInfoList[1].data) << 10;
+    }
+    IOFree(params, sizeof(*params));
+    return ok;
+}
+
 #ifdef DEBUG
-bool rmGetBar1Usage(NVRMOpenAdapter *adapter, uint64_t *reserved, uint64_t *total, uint64_t *available) {
+bool rmGetBar1Usage(
+    NVRMOpenAdapter *adapter, uint64_t *reserved, uint64_t *total, uint64_t *available, uint64_t *largest) {
     if (!adapter || !adapter->rmTelemetryLock || !reserved || !total || !available) {
         return false;
     }
     NVScopedLock guard(adapter->rmTelemetryLock);
     *reserved = __atomic_load_n(&adapter->bar1WcAllocatedBytes, __ATOMIC_ACQUIRE);
+    if (largest &&
+        gDebugLogging &&
+        adapter->rmClientReady &&
+        adapter->bar1DynamicBytes &&
+        !__atomic_load_n(&adapter->suspended, __ATOMIC_ACQUIRE)) {
+        uint64_t freeBytes = 0, extent = 0;
+        if (queryDynamicBar1(adapter, freeBytes, extent) && extent <= freeBytes) {
+            *largest = extent;
+            *total = adapter->bar1DynamicBytes;
+            *available = freeBytes;
+            return true;
+        }
+    }
     auto *rusd = static_cast<NV00DE_SHARED_DATA *>(__atomic_load_n(&adapter->rmRusdMap, __ATOMIC_ACQUIRE));
     RUSD_BAR1_MEMORY_INFO stats {};
     if (!rusd ||
@@ -663,31 +699,62 @@ NvHandle rmAllocHandle(NVRMOpenAdapter *adapter) {
     return static_cast<NvHandle>(0xCB000000U + (val % kDynamicHandleSpan));
 }
 
-static uint64_t bar1WriteCombineBudget(uint64_t pciBytes, bool limitsKnown, uint64_t rmBytes, uint64_t heapBytes) {
-    if (pciBytes < (128ULL << 20)) {
-        return 0;
+static constexpr uint64_t kOfflineRangeBytes = 65536ULL;
+
+void rmSetUploadBudget(NVRMOpenAdapter *adapter) {
+    if (adapter->bar1StaticBytes || !adapter->bar1DynamicBytes || !adapter->rmClientReady) {
+        return;
     }
-    if (pciBytes >= (1ULL << 30)) {
-        uint64_t large = pciBytes - pciBytes / 4;
-        if (limitsKnown) {
-            const uint64_t accessible = rmBytes < heapBytes ? rmBytes : heapBytes;
-            if (large > accessible - accessible / 4) {
-                large = accessible - accessible / 4;
-            }
+    uint64_t available = 0, largest = 0;
+    if (queryDynamicBar1(adapter, available, largest) && largest <= available) {
+        const uint64_t capacity = adapter->bar1DynamicBytes;
+        const uint64_t usable = available < capacity ? available : capacity;
+        adapter->info.bar1WcBudgetBytes = (largest < usable ? largest : usable) & ~65535ULL;
+    }
+}
+
+static bool bar1TransitionReserve(NVRMOpenAdapter *adapter, uint64_t &transition) {
+    if (!adapter->displayFlipLock) {
+        return false;
+    }
+    transition = 0;
+    NVScopedLock lock(adapter->displayFlipLock);
+    for (const auto &head : adapter->heads) {
+        if (!head.scanoutRange) {
+            continue;
         }
-        return large;
+        const uint64_t pitch = (static_cast<uint64_t>(head.activeScanoutWidth) * 8u + 255u) & ~255ULL;
+        if (!pitch || !head.activeScanoutHeight || head.activeScanoutHeight > (UINT64_MAX - 65535u) / pitch) {
+            return false;
+        }
+        const uint64_t fp16 = (pitch * head.activeScanoutHeight + 65535u) & ~65535ULL;
+        const uint64_t current = head.scanoutRange->getLength();
+        const uint64_t required = fp16 > current ? fp16 : current;
+        if (required > adapter->bar1DynamicBytes - transition) {
+            return false;
+        }
+        transition += required;
     }
-    uint64_t budget = pciBytes >= (1ULL << 30)     ? pciBytes / 4
-                      : pciBytes >= (256ULL << 20) ? (48ULL << 20)
-                                                   : (16ULL << 20);
-    if (!limitsKnown) {
-        return budget < (512ULL << 20) ? budget : (512ULL << 20);
+    return true;
+}
+
+static bool preservesDisplayCapacity(NVRMOpenAdapter *adapter) {
+    // RM already accounts for the current frames and the candidate mapping. Reserve only their replacements.
+    uint64_t transition = 0;
+    if (!bar1TransitionReserve(adapter, transition)) {
+        return false;
     }
-    const uint64_t accessible = rmBytes < heapBytes ? rmBytes : heapBytes;
-    if (budget > accessible / 4) {
-        budget = accessible / 4;
+    uint64_t available = 0, largest = 0;
+    if (!queryDynamicBar1(adapter, available, largest) || largest > available) {
+        return false;
     }
-    return budget < (8ULL << 30) ? budget : (8ULL << 30);
+#ifdef DEBUG
+    if (gDebugLogging &&
+        __atomic_exchange_n(&adapter->bar1LastTransitionBytes, transition, __ATOMIC_RELAXED) != transition) {
+        NVRM_DBG("BAR1 display reserve %llu KiB, largest free extent %llu KiB", transition >> 10, largest >> 10);
+    }
+#endif
+    return largest >= transition;
 }
 
 static bool coversBar1Mapping(uint64_t base, uint64_t length, uint64_t address, uint64_t size) {
@@ -902,15 +969,35 @@ static __attribute__((noinline)) void rmClientProbeDeviceCaps(NVRMOpenAdapter *a
         IOFree(fbInfo, sizeof(NV2080_CTRL_FB_GET_INFO_V2_PARAMS));
     }
 
-    adapter->info.bar1WcBudgetBytes =
-        bar1WriteCombineBudget(adapter->info.bar1Length, limitsKnown, rmBar1Bytes, heapBytes);
+    adapter->bar1StaticBytes = 0;
+    adapter->bar1StaticOffset = 0;
+    adapter->bar1DynamicBytes = 0;
+    adapter->info.bar1WcBudgetBytes = 0;
+    NV2080_CTRL_FB_GET_STATIC_BAR1_INFO_PARAMS bar {};
+    const uint64_t window = adapter->info.bar1Length;
+    if (limitsKnown &&
+        rmBar1Bytes &&
+        heapBytes &&
+        window &&
+        rmControl(hClient, hSubDevice, NV2080_CTRL_CMD_FB_GET_STATIC_BAR1_INFO, &bar, sizeof(bar)) == NV_OK) {
+        if (!bar.bStaticBar1Enabled) {
+            const uint64_t usable = window < rmBar1Bytes ? window : rmBar1Bytes;
+            adapter->bar1DynamicBytes = usable < heapBytes ? usable : heapBytes;
+        } else if (bar.bStaticBar1WriteCombined &&
+                   bar.staticBar1Size &&
+                   bar.staticBar1StartOffset <= window &&
+                   bar.staticBar1Size <= window - bar.staticBar1StartOffset) {
+            adapter->bar1StaticOffset = bar.staticBar1StartOffset;
+            adapter->bar1StaticBytes = bar.staticBar1Size;
+            adapter->info.bar1WcBudgetBytes = bar.staticBar1Size < heapBytes ? bar.staticBar1Size : heapBytes;
+        }
+    }
     NVRM_DBG("BAR1 limits: valid=%u PCI=%llu KiB RM=%llu KiB heap=%llu KiB",
              limitsKnown ? 1U : 0U,
              adapter->info.bar1Length >> 10,
              rmBar1Bytes >> 10,
              heapBytes >> 10);
     __atomic_store_n(&adapter->bar1WcAllocatedBytes, 0ULL, __ATOMIC_RELEASE);
-    __atomic_store_n(&adapter->bar1AppWcAllocatedBytes, 0ULL, __ATOMIC_RELEASE);
 
     // Probe hardware lossless compression backing store (CBC) via GSP-RM across Turing through Blackwell.
     adapter->info.compressionSupported = 0;
@@ -1355,38 +1442,17 @@ static bool chargeBar1(volatile uint64_t *counter, uint64_t bytes, uint64_t limi
     return false;
 }
 
-static bool validAppBar1Size(uint64_t budget, uint64_t bytes) {
-    if (budget >= (1ULL << 30)) {
-        return bytes >= 65536ULL && bytes <= (budget / 16 & ~65535ULL);
-    }
-    return bytes >= 65536ULL && bytes <= (4ULL << 20) && bytes <= (budget / 128 & ~65535ULL);
-}
-
 static bool reserveBar1WcBudget(NVRMOpenAdapter *adapter, uint64_t bytes, uint32_t flags) {
-    const uint64_t budget = adapter->info.bar1WcBudgetBytes;
-    const bool app = (flags & NVRM_MEM_FLAG_APP_BAR1) != 0;
-    const uint64_t appLimit = budget >= (1ULL << 30)    ? budget / 2
-                              : budget / 8 < (64ULL << 20) ? budget / 8
-                                                           : (64ULL << 20);
-    if (!bytes || (app && !chargeBar1(&adapter->bar1AppWcAllocatedBytes, bytes, appLimit))) {
-        return false;
+    // The offline framebuffer is required before display discovery and cannot consume the optional upload allowance.
+    if (flags & NVRM_MEM_FLAG_CONTIGUOUS) {
+        return bytes <= kOfflineRangeBytes;
     }
-    // Leave room for internal uploads and for display mappings outside this pool.
-    const bool framebuffer = (flags & NVRM_MEM_FLAG_CONTIGUOUS) != 0;
-    const uint64_t limit = app ? budget / 2 : (framebuffer ? budget : budget - budget / 4);
-    if (chargeBar1(&adapter->bar1WcAllocatedBytes, bytes, limit)) {
-        return true;
-    }
-    if (app) {
-        __atomic_fetch_sub(&adapter->bar1AppWcAllocatedBytes, bytes, __ATOMIC_RELEASE);
-    }
-    return false;
+    return bytes && chargeBar1(&adapter->bar1WcAllocatedBytes, bytes, adapter->info.bar1WcBudgetBytes);
 }
 
 static void releaseBar1WcBudget(NVRMOpenAdapter *adapter, uint64_t bytes, uint32_t flags) {
-    __atomic_fetch_sub(&adapter->bar1WcAllocatedBytes, bytes, __ATOMIC_RELEASE);
-    if (flags & NVRM_MEM_FLAG_APP_BAR1) {
-        __atomic_fetch_sub(&adapter->bar1AppWcAllocatedBytes, bytes, __ATOMIC_RELEASE);
+    if (!(flags & NVRM_MEM_FLAG_CONTIGUOUS)) {
+        __atomic_fetch_sub(&adapter->bar1WcAllocatedBytes, bytes, __ATOMIC_RELEASE);
     }
 }
 
@@ -1530,8 +1596,7 @@ IOReturn rmMemoryAlloc(NVRMOpenAdapter *adapter,
         uint64_t reservedBar1 = 0;
         if (wantBar1Cpu) {
             const uint64_t bar1Reserve = (alignedSize + 65535ULL) & ~65535ULL;
-            if (((flags & NVRM_MEM_FLAG_APP_BAR1) && !validAppBar1Size(adapter->info.bar1WcBudgetBytes, alignedSize)) ||
-                !reserveBar1WcBudget(adapter, bar1Reserve, flags)) {
+            if (!bar1Reserve || !reserveBar1WcBudget(adapter, bar1Reserve, flags)) {
                 IOFree(handle, sizeof(NVRMMemoryHandle));
                 return kIOReturnNoMemory;
             }
@@ -1620,19 +1685,21 @@ IOReturn rmMemoryAlloc(NVRMOpenAdapter *adapter,
         }
 
         if (wantBar1Cpu) {
-            if (memParams.size < reservedBar1) {
-                releaseBar1WcBudget(adapter, reservedBar1 - memParams.size, flags);
-                reservedBar1 = memParams.size;
-            } else if (memParams.size > reservedBar1) {
-                if (((flags & NVRM_MEM_FLAG_APP_BAR1) &&
-                     !validAppBar1Size(adapter->info.bar1WcBudgetBytes, memParams.size)) ||
-                    !reserveBar1WcBudget(adapter, memParams.size - reservedBar1, flags)) {
+            const uint64_t charge = (memParams.size + 65535ULL) & ~65535ULL;
+            if (charge < memParams.size || memParams.size < alignedSize) {
+                rmFreeObj(adapter->rmClient, adapter->rmDevice, hMem);
+                releaseBar1WcBudget(adapter, reservedBar1, flags);
+                IOFree(handle, sizeof(NVRMMemoryHandle));
+                return kIOReturnNoMemory;
+            }
+            if (charge > reservedBar1) {
+                if ((flags & NVRM_MEM_FLAG_CONTIGUOUS) || !reserveBar1WcBudget(adapter, charge - reservedBar1, flags)) {
                     rmFreeObj(adapter->rmClient, adapter->rmDevice, hMem);
                     releaseBar1WcBudget(adapter, reservedBar1, flags);
                     IOFree(handle, sizeof(NVRMMemoryHandle));
                     return kIOReturnNoMemory;
                 }
-                reservedBar1 = memParams.size;
+                reservedBar1 = charge;
             }
 
             // Map BAR1 in kernel space (bKernel=TRUE) so RM guarantees a single contiguous BAR1 range
@@ -1649,8 +1716,15 @@ IOReturn rmMemoryAlloc(NVRMOpenAdapter *adapter,
                 physOk &&
                 memParams.size >= alignedSize &&
                 bar1Len >= memParams.size &&
-                coversBar1Mapping(adapter->info.bar1PhysAddr, adapter->info.bar1Length, bar1Phys, memParams.size);
-            if (!validBar1) {
+                coversBar1Mapping(adapter->info.bar1PhysAddr, adapter->info.bar1Length, bar1Phys, memParams.size) &&
+                (!adapter->bar1StaticBytes ||
+                 (flags & NVRM_MEM_FLAG_CONTIGUOUS) ||
+                 coversBar1Mapping(adapter->info.bar1PhysAddr + adapter->bar1StaticOffset,
+                                   adapter->bar1StaticBytes,
+                                   bar1Phys,
+                                   memParams.size));
+            const bool optionalDynamic = !(flags & NVRM_MEM_FLAG_CONTIGUOUS) && !adapter->bar1StaticBytes;
+            if (!validBar1 || (optionalDynamic && !preservesDisplayCapacity(adapter))) {
                 if (mapSt == NV_OK && bar1CpuPtr != nullptr) {
                     rmUnmapMem(adapter->rmClient, adapter->rmDevice, hMem, bar1CpuPtr, 0);
                 }
@@ -1659,10 +1733,9 @@ IOReturn rmMemoryAlloc(NVRMOpenAdapter *adapter,
                 IOFree(handle, sizeof(NVRMMemoryHandle));
                 return kIOReturnNoResources;
             }
-            if (flags & NVRM_MEM_FLAG_APP_BAR1) {
-                memset(bar1CpuPtr, 0, static_cast<size_t>(memParams.size));
-                __asm__ volatile("sfence" ::: "memory");
-            }
+            // Initialize every task-visible mapping before any CPU alias can be published.
+            memset(bar1CpuPtr, 0, static_cast<size_t>(memParams.size));
+            __asm__ volatile("sfence" ::: "memory");
             handle->kernelCpuAddr = bar1CpuPtr;
             handle->bar1BusAddr = bar1Phys;
             handle->bar1AccountedBytes = reservedBar1;
@@ -1758,6 +1831,11 @@ static IOReturn rmMemoryImportPhysInternal(NVRMOpenAdapter *adapter,
 
     const uint64_t firstPagePhys = pagePhysAddrs[0];
     const uint64_t sizeBytes = static_cast<uint64_t>(pageCount) << 12;
+    // The scatter/gather descriptor consumes a 32-bit byte count even though the limit is 64-bit.
+    if (!contiguous && sizeBytes > UINT32_MAX) {
+        releaseInputPages();
+        return kIOReturnBadArgument;
+    }
     const NvHandle hMem = rmAllocHandle(adapter);
 
     NV_OS_DESC_MEMORY_ALLOCATION_PARAMS osDesc {};
@@ -1832,6 +1910,7 @@ static IOReturn rmMemoryImportPhysInternal(NVRMOpenAdapter *adapter,
     }
     handle->hMemory = hMem;
     handle->physOrDmaAddr = firstPagePhys;
+    handle->uncachedImport = (flags & NVRM_MEM_FLAG_GPU_CACHED) == 0;
     handle->sizeBytes = sizeBytes;
     handle->flags = flags;
     handle->pageCount = pageCount;
@@ -1907,9 +1986,20 @@ IOReturn rmMemoryMapGpuVa(NVRMOpenAdapter *adapter,
     if (!hDma || (vaspace && !vaspace->hVASpace)) {
         return kIOReturnNotReady;
     }
-    const uint64_t mapLen = (sizeBytes != 0) ? sizeBytes : memory->sizeBytes;
+    if (offsetBytes >= memory->sizeBytes) {
+        return kIOReturnBadArgument;
+    }
+    const uint64_t remaining = memory->sizeBytes - offsetBytes;
+    const uint64_t mapLen = sizeBytes ? sizeBytes : remaining;
+    if (mapLen > remaining || fixedGpuVa > UINT64_MAX - mapLen) {
+        return kIOReturnBadArgument;
+    }
 
     NvU32 dmaFlags = DRF_DEF(OS46, _FLAGS, _CACHE_SNOOP, _ENABLE);
+    // Both contiguous and scattered host imports use the same explicit GPU policy on every bind.
+    if (memory->uncachedImport) {
+        dmaFlags = FLD_SET_DRF(OS46, _FLAGS, _GPU_CACHEABLE, _NO, dmaFlags);
+    }
     const bool tryHugeMap = ((memory->flags & (NVRM_MEM_FLAG_VIDMEM | NVRM_MEM_FLAG_HUGE_PAGE)) ==
                              (NVRM_MEM_FLAG_VIDMEM | NVRM_MEM_FLAG_HUGE_PAGE)) &&
                             ((offsetBytes & kHugePageMask) == 0) &&
@@ -2226,7 +2316,9 @@ IOReturn rmChannelAlloc(NVRMOpenAdapter *adapter,
         return kIOReturnUnsupported;
     }
     const uint64_t gpfifoBytes = ((static_cast<uint64_t>(entries) * 8ULL) + 4095ULL) & ~4095ULL;
-    const uint64_t totalPbBytes = gpfifoBytes + kChannelPushbufBytes;
+    // The kernel paging channel must hold a full 4096-blit texture transfer and its fence.
+    const uint32_t pushbufBytes = params->vaspace ? kChannelPushbufBytes : 512U * 1024U;
+    const uint64_t totalPbBytes = gpfifoBytes + pushbufBytes;
 
     auto *ch = static_cast<NVRMChannelHandle *>(IOMallocZero(sizeof(NVRMChannelHandle)));
     if (ch == nullptr) {
@@ -2349,7 +2441,7 @@ IOReturn rmChannelAlloc(NVRMOpenAdapter *adapter,
     ch->gpfifoCpuAddr = pbCpu;
     ch->pushbufGpuVa = pbGpuVa + gpfifoBytes;
     ch->pushbufCpuAddr = reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(pbCpu) + gpfifoBytes);
-    ch->pushbufDwords = kChannelPushbufBytes / sizeof(uint32_t);
+    ch->pushbufDwords = pushbufBytes / sizeof(uint32_t);
 
     // USERD lives in contiguous PCIe-coherent sysmem (4 KiB >= sizeof(Nvc46fControl)) so channel control avoids BAR1.
     ch->hUserdMem = rmAllocHandle(adapter);
@@ -2535,13 +2627,34 @@ IOReturn rmChannelReset(NVRMOpenAdapter *adapter, NVRMChannelHandle *ch, uint32_
             }
         }
 #endif
+        auto *stop = static_cast<NV2080_CTRL_FIFO_DISABLE_CHANNELS_PARAMS *>(
+            IOMallocZero(sizeof(NV2080_CTRL_FIFO_DISABLE_CHANNELS_PARAMS)));
+        if (!stop) {
+            return kIOReturnNoMemory;
+        }
+        stop->bDisable = NV_TRUE;
+        stop->numChannels = 1;
+        stop->hClientList[0] = hClient;
+        stop->hChannelList[0] = ch->hChannel;
+        const NV_STATUS stopped =
+            rmControl(hClient, adapter->rmSubDevice, NV2080_CTRL_CMD_FIFO_DISABLE_CHANNELS, stop, sizeof(*stop));
+        IOFree(stop, sizeof(*stop));
+        if (stopped != NV_OK) {
+            NVRM_LOG("Channel preemption failed (0x%x)", stopped);
+            return kIOReturnIOError;
+        }
         NV906F_CTRL_CMD_RESET_CHANNEL_PARAMS resetParams {};
         resetParams.engineID = ch->nvEngine;
         resetParams.subdeviceInstance = adapter->rmSubDeviceInstance;
         resetParams.resetReason = (resetReason < NV906F_CTRL_CMD_RESET_CHANNEL_REASON_ENUM_MAX)
                                       ? resetReason
                                       : NV906F_CTRL_CMD_RESET_CHANNEL_REASON_DEFAULT;
-        (void)rmControl(hClient, ch->hChannel, NV906F_CTRL_CMD_RESET_CHANNEL, &resetParams, sizeof(resetParams));
+        const auto status =
+            rmControl(hClient, ch->hChannel, NV906F_CTRL_CMD_RESET_CHANNEL, &resetParams, sizeof(resetParams));
+        if (status != NV_OK) {
+            NVRM_LOG("Engine reset failed after preemption (0x%x)", status);
+            return kIOReturnOffline;
+        }
 
         for (uint32_t i = 0; i < ch->engineObjCount; ++i) {
             rmFreeObj(hClient, ch->hChannel, ch->hEngineObjs[i]);
@@ -2576,7 +2689,7 @@ IOReturn rmChannelReset(NVRMOpenAdapter *adapter, NVRMChannelHandle *ch, uint32_
     }
     if (bindRc != kIOReturnSuccess) {
         NVRM_LOG("rmChannelReset: failed to recreate channel hardware objects (0x%x)", bindRc);
-        return bindRc;
+        return kIOReturnOffline;
     }
     return kIOReturnSuccess;
 }

@@ -15,10 +15,6 @@
 
 namespace nvair {
 
-static bool is_supported_sm(uint8_t sm) {
-    return sm == 75u || sm == 80u || sm == 86u || sm == 89u || sm == 100u || sm == 120u;
-}
-
 static bool is_valid_bit_size(unsigned bits) {
     return bits == 1u || bits == 8u || bits == 16u || bits == 32u || bits == 64u;
 }
@@ -223,7 +219,9 @@ static bool validate_intrinsic_instr(const nir_intrinsic_instr *intrin,
                                      const nir_shader *nir,
                                      const struct nv_device_info *dev,
                                      bool post_lower,
-                                     std::string &out_err) {
+                                     std::string &out_err,
+                                     uint8_t matrix_k,
+                                     bool *requires_matrix) {
     const nir_intrinsic_info &info = nir_intrinsic_infos[intrin->intrinsic];
     if (info.has_dest && !validate_def_shape(&intrin->def, out_err)) {
         return false;
@@ -269,28 +267,24 @@ static bool validate_intrinsic_instr(const nir_intrinsic_instr *intrin,
         return true;
     }
 
-    case nir_intrinsic_cmat_load_shared_nv: {
-        if (dev->sm < 75u) {
-            out_err = "NAK pre-flight: cooperative matrix load requires SM75+";
-            return false;
-        }
-        const unsigned mcnt = nir_intrinsic_num_matrices(intrin);
-        if (mcnt != 1u && mcnt != 2u && mcnt != 4u) {
-            out_err = "NAK pre-flight: invalid LDSM matrix count";
-            return false;
-        }
-        return true;
-    }
+    case nir_intrinsic_cmat_load_shared_nv:
     case nir_intrinsic_cmat_mov_transpose_nv:
-        if (dev->sm < 75u) {
-            out_err = "NAK pre-flight: cooperative matrix transpose requires SM75+";
+    case nir_intrinsic_cmat_muladd_nv: {
+        if (!matrix_k) {
+            out_err = "NAK pre-flight: matrix instructions disabled on this target";
             return false;
         }
-        return true;
-    case nir_intrinsic_cmat_muladd_nv: {
-        if (dev->sm < 75u) {
-            out_err = "NAK pre-flight: cooperative matrix muladd requires SM75+";
-            return false;
+        if (requires_matrix)
+            *requires_matrix = true;
+        if (intrin->intrinsic == nir_intrinsic_cmat_mov_transpose_nv)
+            return true;
+        if (intrin->intrinsic == nir_intrinsic_cmat_load_shared_nv) {
+            const unsigned count = nir_intrinsic_num_matrices(intrin);
+            if (count != 1u && count != 2u && count != 4u) {
+                out_err = "NAK pre-flight: invalid LDSM matrix count";
+                return false;
+            }
+            return true;
         }
         const uint32_t raw_flags = nir_intrinsic_flags(intrin);
         const uint32_t cmat_type = raw_flags & 0x7u;
@@ -300,8 +294,8 @@ static bool validate_intrinsic_instr(const nir_intrinsic_instr *intrin,
         // nak_cmat_type: 0=M8N8K16_INT, 1=M16N8K16_INT(SM80+), 2=M16N8K32_INT(SM80+),
         // 3=M16N8K8_FLOAT, 4=M16N8K16_FLOAT(SM80+).
         if (cmat_type == 1u || cmat_type == 2u || cmat_type == 4u) {
-            if (dev->sm < 80u) {
-                out_err = "NAK pre-flight: SM80+ cooperative matrix layout unsupported on SM75";
+            if (matrix_k < 16u) {
+                out_err = "NAK pre-flight: unsupported cooperative matrix layout on this target";
                 return false;
             }
         }
@@ -341,7 +335,7 @@ static bool validate_intrinsic_instr(const nir_intrinsic_instr *intrin,
     case nir_intrinsic_cmat_insert:
     case nir_intrinsic_cmat_copy:
     case nir_intrinsic_cmat_convert:
-        if (dev->sm < 80u || post_lower) {
+        if (matrix_k < 16u || post_lower) {
             out_err = "NAK pre-flight: high-level cooperative matrix requires SM80+ and pre-lowering";
             return false;
         }
@@ -464,12 +458,14 @@ static bool validate_tex_instr(const nir_tex_instr *tex, const nir_shader *nir, 
 NVAirStatus nvair_validate_nir_for_nak(const nir_shader *nir,
                                        const struct nv_device_info *dev,
                                        bool post_lower,
-                                       std::string &out_err) {
+                                       std::string &out_err,
+                                       uint8_t matrix_k,
+                                       bool *requires_matrix) {
     if (!nir || !dev) {
         out_err = "NAK pre-flight: null NIR shader or device info";
         return NVAIR_ERR_UNSUPPORTED_IR;
     }
-    if (!is_supported_sm(dev->sm) || dev->cls_eng3d < 0xc597u || dev->cls_compute < 0xc5c0u) {
+    if (!nv_gpu_profile(dev->sm) || dev->cls_eng3d < 0xc597u || dev->cls_compute < 0xc5c0u) {
         out_err = "NAK pre-flight: unsupported target SM or GPU classes";
         return NVAIR_ERR_UNSUPPORTED_SM;
     }
@@ -536,7 +532,8 @@ NVAirStatus nvair_validate_nir_for_nak(const nir_shader *nir,
                 }
                 break;
             case nir_instr_type_intrinsic:
-                if (!validate_intrinsic_instr(nir_instr_as_intrinsic(instr), nir, dev, post_lower, out_err)) {
+                if (!validate_intrinsic_instr(
+                        nir_instr_as_intrinsic(instr), nir, dev, post_lower, out_err, matrix_k, requires_matrix)) {
                     return NVAIR_ERR_UNSUPPORTED_IR;
                 }
                 break;
@@ -590,7 +587,7 @@ NVAirStatus nvair_validate_sph_for_nak(const struct nv_device_info *dev, const n
         out_err = "NAK SPH pre-flight: null device or shader";
         return NVAIR_ERR_UNSUPPORTED_IR;
     }
-    if (!is_supported_sm(dev->sm) || dev->cls_eng3d < 0xc597u) {
+    if (!nv_gpu_profile(dev->sm) || dev->cls_eng3d < 0xc597u) {
         out_err = "NAK SPH pre-flight: unsupported target SM";
         return NVAIR_ERR_UNSUPPORTED_SM;
     }
@@ -724,7 +721,7 @@ NVAirStatus nvair_validate_qmd_for_nak(const struct nv_device_info *dev,
         out_err = "NAK QMD pre-flight: null argument";
         return NVAIR_ERR_INVALID_ARG;
     }
-    if (!is_supported_sm(dev->sm) || dev->cls_compute < 0xc5c0u) {
+    if (!nv_gpu_profile(dev->sm) || dev->cls_compute < 0xc5c0u) {
         out_err = "NAK QMD pre-flight: unsupported compute class or SM";
         return NVAIR_ERR_UNSUPPORTED_SM;
     }
@@ -753,7 +750,7 @@ NVAirStatus nvair_validate_qmd_for_nak(const struct nv_device_info *dev,
         return NVAIR_ERR_INVALID_ARG;
     }
     // NAK rounds slm_size up to a 16-byte multiple before packing (including Blackwell SHIFTED4).
-    const uint32_t max_slm_per_lane = (dev->sm >= 100u) ? 0xFFFF0u : 0xFFFFF0u;
+    const uint32_t max_slm_per_lane = nv_max_slm_per_lane(dev->cls_compute);
     if (info->slm_size > UINT32_MAX - 0xfu) {
         out_err = "NAK QMD pre-flight: slm_size overflows 16-byte alignment";
         return NVAIR_ERR_INVALID_ARG;

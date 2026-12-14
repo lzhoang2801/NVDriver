@@ -20,6 +20,7 @@
 #include <IOKit/acpi/IOACPIPlatformDevice.h>
 #include <pexpert/pexpert.h>
 
+#include "../../../NVGpuCapabilities.h"
 #include "NVRMOpen/NVRMOpenService.hpp"
 #include "NVRMOpen/NVDisplayFramebuffer.hpp"
 #include "NVRMOpen/NVAGDC.hpp"
@@ -511,106 +512,34 @@ nv_state_t *getControlState() {
     return &gControlState;
 }
 
-// Prefer NV_PMC_BOOT_42 ([29:24] arch, [23:20] impl) with fallback to NV_PMC_BOOT_0; reject pre-Turing.
-bool classifyTuringThroughBlackwell(uint32_t pmcBoot0,
-                                    uint32_t pmcBoot42,
-                                    uint16_t pciDeviceId,
-                                    NVRMGpuArch *outArch,
-                                    uint8_t *outSmVersion,
-                                    NVRMGpuClassTable *outClasses,
-                                    char *outChipName,
-                                    size_t chipNameLen) {
-    uint32_t archField = 0;
-    uint32_t implField = 0;
-    if (pmcBoot42 != 0 && pmcBoot42 != 0xFFFFFFFFU) {
-        archField = (pmcBoot42 >> 24) & 0x3FU;
-        implField = (pmcBoot42 >> 20) & 0x0FU;
-    } else if (pmcBoot0 != 0 && pmcBoot0 != 0xFFFFFFFFU) {
-        archField = (pmcBoot0 >> 24) & 0x1FU;
-        implField = (pmcBoot0 >> 20) & 0x0FU;
-    } else {
+static bool identifyGpu(uint32_t pmcBoot0, uint32_t pmcBoot42, NVRMGpuInfo &info) {
+    // BOOT_42 carries the full chip ID. Keep BOOT_0 available independently for existing registry clients.
+    const bool hasBoot42 = pmcBoot42 != 0 && pmcBoot42 != UINT32_MAX;
+    const bool hasBoot0 = pmcBoot0 != 0 && pmcBoot0 != UINT32_MAX;
+    if (!hasBoot42 && !hasBoot0)
         return false;
-    }
-
-    NVRMGpuClassTable cls {};
-    NVRMGpuArch arch;
-    uint8_t sm;
-    const char *familyStr;
-
-    switch (archField) {
-    case 0x16:
-        arch = NVRM_ARCH_TURING;
-        sm = 75;
-        cls.clsGpfifo = 0xC46F;
-        cls.clsUsermode = 0xC461;
-        cls.clsEng3D = 0xC597;
-        cls.clsCompute = 0xC5C0;
-        cls.clsCopy = 0xC5B5;
-        cls.clsDisplay = 0xC570;
-        familyStr = "Turing";
-        break;
-
-    case 0x17:
-        arch = NVRM_ARCH_AMPERE;
-        sm = (implField == 0) ? 80 : 86;
-        cls.clsGpfifo = 0xC56F;
-        cls.clsUsermode = 0xC561;
-        cls.clsEng3D = (implField == 0) ? 0xC697 : 0xC797;
-        cls.clsCompute = (implField == 0) ? 0xC6C0 : 0xC7C0;
-        cls.clsCopy = (implField == 0) ? 0xC6B5 : 0xC7B5;
-        cls.clsDisplay = 0xC670;
-        familyStr = "Ampere";
-        break;
-
-    case 0x19:
-        arch = NVRM_ARCH_ADA;
-        sm = 89;
-        cls.clsGpfifo = 0xC56F;
-        cls.clsUsermode = 0xC561;
-        cls.clsEng3D = 0xC997;
-        cls.clsCompute = 0xC9C0;
-        cls.clsCopy = 0xC7B5;
-        cls.clsDisplay = 0xC770;
-        familyStr = "Ada Lovelace";
-        break;
-
-    case 0x1A:
-        arch = NVRM_ARCH_BLACKWELL;
-        sm = 100;
-        cls.clsGpfifo = 0xC96F;
-        cls.clsUsermode = 0xC661;
-        cls.clsEng3D = 0xCD97;
-        cls.clsCompute = 0xCDC0;
-        cls.clsCopy = 0xC9B5;
-        cls.clsDisplay = 0xCB70;
-        familyStr = "Blackwell";
-        break;
-
-    case 0x1B:
-        arch = NVRM_ARCH_BLACKWELL;
-        sm = 120;
-        cls.clsGpfifo = 0xCA6F;
-        cls.clsUsermode = 0xC761;
-        cls.clsEng3D = 0xCE97;
-        cls.clsCompute = 0xCEC0;
-        cls.clsCopy = 0xCAB5;
-        cls.clsDisplay = 0xCB70;
-        familyStr = "Blackwell";
-        break;
-
-    default:
+    const uint16_t chipset = hasBoot42 ? (pmcBoot42 >> 20) & 0x3ffu : (pmcBoot0 >> 20) & 0x1ffu;
+    const auto *profile = nv_gpu_profile_for_chipset(chipset);
+    if (!profile)
         return false;
-    }
 
-    if (outArch)
-        *outArch = arch;
-    if (outSmVersion)
-        *outSmVersion = sm;
-    if (outClasses)
-        *outClasses = cls;
-    if (outChipName && chipNameLen > 0) {
-        snprintf(outChipName, chipNameLen, "NVIDIA %s (0x%04X, SM%u)", familyStr, pciDeviceId, sm);
-    }
+    info.pmcBoot0 = hasBoot0 ? pmcBoot0 : pmcBoot42;
+    info.chipset = chipset;
+    const uint16_t arch = chipset >> 4;
+    info.arch = arch == 0x1a ? NVRM_ARCH_BLACKWELL : static_cast<NVRMGpuArch>(arch);
+    info.smVersion = profile->sm;
+    info.classes.clsGpfifo = profile->classes.gpfifo;
+    info.classes.clsUsermode = profile->classes.usermode;
+    info.classes.clsEng3D = profile->classes.eng3d;
+    info.classes.clsCompute = profile->classes.compute;
+    info.classes.clsCopy = profile->classes.copy;
+    info.classes.clsDisplay = profile->classes.display;
+    snprintf(info.chipName,
+             sizeof(info.chipName),
+             "NVIDIA %s (0x%04X, SM%u)",
+             profile->family,
+             info.pciDeviceId,
+             profile->sm);
     return true;
 }
 
@@ -1194,15 +1123,7 @@ bool NVRMOpen::start(IOService *provider) {
         return false;
     }
 
-    _adapter->info.pmcBoot0 = (pmcBoot0 != 0 && pmcBoot0 != 0xFFFFFFFFU) ? pmcBoot0 : pmcBoot42;
-    if (!NVRMOpenRegistry::classifyTuringThroughBlackwell(pmcBoot0,
-                                                          pmcBoot42,
-                                                          deviceId,
-                                                          &_adapter->info.arch,
-                                                          &_adapter->info.smVersion,
-                                                          &_adapter->info.classes,
-                                                          _adapter->info.chipName,
-                                                          sizeof(_adapter->info.chipName))) {
+    if (!NVRMOpenRegistry::identifyGpu(pmcBoot0, pmcBoot42, _adapter->info)) {
         NVRM_LOG("Skipping unsupported non-GSP GPU PCI 10DE:%04X (PMC_BOOT_0=0x%08X, PMC_BOOT_42=0x%08X)",
                  deviceId,
                  pmcBoot0,
@@ -1250,6 +1171,7 @@ bool NVRMOpen::start(IOService *provider) {
         NVRM_LOG("NVKMS display initialization warning (continuing headless/fallback)");
     }
 
+    NVRMOpenRegistry::rmSetUploadBudget(_adapter);
     publishGpuRegistryProperties();
 
     // With registered framebuffers IOAccelerator needs a VRAM descriptor to reenable clients after a mode change.
@@ -1575,9 +1497,13 @@ struct Bar1State {
 static Bar1State gBar1States[kNVRMMaxAdapters] {};
 
 static inline uint32_t bar1Cfg32(IOPCIDevice *d, uint32_t off) { return d->configRead32(static_cast<UInt8>(off)); }
-static inline void bar1Cfg32W(IOPCIDevice *d, uint32_t off, uint32_t v) { d->configWrite32(static_cast<UInt8>(off), v); }
+static inline void bar1Cfg32W(IOPCIDevice *d, uint32_t off, uint32_t v) {
+    d->configWrite32(static_cast<UInt8>(off), v);
+}
 static inline uint16_t bar1Cfg16(IOPCIDevice *d, uint32_t off) { return d->configRead16(static_cast<UInt8>(off)); }
-static inline void bar1Cfg16W(IOPCIDevice *d, uint32_t off, uint16_t v) { d->configWrite16(static_cast<UInt8>(off), v); }
+static inline void bar1Cfg16W(IOPCIDevice *d, uint32_t off, uint16_t v) {
+    d->configWrite16(static_cast<UInt8>(off), v);
+}
 
 static Bar1State *bar1StateFor(IOPCIDevice *gpu, bool create) {
     for (uint32_t i = 0; i < kNVRMMaxAdapters; ++i) {
@@ -1654,7 +1580,11 @@ static bool bar1RangeBusy(IOPCIDevice *gpu, IOPCIDevice *port, uint64_t lo, uint
             }
         }
         if (busy) {
-            NVRM_LOG("BAR1: 0x%llx-0x%llx is used by %02x:%02x.%x", lo, hi, d->getBusNumber(), d->getDeviceNumber(),
+            NVRM_LOG("BAR1: 0x%llx-0x%llx is used by %02x:%02x.%x",
+                     lo,
+                     hi,
+                     d->getBusNumber(),
+                     d->getDeviceNumber(),
                      d->getFunctionNumber());
             break;
         }
@@ -1707,7 +1637,8 @@ static bool bar1Matches(const Bar1State &s, bool wantNew) {
         }
     }
     const uint32_t *pf = wantNew ? s.newPf : s.oldPf;
-    return (bar1Cfg32(s.port, 0x24) & 0xFFF0FFF0U) == (pf[0] & 0xFFF0FFF0U) && bar1Cfg32(s.port, 0x28) == pf[1] &&
+    return (bar1Cfg32(s.port, 0x24) & 0xFFF0FFF0U) == (pf[0] & 0xFFF0FFF0U) &&
+           bar1Cfg32(s.port, 0x28) == pf[1] &&
            bar1Cfg32(s.port, 0x2C) == pf[2];
 }
 
@@ -1790,7 +1721,9 @@ static void bar1Resize(IOPCIDevice *gpu) {
     IORegistryEntry *bridge = gpu->getParentEntry(gIOServicePlane);
     s.port = bridge ? OSDynamicCast(IOPCIDevice, bridge->getParentEntry(gIOServicePlane)) : nullptr;
     UInt8 pcie = 0;
-    if (!s.port || !s.port->findPCICapability(static_cast<UInt8>(kIOPCICapabilityIDPCIExpress), &pcie) || !pcie ||
+    if (!s.port ||
+        !s.port->findPCICapability(static_cast<UInt8>(kIOPCICapabilityIDPCIExpress), &pcie) ||
+        !pcie ||
         ((bar1Cfg16(s.port, pcie + 2) >> 4) & 0xFU) != 4U) {
         NVRM_LOG("BAR1: parent is not a PCIe root port");
         return;
@@ -1842,7 +1775,7 @@ static void bar1Resize(IOPCIDevice *gpu) {
                     continue;
                 }
                 Bar1Move &m = s.moves[s.count];
-                m = {};
+                m = Bar1Move {};
                 m.dev = f;
                 m.reg = static_cast<uint8_t>(reg - 4);
                 m.oldLo = lo;
@@ -1920,7 +1853,8 @@ static void bar1Resize(IOPCIDevice *gpu) {
         }
     }
     const uint64_t pfLimit = base + span - 1;
-    s.newPf[0] = static_cast<uint32_t>((base >> 16) & 0xFFF0U) | static_cast<uint32_t>(pfLimit & 0xFFF00000U) |
+    s.newPf[0] = static_cast<uint32_t>((base >> 16) & 0xFFF0U) |
+                 static_cast<uint32_t>(pfLimit & 0xFFF00000U) |
                  (s.oldPf[0] & 0x000F000FU);
     s.newPf[1] = static_cast<uint32_t>(base >> 32);
     s.newPf[2] = static_cast<uint32_t>(pfLimit >> 32);
@@ -1928,7 +1862,9 @@ static void bar1Resize(IOPCIDevice *gpu) {
     IOPlatformExpert *pe = IOService::getPlatform();
     PE_Video con {};
     const uint64_t oldBar1Size = 1ULL << (20 + curK);
-    const bool conInBar1 = pe && pe->getConsoleInfo(&con) == kIOReturnSuccess && con.v_baseAddr >= oldBar1 &&
+    const bool conInBar1 = pe &&
+                           pe->getConsoleInfo(&con) == kIOReturnSuccess &&
+                           con.v_baseAddr >= oldBar1 &&
                            con.v_baseAddr < oldBar1 + oldBar1Size;
     if (conInBar1) {
         pe->setConsoleInfo(nullptr, kPEDisableScreen);
@@ -1956,8 +1892,12 @@ static void bar1Resize(IOPCIDevice *gpu) {
         *slot = s;
     }
     gpu->setProperty("NVRMBar1SizeMiB", newSize >> 20, 32);
-    NVRM_LOG("BAR1: %llu MiB -> %llu MiB at 0x%llx, root port window 0x%llx-0x%llx", oldBar1Size >> 20, newSize >> 20,
-             newBar1, base, pfLimit);
+    NVRM_LOG("BAR1: %llu MiB -> %llu MiB at 0x%llx, root port window 0x%llx-0x%llx",
+             oldBar1Size >> 20,
+             newSize >> 20,
+             newBar1,
+             base,
+             pfLimit);
 }
 
 static void bar1Reapply(IOPCIDevice *gpu) {
@@ -2176,7 +2116,7 @@ bool NVRMOpen::bringupGspRm() {
     }
 
     if (!rm_init_adapter(nullptr, &_adapter->nv)) {
-        NVRM_LOG("rm_init_adapter() failed (verify gsp_tu10x.bin/gsp_ga10x.bin in Contents/Resources)");
+        NVRM_LOG("rm_init_adapter() failed");
         if ((_adapter->nv.flags & NV_FLAG_TRIGGER_FLR) != 0U) {
             for (uint32_t i = 0; i < _adapter->intrCount; ++i) {
                 if (_adapter->intrSources[i] != nullptr) {
@@ -2570,6 +2510,7 @@ void NVRMOpen::publishGpuRegistryProperties() {
         _pciDevice->setProperty("NVTPCCount", static_cast<uint64_t>(_adapter->tpcCount), 32);
     }
     _pciDevice->setProperty("NVDisplayConnectedMask", static_cast<uint64_t>(_adapter->info.displayConnectedMask), 32);
+    _pciDevice->setProperty("NVBar1StaticBytes", _adapter->bar1StaticBytes, 64);
     _pciDevice->setProperty("NVRMArch", static_cast<uint64_t>(_adapter->info.arch), 32);
     _pciDevice->setProperty("NVRMSMVersion", static_cast<uint64_t>(_adapter->info.smVersion), 32);
     _pciDevice->setProperty("NVRMGspActive", _adapter->info.gspRmActive ? kOSBooleanTrue : kOSBooleanFalse);

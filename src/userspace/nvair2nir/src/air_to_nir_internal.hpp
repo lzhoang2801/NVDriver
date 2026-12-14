@@ -175,6 +175,14 @@ struct AirToNirConverter {
 
     std::unordered_map<uint32_t, nir_def *> ssa_map;
 
+    struct SharedMatrixTile {
+        nir_def *base;
+        uint32_t row_bytes;
+        nir_def *left[4] {};
+        nir_def *right[8] {};
+    };
+    std::unordered_map<nir_def *, SharedMatrixTile> shared_matrix_tiles;
+
     std::unordered_map<uint32_t, AggValue> agg_map;
 
     std::unordered_map<uint32_t, nir_variable *> cross_vars;
@@ -194,6 +202,8 @@ struct AirToNirConverter {
     std::unordered_map<uint32_t, const AirInst *> def_inst_map;
 
     std::unordered_set<uint32_t> readonly_ptrs;
+
+    nir_if *last_load_guard = nullptr;
 
     struct HwCbufPtr {
         uint8_t bank = 0;

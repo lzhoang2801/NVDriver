@@ -20,7 +20,7 @@ extern "C" {
 #define NVRM_EXPORT __attribute__((visibility("default")))
 #endif
 
-#define NVRM_OPEN_KPI_VERSION 8U
+#define NVRM_OPEN_KPI_VERSION 10U
 
 #define NVRM_EVENT_MASK_FIFO_COMPLETE (1U << 0)
 #define NVRM_EVENT_MASK_DISPLAY_HOTPLUG (1U << 1)
@@ -78,6 +78,7 @@ typedef struct NVRMGpuInfo {
     uint8_t nvencEngineCount;
     NVRMGpuClassTable classes;
     char chipName[64];
+    uint16_t chipset;
 } NVRMGpuInfo;
 
 typedef struct NVRMOpenAdapter NVRMOpenAdapter;
@@ -136,7 +137,6 @@ typedef struct NVRMChannelInfo {
 #define NVRM_MEM_FLAG_DEPTH_MASK (0x1FU << 10)
 #define NVRM_MEM_FLAG_BLOCK_LINEAR (1U << 15)
 #define NVRM_MEM_FLAG_SCANOUT (1U << 16)
-#define NVRM_MEM_FLAG_APP_BAR1 (1U << 17)
 
 typedef struct NVRMMemoryDesc {
     uint64_t sizeBytes;
@@ -361,6 +361,7 @@ NVRM_EXPORT IOReturn nvrm_kpi_vaspace_alloc(NVRMOpenAdapter *adapter,
                                             uint64_t vaSize,
                                             NVRMVASpaceHandle **outVaspace);
 
+NVRM_EXPORT void nvrm_kpi_vaspace_retain(NVRMVASpaceHandle *vaspace);
 NVRM_EXPORT void nvrm_kpi_vaspace_free(NVRMOpenAdapter *adapter, NVRMVASpaceHandle *vaspace);
 
 NVRM_EXPORT IOReturn nvrm_kpi_alloc_memory(NVRMOpenAdapter *adapter,
@@ -415,6 +416,8 @@ NVRM_EXPORT void nvrm_kpi_channel_free(NVRMOpenAdapter *adapter, NVRMChannelHand
 
 NVRM_EXPORT void nvrm_kpi_channel_kick_doorbell(NVRMOpenAdapter *adapter, NVRMChannelHandle *channel, uint32_t gpPut);
 
+// Offline means synchronous preemption succeeded but the replacement is unavailable.
+// Any other failure leaves the previous channel's access unresolved.
 NVRM_EXPORT IOReturn nvrm_kpi_channel_reset(NVRMOpenAdapter *adapter,
                                             NVRMChannelHandle *channel,
                                             uint32_t resetReason,
@@ -460,10 +463,8 @@ NVRM_EXPORT void nvrm_kpi_get_power_source(NVRMOpenAdapter *adapter, bool *outAc
 NVRM_EXPORT IOReturn nvrm_kpi_get_telemetry(NVRMOpenAdapter *adapter, NVRMGpuTelemetry *outTelemetry);
 
 #ifdef DEBUG
-NVRM_EXPORT bool nvrm_kpi_get_bar1_usage(NVRMOpenAdapter *adapter,
-                                         uint64_t *reserved,
-                                         uint64_t *total,
-                                         uint64_t *available);
+NVRM_EXPORT bool nvrm_kpi_get_bar1_usage(
+    NVRMOpenAdapter *adapter, uint64_t *reserved, uint64_t *total, uint64_t *available, uint64_t *largest);
 #endif
 
 NVRM_EXPORT IOReturn nvrm_kpi_get_live_telemetry(NVRMOpenAdapter *adapter, NVRMGpuTelemetry *outTelemetry);

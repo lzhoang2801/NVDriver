@@ -531,8 +531,7 @@ struct NVVideoSession {
             commandVa = upload.va + offsetof(NVVideoUpload, commands);
         }
         NVGpfifoWireEntry entry {commandVa, words, 1};
-        IOReturn rc =
-            decode->submitGpfifoWithPrologue(&entry, 1, true, &barrier, true, false, false, -1, 0, nullptr, 0);
+        IOReturn rc = decode->submitGpfifoWithPrologue(&entry, 1, true, &barrier, true, false, false, -1, 0);
         if (rc != kIOReturnSuccess)
             return rc;
         decode->incrementStamp();

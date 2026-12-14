@@ -163,7 +163,8 @@ static void emitFullscreenBlitPass(NVMTLDevice *dev,
         memcpy(cbSlab.cpuPtr, &fsCb, sizeof(fsCb));
         nvmtl_emit_bind_root_cbuf_graphics(hw, pb, cbSlab.gpuVa, NVMTL_STAGE_BIT_FRAGMENT);
     } else {
-        nvmtl_emit_root_cbuf_graphics(hw, pb, dev.drawCb0GpuVa, &fsCb, NVMTL_STAGE_BIT_FRAGMENT);
+        [cmdBuf markPushBufferError];
+        return;
     }
     nvmtl_emit_draw_primitives(hw, pb, NVMTL_PRIM_TRIANGLE, 0u, 3u, 1u, 0u);
 }
@@ -256,7 +257,8 @@ static void emitFullscreenDepthResolvePass(NVMTLDevice *dev,
         memcpy(cbSlab.cpuPtr, &fsCb, sizeof(fsCb));
         nvmtl_emit_bind_root_cbuf_graphics(hw, pb, cbSlab.gpuVa, NVMTL_STAGE_BIT_FRAGMENT);
     } else {
-        nvmtl_emit_root_cbuf_graphics(hw, pb, dev.drawCb0GpuVa, &fsCb, NVMTL_STAGE_BIT_FRAGMENT);
+        [cmdBuf markPushBufferError];
+        return;
     }
     nvmtl_emit_draw_primitives(hw, pb, NVMTL_PRIM_TRIANGLE, 0u, 3u, 1u, 0u);
 }
@@ -1169,7 +1171,7 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
 
 - (void)requireSlm:(uint32_t)slmBytesPerLane crs:(uint32_t)crsBytesPerWarp {
     if (!_isDetached) {
-        [_cmdBuf ensureSlmForBytesPerLane:slmBytesPerLane crsBytesPerWarp:crsBytesPerWarp];
+        [_cmdBuf recordSlmForBytesPerLane:slmBytesPerLane crsBytesPerWarp:crsBytesPerWarp];
         return;
     }
     if (slmBytesPerLane > _detReqSlm) {
@@ -1337,7 +1339,7 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
         [commandBuffer markPushBufferError];
     }
     if (_detReqSlm > 0u || _detReqCrs > 0u) {
-        [commandBuffer ensureSlmForBytesPerLane:_detReqSlm crsBytesPerWarp:_detReqCrs];
+        [commandBuffer recordSlmForBytesPerLane:_detReqSlm crsBytesPerWarp:_detReqCrs];
     }
     for (id res in _detachedResources) {
         [commandBuffer trackResource:res];
@@ -1410,6 +1412,14 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
     for (uint32_t k = 0u; k < n; ++k) {
         nvmtl_emit_bind_cbuf_graphics(
             _nvDevice.hwInfo, pb, 1u + k, bindings[k].va, bindings[k].size, stageMask, (k + 1u == n));
+    }
+}
+
+- (void)failRootAllocation {
+    if (_isDetached) {
+        _detOverflowError = YES;
+    } else {
+        [_cmdBuf markPushBufferError];
     }
 }
 
@@ -1516,8 +1526,8 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
             _lastVsCbVa = vsSlab.gpuVa;
             nvmtl_emit_bind_root_cbuf_graphics(_nvDevice.hwInfo, pb, vsSlab.gpuVa, NVMTL_STAGE_BIT_VERTEX);
         } else {
-            _lastVsCbVa = _nvDevice.drawCb0GpuVa;
-            nvmtl_emit_root_cbuf_graphics(_nvDevice.hwInfo, pb, _lastVsCbVa, &_vsCbuf, NVMTL_STAGE_BIT_VERTEX);
+            [self failRootAllocation];
+            return;
         }
         if (_pipeline) {
             [self bindStageHwCbufs:_pipeline.vsHwCbufs
@@ -1534,8 +1544,8 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
             memcpy(fsSlab.cpuPtr, &_fsCbuf, sizeof(_fsCbuf));
             nvmtl_emit_bind_root_cbuf_graphics(_nvDevice.hwInfo, pb, fsSlab.gpuVa, NVMTL_STAGE_BIT_FRAGMENT);
         } else {
-            nvmtl_emit_root_cbuf_graphics(
-                _nvDevice.hwInfo, pb, _nvDevice.drawCb0GpuVa, &_fsCbuf, NVMTL_STAGE_BIT_FRAGMENT);
+            [self failRootAllocation];
+            return;
         }
         if (_pipeline) {
             [self bindStageHwCbufs:_pipeline.fsHwCbufs
@@ -1696,8 +1706,8 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
                 _lastObjCbVa = objSlab.gpuVa;
                 nvmtl_emit_bind_root_cbuf_graphics(_nvDevice.hwInfo, pb, _lastObjCbVa, NVMTL_STAGE_BIT_OBJECT);
             } else {
-                _lastObjCbVa = _nvDevice.drawCb0GpuVa;
-                nvmtl_emit_root_cbuf_graphics(_nvDevice.hwInfo, pb, _lastObjCbVa, &_objCbuf, NVMTL_STAGE_BIT_OBJECT);
+                [self failRootAllocation];
+                return;
             }
             [self bindStageHwCbufs:_pipeline.objHwCbufs
                       fromRootCbuf:&_objCbuf
@@ -1713,8 +1723,8 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
                 _lastMeshCbVa = meshSlab.gpuVa;
                 nvmtl_emit_bind_root_cbuf_graphics(_nvDevice.hwInfo, pb, _lastMeshCbVa, NVMTL_STAGE_BIT_MESH);
             } else {
-                _lastMeshCbVa = _nvDevice.drawCb0GpuVa;
-                nvmtl_emit_root_cbuf_graphics(_nvDevice.hwInfo, pb, _lastMeshCbVa, &_meshCbuf, NVMTL_STAGE_BIT_MESH);
+                [self failRootAllocation];
+                return;
             }
             [self bindStageHwCbufs:_pipeline.meshHwCbufs
                       fromRootCbuf:&_meshCbuf
@@ -1755,9 +1765,8 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
                 _lastMeshCbVa = meshSlab.gpuVa;
                 nvmtl_emit_bind_root_cbuf_graphics(_nvDevice.hwInfo, pb, _lastMeshCbVa, NVMTL_STAGE_BIT_OBJECT);
             } else {
-                _lastObjCbVa = _nvDevice.drawCb0GpuVa;
-                _lastMeshCbVa = _nvDevice.drawCb0GpuVa;
-                nvmtl_emit_root_cbuf_graphics(_nvDevice.hwInfo, pb, _lastMeshCbVa, &_meshCbuf, NVMTL_STAGE_BIT_OBJECT);
+                [self failRootAllocation];
+                return;
             }
             [self bindStageHwCbufs:_pipeline.meshHwCbufs
                       fromRootCbuf:&_meshCbuf
@@ -1773,8 +1782,8 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
             memcpy(fsSlab.cpuPtr, &_fsCbuf, sizeof(_fsCbuf));
             nvmtl_emit_bind_root_cbuf_graphics(_nvDevice.hwInfo, pb, fsSlab.gpuVa, NVMTL_STAGE_BIT_FRAGMENT);
         } else {
-            nvmtl_emit_root_cbuf_graphics(
-                _nvDevice.hwInfo, pb, _nvDevice.drawCb0GpuVa, &_fsCbuf, NVMTL_STAGE_BIT_FRAGMENT);
+            [self failRootAllocation];
+            return;
         }
         [self bindStageHwCbufs:_pipeline.fsHwCbufs fromRootCbuf:&_fsCbuf stageMask:NVMTL_STAGE_BIT_FRAGMENT pushBuf:pb];
         _fsCbufDirty = false;
@@ -3777,6 +3786,38 @@ static unsigned splitDispatchGrid(NVMTLDispatchBox (&boxes)[8], const uint32_t g
     return count;
 }
 
+static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
+                                    NSUInteger threads,
+                                    uint32_t mask,
+                                    const NSUInteger *lengths,
+                                    uint32_t &previousMask,
+                                    NVMTLRootCbuf &root,
+                                    uint32_t &bytes) {
+    if (threads == 0u || threads > 1024u || mask >> NV_ROOT_CBUF_MAX_TG_BUFFERS) {
+        return false;
+    }
+    const uint64_t scratch = ((threads + 31u) & ~31ull) * res->smem_scratch_per_thread;
+    uint64_t cursor = ((scratch > res->smem_size ? scratch : res->smem_size) + 15u) & ~15ull;
+    // Clear slots from the previous pipeline even when the new shader has no dynamic storage.
+    uint32_t slots = mask | previousMask;
+    while (slots) {
+        const unsigned i = __builtin_ctz(slots);
+        slots &= slots - 1u;
+        const NSUInteger length = (mask & (1u << i)) ? lengths[i] : 0u;
+        if (length > UINT32_MAX || cursor > UINT32_MAX) {
+            return false;
+        }
+        root.tg_offsets[i] = length ? static_cast<uint32_t>(cursor) : 0u;
+        cursor += (length + 15u) & ~15ull;
+    }
+    if (cursor > UINT32_MAX) {
+        return false;
+    }
+    previousMask = mask;
+    bytes = static_cast<uint32_t>(cursor);
+    return true;
+}
+
 @implementation NVMTLComputeCommandEncoder {
     NVMTLCommandBuffer *_cmdBuf;
     NVMTLDevice *_nvDevice;
@@ -3787,7 +3828,7 @@ static unsigned splitDispatchGrid(NVMTLDispatchBox (&boxes)[8], const uint32_t g
     __strong id<MTLTexture> _csTexObjs[NV_ROOT_CBUF_MAX_TEXTURES];
     uint64_t _csBufBaseVa[NV_ROOT_CBUF_MAX_BUFFERS];
     uint64_t _csBufLen[NV_ROOT_CBUF_MAX_BUFFERS];
-    uint32_t _tgMemLengths[NV_ROOT_CBUF_MAX_TG_BUFFERS];
+    NSUInteger _tgMemLengths[NV_ROOT_CBUF_MAX_TG_BUFFERS];
     uint32_t _boundBufMask;
     uint64_t _boundTexMask[2];
     NVMTLRangeSet _explicitReadBufRanges;
@@ -3797,7 +3838,7 @@ static unsigned splitDispatchGrid(NVMTLDispatchBox (&boxes)[8], const uint32_t g
     bool _hasExplicitRanges;
     bool _explicitUnknownWrite;
     bool _nullBufferBindsEnabled;
-    bool _tgOffsetsDirty;
+    uint32_t _tgOffsetMask;
     NSMutableArray *_sampleBufRefs;
     std::vector<NVMTLEndSampleOp> _endSampleOps;
 }
@@ -3825,7 +3866,7 @@ static unsigned splitDispatchGrid(NVMTLDispatchBox (&boxes)[8], const uint32_t g
     _hasExplicitRanges = false;
     _explicitUnknownWrite = false;
     _nullBufferBindsEnabled = false;
-    _tgOffsetsDirty = false;
+    _tgOffsetMask = 0u;
     _boundBufMask = 0u;
     _boundTexMask[0] = 0ull;
     _boundTexMask[1] = 0ull;
@@ -4040,7 +4081,7 @@ static unsigned splitDispatchGrid(NVMTLDispatchBox (&boxes)[8], const uint32_t g
     if (index >= NV_ROOT_CBUF_MAX_TG_BUFFERS) {
         return;
     }
-    _tgMemLengths[index] = static_cast<uint32_t>((length + 15u) & ~static_cast<NSUInteger>(15u));
+    _tgMemLengths[index] = length;
 }
 
 - (void)dispatchGridGroups:(MTLSize)groups gridThreads:(MTLSize)gridThreads threadsPerGroup:(MTLSize)threadsPerGroup {
@@ -4167,25 +4208,11 @@ static unsigned splitDispatchGrid(NVMTLDispatchBox (&boxes)[8], const uint32_t g
         }
     }
 
-    const uint32_t dynScratchSmem = res->smem_scratch_per_thread
-                                        ? (((static_cast<uint32_t>(totalTgThreads) + 31u) & ~31u) *
-                                           static_cast<uint32_t>(res->smem_scratch_per_thread))
-                                        : 0u;
-    const uint32_t tgBindMask = summary->tgBindMask;
-    uint32_t smemCursor = ((res->smem_size > dynScratchSmem ? res->smem_size : dynScratchSmem) + 15u) & ~15u;
-    if (tgBindMask != 0u) {
-        for (uint32_t i = 0u; i < NV_ROOT_CBUF_MAX_TG_BUFFERS; ++i) {
-            if ((tgBindMask & (1u << i)) != 0u && _tgMemLengths[i] > 0u) {
-                _cbuf.tg_offsets[i] = smemCursor;
-                smemCursor += _tgMemLengths[i];
-            } else {
-                _cbuf.tg_offsets[i] = 0u;
-            }
-        }
-        _tgOffsetsDirty = true;
-    } else if (_tgOffsetsDirty) {
-        memset(_cbuf.tg_offsets, 0, sizeof(_cbuf.tg_offsets));
-        _tgOffsetsDirty = false;
+    uint32_t smemCursor = 0u;
+    if (!layoutThreadgroupMemory(
+            res, totalTgThreads, summary->tgBindMask, _tgMemLengths, _tgOffsetMask, _cbuf, smemCursor)) {
+        [_cmdBuf markComputePipelineError];
+        return;
     }
 
     _cbuf.rodata_va = slice.rodataGpuVa;
@@ -4220,9 +4247,12 @@ static unsigned splitDispatchGrid(NVMTLDispatchBox (&boxes)[8], const uint32_t g
         return;
     }
 
-    memcpy(cbSlab.cpuPtr, &_cbuf, sizeof(_cbuf));
+    // Split dispatches must never read their first root back through a WC mapping.
+    const NVMTLRootCbuf *root = &_cbuf;
+    NVMTLRootCbuf storageRoot;
     if (__builtin_expect(hasWritableMsaaTex, 0)) {
-        auto *dstCb = static_cast<NVMTLRootCbuf *>(cbSlab.cpuPtr);
+        storageRoot = _cbuf;
+        root = &storageRoot;
         for (uint32_t word = 0u; word < 2u; ++word) {
             uint64_t tmask =
                 (numBindings == 0u) ? _boundTexMask[word] : (_boundTexMask[word] & summary->activeTexMask[word]);
@@ -4234,7 +4264,7 @@ static unsigned splitDispatchGrid(NVMTLDispatchBox (&boxes)[8], const uint32_t g
                 if ((acc & kNVMTLResAccessWrite) != 0u && _csTexObjs[i] && [_csTexObjs[i] isKindOfClass:sClsTex]) {
                     NVMTLTexture *nvTex = static_cast<NVMTLTexture *>(_csTexObjs[i]);
                     if (nvTex.hwLayout && nvTex.hwLayout->sample_count > 1u) {
-                        dstCb->textures[i] = nvTex.storageTextureHandle;
+                        storageRoot.textures[i] = nvTex.storageTextureHandle;
                     }
                 }
             }
@@ -4267,7 +4297,7 @@ static unsigned splitDispatchGrid(NVMTLDispatchBox (&boxes)[8], const uint32_t g
     }
 
     NVMTLComputeHazardState *hz = [_cmdBuf computeHazardState];
-    [_cmdBuf ensureSlmForBytesPerLane:res->slm_size crsBytesPerWarp:res->crs_size];
+    [_cmdBuf recordSlmForBytesPerLane:res->slm_size crsBytesPerWarp:res->crs_size];
     NVMTLPushBuf *pb =
         [_cmdBuf ensurePushSpaceDwords:((res->reflection.num_hw_cbufs > 0u) ? 160u : 32u) + 12u * (count - 1u)];
     if (!pb) {
@@ -4336,9 +4366,7 @@ static unsigned splitDispatchGrid(NVMTLDispatchBox (&boxes)[8], const uint32_t g
     // Prepare every immutable root and QMD before publishing any part of the logical dispatch.
     for (unsigned i = 0; i < count; ++i) {
         auto *dstCb = static_cast<NVMTLRootCbuf *>(cbSlab.cpuPtr) + i;
-        if (i != 0u) {
-            memcpy(dstCb, cbSlab.cpuPtr, sizeof(_cbuf));
-        }
+        memcpy(dstCb, root, sizeof(*root));
         if (nonuniform) {
             for (unsigned axis = 0; axis < 3; ++axis) {
                 dstCb->group_origin[axis] = boxes[i].origin[axis];
@@ -4458,6 +4486,12 @@ static unsigned splitDispatchGrid(NVMTLDispatchBox (&boxes)[8], const uint32_t g
     }
     [_cmdBuf trackResource:prepSlice.backingBuffer access:kNVMTLResAccessRead];
 
+    if (threadsPerThreadgroup.width > 1024u ||
+        threadsPerThreadgroup.height > 1024u ||
+        threadsPerThreadgroup.depth > 64u) {
+        [_cmdBuf markComputePipelineError];
+        return;
+    }
     const NSUInteger totalTgThreads = (threadsPerThreadgroup.width ? threadsPerThreadgroup.width : 1u) *
                                       (threadsPerThreadgroup.height ? threadsPerThreadgroup.height : 1u) *
                                       (threadsPerThreadgroup.depth ? threadsPerThreadgroup.depth : 1u);
@@ -4485,29 +4519,11 @@ static unsigned splitDispatchGrid(NVMTLDispatchBox (&boxes)[8], const uint32_t g
             [_cmdBuf trackResource:_csTexObjs[i] access:kNVMTLResAccessReadWrite];
     }
 
-    const uint32_t totalIndTgThreads =
-        static_cast<uint32_t>((threadsPerThreadgroup.width ? threadsPerThreadgroup.width : 1u) *
-                              (threadsPerThreadgroup.height ? threadsPerThreadgroup.height : 1u) *
-                              (threadsPerThreadgroup.depth ? threadsPerThreadgroup.depth : 1u));
-    const uint32_t dynIndScratchSmem =
-        res->smem_scratch_per_thread
-            ? (((totalIndTgThreads + 31u) & ~31u) * static_cast<uint32_t>(res->smem_scratch_per_thread))
-            : 0u;
-    const uint32_t indTgBindMask = summary->tgBindMask;
-    uint32_t smemCursor = ((res->smem_size > dynIndScratchSmem ? res->smem_size : dynIndScratchSmem) + 15u) & ~15u;
-    if (indTgBindMask != 0u) {
-        for (uint32_t i = 0u; i < NV_ROOT_CBUF_MAX_TG_BUFFERS; ++i) {
-            if ((indTgBindMask & (1u << i)) != 0u && _tgMemLengths[i] > 0u) {
-                _cbuf.tg_offsets[i] = smemCursor;
-                smemCursor += _tgMemLengths[i];
-            } else {
-                _cbuf.tg_offsets[i] = 0u;
-            }
-        }
-        _tgOffsetsDirty = true;
-    } else if (_tgOffsetsDirty) {
-        memset(_cbuf.tg_offsets, 0, sizeof(_cbuf.tg_offsets));
-        _tgOffsetsDirty = false;
+    uint32_t smemCursor = 0u;
+    if (!layoutThreadgroupMemory(
+            res, totalTgThreads, summary->tgBindMask, _tgMemLengths, _tgOffsetMask, _cbuf, smemCursor)) {
+        [_cmdBuf markComputePipelineError];
+        return;
     }
 
     _cbuf.rodata_va = targetSlice.rodataGpuVa;
@@ -4549,7 +4565,7 @@ static unsigned splitDispatchGrid(NVMTLDispatchBox (&boxes)[8], const uint32_t g
     uint32_t reqSlm = (res->slm_size > prepRes->slm_size) ? res->slm_size : prepRes->slm_size;
     uint32_t reqCrs = (res->crs_size > prepRes->crs_size) ? res->crs_size : prepRes->crs_size;
     NVMTLComputeHazardState *hz = [_cmdBuf computeHazardState];
-    [_cmdBuf ensureSlmForBytesPerLane:reqSlm crsBytesPerWarp:reqCrs];
+    [_cmdBuf recordSlmForBytesPerLane:reqSlm crsBytesPerWarp:reqCrs];
     NVMTLPushBuf *pb = [_cmdBuf ensurePushSpaceDwords:(res->reflection.num_hw_cbufs > 0u) ? 192u : 64u];
     if (hz->hasDispatched && _dispatchType == MTLDispatchTypeSerial) {
         nvmtl_emit_compute_barrier(_nvDevice.hwInfo, pb);
@@ -4798,7 +4814,7 @@ static unsigned splitDispatchGrid(NVMTLDispatchBox (&boxes)[8], const uint32_t g
             reqCrs = _pipeline.airResult->crs_size;
     }
     NVMTLComputeHazardState *hz = [_cmdBuf computeHazardState];
-    [_cmdBuf ensureSlmForBytesPerLane:reqSlm crsBytesPerWarp:reqCrs];
+    [_cmdBuf recordSlmForBytesPerLane:reqSlm crsBytesPerWarp:reqCrs];
     NVMTLPushBuf *pb = [_cmdBuf ensurePushSpaceDwords:40u];
     if (hz->hasDispatched && _dispatchType == MTLDispatchTypeSerial) {
         nvmtl_emit_compute_barrier(_nvDevice.hwInfo, pb);
@@ -4978,11 +4994,14 @@ static unsigned splitDispatchGrid(NVMTLDispatchBox (&boxes)[8], const uint32_t g
         nvmtl_emit_timestamp_compute(_nvDevice.hwInfo, [_cmdBuf ensurePushSpaceDwords:16u], va, true);
     }
     _endSampleOps.clear();
-    for (uint32_t i = 0u; i < NV_ROOT_CBUF_MAX_BUFFERS; ++i) {
-        _csBufObjs[i] = nil;
+    for (uint32_t mask = _boundBufMask; mask != 0u; mask &= mask - 1u) {
+        _csBufObjs[__builtin_ctz(mask)] = nil;
     }
-    for (uint32_t i = 0u; i < NV_ROOT_CBUF_MAX_TEXTURES; ++i) {
-        _csTexObjs[i] = nil;
+    for (uint32_t word = 0u; word < 2u; ++word) {
+        for (uint64_t mask = _boundTexMask[word]; mask != 0ull; mask &= mask - 1ull) {
+            const uint32_t bit = static_cast<uint32_t>(__builtin_ctzll(mask));
+            _csTexObjs[(word << 6) | bit] = nil;
+        }
     }
     _explicitReadBufRanges.clear();
     _explicitWriteBufRanges.clear();
@@ -5087,7 +5106,7 @@ enum class NVMTLBlitLastEngine : uint8_t {
     }
     [_cmdBuf markUsedNonCopyEngine];
     [_cmdBuf trackResource:slice.backingBuffer access:kNVMTLResAccessRead];
-    [_cmdBuf ensureSlmForBytesPerLane:res->slm_size crsBytesPerWarp:res->crs_size];
+    [_cmdBuf recordSlmForBytesPerLane:res->slm_size crsBytesPerWarp:res->crs_size];
 
     static constexpr uint64_t kMaxChunkBytes = 1ull << 30;
     BOOL firstChunk = YES;
@@ -5156,7 +5175,7 @@ enum class NVMTLBlitLastEngine : uint8_t {
     }
     [_cmdBuf markUsedNonCopyEngine];
     [_cmdBuf trackResource:slice.backingBuffer access:kNVMTLResAccessRead];
-    [_cmdBuf ensureSlmForBytesPerLane:res->slm_size crsBytesPerWarp:res->crs_size];
+    [_cmdBuf recordSlmForBytesPerLane:res->slm_size crsBytesPerWarp:res->crs_size];
 
     static constexpr uint64_t kMaxChunkBytes = 1ull << 30;
     BOOL firstChunk = YES;

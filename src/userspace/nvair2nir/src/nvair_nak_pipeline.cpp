@@ -47,100 +47,17 @@ void release_glsl_types() {
     }
 }
 
-bool populate_device_info(const NVAirDeviceDesc &desc, struct nv_device_info &dev) {
-    static const uint16_t kAmpereSmem[10] {0, 8, 16, 32, 64, 100, 132, 164, 196, 228};
-
-    std::memset(&dev, 0, sizeof(dev));
-    dev.sm = desc.sm;
-    dev.type = NV_DEVICE_TYPE_DIS;
-    dev.mp_per_tpc = 2;
-    dev.cls_eng2d = 0x902d;
-    dev.cls_m2mf = 0x9039;
-    dev.vram_size_B = desc.vram_bytes;
-
-    switch (desc.sm) {
-    case 75:
-        dev.chipset = desc.chipset ? desc.chipset : 0x162;
-        dev.max_warps_per_mp = 32;
-        dev.max_blocks_per_mp = 16;
-        dev.cls_gpfifo = desc.cls_gpfifo ? desc.cls_gpfifo : 0xc46f;
-        dev.cls_copy = desc.cls_copy ? desc.cls_copy : 0xc5b5;
-        dev.cls_eng3d = desc.cls_eng3d ? desc.cls_eng3d : 0xc597;
-        dev.cls_compute = desc.cls_compute ? desc.cls_compute : 0xc5c0;
-        dev.sm_smem_sizes_kB[0] = 32;
-        dev.sm_smem_sizes_kB[1] = 64;
-        dev.sm_smem_size_count = 2;
-        dev.max_smem_per_wg_kB = 64;
-        dev.tpc_count = desc.tpc_count ? desc.tpc_count : 36;
-        return true;
-    case 80:
-        dev.chipset = desc.chipset ? desc.chipset : 0x170;
-        dev.max_warps_per_mp = 64;
-        dev.max_blocks_per_mp = 32;
-        dev.cls_gpfifo = desc.cls_gpfifo ? desc.cls_gpfifo : 0xc56f;
-        dev.cls_copy = desc.cls_copy ? desc.cls_copy : 0xc6b5;
-        dev.cls_eng3d = desc.cls_eng3d ? desc.cls_eng3d : 0xc697;
-        dev.cls_compute = desc.cls_compute ? desc.cls_compute : 0xc6c0;
-        std::memcpy(dev.sm_smem_sizes_kB, kAmpereSmem, 8 * sizeof(uint16_t));
-        dev.sm_smem_size_count = 8;
-        dev.max_smem_per_wg_kB = 164;
-        dev.tpc_count = desc.tpc_count ? desc.tpc_count : 64;
-        return true;
-    case 86:
-        dev.chipset = desc.chipset ? desc.chipset : 0x172;
-        dev.max_warps_per_mp = 48;
-        dev.max_blocks_per_mp = 16;
-        dev.cls_gpfifo = desc.cls_gpfifo ? desc.cls_gpfifo : 0xc56f;
-        dev.cls_copy = desc.cls_copy ? desc.cls_copy : 0xc7b5;
-        dev.cls_eng3d = desc.cls_eng3d ? desc.cls_eng3d : 0xc797;
-        dev.cls_compute = desc.cls_compute ? desc.cls_compute : 0xc7c0;
-        std::memcpy(dev.sm_smem_sizes_kB, kAmpereSmem, 6 * sizeof(uint16_t));
-        dev.sm_smem_size_count = 6;
-        dev.max_smem_per_wg_kB = 100;
-        dev.tpc_count = desc.tpc_count ? desc.tpc_count : 42;
-        return true;
-    case 89:
-        dev.chipset = desc.chipset ? desc.chipset : 0x192;
-        dev.max_warps_per_mp = 48;
-        dev.max_blocks_per_mp = 24;
-        dev.cls_gpfifo = desc.cls_gpfifo ? desc.cls_gpfifo : 0xc56f;
-        dev.cls_copy = desc.cls_copy ? desc.cls_copy : 0xc7b5;
-        dev.cls_eng3d = desc.cls_eng3d ? desc.cls_eng3d : 0xc997;
-        dev.cls_compute = desc.cls_compute ? desc.cls_compute : 0xc9c0;
-        std::memcpy(dev.sm_smem_sizes_kB, kAmpereSmem, 6 * sizeof(uint16_t));
-        dev.sm_smem_size_count = 6;
-        dev.max_smem_per_wg_kB = 100;
-        dev.tpc_count = desc.tpc_count ? desc.tpc_count : 72;
-        return true;
-    case 100:
-        dev.chipset = desc.chipset ? desc.chipset : 0x1a0;
-        dev.max_warps_per_mp = 64;
-        dev.max_blocks_per_mp = 32;
-        dev.cls_gpfifo = desc.cls_gpfifo ? desc.cls_gpfifo : 0xc96f;
-        dev.cls_copy = desc.cls_copy ? desc.cls_copy : 0xc9b5;
-        dev.cls_eng3d = desc.cls_eng3d ? desc.cls_eng3d : 0xcd97;
-        dev.cls_compute = desc.cls_compute ? desc.cls_compute : 0xcdc0;
-        std::memcpy(dev.sm_smem_sizes_kB, kAmpereSmem, 10 * sizeof(uint16_t));
-        dev.sm_smem_size_count = 10;
-        dev.max_smem_per_wg_kB = 228;
-        dev.tpc_count = desc.tpc_count ? desc.tpc_count : 128;
-        return true;
-    case 120:
-        dev.chipset = desc.chipset ? desc.chipset : 0x1b2;
-        dev.max_warps_per_mp = 48;
-        dev.max_blocks_per_mp = 24;
-        dev.cls_gpfifo = desc.cls_gpfifo ? desc.cls_gpfifo : 0xca6f;
-        dev.cls_copy = desc.cls_copy ? desc.cls_copy : 0xcab5;
-        dev.cls_eng3d = desc.cls_eng3d ? desc.cls_eng3d : 0xce97;
-        dev.cls_compute = desc.cls_compute ? desc.cls_compute : 0xcec0;
-        std::memcpy(dev.sm_smem_sizes_kB, kAmpereSmem, 6 * sizeof(uint16_t));
-        dev.sm_smem_size_count = 6;
-        dev.max_smem_per_wg_kB = 99;
-        dev.tpc_count = desc.tpc_count ? desc.tpc_count : 96;
-        return true;
-    default:
-        return false;
-    }
+// A per-pipeline option may restrict the device, never enable an absent unit.
+// Apply the same effective option before both compilation and archive key generation.
+static const NVAirCompileOptions *effective_options(const NVAirCompiler *compiler,
+                                                    const NVAirCompileOptions *opts,
+                                                    NVAirCompileOptions &storage) {
+    if (compiler->matrix_k || (opts && opts->disable_tensor_cores))
+        return opts;
+    if (opts)
+        storage = *opts;
+    storage.disable_tensor_cores = true;
+    return &storage;
 }
 
 ResultHolder *alloc_error_result(NVAirStatus status, uint8_t sm, const std::string &msg) {
@@ -435,13 +352,18 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
     }
     *out_result = nullptr;
 
+    NVAirCompileOptions effective {};
+    opts = effective_options(compiler, opts, effective);
+    const uint8_t matrix_k = opts && opts->disable_tensor_cores ? 0u : compiler->matrix_k;
     uint8_t cache_key[32] {};
     nvair::compute_compile_cache_key(compiler->dev.sm, compiler->dev.chipset, bc, bc_size, opts, cache_key);
 
     const bool want_cache = opts && opts->cache_dir && opts->cache_dir[0] && !opts->skip_cache && !opts->dump_nir;
     if (want_cache) {
         nvair::CacheRecord rec;
-        if (nvair::cache_load_record(opts->cache_dir, cache_key, rec)) {
+        if (nvair::cache_load_record(opts->cache_dir, cache_key, rec) &&
+            rec.sm == compiler->dev.sm &&
+            (rec.matrix_usage == NVAIR_MATRIX_NONE || matrix_k)) {
             auto *h = new ResultHolder();
             fill_pub_from_cache(h, rec, cache_key);
             *out_result = &h->pub;
@@ -559,6 +481,7 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
     }
 
     refl.can_pair_threadgroups = can_pair_threadgroups(nir);
+    refl.prefer_unsplit_single_warp = 0;
 
     struct CompilePolicy {
         bool allow_partial_scratch_promote;
@@ -592,6 +515,8 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
     NVAirStatus preflight_err_st = NVAIR_OK;
     std::string preflight_err_msg;
 
+    // Conservatively include every candidate that reaches NAK, including a register-pressure retry.
+    bool requires_matrix = false;
     auto compile_candidate = [&](nir_shader *cand,
                                  const CompilePolicy &pol,
                                  nvair::FixedCbufReads &reads,
@@ -653,7 +578,7 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
         nvair_mark_dont_unroll_barrier_loops(cand);
         {
             std::string verr;
-            NVAirStatus vst = nvair_validate_nir_for_nak(cand, &compiler->dev, false, verr);
+            NVAirStatus vst = nvair_validate_nir_for_nak(cand, &compiler->dev, false, verr, matrix_k);
             if (vst != NVAIR_OK) {
                 preflight_err_st = vst;
                 preflight_err_msg = verr;
@@ -662,6 +587,10 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
             }
         }
         run_nak_preprocess_preserving_barriers(cand, compiler->nak);
+
+        if (cand->info.stage == MESA_SHADER_COMPUTE) {
+            nvair_opt_predicate_zero_loads(cand, refl, reads);
+        }
 
         if (cand->info.stage == MESA_SHADER_COMPUTE && !pol.max_unroll_override) {
             nvair_opt_strip_mine_reads(cand);
@@ -722,15 +651,31 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
             return nullptr;
         }
 
-        if (compiler->dev.sm >= 75u) {
-            nvair_opt_canonicalize_disjoint_ior_addr(cand);
-            nvair_opt_fuse_dp4a(cand);
+        nvair_opt_canonicalize_disjoint_ior_addr(cand);
+        nvair_opt_fuse_dp4a(cand);
+        if (matrix_k) {
             nvair_opt_fold_ldsm_movm(cand);
             nvair_opt_fuse_hmma_m16(cand);
+            if (matrix_k >= 16u)
+                nvair_opt_fuse_hmma_k16(cand);
         }
-        if (compiler->dev.sm >= 80u) {
-            nvair_opt_fuse_hmma_k16(cand, compiler->dev.sm);
+
+        // Fold uniform tile addresses before subgroup ID becomes arithmetic on the local thread index.
+        if (cand->info.stage == MESA_SHADER_COMPUTE &&
+            cand->info.shared_size &&
+            cand->info.uses_wide_subgroup_intrinsics &&
+            BITSET_TEST(cand->info.system_values_read, SYSTEM_VALUE_SUBGROUP_ID)) {
+            nir_lower_subgroups_options sg {};
+            sg.subgroup_size = 32;
+            sg.ballot_bit_size = 32;
+            sg.ballot_components = 1;
+            if (nir_opt_uniform_subgroup(cand, &sg))
+                nir_opt_dce(cand);
         }
+
+        // Four loop-carried values can push a 64-warp target past its 32-register occupancy limit.
+        if (cand->info.stage == MESA_SHADER_COMPUTE && compiler->dev.max_warps_per_mp <= 48u)
+            nvair_opt_pipeline_tiles(cand);
 
         // Split 64-bit phis into 32-bit halves so late peephole_select inside NAK postprocess
         // cannot synthesize 64-bit bcsel after nir_lower_int64 has already run.
@@ -758,7 +703,7 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
 
         {
             std::string verr;
-            NVAirStatus vst = nvair_validate_nir_for_nak(cand, &compiler->dev, true, verr);
+            NVAirStatus vst = nvair_validate_nir_for_nak(cand, &compiler->dev, true, verr, matrix_k, &requires_matrix);
             if (vst == NVAIR_OK && cand->info.stage != MESA_SHADER_COMPUTE) {
                 vst = nvair_validate_sph_for_nak(&compiler->dev, cand, verr);
             }
@@ -875,7 +820,12 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
             return std::min<uint32_t>(code->info.max_warps_per_sm, shared_bytes / (32u * frame));
         };
         const uint32_t original_warps = resident_warps(bin, smem_scratch_per_thread);
-        if (original_warps < bin->info.max_warps_per_sm) {
+        // A one-warp group cannot benefit from a smaller frame once resident blocks are saturated.
+        const bool block_limited =
+            variable && compiler->dev.max_blocks_per_mp && original_warps >= compiler->dev.max_blocks_per_mp;
+        const bool single_warp =
+            opts && opts->max_total_threads_per_threadgroup && opts->max_total_threads_per_threadgroup <= 32u;
+        if (original_warps < bin->info.max_warps_per_sm && !(block_limited && single_warp)) {
             uint32_t split_accesses = 0u;
             uint16_t split_frame = 0u;
             nvair::FixedCbufReads split_reads {};
@@ -890,6 +840,7 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
                 std::swap(bin, alt);
                 reads = split_reads;
                 smem_scratch_per_thread = split_frame;
+                refl.prefer_unsplit_single_warp = block_limited;
 #ifdef DEBUG
                 if (opts && opts->dump_nir) {
                     nir_dump += "\nprivate_stack_split_accesses=" + std::to_string(split_accesses) + "\n";
@@ -998,6 +949,7 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
     h->pub.nir_str = h->nir_str.empty() ? nullptr : h->nir_str.c_str();
     std::memcpy(h->pub.cache_key, cache_key, 32);
     h->pub.cache_hit = false;
+    h->pub.matrix_usage = requires_matrix ? NVAIR_MATRIX_REQUIRED : NVAIR_MATRIX_NONE;
     reads.apply(refl);
     h->pub.reflection = refl;
 
@@ -1036,7 +988,8 @@ NVAirCompiler *nvair_compiler_create_for_device(const NVAirDeviceDesc *desc) {
         return nullptr;
     }
     struct nv_device_info dev;
-    if (!nvair::populate_device_info(*desc, dev)) {
+    uint8_t matrix_k = 0;
+    if (!nv_build_device_info(desc, &dev, &matrix_k)) {
         return nullptr;
     }
     nvair::acquire_glsl_types();
@@ -1048,6 +1001,7 @@ NVAirCompiler *nvair_compiler_create_for_device(const NVAirDeviceDesc *desc) {
     auto *c = new NVAirCompiler();
     c->dev = dev;
     c->nak = nak;
+    c->matrix_k = matrix_k;
     return c;
 }
 
@@ -1188,6 +1142,8 @@ static NVAirStatus compute_archive_key(NVAirCompiler *compiler,
             return NVAIR_ERR_INVALID_ARG;
         }
     }
+    NVAirCompileOptions effective {};
+    options = nvair::effective_options(compiler, options, effective);
     nvair::compute_compile_cache_key(
         compiler->dev.sm, compiler->dev.chipset, bc, bc_size, options, out_key, archive_version);
     return NVAIR_OK;
@@ -1318,6 +1274,9 @@ NVAirStatus nvair_fill_qmd(const NVAirCompiler *compiler,
     }
     if (result->stage != NVAIR_STAGE_COMPUTE) {
         return NVAIR_ERR_INVALID_ARG;
+    }
+    if (result->sm != compiler->dev.sm || (result->matrix_usage == NVAIR_MATRIX_REQUIRED && !compiler->matrix_k)) {
+        return NVAIR_ERR_UNSUPPORTED_SM;
     }
     const uint32_t req = nak_qmd_size_B(&compiler->dev);
     if (qmd_size != req) {
