@@ -15,8 +15,231 @@
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
+#include <objc/runtime.h>
 #include <sys/stat.h>
 #include <time.h>
+
+static Class nvmtl_webkit_preferences_class;
+static id nvmtl_webkit_video_feature;
+static const void *nvmtl_webkit_video_key;
+static id nvmtl_webkit_vp9_feature;
+static const void *nvmtl_webkit_vp9_key;
+static void (*nvmtl_webkit_set_ephemeral_bool)(const void *, bool, const void *);
+static uint64_t (*nvmtl_webkit_type_id)(const void *);
+static uint64_t nvmtl_webkit_preferences_type_id;
+static id (*nvmtl_webkit_get_preferences)(id, SEL);
+static void (*nvmtl_webkit_set_preferences)(id, SEL, id);
+
+static void nvmtl_register_vp9_supplemental_decoder(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        using RegisterFn = void (*)(uint32_t);
+        auto fn = reinterpret_cast<RegisterFn>(dlsym(RTLD_DEFAULT, "VTRegisterSupplementalVideoDecoderIfAvailable"));
+        if (!fn) {
+            void *vt = dlopen("/System/Library/Frameworks/VideoToolbox.framework/VideoToolbox", RTLD_LAZY | RTLD_LOCAL);
+            if (vt) {
+                fn = reinterpret_cast<RegisterFn>(dlsym(vt, "VTRegisterSupplementalVideoDecoderIfAvailable"));
+            }
+        }
+        if (fn) {
+            fn('vp09');
+        }
+    });
+}
+
+static BOOL nvmtl_webkit_signature(Method method, const char *result, NSArray<NSString *> *arguments) {
+    if (!method) {
+        return NO;
+    }
+    NSMethodSignature *sig = [NSMethodSignature signatureWithObjCTypes:method_getTypeEncoding(method)];
+    if (strcmp(sig.methodReturnType, result) != 0 || sig.numberOfArguments != arguments.count + 2u) {
+        return NO;
+    }
+    for (NSUInteger i = 0u; i < arguments.count; ++i) {
+        if (strcmp([sig getArgumentTypeAtIndex:i + 2u], arguments[i].UTF8String) != 0) {
+            return NO;
+        }
+    }
+    return YES;
+}
+
+static void nvmtl_webkit_apply(id preferences) {
+    if (![NSThread isMainThread] || !nvmtl_webkit_preferences_class ||
+        ![preferences isKindOfClass:nvmtl_webkit_preferences_class]) {
+        return;
+    }
+    const void *ref = (__bridge const void *)preferences;
+    if (nvmtl_webkit_type_id(ref) != nvmtl_webkit_preferences_type_id) {
+        return;
+    }
+    SEL enabled = sel_registerName("_isEnabledForFeature:");
+    if (nvmtl_webkit_video_feature &&
+        !reinterpret_cast<BOOL (*)(id, SEL, id)>(objc_msgSend)(preferences, enabled, nvmtl_webkit_video_feature)) {
+        nvmtl_webkit_set_ephemeral_bool(ref, true, nvmtl_webkit_video_key);
+    }
+    if (nvmtl_webkit_vp9_feature &&
+        !reinterpret_cast<BOOL (*)(id, SEL, id)>(objc_msgSend)(preferences, enabled, nvmtl_webkit_vp9_feature)) {
+        nvmtl_webkit_set_ephemeral_bool(ref, true, nvmtl_webkit_vp9_key);
+    }
+}
+
+static id nvmtl_webkit_preferences(id configuration, SEL selector) {
+    id preferences = nvmtl_webkit_get_preferences(configuration, selector);
+    nvmtl_webkit_apply(preferences);
+    return preferences;
+}
+
+static void nvmtl_webkit_assign_preferences(id configuration, SEL selector, id preferences) {
+    nvmtl_webkit_apply(preferences);
+    nvmtl_webkit_set_preferences(configuration, selector, preferences);
+}
+
+static void nvmtl_webkit_visit_view(id view, Class webView) {
+    if ([view isKindOfClass:webView]) {
+        id configuration = reinterpret_cast<id (*)(id, SEL)>(objc_msgSend)(view, sel_registerName("configuration"));
+        (void)reinterpret_cast<id (*)(id, SEL)>(objc_msgSend)(configuration, sel_registerName("preferences"));
+        return;
+    }
+    if ([view respondsToSelector:sel_registerName("subviews")]) {
+        for (id child in reinterpret_cast<id (*)(id, SEL)>(objc_msgSend)(view, sel_registerName("subviews"))) {
+            nvmtl_webkit_visit_view(child, webView);
+        }
+    }
+}
+
+static void nvmtl_webkit_install_on_main(BOOL enableVp9) {
+    if (nvmtl_webkit_preferences_class) {
+        return;
+    }
+    const char *videoOption = getenv("NVMTL_WEBKIT_STABLE_VIDEO");
+    const char *vp9Option = getenv("NVMTL_WEBKIT_VP9");
+    const BOOL video = !videoOption || strcmp(videoOption, "0") != 0;
+    const BOOL vp9 = enableVp9 && (!vp9Option || strcmp(vp9Option, "0") != 0);
+    if (!video && !vp9) {
+        return;
+    }
+    Class preferences = objc_getClass("WKPreferences");
+    Class configuration = objc_getClass("WKWebViewConfiguration");
+    Class webView = objc_getClass("WKWebView");
+    Class appClass = objc_getClass("NSApplication");
+    SEL features = sel_registerName("_features");
+    SEL getter = sel_registerName("preferences");
+    SEL setter = sel_registerName("setPreferences:");
+    Method getMethod = class_getInstanceMethod(configuration, getter);
+    Method setMethod = class_getInstanceMethod(configuration, setter);
+    if (!preferences || !configuration || !webView || !appClass ||
+        !nvmtl_webkit_signature(class_getClassMethod(preferences, features), @encode(id), @[]) ||
+        !nvmtl_webkit_signature(
+            class_getInstanceMethod(preferences, sel_registerName("_isEnabledForFeature:")), @encode(BOOL), @[ @"@" ]) ||
+        !nvmtl_webkit_signature(getMethod, @encode(id), @[]) ||
+        !nvmtl_webkit_signature(setMethod, @encode(void), @[ @"@" ])) {
+        return;
+    }
+
+    id feature = nil;
+    id vp9Feature = nil;
+    for (id candidate in reinterpret_cast<id (*)(id, SEL)>(objc_msgSend)(preferences, features)) {
+        if (!nvmtl_webkit_signature(class_getInstanceMethod([candidate class], sel_registerName("key")), @encode(id), @[])) {
+            continue;
+        }
+        id key = reinterpret_cast<id (*)(id, SEL)>(objc_msgSend)(candidate, sel_registerName("key"));
+        if (![key isKindOfClass:[NSString class]]) {
+            continue;
+        }
+        if (video && [key isEqualToString:@"MediaSourcePrefersDecompressionSession"]) {
+            feature = candidate;
+        }
+        if (vp9 && [key isEqualToString:@"SWVPDecodersAlwaysEnabled"]) {
+            vp9Feature = candidate;
+        }
+    }
+    if (!feature && !vp9Feature) {
+        return;
+    }
+
+    const char *path = class_getImageName(preferences);
+    void *webkit = path ? dlopen(path, RTLD_LAZY | RTLD_LOCAL | RTLD_NOLOAD) : nullptr;
+    if (!webkit) {
+        return;
+    }
+    auto setBool = reinterpret_cast<void (*)(const void *, bool, const void *)>(
+        dlsym(webkit, "WKPreferencesSetBoolValueForKeyForTesting"));
+    auto makeString = reinterpret_cast<const void *(*)(const char *)>(dlsym(webkit, "WKStringCreateWithUTF8CString"));
+    auto typeID = reinterpret_cast<uint64_t (*)(const void *)>(dlsym(webkit, "WKGetTypeID"));
+    auto preferencesTypeID = reinterpret_cast<uint64_t (*)(void)>(dlsym(webkit, "WKPreferencesGetTypeID"));
+    auto release = reinterpret_cast<void (*)(const void *)>(dlsym(webkit, "WKRelease"));
+    if (!setBool || !makeString || !typeID || !preferencesTypeID || !release) {
+        dlclose(webkit);
+        return;
+    }
+    const void *key = feature ? makeString("MediaSourcePrefersDecompressionSession") : nullptr;
+    const void *vp9Key = vp9Feature ? makeString("SWVPDecodersAlwaysEnabled") : nullptr;
+    if ((feature && !key) || (vp9Feature && !vp9Key)) {
+        if (key) {
+            release(key);
+        }
+        if (vp9Key) {
+            release(vp9Key);
+        }
+        dlclose(webkit);
+        return;
+    }
+    Dl_info info {};
+    if (!dladdr(reinterpret_cast<const void *>(nvmtl_webkit_install_on_main), &info) || !info.dli_fname ||
+        !dlopen(info.dli_fname, RTLD_LAZY | RTLD_LOCAL | RTLD_NODELETE)) {
+        if (key) {
+            release(key);
+        }
+        if (vp9Key) {
+            release(vp9Key);
+        }
+        dlclose(webkit);
+        return;
+    }
+    nvmtl_webkit_preferences_class = preferences;
+    nvmtl_webkit_video_feature = feature;
+    nvmtl_webkit_video_key = key;
+    nvmtl_webkit_vp9_feature = vp9Feature;
+    nvmtl_webkit_vp9_key = vp9Key;
+    nvmtl_webkit_set_ephemeral_bool = setBool;
+    nvmtl_webkit_type_id = typeID;
+    nvmtl_webkit_preferences_type_id = preferencesTypeID();
+    nvmtl_webkit_get_preferences = reinterpret_cast<id (*)(id, SEL)>(method_getImplementation(getMethod));
+    nvmtl_webkit_set_preferences = reinterpret_cast<void (*)(id, SEL, id)>(method_getImplementation(setMethod));
+    if (!class_addMethod(configuration, getter, reinterpret_cast<IMP>(nvmtl_webkit_preferences), method_getTypeEncoding(getMethod))) {
+        method_setImplementation(class_getInstanceMethod(configuration, getter), reinterpret_cast<IMP>(nvmtl_webkit_preferences));
+    }
+    if (!class_addMethod(configuration, setter, reinterpret_cast<IMP>(nvmtl_webkit_assign_preferences), method_getTypeEncoding(setMethod))) {
+        method_setImplementation(class_getInstanceMethod(configuration, setter), reinterpret_cast<IMP>(nvmtl_webkit_assign_preferences));
+    }
+    id app = reinterpret_cast<id (*)(id, SEL)>(objc_msgSend)(appClass, sel_registerName("sharedApplication"));
+    for (id window in reinterpret_cast<id (*)(id, SEL)>(objc_msgSend)(app, sel_registerName("windows"))) {
+        nvmtl_webkit_visit_view(reinterpret_cast<id (*)(id, SEL)>(objc_msgSend)(window, sel_registerName("contentView")), webView);
+    }
+}
+
+static void nvmtl_webkit_install(BOOL hasHwVp9) {
+    const char *prog = getprogname();
+    NSString *bundle = [NSBundle mainBundle].bundleIdentifier;
+    const BOOL isSafari = (prog && strcmp(prog, "Safari") == 0 && [bundle isEqualToString:@"com.apple.Safari"]);
+    const BOOL isWebKitGpu = (prog && strcmp(prog, "com.apple.WebKit.GPU") == 0) ||
+                             [bundle isEqualToString:@"com.apple.WebKit.GPU"];
+    if (!isSafari && !isWebKitGpu) {
+        return;
+    }
+    if (hasHwVp9) {
+        nvmtl_register_vp9_supplemental_decoder();
+    }
+    if (!isSafari) {
+        return;
+    }
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        dispatch_async(dispatch_get_main_queue(), ^{
+            nvmtl_webkit_install_on_main(hasHwVp9);
+        });
+    });
+}
 
 static constexpr uint32_t kTicPoolCapacity = 61440u;
 static constexpr uint32_t kTscPoolCapacity = 3840u;
@@ -376,6 +599,8 @@ struct NVMTLComputeUpload {
     _bar1WcRingCap = readIORegU64(_acceleratorPort, CFSTR("NVBar1WcRingCap"), 0u);
     _internalBar1Bytes.store(0u, std::memory_order_relaxed);
     _compressionSupported = readIORegBool(_acceleratorPort, CFSTR("NVCompressionSupported"), NO);
+    const uint32_t videoDecodeMask = readIORegU32(_acceleratorPort, CFSTR("NVVideoDecodeMask"), 0u);
+    nvmtl_webkit_install((videoDecodeMask & 0x8u) != 0u);
 
     if (!vramMb ||
         sm > UINT8_MAX ||
