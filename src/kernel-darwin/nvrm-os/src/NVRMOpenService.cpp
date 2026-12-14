@@ -1543,29 +1543,20 @@ static Bar1State *bar1StateFor(IOPCIDevice *gpu, bool create) {
 static bool bar1ParseArg(uint32_t *mib, bool *useMax) {
     *mib = 0;
     *useMax = false;
-    const char *args = PE_boot_args();
-    static const char kKey[] = "nvrmbar1=";
-    for (const char *p = args; p && *p;) {
-        while (*p == ' ') {
-            ++p;
-        }
-        const char *tok = p;
-        while (*p && *p != ' ') {
-            ++p;
-        }
-        if (static_cast<size_t>(p - tok) > sizeof(kKey) - 1 && !strncmp(tok, kKey, sizeof(kKey) - 1)) {
-            const char *v = tok + sizeof(kKey) - 1;
-            if (p - v == 3 && !strncmp(v, "max", 3)) {
-                *useMax = true;
-                return true;
-            }
-            uint32_t n = 0;
-            for (; v < p && *v >= '0' && *v <= '9' && n < 0x100000U; ++v) {
-                n = n * 10U + static_cast<uint32_t>(*v - '0');
-            }
-            *mib = (v == p) ? n : 0;
-            return *mib != 0;
-        }
+    uint8_t buf[8];
+    memset(buf, 0xFF, sizeof(buf));
+    if (!PE_parse_boot_argn("nvrmbar1", buf, static_cast<int>(sizeof(buf)))) {
+        return false;
+    }
+    if (memcmp(buf, "max", 4) == 0) {
+        *useMax = true;
+        return true;
+    }
+    uint64_t val = 0;
+    memcpy(&val, buf, sizeof(val));
+    if (val > 0 && val < 0x100000ULL) {
+        *mib = static_cast<uint32_t>(val);
+        return true;
     }
     return false;
 }
