@@ -38,7 +38,7 @@ static constexpr uint32_t kLegacyCacheFormatVersion = 37u;
 static constexpr uint32_t kPreMatrixCacheVersion = 42u;
 static constexpr uint32_t kMatrixCacheVersion = 43u;
 static constexpr uint32_t kCacheFormatVersion = 44u;
-static constexpr uint32_t kDiskCacheVersion = 62u;
+static constexpr uint32_t kDiskCacheVersion = 63u;
 
 #ifdef __APPLE__
 using Sha256Ctx = CC_SHA256_CTX;
@@ -424,7 +424,8 @@ void compute_compile_cache_key(uint8_t sm,
                               (opts->disable_tensor_cores ? 8u : 0u) |
                               (opts->disable_hw_cbufs ? 16u : 0u) |
                               (opts->disable_smem_scratch ? 32u : 0u) |
-                              (opts->nonuniform_dispatch ? 64u : 0u);
+                              (opts->nonuniform_dispatch ? 64u : 0u) |
+                              (opts->opencl_mode ? 128u : 0u);
         sha256_update(ctx, &flags, sizeof(flags));
         auto hash_fconsts = [&](const NVAirFunctionConstant *fcs, uint32_t count) {
             if (!fcs || count == 0u) {

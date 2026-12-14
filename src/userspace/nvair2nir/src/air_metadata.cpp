@@ -222,6 +222,9 @@ static void parse_arg_tuple(const AirModule &mod, const AirMetadata &tup, AirArg
 
         if (tag == "air.buffer" || tag == "air.visible_function_table") {
             desc.semantic = ArgSemantic::Buffer;
+        } else if (tag == "air.constant") {
+            desc.semantic = ArgSemantic::Buffer;
+            desc.address_space = 2u;
         } else if (tag == "air.default_uniform") {
             desc.semantic = ArgSemantic::Buffer;
             desc.is_gl_default_uniform = true;
@@ -405,6 +408,12 @@ static void parse_arg_tuple(const AirModule &mod, const AirMetadata &tup, AirArg
             desc.interp = NVAIR_INTERP_NOPERSPECTIVE;
         } else if (tag == "air.perspective") {
             desc.interp = NVAIR_INTERP_SMOOTH;
+        } else if (tag == "air.arg_type_align_size") {
+            uint64_t alignment = 0;
+            if (i < tup.operands.size() && md_as_u64(mod, tup.operands[i], alignment)) {
+                desc.alignment = alignment <= UINT8_MAX ? static_cast<uint32_t>(alignment) : 0u;
+                ++i;
+            }
         } else if (tag == "air.arg_type_size") {
             uint64_t sz = 0;
             if (i < tup.operands.size() && md_as_u64(mod, tup.operands[i], sz)) {

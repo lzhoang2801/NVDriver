@@ -59,6 +59,9 @@ extern "C" {
 #define NV_HW_CBUF_MAX_BYTES 65536u
 
 #define NVAIR_MAX_BINDINGS 64u
+#define NVAIR_CL_DISPATCH_SLOT 0u
+#define NVAIR_CL_IMAGES_SLOT 2u
+#define NVAIR_CL_USER_BUFFER_BASE 3u
 #define NVAIR_MAX_STAGE_IOS 32u
 #define NVAIR_MAX_QMD_SIZE 384u
 
@@ -264,6 +267,7 @@ typedef struct NVAirCompileOptions {
     bool dump_nir;
     bool skip_cache;
     bool nonuniform_dispatch;
+    bool opencl_mode;
     const char *cache_dir;
 } NVAirCompileOptions;
 
@@ -278,6 +282,8 @@ typedef struct NVAirBinding {
     bool is_depth_texture;
     uint8_t tex_data_type;
     char name[64];
+    uint8_t alignment;
+    uint8_t texture_dimension;
 } NVAirBinding;
 
 typedef struct NVAirStageIO {
