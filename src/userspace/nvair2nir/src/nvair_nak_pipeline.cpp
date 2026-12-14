@@ -763,6 +763,7 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
         preprocess_air_nir(cand, compiler->nak);
 
         if (cand->info.stage == MESA_SHADER_COMPUTE) {
+            nvair_opt_conditional_accumulations(cand);
             nvair_opt_predicate_zero_loads(cand, refl, reads);
         }
 

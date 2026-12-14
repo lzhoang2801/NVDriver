@@ -4448,17 +4448,35 @@ static NSData *openCLMetadata(id<MTLFunction> function, const NVAirReflection &r
     id bitcode = [function respondsToSelector:@selector(bitcodeData)]
                      ? [static_cast<id<NVMTLFunctionBitcodeSPI>>(function) bitcodeData]
                      : nil;
-    withAirModule(bitcode, [&](const NVMTLAirReflectionWriter &api, void *ctx, void *module) {
-        if (!api.hasMetadata || !count || !function.name.UTF8String) {
+    NSString *name = [function.name copy];
+    NSData *source = count && name && [bitcode isKindOfClass:[NSData class]] ? [bitcode copy] : nil;
+    static NSCache<NSArray *, NSData *> *cache;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        cache = [[NSCache alloc] init];
+        cache.countLimit = 64;
+        cache.totalCostLimit = 4u << 20;
+    });
+    NSArray *key = source && source.length <= cache.totalCostLimit
+                       ? @[ source, name, @(count), info[@"air.work_group_size"] ?: @[] ]
+                       : nil;
+    NSData *cached = key ? [cache objectForKey:key] : nil;
+    if (cached) {
+        return cached.length ? cached : nil;
+    }
+    bool found = false;
+    withAirModule(source, [&](const NVMTLAirReflectionWriter &api, void *ctx, void *module) {
+        if (!api.hasMetadata || !name.UTF8String) {
             return;
         }
-        void *fn = api.findFunction(module, function.name.UTF8String);
+        void *fn = api.findFunction(module, name.UTF8String);
         if (!fn) {
             return;
         }
         size_t n = 0;
         std::unique_ptr<void, void (*)(void *)> entries(api.copyMetadata(fn, &n), api.disposeMetadata);
-        if (!entries || n > UINT_MAX) {
+        found = n <= UINT_MAX && (entries || !n);
+        if (!found || !entries) {
             return;
         }
         // Only complete source-order arrays may be passed to the OpenCL argument reader.
@@ -4502,11 +4520,16 @@ static NSData *openCLMetadata(id<MTLFunction> function, const NVAirReflection &r
             }
         }
     });
-    return info.count ? [NSPropertyListSerialization dataWithPropertyList:info
-                                                                   format:NSPropertyListBinaryFormat_v1_0
-                                                                  options:0
-                                                                    error:nil]
-                      : nil;
+    NSData *result = info.count ? [NSPropertyListSerialization dataWithPropertyList:info
+                                                                             format:NSPropertyListBinaryFormat_v1_0
+                                                                            options:0
+                                                                              error:nil]
+                                : nil;
+    // A verified kernel without argument info is a valid cache hit.
+    if (key && found && (result || !info.count)) {
+        [cache setObject:result ?: [[NSData alloc] init] forKey:key cost:source.length + result.length];
+    }
+    return result;
 }
 
 @implementation NVMTLCompiler {
