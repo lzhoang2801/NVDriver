@@ -10,6 +10,7 @@
 
 #include "nvva_avd_abi.hpp"
 #include "nvva_device.hpp"
+#include "nvva_encode.hpp"
 #include "nvva_hevc.hpp"
 #include "nvva_vp9.hpp"
 
@@ -65,10 +66,14 @@ struct Catalog {
     FunctionCaps transfer {{2, 0x10, engineID}, {UINT64_MAX, UINT64_MAX}, 1, {nv12}, 1, {nv12}, nullptr};
     FunctionCaps hevc {{1, hevcSelector, engineID}, {0x2d000000, 0x2d000000}, 1, {raw}, 4, {nv12, x420, f420, xf20}, nullptr};
     FunctionCaps vp9 {{1, vp9Selector, engineID}, {0x2d000000, 0x2d000000}, 1, {raw}, 4, {nv12, x420, f420, xf20}, nullptr};
-    const FunctionCaps *roots[4] {};
+    FunctionCaps encodeAvc {
+        {0x20, avcEncodeSelector, engineID}, {UINT64_MAX, UINT64_MAX}, 1, {nv12}, 1, {raw}, nullptr};
+    FunctionCaps encodeHevc {
+        {0x20, hevcEncodeSelector, engineID}, {UINT64_MAX, UINT64_MAX}, 2, {nv12, x420}, 1, {raw}, nullptr};
+    const FunctionCaps *roots[6] {};
     Capabilities caps {{1, engines}, {0, roots}};
 
-    explicit Catalog(uint32_t mask) {
+    explicit Catalog(uint32_t mask, uint32_t encodeMask = 0) {
         uint32_t n = 0;
         if (mask & kNVVideoCodecH264) {
             roots[n++] = &decode;
@@ -78,6 +83,10 @@ struct Catalog {
             roots[n++] = &hevc;
         if (mask & kNVVideoCodecVP9)
             roots[n++] = &vp9;
+        if (encodeMask & kNVVideoCodecH264)
+            roots[n++] = &encodeAvc;
+        if (encodeMask & kNVVideoCodecHEVC)
+            roots[n++] = &encodeHevc;
         caps.functions.count = n;
     }
     Catalog(const Catalog &) = delete;
@@ -90,7 +99,9 @@ struct Accelerator {
     uint32_t mask = 0;
     Catalog catalog;
 
-    explicit Accelerator(uint32_t decodeMask) : mask(decodeMask), catalog(decodeMask) {}
+    uint32_t encodeMask, encodeClass;
+    explicit Accelerator(uint32_t decodeMask, uint32_t enc, uint32_t cls)
+        : mask(decodeMask), catalog(decodeMask, enc), encodeMask(enc), encodeClass(cls) {}
 
     ~Accelerator() {
         if (service)
@@ -134,7 +145,11 @@ struct Driver {
     Completion pending[32];
     uint64_t serial = 0;
 
-    explicit Driver(uint32_t m) : catalog(m), mask(m) {}
+    uint32_t encodeMask, encodeClass, encodeDepth = 0, streamPool = 0, streamCount = 0;
+    bool encoding = false;
+
+    explicit Driver(uint32_t m, uint32_t enc = 0, uint32_t cls = 0)
+        : catalog(m, enc), mask(m), encodeMask(enc), encodeClass(cls) {}
 
     ~Driver() {
         device.reset();
@@ -152,7 +167,7 @@ struct Driver {
         auto *owner = static_cast<Accelerator *>(in->table->owner);
         if (&owner->table != in->table || !owner->service)
             return Invalid;
-        std::unique_ptr<Driver> driver(new (std::nothrow) Driver(owner->mask));
+        std::unique_ptr<Driver> driver(new (std::nothrow) Driver(owner->mask, owner->encodeMask, owner->encodeClass));
         if (!driver)
             return NoMemory;
         if (IOObjectRetain(owner->service) != KERN_SUCCESS)
@@ -185,7 +200,20 @@ struct Driver {
             return UnsupportedContext;
         const auto &f = *c.functions.items[0];
         uint32_t codec = 0, depth = 8, w = 0, h = 0;
-        if (direct(f.kind, f.selector, f.engine) && (d->mask & kNVVideoCodecH264)) {
+        const uint32_t enc = encodeCodec(f);
+        if (enc && (enc & d->encodeMask)) {
+            const auto &r = *reinterpret_cast<const FunctionRequest *>(&f);
+            if (c.functions.count != 1 ||
+                r.next ||
+                !nvEncodeDimensions(enc, r.width, r.height) ||
+                !hevcOutput(r.input, depth) ||
+                (enc == kNVVideoCodecH264 && depth != 8) ||
+                !matches({r.pixelFormat, r.outputLayout}, raw))
+                return UnsupportedContext;
+            codec = enc;
+            w = r.width;
+            h = r.height;
+        } else if (direct(f.kind, f.selector, f.engine) && (d->mask & kNVVideoCodecH264)) {
             codec = kNVVideoCodecH264;
         } else if (hevcFunction(f.kind, f.selector, f.engine) && (d->mask & kNVVideoCodecHEVC)) {
             const auto &r = *reinterpret_cast<const FunctionRequest *>(&f);
@@ -210,7 +238,9 @@ struct Driver {
                 return UnsupportedContext;
         }
         std::lock_guard guard(d->lock);
-        if (d->device || !d->stream)
+        if (d->device ||
+            (!enc && (!d->stream || d->streamPool)) ||
+            (enc && d->stream && d->streamPool != (enc == kNVVideoCodecH264 ? 0x16U : 0U)))
             return Invalid;
         std::unique_ptr<NVVADevice> device(new (std::nothrow) NVVADevice);
         if (!device)
@@ -218,6 +248,12 @@ struct Driver {
         if (!device->open(d->service))
             return Failed;
         d->device = std::move(device);
+        d->encoding = enc != 0;
+        if (enc) {
+            d->width = w;
+            d->height = h;
+            d->encodeDepth = depth;
+        }
         d->codec = codec;
         d->hevcWidth = codec == kNVVideoCodecHEVC ? w : 0;
         d->hevcHeight = codec == kNVVideoCodecHEVC ? h : 0;
@@ -247,6 +283,7 @@ struct Driver {
         d->device.reset();
         d->parser = NVVAH264 {};
         d->hevc = NVVAHEVC {};
+        d->encoding = false;
         d->codec = 0;
         d->hevcWidth = d->hevcHeight = d->hevcDepth = 0;
         d->vp9Width = d->vp9Height = d->vp9Depth = 0;
@@ -256,7 +293,96 @@ struct Driver {
         return Success;
     }
 
+    static int allocateEncodeStream(Driver *d, StreamPool *pool) {
+        if (!pool->buffers ||
+            !matches(pool->format, raw) ||
+            !pool->count ||
+            pool->count > 32 ||
+            pool->size < 256 ||
+            pool->size > (128U << 20) / pool->count ||
+            (pool->pool != 0 && pool->pool != 0x16))
+            return Invalid;
+        if (d->stream || (d->device && (!d->encoding || pool->pool != (d->codec == kNVVideoCodecH264 ? 0x16U : 0U))))
+            return Invalid;
+        const auto stride = (pool->size + 4095U) & ~4095U;
+        const size_t total = size_t(stride) * pool->count;
+        void *base = nullptr;
+        if (posix_memalign(&base, 4096, total))
+            return NoMemory;
+        memset(base, 0, total);
+        d->stream = static_cast<uint8_t *>(base);
+        d->bytes = pool->size;
+        d->streamPool = pool->pool;
+        d->streamCount = pool->count;
+        for (unsigned i = 0; i < pool->count; ++i)
+            pool->buffers[i] = d->stream + i * stride;
+        return Success;
+    }
+
+    int submitEncode(const Command &c, uint64_t &token) {
+        if (!device || c.context != device.get() || !stream || encodeCodec(c.function) != codec || serial == UINT64_MAX)
+            return Invalid;
+        EncodeFrame frame {};
+        if (!frame.parse(c, width, height, encodeDepth, bytes) ||
+            frame.index >= streamCount ||
+            pending[frame.index].token)
+            return Invalid;
+        const size_t w = IOSurfaceGetWidth(frame.surface), h = IOSurfaceGetHeight(frame.surface);
+        const uint32_t alignment = codec == kNVVideoCodecH264 ? 16 : 32;
+        const bool tu = encodeClass == 0xc4b7;
+        if (w > width ||
+            h > height ||
+            width - w >= (tu && !(width & 63) ? 64U : alignment) ||
+            height - h >= (tu && !(height & 31) ? 32U : alignment) ||
+            !nvEncodeDimensions(codec, static_cast<uint32_t>(w), static_cast<uint32_t>(h)))
+            return Invalid;
+        auto &p = frame.pic;
+        p.width = static_cast<uint32_t>(w);
+        p.height = static_cast<uint32_t>(h);
+        if (tu) {
+            if (codec == kNVVideoCodecHEVC)
+                p.level = 0;
+            p.level = nvTu10xLevel(p);
+            if (!nvTu10xSupported(p))
+                return UnsupportedContext;
+        } else if (p.qp > 51)
+            return Invalid;
+        const auto format = IOSurfaceGetPixelFormat(frame.surface);
+        if (p.depth == 10 ? (format != 'x420' && format != 'xf20') : (format != '420v' && format != '420f'))
+            return Invalid;
+        uint8_t headers[512];
+        uint32_t prefix = 0;
+        if (p.idr && codec == kNVVideoCodecH264) {
+            prefix = encodeHeaders(p, format == '420f', headers, sizeof(headers), encodeClass);
+            if (!prefix || prefix >= bytes)
+                return Invalid;
+        }
+        NVEncodeResult result {};
+        const uint8_t *data = nullptr;
+        uint64_t ticket = 0;
+        auto *buffer = stream + frame.index * ((bytes + 4095U) & ~4095U);
+        auto request = p;
+        request.capacity -= prefix + 1;
+        if (!request.capacity || !device->encode(request, frame.surface, data, result, ticket) ||
+            !frame.publish(buffer, headers, prefix, data, result))
+            return Failed;
+        auto &entry = pending[frame.index];
+        entry.ticket = ticket;
+        token = entry.token = ++serial;
+        return Success;
+    }
+
     static int streamInfo(Driver *d, StreamInfo *info) {
+        if (d &&
+            info &&
+            (d->encodeMask & encodeCodec({info->request.kind, info->request.selector, info->request.engine})) &&
+            matches(info->format, raw) &&
+            info->size &&
+            info->size <= (128U << 20)) {
+            info->alignment = info->granularity = 4096;
+            memset(info->padding, 0, sizeof(info->padding));
+            return Success;
+        }
         if (!d ||
             !info ||
             !(direct(info->request.kind, info->request.selector, info->request.engine) ||
@@ -274,16 +400,18 @@ struct Driver {
     }
 
     static int allocateStream(Driver *d, StreamPool *pool) {
-        if (!d ||
-            !pool ||
-            pool->pool ||
+        if (!d || !pool)
+            return Invalid;
+        std::lock_guard guard(d->lock);
+        if ((pool->pool == 0x16 && (d->encodeMask & kNVVideoCodecH264)) || d->encoding)
+            return allocateEncodeStream(d, pool);
+        if (pool->pool ||
             !matches(pool->format, raw) ||
             pool->count != 1 ||
             !pool->buffers ||
             !pool->size ||
             pool->size > kNVVideoMaxStream)
             return Invalid;
-        std::lock_guard guard(d->lock);
         if (d->stream)
             return Invalid;
         void *storage = nullptr;
@@ -292,18 +420,20 @@ struct Driver {
         d->bytes = pool->size;
         d->stream = static_cast<uint8_t *>(storage);
         memset(d->stream, 0, d->bytes);
+        d->streamCount = 1;
         pool->buffers[0] = d->stream;
         return Success;
     }
 
     static int freeStream(Driver *d, uint32_t pool) {
-        if (!d || pool)
+        if (!d)
             return Invalid;
         std::lock_guard guard(d->lock);
-        if (d->device || !d->stream)
+        if ((d->device && !d->encoding) || !d->stream || pool != d->streamPool)
             return Invalid;
         free(d->stream);
         d->stream = nullptr;
+        d->streamPool = d->streamCount = 0;
         d->bytes = 0;
         return Success;
     }
@@ -380,6 +510,24 @@ struct Driver {
     }
 
     static int allocatePixels(Driver *d, PixelPool *pool) {
+        if (d && pool && pool->pool == 14) {
+            std::lock_guard guard(d->lock);
+            if (!d->encoding || !d->device || !pool->count || pool->count > 32 || !pool->records || d->count)
+                return Invalid;
+            if (pool->width != d->width || pool->height != d->height || d->codec != kNVVideoCodecH264)
+                return Invalid;
+            for (unsigned i = 0; i < pool->count; ++i)
+                if (pool->records[i].planes > 1 ||
+                    !matches(pool->records[i].format, raw) ||
+                    !pool->records[i].addresses)
+                    return Invalid;
+            for (unsigned i = 0; i < pool->count; ++i) {
+                pool->records[i].planes = 1;
+                pool->records[i].addresses[0] = nullptr;
+            }
+            d->count = pool->count;
+            return Success;
+        }
         if (d && pool && (d->mask & kNVVideoCodecHEVC) &&
             (pool->pool == 8 || (pool->pool == 1 && d->codec == kNVVideoCodecHEVC)))
             return allocateHevcPixels(d, pool);
@@ -407,6 +555,13 @@ struct Driver {
     }
 
     static int freePixels(Driver *d, uint32_t pool) {
+        if (d && pool == 14 && (d->encodeMask & kNVVideoCodecH264)) {
+            std::lock_guard guard(d->lock);
+            if (d->device && !d->encoding)
+                return Invalid;
+            d->count = 0;
+            return Success;
+        }
         if (d && (d->mask & kNVVideoCodecHEVC) && (pool == 8 || (pool == 1 && d->codec == kNVVideoCodecHEVC)))
             return Success;
         if (!d || pool != 1)
@@ -600,6 +755,8 @@ struct Driver {
         tokens->items[0] = 0;
         std::lock_guard guard(d->lock);
         const auto &c = *commands->items[0];
+        if (d->encoding)
+            return d->submitEncode(c, tokens->items[0]);
         if (d->codec == kNVVideoCodecHEVC)
             return scheduleHevc(d, c, tokens->items[0]);
         if (d->codec == kNVVideoCodecVP9)
@@ -666,6 +823,14 @@ struct Driver {
         if (!d || !list || !list->count || list->count > 8 || !list->items)
             return Invalid;
         std::lock_guard guard(d->lock);
+        if (d->encoding && d->device) {
+            for (uint32_t i = 0; i < list->count; ++i)
+                if (encodeCodec(list->items[i].function) != d->codec ||
+                    list->items[i].context != d->device.get() ||
+                    (list->items[i].key != 4 && list->items[i].key != 5))
+                    return Invalid;
+            return Success;
+        }
         if (d->codec != kNVVideoCodecHEVC || !d->device)
             return Invalid;
         for (uint32_t i = 0; i < list->count; ++i) {

@@ -12,5 +12,6 @@
 #include <stdint.h>
 
 void nvVideoPublishDecodeProperties(IORegistryEntry *node, uint32_t arch, uint32_t decodeClass);
+void nvVideoPublishEncodeProperties(IORegistryEntry *node, uint32_t arch, uint32_t encodeClass);
 
 #endif

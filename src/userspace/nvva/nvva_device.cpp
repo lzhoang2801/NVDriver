@@ -170,7 +170,8 @@ bool NVVADevice::openContext(io_service_t selected) {
     if (IOObjectRetain(selected) != KERN_SUCCESS)
         return false;
     service = selected;
-    if (!supportsDecode(service) || !number(service, CFSTR("NVChannelResetGen"), resetGeneration))
+    if ((!supportsDecode(service) && !encodeMask(service)) ||
+        !number(service, CFSTR("NVChannelResetGen"), resetGeneration))
         return false;
     device = api.deviceCreate(service);
     shared = device ? api.sharedCreate(device) : nullptr;
@@ -417,4 +418,80 @@ bool NVVADevice::retire(uint64_t ticket) {
         return false;
     retired = ticket;
     return true;
+}
+
+uint32_t NVVADevice::encodeMask(io_service_t svc, uint32_t *encodeClass) {
+    uint32_t arch = 0, cls = 0, count = 0, mask = 0;
+    if (!svc ||
+        !IOObjectConformsTo(svc, "NVAccelerator") ||
+        !number(svc, CFSTR("NVArch"), arch) ||
+        !number(svc, CFSTR("NVClassNvenc"), cls) ||
+        !number(svc, CFSTR("NVNvencEngineCount"), count) ||
+        !count ||
+        count > 8 ||
+        !number(svc, CFSTR("NVVideoEncodeMask"), mask))
+        return 0;
+    if (encodeClass)
+        *encodeClass = cls;
+    return mask & nvVideoImplementedEncodeMask(arch, cls);
+}
+
+bool NVVADevice::encode(
+    NVEncodePicture &picture, IOSurfaceRef surface, const uint8_t *&data, NVEncodeResult &result, uint64_t &ticket) {
+    if (!surface ||
+        !context ||
+        submitted != retired ||
+        submitted == UINT64_MAX ||
+        !nvEncodeDimensions(picture.codec, picture.width, picture.height) ||
+        !picture.capacity ||
+        picture.capacity > (128U << 20) ||
+        IOSurfaceGetPlaneCount(surface) != 2 ||
+        IOSurfaceGetWidth(surface) != picture.width ||
+        IOSurfaceGetHeight(surface) != picture.height)
+        return false;
+    const size_t bytes = sizeof(NVEncodeResult) + picture.capacity;
+    const size_t required = bytes > sizeof(picture) ? bytes : sizeof(picture);
+    if (!stage((required + 4095U) & ~size_t(4095)))
+        return false;
+    auto *storage = static_cast<uint8_t *>(api.getBytes(input));
+    auto *source = bindOutput(surface, picture.width, picture.height);
+    if (!source || !storage)
+        return false;
+    picture.reference = picture.idr ? kNVEncodeNoRef : static_cast<uint32_t>((submitted - 1) & 1);
+    memcpy(storage, &picture, sizeof(picture));
+    NVVAStream stream {
+        {0x100, 2, 0}, {kNVVideoEncode, static_cast<uint16_t>(2 + sizeof(NVVideoDecode) / 4), 0}, {}, {0x200, 0, 0}};
+    auto &r = stream.request;
+    r.codec = picture.codec;
+    r.inputBytes = sizeof(picture);
+    r.fenceIndex = submitted % kNVVideoDepth;
+    if (IOSurfaceLock(surface, kIOSurfaceLockReadOnly, nullptr) != kIOReturnSuccess)
+        return false;
+    api.addResource(context, input, 0x100, &r.inputResource);
+    api.addResource(context, source->planes[0], 0x100, &r.lumaResource);
+    api.addResource(context, source->planes[1], 0x100, &r.chromaResource);
+    const auto *slot = event(r.fenceIndex);
+    const uint64_t before = *slot;
+    memcpy(reinterpret_cast<void *>(side + 16), &stream, sizeof(stream));
+    const bool launched = submit();
+    IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, nullptr);
+    const uint64_t after = *slot;
+    if (!launched || before == after || static_cast<uint32_t>(after) >= 128)
+        return false;
+    ticket = ++submitted;
+    source->lastUse = ticket;
+    uint32_t generation = 0;
+    if (!wait(ticket) || !number(service, CFSTR("NVChannelResetGen"), generation) || generation != resetGeneration)
+        return false;
+    stream.decode.tag = kNVVideoEncodeRetire;
+    r.lumaResource = r.chromaResource = r.inputResource = 0;
+    r.inputBytes = static_cast<uint32_t>(bytes);
+    api.addResource(context, input, 0x100, &r.inputResource);
+    memcpy(reinterpret_cast<void *>(side + 16), &stream, sizeof(stream));
+    if (!submit() || *slot != UINT32_MAX)
+        return false;
+    retired = ticket;
+    memcpy(&result, storage, sizeof(result));
+    data = storage + sizeof(result);
+    return result.bytes && result.bytes <= picture.capacity;
 }

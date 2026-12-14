@@ -22,9 +22,11 @@ int AVD_CreateAVDAccelerator(nvva::avd::Table **out, const nvva::avd::Input *inp
         return Invalid;
     const auto service = input->services[0];
     const uint32_t mask = NVVADevice::decodeMask(service);
-    if (!mask)
+    uint32_t encodeClass = 0;
+    const uint32_t encodeMask = NVVADevice::encodeMask(service, &encodeClass);
+    if (!mask && !encodeMask)
         return Invalid;
-    std::unique_ptr<Accelerator> accelerator(new (std::nothrow) Accelerator(mask));
+    std::unique_ptr<Accelerator> accelerator(new (std::nothrow) Accelerator(mask, encodeMask, encodeClass));
     if (!accelerator)
         return NoMemory;
     if (IOObjectRetain(service) != KERN_SUCCESS)

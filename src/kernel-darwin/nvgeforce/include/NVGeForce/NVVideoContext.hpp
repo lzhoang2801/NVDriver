@@ -22,6 +22,7 @@ class NVVideoContext : public IOAccelVideoContext2 {
     NVVideoSession *_session = nullptr;
 
     void releaseSession();
+    IOReturn encode(const NVVideoDecode &request, bool retire);
     IOReturn decode(const NVVideoDecode &request);
 
 public:

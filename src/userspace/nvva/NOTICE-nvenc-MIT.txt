@@ -1,8 +1,8 @@
-Portions of the HEVC slice header parsing, reference picture set handling, scaling list packing, NVDEC picture setup
-and buffer sizing in this directory are adapted from mickys/nvenc (https://github.com/mickys/nvenc, commit 1e91845d,
-src/hevcparse.c, src/hevcdec.c, src/nvdec_class.h), used under the MIT licence below.
+Portions of the HEVC slice header parsing, reference picture set handling, scaling list packing, NVDEC picture setup,
+buffer sizing and NVENC encoding in this directory are adapted from mickys/nvenc (https://github.com/mickys/nvenc, commit 1e91845d,
+src/hevcparse.c, src/hevcdec.c, src/nvdec_class.h, src/h264hdr.c, src/hevchdr.c), used under the MIT licence below.
 
-Affected files: nvva_hevc.hpp, nvva_hevc.cpp
+Affected files: nvva_hevc.hpp, nvva_hevc.cpp, nvva_encode.cpp
 
 MIT License
 

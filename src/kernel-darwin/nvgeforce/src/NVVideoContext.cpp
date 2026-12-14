@@ -14,6 +14,7 @@
 #include "NVGeForce/NVVideoHEVCDecode.hpp"
 #include "NVGeForce/NVVideoVP9Decode.hpp"
 #include "NVGeForce/NVVideoCodecs.hpp"
+#include "NVGeForce/NVVideoEncoder.hpp"
 
 OSDefineMetaClassAndStructors(NVVideoContext, super);
 
@@ -58,6 +59,17 @@ public:
     }
 
     IOAccelMemory *memory() const { return accelField<IOAccelMemory *>(_map, 0x18); }
+
+    IOMemoryMap *mapBytes(uint64_t bytes, bool write) const {
+        auto *md = nvGetSysMemoryDescriptor(memory());
+        if (!md || !bytes || bytes > _map->getLength() || bytes > md->getLength() || bytes > memory()->getLength())
+            return nullptr;
+        const IOOptionBits options = write ? kIOMapAnywhere : (kIOMapAnywhere | kIOMapReadOnly);
+        auto *mapping = md->createMappingInTask(kernel_task, 0, options, 0, bytes);
+        if (mapping && (!mapping->getVirtualAddress() || mapping->getLength() < bytes))
+            OSSafeReleaseNULL(mapping);
+        return mapping;
+    }
 
     bool snapshot(const NVVideoDecode &request, void *header, size_t headerBytes, uint8_t *stream) const {
         const uint64_t off = request.inputOffset;
@@ -285,6 +297,141 @@ struct NVVideoSession {
     uint16_t vp9Width, vp9Height;
     uint8_t vp9Depth, vp9Post, dpbVram;
 
+    bool encoding;
+    NVEncodePicture enc;
+    NVEncodeLayout layoutEnc;
+    uint32_t number, idrID, encodeStamp, baseOffset;
+
+    IOReturn clearEncodeVram(vendevtBarrierRec &barrier) {
+        copy = NVChannel::withAccelerator(accel, NVRM_ENGINE_COPY, 1024, vas, stamps);
+        if (!copy)
+            return kIOReturnNoResources;
+        const uint64_t bytes = layoutEnc.bytes - layoutEnc.recon;
+        if (!dpb.allocate(accel, vas, bytes + 65536, true))
+            return kIOReturnNoMemory;
+        dpbVram = 1;
+        copy->incrementStamp();
+        vendevtCommandRec stamp {};
+        copy->writeStampCommand(nullptr, &stamp);
+        const IOReturn rc = copy->emitPagingZero(dpb.va, dpb.size, nullptr, &stamp);
+        if (rc != kIOReturnSuccess) {
+            copy->abortUnsentStamp(stamp.value);
+            return rc;
+        }
+        barrier.count = 1;
+        barrier.entries[0] = vendevtBarrierEntry {stamp.stampIndex, stamp.value};
+        return kIOReturnSuccess;
+    }
+
+    IOReturn submitEncode(NVVideoResource &source, const NVPagingTexBlitDesc *planes) {
+        auto &l = layoutEnc;
+        auto &upload = queue[0].upload;
+        vendevtBarrierRec barrier {};
+        const auto cls = accel->getGpuInfo().classes.clsNvenc;
+        const auto *entryClass = nvVideoEncodeClass(cls);
+        if (!entryClass)
+            return kIOReturnUnsupported;
+        const bool tu = entryClass->layout == NVEncodeLayoutID::Tu10x;
+        if (!frame) {
+            if (tu) {
+                if (!l.initTu10x(enc))
+                    return kIOReturnUnsupported;
+            } else
+                l.init(enc);
+            if (!upload.allocate(accel, vas, uint64_t(tu ? l.recon : l.bytes) + 65536, false))
+                return kIOReturnNoMemory;
+            baseOffset = static_cast<uint32_t>((65536 - (upload.va & 65535)) & 65535);
+            memset(upload.cpu, 0, upload.size);
+            if (tu) {
+                const IOReturn rc = clearEncodeVram(barrier);
+                if (rc != kIOReturnSuccess)
+                    return rc;
+            }
+        }
+        auto *base = static_cast<uint8_t *>(upload.cpu) + baseOffset;
+        const uint64_t length = planes[1].linearOffsetBytes + uint64_t(planes[1].linearRowPitch) * planes[1].heightEl;
+        auto *map = source.mapBytes(length, false);
+        if (!map)
+            return kIOReturnBadArgument;
+        const auto *src = reinterpret_cast<const uint8_t *>(map->getVirtualAddress());
+        for (unsigned i = 0; i < 2; ++i) {
+            const auto &b = planes[i];
+            nvEncodeTile(base + l.input + (i ? l.luma : 0),
+                         l.pitch * (enc.depth == 10 ? 2U : 1U),
+                         src + b.linearOffsetBytes,
+                         b.linearRowPitch,
+                         b.lineBytes,
+                         b.heightEl,
+                         tu ? (l.codedHeight >> i) : 0,
+                         i ? (enc.depth == 10 ? 2 : 1) : 0,
+                         tu ? l.codedWidth * (enc.depth == 10 ? 2U : 1U) : 0);
+        }
+        map->release();
+        if (!frame && enc.rate && !tu)
+            NVEncodeSetup::initializeRate(*reinterpret_cast<nvenc_persistent_state_s *>(base + l.state), enc);
+        memset(base + l.status, 0, l.statusSize);
+        memset(base + l.output, 0, l.streamSize);
+        if (tu && frame && enc.idr)
+            idrID ^= 1;
+        number = enc.idr ? 0 : number + 1;
+        if (!tu)
+            number &= 255;
+        const uint64_t va = upload.va + baseOffset;
+        const uint64_t vram = (dpb.va + 65535) & ~65535ULL;
+        auto *setup = reinterpret_cast<NVEncodeSetup *>(base);
+        const uint32_t words =
+            setup->pack(enc, l, cls, va, static_cast<uint32_t>(frame), number, idrID, vram);
+        if (!words)
+            return kIOReturnUnsupported;
+        NVGpfifoWireEntry entry {va + offsetof(NVEncodeSetup, commands), words, 1};
+        IOReturn rc =
+            decode->submitGpfifoWithPrologue(&entry, 1, true, &barrier, true, false, false, -1, 0);
+        if (rc != kIOReturnSuccess)
+            return rc;
+        decode->incrementStamp();
+        vendevtCommandRec stamp {};
+        decode->writeStampCommand(nullptr, &stamp);
+        rc = decode->emitBarrierAndStamp(nullptr, &stamp, true);
+        if (rc != kIOReturnSuccess) {
+            decode->abortUnsentStamp(stamp.value);
+            return rc;
+        }
+        encodeStamp = stamp.value;
+        ++frame;
+        return kIOReturnSuccess;
+    }
+
+    IOReturn finishEncode(NVVideoResource &output, uint32_t bytes) {
+        if (frame != retired + 1 || bytes != sizeof(NVEncodeResult) + enc.capacity)
+            return kIOReturnBadArgument;
+        if (static_cast<int32_t>(decode->getCompletedStamp() - encodeStamp) < 0)
+            return kIOReturnNotReady;
+        const auto *base = static_cast<const uint8_t *>(queue[0].upload.cpu) + baseOffset;
+        const auto &l = layoutEnc;
+        nvenc_pic_stat_s status {};
+        memcpy(&status, base + l.status, sizeof(status));
+        NVEncodeResult result {};
+        const bool tu = l.layout == NVEncodeLayoutID::Tu10x;
+        if (reinterpret_cast<const volatile NVEncodeSetup *>(base)->completed != (tu ? uint32_t(frame) : 1U) ||
+            generation != resetGeneration())
+            return kIOReturnIOError;
+        if (tu) {
+            if (!nvTu10xReport(&status, enc, number, l.streamSize, result) ||
+                memcmp(base + l.output + status.bitstream_start_pos, "\0\0\0\1", 4))
+                return kIOReturnIOError;
+        } else if (!nvEncodeReport(status, static_cast<uint32_t>(retired), l.streamSize, enc.capacity, result))
+            return kIOReturnIOError;
+        auto *map = output.mapBytes(bytes, true);
+        if (!map)
+            return kIOReturnBadArgument;
+        auto *dst = reinterpret_cast<uint8_t *>(map->getVirtualAddress());
+        memcpy(dst + sizeof(result), base + l.output + status.bitstream_start_pos, result.bytes);
+        memcpy(dst, &result, sizeof(result));
+        map->release();
+        ++retired;
+        return kIOReturnSuccess;
+    }
+
     uint32_t resetGeneration() const {
         auto *base = static_cast<uint8_t *>(accel->getStampCpuPtr());
         return __atomic_load_n(reinterpret_cast<volatile uint32_t *>(base + NVAccelerator::kNVGlobalResetGenOff),
@@ -330,9 +477,11 @@ struct NVVideoSession {
             !stamps)
             return false;
         generation = resetGeneration();
-        decode = NVChannel::withAccelerator(accel, NVRM_ENGINE_NVDEC, 1024, vas, stamps);
+        decode = NVChannel::withAccelerator(accel, encoding ? NVRM_ENGINE_NVENC : NVRM_ENGINE_NVDEC, 1024, vas, stamps);
         if (!decode)
             return false;
+        if (encoding)
+            return true;
         copy = NVChannel::withAccelerator(accel, NVRM_ENGINE_COPY, 1024, vas, stamps);
         return copy != nullptr;
     }
@@ -640,10 +789,14 @@ struct NVVideoSession {
 };
 
 NVVideoContext *NVVideoContext::withAccelerator(NVAccelerator *accel) {
-    if (!accel || !accel->getGpuInfo().nvdecEngineCount || !accel->getGpuInfo().classes.clsCopy ||
-        !nvVideoDecodeSupported(accel->getGpuInfo().arch,
-                                accel->getGpuInfo().classes.clsNvdec,
-                                kNVVideoCodecH264))
+    if (!accel)
+        return nullptr;
+    const auto &gpu = accel->getGpuInfo();
+    const bool canDecode = gpu.nvdecEngineCount &&
+                           gpu.classes.clsCopy &&
+                           nvVideoDecodeSupported(gpu.arch, gpu.classes.clsNvdec, kNVVideoCodecH264);
+    const bool canEncode = gpu.nvencEngineCount && nvVideoImplementedEncodeMask(gpu.arch, gpu.classes.clsNvenc);
+    if (!canDecode && !canEncode)
         return nullptr;
     auto *context = OSTypeAlloc(NVVideoContext);
     if (context)
@@ -671,31 +824,42 @@ void NVVideoContext::contextStop() {
 
 void NVVideoContext::processSidebandToken(IOAccelCommandStreamInfo &info) {
     const auto token = accelField<uint16_t>(&info, 0x20);
-    if (token != kNVVideoDecodeH264 && token != kNVVideoRetireH264) {
+    if (token != kNVVideoDecodeH264 &&
+        token != kNVVideoRetireH264 &&
+        token != kNVVideoEncode &&
+        token != kNVVideoEncodeRetire) {
         super::processSidebandToken(info);
         return;
     }
     NVVideoDecode request {};
     if (accelField<uint16_t>(&info, 0x22) != 2U + sizeof(request) / 4 || accelField<uint32_t>(&info, 0x24) != 0) {
-        setContextError(kIOReturnBadArgument);
+        setContextError(static_cast<uint32_t>(kIOReturnBadArgument));
         return;
     }
     memcpy(&request, accelField<const void *>(&info, 0x28), sizeof(request));
     IOReturn rc = kIOReturnBadArgument;
-    if (token == kNVVideoDecodeH264) {
+    if (token == kNVVideoEncode || token == kNVVideoEncodeRetire) {
+        rc = encode(request, token == kNVVideoEncodeRetire);
+    } else if (token == kNVVideoDecodeH264) {
         rc = decode(request);
     } else {
         auto *slots = accelField<IOAccelEvent *>(this, 0x6a8);
-        if (_session && slots && request.fenceIndex < accelField<uint32_t>(this, 0x6d8) / sizeof(IOAccelEvent))
+        if (_session &&
+            !_session->encoding &&
+            slots &&
+            request.fenceIndex < accelField<uint32_t>(this, 0x6d8) / sizeof(IOAccelEvent))
             rc = _session->retire(request.fenceIndex, slots);
     }
     if (rc != kIOReturnSuccess)
-        setContextError(rc);
+        setContextError(static_cast<uint32_t>(rc));
 }
 
 void NVVideoContext::discardSidebandToken(IOAccelCommandStreamInfo &info) {
     const auto token = accelField<uint16_t>(&info, 0x20);
-    if (token != kNVVideoDecodeH264 && token != kNVVideoRetireH264)
+    if (token != kNVVideoDecodeH264 &&
+        token != kNVVideoRetireH264 &&
+        token != kNVVideoEncode &&
+        token != kNVVideoEncodeRetire)
         super::discardSidebandToken(info);
 }
 
@@ -703,10 +867,12 @@ IOReturn NVVideoContext::decode(const NVVideoDecode &request) {
     auto *task = OSDynamicCast(NVTask, getGPUTask());
     auto *events = _accel->getEventMachine();
     auto *slots = accelField<IOAccelEvent *>(this, 0x6a8);
-    if (!task || !task->getRmVASpace() || !events || !slots || (_session && _session->failed))
+    if (!task || !task->getRmVASpace() || !events || !slots || (_session && (_session->failed || _session->encoding)))
         return kIOReturnNotReady;
     const uint32_t codec = request.codec;
-    if (!nvVideoSingleCodec(codec) ||
+    if (!_accel->getGpuInfo().nvdecEngineCount ||
+        !_accel->getGpuInfo().classes.clsCopy ||
+        !nvVideoSingleCodec(codec) ||
         !(codec & kNVVideoImplementedDecode) ||
         !nvVideoDecodeSupported(_accel->getGpuInfo().arch, _accel->getGpuInfo().classes.clsNvdec, codec) ||
         request.reserved)
@@ -838,6 +1004,118 @@ IOReturn NVVideoContext::decode(const NVVideoDecode &request) {
     } else {
         // Stop both readers before releasing a mapping after a partial submission.
         s.stop();
+    }
+    return rc;
+}
+
+IOReturn NVVideoContext::encode(const NVVideoDecode &request, bool retire) {
+    auto *task = OSDynamicCast(NVTask, getGPUTask());
+    auto *events = _accel->getEventMachine();
+    auto *slots = accelField<IOAccelEvent *>(this, 0x6a8);
+    const auto &gpu = _accel->getGpuInfo();
+    if (!task ||
+        !task->getRmVASpace() ||
+        !events ||
+        !slots ||
+        !gpu.nvencEngineCount ||
+        request.fenceIndex >= accelField<uint32_t>(this, 0x6d8) / sizeof(IOAccelEvent) ||
+        (_session && (_session->failed || !_session->encoding || request.codec != _session->codec)) ||
+        !nvEncodeEnvelope(request,
+                          nvVideoImplementedEncodeMask(gpu.arch, gpu.classes.clsNvenc),
+                          _session ? _session->retired : 0,
+                          retire))
+        return kIOReturnBadArgument;
+    if (_session && _session->generation != _session->resetGeneration()) {
+        _session->stop();
+        return kIOReturnAborted;
+    }
+    void *object = nullptr;
+    NVVideoResource buffer;
+    if (!lookupResource(request.inputResource, &object) ||
+        !object ||
+        accelField<uint8_t>(object, 0x14) != 0 ||
+        !buffer.prepare(static_cast<IOAccelResource2 *>(object), task))
+        return kIOReturnBadArgument;
+    if (retire) {
+        if (!_session)
+            return kIOReturnBadArgument;
+        const auto rc = _session->finishEncode(buffer, request.inputBytes);
+        if (rc == kIOReturnSuccess)
+            events->initEvent(&slots[request.fenceIndex]);
+        else if (rc == kIOReturnIOError)
+            _session->stop();
+        return rc;
+    }
+    if (_session && _session->frame != _session->retired)
+        return kIOReturnBusy;
+    NVEncodePicture picture {};
+    auto *mapping = buffer.mapBytes(sizeof(picture), false);
+    if (!mapping)
+        return kIOReturnBadArgument;
+    memcpy(&picture, reinterpret_cast<const void *>(mapping->getVirtualAddress()), sizeof(picture));
+    mapping->release();
+    if (!nvEncodeValidate(picture, request.codec, _session ? _session->frame : 0,
+                          _session ? &_session->enc : nullptr, gpu.classes.clsNvenc))
+        return kIOReturnBadArgument;
+    NVVideoResource planes[2];
+    IOAccelResource2 *store = nullptr;
+    for (unsigned i = 0; i < 2; ++i) {
+        if (!lookupResource(i ? request.chromaResource : request.lumaResource, &object) ||
+            !object ||
+            accelField<uint8_t>(object, 0x14) != 0x82U ||
+            accelField<uint32_t>(object, 0xf8) != i)
+            return kIOReturnBadArgument;
+        auto *res = static_cast<IOAccelResource2 *>(object);
+        auto *backing = NVResource::resolveStorageResource(res);
+        if (!backing ||
+            (store && store != backing) ||
+            accelField<uint8_t>(backing, 0x14) != 0x80U ||
+            !planes[i].prepare(res, task))
+            return kIOReturnBadArgument;
+        store = backing;
+    }
+    auto *cache = accelField<void *>(store, 0xe0);
+    const auto *surface = cache ? accelField<const IOSurface *>(cache, 0x10) : nullptr;
+    if (!surface ||
+        surface->getPlaneCount() != 2 ||
+        surface->getWidth() != picture.width ||
+        surface->getHeight() != picture.height ||
+        planes[0].memory() != planes[1].memory() ||
+        planes[0].memory() == buffer.memory() ||
+        surface->getAllocSize() > (256U << 20))
+        return kIOReturnBadArgument;
+    const auto format = surface->getPixelFormat();
+    if (picture.depth == 10 ? (format != 'x420' && format != 'xf20') : (format != '420v' && format != '420f'))
+        return kIOReturnBadArgument;
+    NVVideoPlaneGeometry g {};
+    g.surfaceWidth = g.copyWidth = picture.width;
+    g.surfaceHeight = g.copyHeight = picture.height;
+    g.bps = picture.depth == 10 ? 2 : 1;
+    NVPagingTexBlitDesc blits[2] {};
+    if (!planes[0].plane(surface, 0, g, blits[0]) ||
+        !planes[1].plane(surface, 1, g, blits[1]) ||
+        surface->getPlaneOffset(0) + surface->getPlaneSize(0) > surface->getPlaneOffset(1) ||
+        blits[1].linearOffsetBytes > (256U << 20))
+        return kIOReturnBadArgument;
+    if (!_session) {
+        _session = static_cast<NVVideoSession *>(IOMallocZero(sizeof(NVVideoSession)));
+        if (!_session)
+            return kIOReturnNoMemory;
+        _session->codec = request.codec;
+        _session->encoding = true;
+        if (!_session->init(_accel)) {
+            _session->stop();
+            return kIOReturnNoResources;
+        }
+    }
+    _session->enc = picture;
+    const auto rc = _session->submitEncode(planes[0], blits);
+    if (rc == kIOReturnSuccess) {
+        auto &event = accelField<IOAccelEvent>(this, 0x5d0);
+        _session->decode->setEventStamp(&event);
+        events->copyEvent(&event, &slots[request.fenceIndex]);
+    } else {
+        _session->stop();
     }
     return rc;
 }

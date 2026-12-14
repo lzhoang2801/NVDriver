@@ -3148,7 +3148,7 @@ void NVAccelerator::publishPropertyMirror() {
         "NVChipName", "NVArch", "NVSMVersion", "NVPMCBoot0", "NVHasTensorCores", "NVWcSysmemUncached",
         "NVBar1Length", "NVBar1WcRingCap", "NVCompressionSupported", "NVChannelResetGen", "NVClassGpfifo",
         "NVClassEng3D", "NVClassCompute", "NVClassCopy", "NVTPCCount", "NVDisplayConnectedMask", "NVClassNvdec",
-        "NVNvdecEngineCount", "NVClassNvenc", "NVNvencEngineCount", "NVChipset",
+        "NVNvdecEngineCount", "NVClassNvenc", "NVNvencEngineCount", "NVChipset", "NVVideoEncodeMask",
     };
     OSDictionary *mirror = OSDictionary::withCapacity(sizeof(keys) / sizeof(keys[0]) + 1);
     if (!mirror)
@@ -3239,13 +3239,15 @@ void NVAccelerator::applyAcceleratorProperties() {
         setProperty("NVNvdecEngineCount", static_cast<uint64_t>(_gpuInfo.nvdecEngineCount), 32);
         nvVideoPublishDecodeProperties(
             this, _gpuInfo.arch, _gpuInfo.classes.clsCopy ? _gpuInfo.classes.clsNvdec : 0U);
-        if (_gpuInfo.classes.clsNvdec && _gpuInfo.classes.clsCopy) {
-            // AppleGVA selects NVIDIA's VP4 compatibility route before querying the driver's codec list.
-            setProperty("IOVARendererID", 0x1040008ULL, 32);
-            setProperty("IODVDBundleName", "NVVADriver");
-            setProperty("IOGVACodec", "NVDEC");
-        }
     }
+    const auto encodeClass = _gpuInfo.nvencEngineCount ? _gpuInfo.classes.clsNvenc : 0U;
+    if ((_gpuInfo.nvdecEngineCount && _gpuInfo.classes.clsNvdec && _gpuInfo.classes.clsCopy) ||
+        nvVideoImplementedEncodeMask(_gpuInfo.arch, encodeClass)) {
+        setProperty("IOVARendererID", 0x1040008ULL, 32);
+        setProperty("IODVDBundleName", "NVVADriver");
+        setProperty("IOGVACodec", "NVDEC");
+    }
+    nvVideoPublishEncodeProperties(this, _gpuInfo.arch, encodeClass);
     if (_gpuInfo.nvencEngineCount) {
         setProperty("NVClassNvenc", static_cast<uint64_t>(_gpuInfo.classes.clsNvenc), 32);
         setProperty("NVNvencEngineCount", static_cast<uint64_t>(_gpuInfo.nvencEngineCount), 32);

@@ -22,12 +22,36 @@ static inline bool nvVideoDecodeSupported(uint32_t arch, uint32_t decodeClass, u
            arch == NVRM_ARCH_BLACKWELL;
 }
 
-static inline bool nvVideoEncodeSupported(uint32_t arch, uint32_t encodeClass, uint32_t codec) {
-    if (!encodeClass)
-        return false;
-    if (codec == kNVVideoCodecAV1)
-        return arch == NVRM_ARCH_ADA || arch == NVRM_ARCH_BLACKWELL;
-    return codec == kNVVideoCodecH264 || codec == kNVVideoCodecHEVC;
+enum class NVEncodeLayoutID { Ada82, Tu10x };
+enum class NVEncodeMethods { C9B7, C4B7 };
+
+struct NVVideoEncodeClass {
+    uint32_t arch, cls, magic, mask;
+    NVEncodeLayoutID layout;
+    NVEncodeMethods methods;
+};
+
+static constexpr NVVideoEncodeClass kNVVideoEncodeClasses[] = {
+    {NVRM_ARCH_ADA, 0xc9b7, 0xc9b70006, kNVVideoCodecH264 | kNVVideoCodecHEVC,
+     NVEncodeLayoutID::Ada82, NVEncodeMethods::C9B7},
+    {NVRM_ARCH_TURING, 0xc4b7, 0xc4b70006, kNVVideoCodecH264 | kNVVideoCodecHEVC,
+     NVEncodeLayoutID::Tu10x, NVEncodeMethods::C4B7},
+};
+
+static inline const NVVideoEncodeClass *nvVideoEncodeClass(uint32_t cls) {
+    for (const auto &entry : kNVVideoEncodeClasses)
+        if (entry.cls == cls)
+            return &entry;
+    return nullptr;
+}
+
+static inline uint32_t nvVideoImplementedEncodeMask(uint32_t arch, uint32_t cls) {
+    const auto *entry = nvVideoEncodeClass(cls);
+    return entry && arch == entry->arch ? entry->mask : 0;
+}
+
+static inline bool nvVideoEncodeSupported(uint32_t arch, uint32_t cls, uint32_t codec) {
+    return codec && !(codec & (codec - 1)) && (nvVideoImplementedEncodeMask(arch, cls) & codec);
 }
 
 static constexpr uint32_t kNVVideoImplementedDecode = kNVVideoCodecH264 | kNVVideoCodecHEVC | kNVVideoCodecVP9;
@@ -43,8 +67,6 @@ static inline uint32_t nvVideoImplementedDecodeMask(uint32_t arch, uint32_t deco
 static inline bool nvVideoSingleCodec(uint32_t codec) { return codec && !(codec & (codec - 1)); }
 
 static inline bool nvVideoNeedsIntraTop(uint32_t decodeClass) { return decodeClass >= 0xc7b0U; }
-
-static inline uint32_t nvVideoImplementedEncodeMask(uint32_t, uint32_t) { return 0; }
 
 static inline uint32_t nvVideoDecodeMask(uint32_t arch, uint32_t decodeClass) {
     uint32_t mask = 0;

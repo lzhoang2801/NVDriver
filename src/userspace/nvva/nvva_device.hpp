@@ -14,6 +14,7 @@
 
 #include <NVGeForce/NVVideoCodecs.hpp>
 #include "nvva_h264.hpp"
+#include <NVGeForce/NVVideoEncode.hpp>
 #include <NVGeForce/NVVideoHEVC.hpp>
 #include <NVGeForce/NVVideoVP9.hpp>
 
@@ -57,7 +58,10 @@ public:
     ~NVVADevice();
     static uint32_t decodeMask(io_service_t service);
     static bool supportsDecode(io_service_t service);
+    static uint32_t encodeMask(io_service_t service, uint32_t *encodeClass = nullptr);
     bool open(io_service_t selected);
+    bool encode(
+        NVEncodePicture &picture, IOSurfaceRef surface, const uint8_t *&data, NVEncodeResult &result, uint64_t &ticket);
     bool decodeSurface(NVVAH264 &parser,
                        const uint8_t *data,
                        size_t length,

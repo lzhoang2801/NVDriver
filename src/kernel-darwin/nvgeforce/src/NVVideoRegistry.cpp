@@ -55,3 +55,20 @@ void nvVideoPublishDecodeProperties(IORegistryEntry *node, uint32_t arch, uint32
         }
     }
 }
+
+void nvVideoPublishEncodeProperties(IORegistryEntry *node, uint32_t arch, uint32_t encodeClass) {
+    const uint32_t mask = nvVideoImplementedEncodeMask(arch, encodeClass);
+    node->setProperty("NVVideoEncodeMask", static_cast<uint64_t>(mask), 32);
+    if (!(mask & kNVVideoCodecH264)) {
+        node->removeProperty("IOGVAH264EncodeCapabilities");
+        return;
+    }
+    OSDictionary *caps = OSDictionary::withCapacity(2);
+    OSNumber *rating = OSNumber::withNumber(100ULL, 32);
+    OSNumber *quality = OSNumber::withNumber(80ULL, 32);
+    if (caps && rating && quality && caps->setObject("VTRating", rating) && caps->setObject("VTQualityRating", quality))
+        node->setProperty("IOGVAH264EncodeCapabilities", caps);
+    OSSafeReleaseNULL(quality);
+    OSSafeReleaseNULL(rating);
+    OSSafeReleaseNULL(caps);
+}

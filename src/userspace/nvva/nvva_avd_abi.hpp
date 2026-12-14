@@ -77,8 +77,9 @@ struct FunctionRequest {
     uint32_t kind, pad04;
     uint64_t selector;
     uint32_t engine, pad14[3];
-    uint32_t width, height, pad28[2];
-    uint32_t pixelFormat, pad34;
+    uint32_t width, height;
+    Format input;
+    uint32_t pixelFormat, outputLayout;
     const FunctionRequest *next;
 };
 
@@ -197,6 +198,48 @@ struct Output {
     uint32_t width, height, pool, index;
     IOSurfaceRef surface;
 };
+
+struct AvcEncodePayload {
+    uint32_t pool, index, capacity, read, write, reserved;
+    const void *picture;
+    IOSurfaceRef surface;
+    uint32_t flags, recon;
+    uint8_t references[16][0x2c];
+    const uint32_t *sps, *pps;
+    uint64_t reserved300;
+    uint32_t slices, reserved30c;
+    const uint32_t *nal;
+    const uint32_t *const *slice;
+    const uint32_t *headers, *controls;
+    uint32_t *stats;
+};
+
+struct HevcEncodePayload {
+    uint8_t reserved[0x10];
+    IOSurfaceRef surface;
+    uint8_t references[0x33c - 0x18];
+    uint32_t nal, reserved340[3], slices;
+    const uint32_t *slice;
+    uint8_t reserved358[0x38];
+    IOSurfaceRef recon;
+    uint32_t pool, index;
+    uint64_t read, write;
+    const uint32_t *controls;
+    uint32_t *stats;
+    uint64_t reserved3c0;
+};
+
+static_assert(sizeof(AvcEncodePayload) == 0x338 &&
+              offsetof(AvcEncodePayload, surface) == 0x20 &&
+              offsetof(AvcEncodePayload, sps) == 0x2f0 &&
+              offsetof(AvcEncodePayload, nal) == 0x310 &&
+              offsetof(AvcEncodePayload, stats) == 0x330);
+static_assert(sizeof(HevcEncodePayload) == 0x3c8 &&
+              offsetof(HevcEncodePayload, surface) == 0x10 &&
+              offsetof(HevcEncodePayload, nal) == 0x33c &&
+              offsetof(HevcEncodePayload, slice) == 0x350 &&
+              offsetof(HevcEncodePayload, write) == 0x3a8 &&
+              offsetof(HevcEncodePayload, stats) == 0x3b8);
 
 struct Command {
     Function function;
