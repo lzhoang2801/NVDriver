@@ -215,7 +215,7 @@ struct NVMTLGpuSlabAlloc {
 - (uint32_t)resolveClampedSamplerHandle:(nullable id<MTLSamplerState>)sampler
                             lodMinClamp:(float)lodMin
                             lodMaxClamp:(float)lodMax
-                                 cmdBuf:(nullable NVMTLCommandBuffer *)cmdBuf;
+                          transientSlot:(uint32_t *)transientSlot;
 - (BOOL)allocFenceSemSlot:(uint32_t *)outSlot
                     gpuVa:(uint64_t *)outVa
             backingBuffer:(NVMTLBuffer *__autoreleasing _Nullable *_Nullable)outBuf;
@@ -232,6 +232,8 @@ struct NVMTLGpuSlabAlloc {
 - (const NVAirShaderResult *_Nullable)builtinBufferFillResult;
 
 - (NVMTLGpuSlabAlloc)allocPersistentGpuBytes:(size_t)size align:(size_t)align;
+- (uint64_t)publishComputeTemplate:(const NVAirIcbComputeTemplate *)data shader:(const NVAirShaderResult *)shader;
+- (void)trackComputeTemplates:(NVMTLCommandBuffer *)commandBuffer;
 - (NSArray<NVMTLBuffer *> *)persistentTemplateSlabs NS_RETURNS_RETAINED;
 - (NSArray<NVMTLBuffer *> *)shaderSlabsSnapshot NS_RETURNS_RETAINED;
 
@@ -657,7 +659,6 @@ static constexpr uint32_t kNVMTLFenceStageBlit = (1u << 3);
 
 @interface NVMTLIndirectComputeCommand : _MTLIndirectComputeCommand
 - (instancetype)initWithBuffer:(NVMTLBuffer *)backingBuffer commandIndex:(NSUInteger)index;
-- (instancetype)initWithIndirectCommandBuffer:(NVMTLIndirectCommandBuffer *)icb commandIndex:(NSUInteger)index;
 @end
 
 @interface NVMTLIndirectRenderCommand : _MTLIndirectRenderCommand
@@ -857,7 +858,6 @@ struct NVMTLStageHwCbufs {
 @property(nonatomic, readonly) NSUInteger threadExecutionWidth;
 @property(nonatomic, readonly) NSUInteger staticThreadgroupMemoryLength;
 @property(nonatomic, readonly) uint64_t icbTemplateGpuVa;
-- (uint64_t)icbNoHwCbufTemplateGpuVa;
 - (MTLResourceID)gpuResourceID;
 - (uint64_t)uniqueIdentifier;
 
@@ -949,6 +949,7 @@ MTLRenderPipelineReflection *_Nullable NVMTLBuildRenderPipelineReflection(NVMTLD
                    count:(NSUInteger)count API_AVAILABLE(macos(15.0));
 - (void)adoptTransientSlabs:(NSArray<NVMTLBuffer *> *)slabs;
 - (void)deferFreeTicSlot:(uint32_t)slot;
+- (void)keepSampler:(nullable id<MTLSamplerState>)sampler;
 - (void)deferFreeTscSlot:(uint32_t)slot;
 - (void)markComputePipelineError;
 - (void)markPushBufferError;

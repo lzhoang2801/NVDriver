@@ -90,16 +90,6 @@ bool parse_air_texture_call(const std::string &cname, AirTexCallInfo &out) {
     return true;
 }
 
-bool uses_air_texture_operations(const AirModule &module) {
-    AirTexCallInfo info;
-    for (const auto &fn : module.functions) {
-        if (parse_air_texture_call(fn.name, info)) {
-            return true;
-        }
-    }
-    return false;
-}
-
 void AirToNirConverter::lower_texture_call(const AirInst &inst, const std::string &cname, const AirTexCallInfo &tc) {
     const bool is_sample_cmp = (tc.op == AirTexCallOp::SampleCompare);
     const bool is_gather_cmp = (tc.op == AirTexCallOp::GatherCompare || tc.op == AirTexCallOp::GatherCompareOffsets);

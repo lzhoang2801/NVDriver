@@ -101,8 +101,17 @@ extern "C" {
 #define NV_ICB_OFF_TG_MEM_LENS 0x260u
 #define NV_ICB_OFF_VTX_STRIDES 0x2E0u
 
-#define NV_ICB_COMPUTE_TMPL_BYTES 512u
-#define NV_ICB_COMPUTE_TMPL_SMEM_OFF 384u
+typedef struct NVAirIcbComputeTemplate {
+    uint32_t qmd[96];
+    uint32_t smem;
+    uint32_t max_threads;
+    uint64_t rodata;
+    uint32_t inline_samplers[NV_ROOT_CBUF_MAX_INLINE_SAMPLERS];
+    uint32_t fixed_size[3];
+    uint32_t smem_limit;
+    uint32_t tg_mask;
+} NVAirIcbComputeTemplate;
+
 #define NV_ICB_COMPUTE_PUSH_DWORDS 8u
 
 #define NV_ICB_RENDER_TMPL_BYTES 2048u
@@ -133,7 +142,7 @@ typedef struct NVAirIcbComputePrepParams {
     uint32_t hw_inv_cache;
     uint32_t hw_pcas_a_hdr;
     uint32_t hw_pcas_b_immd;
-    uint32_t _pad;
+    uint32_t box_shift;
 } NVAirIcbComputePrepParams;
 
 typedef struct NVAirIcbRenderPrepParams {
@@ -317,9 +326,24 @@ typedef struct NVAirReflection {
     bool writes_depth;
     uint8_t num_hw_cbufs;
     uint8_t hw_cbuf_slots[NV_MAX_HW_CBUFS];
-    uint8_t prefer_unsplit_single_warp;
+    uint16_t max_threads_per_threadgroup;
     uint32_t hw_cbuf_max_bytes[NV_MAX_HW_CBUFS];
 } NVAirReflection;
+
+static inline uint32_t nvair_workgroup_threads(uint64_t x, uint64_t y, uint64_t z) {
+    if (!x || !y || !z || x > 1024u || y > 1024u || z > 64u || x * y * z > 1024u) {
+        return 0u;
+    }
+    return (uint32_t)(x * y * z);
+}
+
+static inline bool nvair_workgroup_fits(const NVAirReflection *refl, uint64_t x, uint64_t y, uint64_t z) {
+    const uint32_t total = nvair_workgroup_threads(x, y, z);
+    return total &&
+           (!refl->max_threads_per_threadgroup || total <= refl->max_threads_per_threadgroup) &&
+           (!refl->has_fixed_workgroup_size ||
+            (x == refl->workgroup_size[0] && y == refl->workgroup_size[1] && z == refl->workgroup_size[2]));
+}
 
 typedef struct NVAirMetallibEntry {
     char name[128];
@@ -341,6 +365,7 @@ typedef struct NVAirShaderResult {
     NVAirStatus status;
     uint8_t sm;
     uint8_t matrix_usage;
+    bool prefer_unsplit_single_warp;
     NVAirStage stage;
     uint8_t num_gprs;
     uint8_t num_control_barriers;
@@ -508,18 +533,6 @@ NVAIR_API NVAirStatus nvair_compute_cache_key(NVAirCompiler *compiler,
                                               bool is_metallib,
                                               const NVAirCompileOptions *options,
                                               uint8_t out_key[32]);
-NVAIR_API NVAirStatus nvair_compute_compatible_archive_key(NVAirCompiler *compiler,
-                                                           const void *payload,
-                                                           size_t payload_size,
-                                                           bool is_metallib,
-                                                           const NVAirCompileOptions *options,
-                                                           uint8_t out_key[32]);
-NVAIR_API NVAirStatus nvair_compute_v2_archive_key(NVAirCompiler *compiler,
-                                                   const void *payload,
-                                                   size_t payload_size,
-                                                   bool is_metallib,
-                                                   const NVAirCompileOptions *options,
-                                                   uint8_t out_key[32]);
 
 NVAIR_API NVAirStatus nvair_result_serialize(const NVAirShaderResult *result,
                                              const uint8_t key[32],

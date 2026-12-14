@@ -22,8 +22,6 @@ struct NVAirCompiler {
 
 namespace nvair {
 
-bool uses_air_texture_operations(const AirModule &module);
-
 struct ResultHolder {
     NVAirShaderResult pub;
     std::vector<uint8_t> code;
@@ -77,7 +75,6 @@ NVAirStatus nvair_validate_qmd_for_nak(const struct nv_device_info *dev,
 
 NVAirStatus nvair_validate_sph_for_nak(const struct nv_device_info *dev, const nir_shader *nir, std::string &out_err);
 
-void run_nak_preprocess_preserving_barriers(nir_shader *nir, const struct nak_compiler *nak);
 bool nvair_opt_compact_scratch(nir_shader *nir, ScratchLayoutInfo *layout);
 bool nvair_opt_promote_scratch(nir_shader *nir, ScratchLayoutInfo *layout, bool allow_partial = true);
 bool nvair_opt_lower_scratch_to_smem(nir_shader *nir,

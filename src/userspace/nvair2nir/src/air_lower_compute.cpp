@@ -205,6 +205,8 @@ void AirToNirConverter::inline_resolved_callee(const AirInst &inst,
     }
 
     sub.run_body();
+    if (sub.fatal_status != NVAIR_OK)
+        fatal_status = sub.fatal_status;
     b.cursor = sub.b.cursor;
     scratch_cursor = sub.scratch_cursor;
     if (same_module) {
@@ -374,18 +376,8 @@ bool AirToNirConverter::try_lower_indirect_call(const AirInst &inst) {
     const bool has_ret = (inst.result_val != kInvalidId &&
                           inst.type_id < mod.types.size() &&
                           mod.types[inst.type_id].kind != TypeKind::Void);
-    if (cands.empty()) {
-        if (has_ret) {
-            if (is_aggregate_type(mod, inst.type_id)) {
-                AggValue zero_agg;
-                materialize_const_agg(nullptr, inst.type_id, zero_agg);
-                bind_agg(inst.result_val, zero_agg);
-            } else {
-                bind_val(inst.result_val, make_zero_def(&b, mod, inst.type_id));
-            }
-        }
-        return true;
-    }
+    if (cands.empty())
+        return false;
 
     nir_variable *ret_var = nullptr;
     std::vector<nir_variable *> ret_agg_vars;
@@ -994,15 +986,155 @@ void AirToNirConverter::lower_simdgroup_matrix_call(const AirInst &inst, const s
         bind_val(inst.result_val, acc);
         return;
     }
+    err = "unsupported simdgroup matrix operation: " + cname;
+    fatal_status = NVAIR_ERR_UNSUPPORTED_IR;
+}
+
+void AirToNirConverter::lower_memory_call(const AirInst &inst, bool fill, bool move) {
+    const auto &args = inst.operands;
+    const AirValue *length = args.size() >= 4 ? get_value(mod, &fn, args[3]) : nullptr;
+    if (!length) {
+        fatal_status = NVAIR_ERR_UNSUPPORTED_IR;
+        err = "missing memory operation length";
+        return;
+    }
+    const bool fixed = length->kind == ValueKind::ConstInt;
+    if (length->kind == ValueKind::ConstNull || (fixed && !length->int_val))
+        return;
+    const AirValue *vol = args.size() >= 5 ? get_value(mod, &fn, args.back()) : nullptr;
+    if (!vol || (vol->kind != ValueKind::ConstNull && (vol->kind != ValueKind::ConstInt || vol->int_val))) {
+        fatal_status = NVAIR_ERR_UNSUPPORTED_IR;
+        err = "unsupported volatile memory operation";
+        return;
+    }
+
+    const uint32_t dst = get_ptr_space(args[1]);
+    const uint32_t src = fill ? kAddrSpacePrivate : get_ptr_space(args[2]);
+    ConstGlobalPtr cg;
+    const bool constant = !fill && resolve_const_global_ptr(args[2], cg);
+    const bool unroll = fixed && length->int_val <= 4096u && !move;
+    const bool reorder = unroll && !fill && (src == kAddrSpaceConstant || readonly_ptrs.count(args[2]));
+    nir_def *to = coerce_bits(&b, get_val(args[1]), is_32bit_addrspace(dst) ? 32u : 64u, false);
+    nir_def *from = nullptr;
+    nir_def *byte = nullptr;
+    nir_variable *lut = nullptr;
+    const uint8_t *immediate = nullptr;
+    if (fill) {
+        byte = coerce_bits(&b, get_val(args[2]), 8u, false);
+    } else if (constant && cg.is_static && unroll) {
+        const auto &bytes = const_global_bytes[cg.root_gid];
+        if (cg.static_byte_off > bytes.size() || length->int_val > bytes.size() - cg.static_byte_off) {
+            fatal_status = NVAIR_ERR_UNSUPPORTED_IR;
+            err = "constant copy exceeds initializer";
+            return;
+        }
+        immediate = bytes.data() + cg.static_byte_off;
+    } else if (constant) {
+        from = const_global_address(args[2], cg, lut);
+    } else {
+        from = coerce_bits(&b, get_val(args[2]), is_32bit_addrspace(src) ? 32u : 64u, false);
+    }
+
+    auto transfer = [&](nir_def *index, uint32_t width) {
+        const unsigned comps = std::max(1u, width / 4u);
+        const unsigned bits = std::min(32u, width * 8u);
+        nir_def *value = nullptr;
+        if (fill) {
+            nir_def *word = byte;
+            if (bits > 8u)
+                word = nir_imul_imm(&b, nir_u2uN(&b, byte, bits), bits == 16u ? 0x101u : 0x1010101u);
+            value = comps == 1u ? word : nir_replicate(&b, word, comps);
+        } else if (immediate) {
+            value = bytes_to_nir_imm(immediate, width, comps, bits);
+            immediate += width;
+        } else {
+            nir_def *addr = nir_iadd(&b, from, coerce_bits(&b, index, from->bit_size, false));
+            if (lut)
+                value = load_from_const_temp_var(lut, addr, comps, bits, width);
+            else if (constant)
+                value = emit_load_global(&b, comps, bits, addr, width, true);
+            else if (src == kAddrSpaceObjectPayload)
+                value = emit_load_task_payload(&b, comps, bits, addr, width);
+            else if (src == kAddrSpaceThreadgroup)
+                value = emit_load_shared(&b, comps, bits, addr, width);
+            else if (src == kAddrSpacePrivate)
+                value = emit_load_scratch(&b, comps, bits, addr, width);
+            else
+                value = emit_load_global(&b, comps, bits, addr, width, reorder);
+        }
+        nir_def *addr = nir_iadd(&b, to, coerce_bits(&b, index, to->bit_size, false));
+        if (dst == kAddrSpaceObjectPayload)
+            emit_store_task_payload(&b, value, addr, width);
+        else if (dst == kAddrSpaceThreadgroup)
+            emit_store_shared(&b, value, addr, width);
+        else if (dst == kAddrSpacePrivate)
+            emit_store_scratch(&b, value, addr, width);
+        else
+            emit_store_global(&b, value, addr, width);
+    };
+
+    if (unroll) {
+        const AirValue *legacy = args.size() >= 6 ? get_value(mod, &fn, args[4]) : nullptr;
+        uint32_t align = legacy && legacy->kind == ValueKind::ConstInt
+                             ? static_cast<uint32_t>(std::min<uint64_t>(legacy->int_val, 16u))
+                             : 0u;
+        auto alignment = [&](unsigned i) {
+            const uint32_t known =
+                std::max({align, mod.get_param_attr(inst.param_attr_id, i).align, get_known_ptr_align(args[i])});
+            return normalize_align_mul(std::min(known, get_ptr_max_align(args[i])), 8u);
+        };
+        uint32_t width = fill ? alignment(1) : std::min(alignment(1), alignment(2));
+        for (uint32_t offset = 0; offset < length->int_val; offset += width) {
+            while (width > length->int_val - offset)
+                width >>= 1;
+            transfer(nir_imm_int(&b, offset), width);
+        }
+        return;
+    }
+
+    nir_def *size = get_val(args[3]);
+    if (size->num_components != 1u || (size->bit_size != 32u && size->bit_size != 64u)) {
+        fatal_status = NVAIR_ERR_UNSUPPORTED_IR;
+        err = "unsupported memory operation length";
+        return;
+    }
+    auto markDynamic = [&](uint32_t vid) {
+        const auto it = scratch_ptr_mask.find(vid);
+        if (it != scratch_ptr_mask.end() && it->second)
+            mark_scratch_regions_dynamic(it->second);
+        else
+            mark_scratch_untracked();
+    };
+    if (dst == kAddrSpacePrivate)
+        markDynamic(args[1]);
+    if (!fill && !constant && src == kAddrSpacePrivate)
+        markDynamic(args[2]);
+
+    // When the destination starts above the source, memmove must consume the high bytes first.
+    nir_def *reverse = move && !constant && src == dst ? nir_ult(&b, from, to) : nullptr;
+    nir_variable *cursor = nir_local_variable_create(b.impl, glsl_uintN_t_type(size->bit_size), nullptr);
+    nir_store_var(&b, cursor, nir_imm_intN_t(&b, 0, size->bit_size), 1u);
+    nir_push_loop(&b);
+    nir_def *i = nir_load_var(&b, cursor);
+    nir_break_if(&b, nir_uge(&b, i, size));
+    nir_def *next = nir_iadd_imm(&b, i, 1);
+    transfer(reverse ? nir_bcsel(&b, reverse, nir_isub(&b, size, next), i) : i, 1u);
+    nir_store_var(&b, cursor, next, 1u);
+    nir_pop_loop(&b, nullptr);
 }
 
 void AirToNirConverter::lower_call(const AirInst &inst) {
     if (inst.operands.empty()) {
+        fatal_status = NVAIR_ERR_UNSUPPORTED_IR;
+        err = "missing call target";
         return;
     }
     const AirValue *cv = get_value(mod, &fn, inst.operands[0]);
     if (!cv || cv->kind != ValueKind::Function) {
-        try_lower_indirect_call(inst);
+        if (!try_lower_indirect_call(inst)) {
+            fatal_status = NVAIR_ERR_UNSUPPORTED_IR;
+            err = "unresolved indirect call";
+        }
         return;
     }
     const std::string cname = cv->name;
@@ -1021,6 +1153,10 @@ void AirToNirConverter::lower_call(const AirInst &inst) {
         bind_val(inst.result_val, coerce_bits(&b, fid, scalar_bit_size(mod, inst.type_id), false));
         return;
     }
+
+    // Integer-coordinate texture reads have no hardware sampler operand.
+    if (cname == "air.get_read_sampler")
+        return;
 
     // Null texture / sampler descriptor handles resolve to reserved slot 0.
     if (cname.find("air.get_null_texture_") == 0 || cname.find("air.get_null_sampler") == 0) {
@@ -1293,198 +1429,10 @@ void AirToNirConverter::lower_call(const AirInst &inst) {
         cname.find("llvm.invariant.") == 0) {
         return;
     }
-    if ((cname.find("llvm.memcpy.") == 0 || cname.find("llvm.memmove.") == 0) && inst.operands.size() >= 4) {
-        const uint32_t dst_vid = inst.operands[1];
-        const uint32_t src_vid = inst.operands[2];
-        const AirValue *lv = get_value(mod, &fn, inst.operands[3]);
-        uint64_t len = (lv && lv->kind == ValueKind::ConstInt) ? lv->int_val : 0ULL;
-        if (len == 0ULL || len > 4096ULL) {
-            return;
-        }
-        const uint32_t dst_as = get_ptr_space(dst_vid);
-        const uint32_t src_as = get_ptr_space(src_vid);
-        ConstGlobalPtr src_cg;
-        const bool src_is_cg = resolve_const_global_ptr(src_vid, src_cg);
-        const bool src_is_cg_temp = src_is_cg && is_const_global_temp(src_cg.root_gid);
-        const unsigned dst_pbits = is_32bit_addrspace(dst_as) ? 32u : 64u;
-        const unsigned src_pbits = (is_32bit_addrspace(src_as) || src_is_cg_temp) ? 32u : 64u;
-        nir_def *dst_base = coerce_bits(&b, get_val(dst_vid), dst_pbits, false);
-        nir_def *src_base = coerce_bits(&b, get_val(src_vid), src_pbits, false);
-
-        // Combine call-site PARAMATTR align, legacy 5-arg align, and proven pointer alignment, clamped by
-        // ptr_max_align.
-        uint32_t explicit_align = 0u;
-        if (inst.operands.size() >= 6) {
-            const AirValue *av = get_value(mod, &fn, inst.operands[4]);
-            if (av && av->kind == ValueKind::ConstInt && av->int_val > 0ULL) {
-                explicit_align = static_cast<uint32_t>(std::min<uint64_t>(av->int_val, 16ULL));
-            }
-        }
-        const AirParamAttr dst_pa = mod.get_param_attr(inst.param_attr_id, 1u);
-        const AirParamAttr src_pa = mod.get_param_attr(inst.param_attr_id, 2u);
-        const uint32_t dst_raw = std::max({explicit_align, dst_pa.align, get_known_ptr_align(dst_vid)});
-        const uint32_t dst_align =
-            dst_raw ? std::max<uint32_t>(
-                          1u, std::min<uint32_t>(std::min<uint32_t>(dst_raw, 16u), get_ptr_max_align(dst_vid)))
-                    : 1u;
-        const uint32_t src_raw = std::max({explicit_align, src_pa.align, get_known_ptr_align(src_vid)});
-        const uint32_t src_align =
-            (src_is_cg && src_cg.is_static)
-                ? 16u
-                : (src_raw ? std::max<uint32_t>(
-                                 1u, std::min<uint32_t>(std::min<uint32_t>(src_raw, 16u), get_ptr_max_align(src_vid)))
-                           : 1u);
-        const uint32_t copy_align = std::min(dst_align, src_align);
-        const bool src_is_ro = (src_as == kAddrSpaceConstant) || (readonly_ptrs.count(src_vid) != 0);
-
-        const bool is_memmove = (cname.find("llvm.memmove.") == 0);
-        struct CopyChunk {
-            uint64_t off;
-            unsigned step_bytes;
-            nir_def *val;
-        };
-        std::vector<CopyChunk> deferred_stores;
-
-        uint64_t off = 0;
-        while (off < len) {
-            const uint64_t rem = len - off;
-            unsigned step_bytes = 1u;
-            unsigned comps = 1u;
-            unsigned bits = 8u;
-            if (rem >= 16u && copy_align >= 16u && (off & 15u) == 0u) {
-                step_bytes = 16u;
-                comps = 4u;
-                bits = 32u;
-            } else if (rem >= 8u && copy_align >= 8u && (off & 7u) == 0u) {
-                step_bytes = 8u;
-                comps = 2u;
-                bits = 32u;
-            } else if (rem >= 4u && copy_align >= 4u && (off & 3u) == 0u) {
-                step_bytes = 4u;
-                comps = 1u;
-                bits = 32u;
-            } else if (rem >= 2u && copy_align >= 2u && (off & 1u) == 0u) {
-                step_bytes = 2u;
-                comps = 1u;
-                bits = 16u;
-            }
-            nir_def *val = nullptr;
-            if (src_is_cg) {
-                if (src_cg.is_static) {
-                    const auto &bytes = const_global_bytes[src_cg.root_gid];
-                    const size_t boff = static_cast<size_t>(src_cg.static_byte_off + off);
-                    val = (boff < bytes.size())
-                              ? bytes_to_nir_imm(bytes.data() + boff, bytes.size() - boff, comps, bits)
-                              : nir_replicate(&b, nir_imm_intN_t(&b, 0, bits), comps);
-                } else {
-                    bool is_temp = false;
-                    ensure_const_global_backing(src_cg.root_gid, is_temp);
-                    nir_def *saddr = nir_iadd_imm(&b, src_base, static_cast<int64_t>(off));
-                    val = is_temp
-                              ? load_from_const_temp_var(
-                                    const_global_temp_vars[src_cg.root_gid], saddr, comps, bits, step_bytes)
-                              : emit_load_global(&b, comps, bits, coerce_bits(&b, saddr, 64u, false), step_bytes, true);
-                }
-            } else {
-                nir_def *saddr = nir_iadd_imm(&b, src_base, static_cast<int64_t>(off));
-                if (src_as == kAddrSpaceObjectPayload) {
-                    val = emit_load_task_payload(&b, comps, bits, saddr, step_bytes);
-                } else if (src_as == kAddrSpaceThreadgroup) {
-                    val = emit_load_shared(&b, comps, bits, saddr, step_bytes);
-                } else if (src_as == kAddrSpacePrivate) {
-                    val = emit_load_scratch(&b, comps, bits, saddr, step_bytes);
-                } else {
-                    val = emit_load_global(&b, comps, bits, saddr, step_bytes, src_is_ro);
-                }
-            }
-            if (is_memmove) {
-                deferred_stores.push_back({off, step_bytes, val});
-            } else {
-                nir_def *daddr = nir_iadd_imm(&b, dst_base, static_cast<int64_t>(off));
-                if (dst_as == kAddrSpaceObjectPayload) {
-                    emit_store_task_payload(&b, val, daddr, step_bytes);
-                } else if (dst_as == kAddrSpaceThreadgroup) {
-                    emit_store_shared(&b, val, daddr, step_bytes);
-                } else if (dst_as == kAddrSpacePrivate) {
-                    emit_store_scratch(&b, val, daddr, step_bytes);
-                } else {
-                    emit_store_global(&b, val, daddr, step_bytes);
-                }
-            }
-            off += step_bytes;
-        }
-        for (const auto &c : deferred_stores) {
-            nir_def *daddr = nir_iadd_imm(&b, dst_base, static_cast<int64_t>(c.off));
-            if (dst_as == kAddrSpaceObjectPayload) {
-                emit_store_task_payload(&b, c.val, daddr, c.step_bytes);
-            } else if (dst_as == kAddrSpaceThreadgroup) {
-                emit_store_shared(&b, c.val, daddr, c.step_bytes);
-            } else if (dst_as == kAddrSpacePrivate) {
-                emit_store_scratch(&b, c.val, daddr, c.step_bytes);
-            } else {
-                emit_store_global(&b, c.val, daddr, c.step_bytes);
-            }
-        }
-        return;
-    }
-    if (cname.find("llvm.memset.") == 0 && inst.operands.size() >= 4) {
-        const uint32_t dst_vid = inst.operands[1];
-        const AirValue *lv = get_value(mod, &fn, inst.operands[3]);
-        uint64_t len = (lv && lv->kind == ValueKind::ConstInt) ? lv->int_val : 0ULL;
-        if (len == 0ULL || len > 4096ULL) {
-            return;
-        }
-        const uint32_t dst_as = get_ptr_space(dst_vid);
-        const unsigned dst_pbits = is_32bit_addrspace(dst_as) ? 32u : 64u;
-        nir_def *dst_base = coerce_bits(&b, get_val(dst_vid), dst_pbits, false);
-        nir_def *fill8 = coerce_bits(&b, get_val(inst.operands[2]), 8u, false);
-        nir_def *fill16 = nir_imul_imm(&b, nir_u2u16(&b, fill8), 0x0101);
-        nir_def *fill32 = nir_imul_imm(&b, nir_u2u32(&b, fill8), 0x01010101);
-        nir_def *fill64 = nir_replicate(&b, fill32, 2);
-        nir_def *fill128 = nir_replicate(&b, fill32, 4);
-        uint32_t explicit_align = 0u;
-        if (inst.operands.size() >= 6) {
-            const AirValue *av = get_value(mod, &fn, inst.operands[4]);
-            if (av && av->kind == ValueKind::ConstInt && av->int_val > 0ULL) {
-                explicit_align = static_cast<uint32_t>(std::min<uint64_t>(av->int_val, 16ULL));
-            }
-        }
-        const AirParamAttr dst_pa = mod.get_param_attr(inst.param_attr_id, 1u);
-        const uint32_t dst_raw = std::max({explicit_align, dst_pa.align, get_known_ptr_align(dst_vid)});
-        const uint32_t dst_align =
-            dst_raw ? std::max<uint32_t>(
-                          1u, std::min<uint32_t>(std::min<uint32_t>(dst_raw, 16u), get_ptr_max_align(dst_vid)))
-                    : 1u;
-        uint64_t off = 0;
-        while (off < len) {
-            const uint64_t rem = len - off;
-            unsigned step_bytes = 1u;
-            nir_def *v = fill8;
-            if (rem >= 16u && dst_align >= 16u && (off & 15u) == 0u) {
-                step_bytes = 16u;
-                v = fill128;
-            } else if (rem >= 8u && dst_align >= 8u && (off & 7u) == 0u) {
-                step_bytes = 8u;
-                v = fill64;
-            } else if (rem >= 4u && dst_align >= 4u && (off & 3u) == 0u) {
-                step_bytes = 4u;
-                v = fill32;
-            } else if (rem >= 2u && dst_align >= 2u && (off & 1u) == 0u) {
-                step_bytes = 2u;
-                v = fill16;
-            }
-            nir_def *daddr = nir_iadd_imm(&b, dst_base, static_cast<int64_t>(off));
-            if (dst_as == kAddrSpaceObjectPayload) {
-                emit_store_task_payload(&b, v, daddr, step_bytes);
-            } else if (dst_as == kAddrSpaceThreadgroup) {
-                emit_store_shared(&b, v, daddr, step_bytes);
-            } else if (dst_as == kAddrSpacePrivate) {
-                emit_store_scratch(&b, v, daddr, step_bytes);
-            } else {
-                emit_store_global(&b, v, daddr, step_bytes);
-            }
-            off += step_bytes;
-        }
+    const bool fill = cname.find("llvm.memset.") == 0;
+    const bool move = cname.find("llvm.memmove.") == 0;
+    if (fill || move || cname.find("llvm.memcpy.") == 0) {
+        lower_memory_call(inst, fill, move);
         return;
     }
 
@@ -1849,7 +1797,7 @@ void AirToNirConverter::lower_call(const AirInst &inst) {
             }
             return;
         }
-        nir_atomic_op aop = nir_atomic_op_iadd;
+        nir_atomic_op aop;
         const bool is_f = is_float_type(mod, inst.type_id) || (cname.find(".f32") != std::string::npos);
         const bool is_u = cname.find(".u.") != std::string::npos;
         if (cname.find(".xchg.") != std::string::npos)
@@ -1868,6 +1816,11 @@ void AirToNirConverter::lower_call(const AirInst &inst) {
             aop = nir_atomic_op_ior;
         else if (cname.find(".xor.") != std::string::npos)
             aop = nir_atomic_op_ixor;
+        else {
+            fatal_status = NVAIR_ERR_UNSUPPORTED_IR;
+            err = "unsupported atomic: " + cname;
+            return;
+        }
         nir_def *rhs = arg(1);
         if (cname.find(".sub.") != std::string::npos) {
             rhs = is_f ? nir_fneg(&b, rhs) : nir_ineg(&b, rhs);
@@ -1989,7 +1942,12 @@ void AirToNirConverter::lower_call(const AirInst &inst) {
         } else if (m.find("rint.") == 0 || m.find("roundeven.") == 0) {
             res = nir_fround_even(&b, arg(0));
         } else if (m.find("round.") == 0) {
-            res = nir_fround_even(&b, arg(0));
+            b.fp_math_ctrl = nir_fp_no_fast_math;
+            nir_def *x = arg(0);
+            nir_def *whole = nir_ftrunc(&b, x);
+            nir_def *fraction = nir_fabs(&b, nir_fsub(&b, x, whole));
+            nir_def *increment = nir_fge(&b, fraction, nir_imm_floatN_t(&b, 0.5, x->bit_size));
+            res = nir_bcsel(&b, increment, nir_fadd(&b, whole, nir_fsign(&b, x)), whole);
         } else if (m.find("fract.") == 0) {
             res = nir_ffract(&b, arg(0));
         } else if (m.find("rsqrt.") == 0) {
@@ -2218,10 +2176,13 @@ void AirToNirConverter::lower_call(const AirInst &inst) {
 
         b.fp_math_ctrl = saved_fp;
 
+        if (!res) {
+            err = "unsupported call: " + cname;
+            fatal_status = NVAIR_ERR_UNSUPPORTED_IR;
+            return;
+        }
         if (inst.result_val != kInvalidId) {
-            if (!res) {
-                res = make_zero_def(&b, mod, inst.type_id);
-            } else if (is_bfloat_type(inst.type_id) && res->bit_size == 32u) {
+            if (is_bfloat_type(inst.type_id) && res->bit_size == 32u) {
                 res = f32_to_bf16(res);
             }
             bind_val(inst.result_val, res);

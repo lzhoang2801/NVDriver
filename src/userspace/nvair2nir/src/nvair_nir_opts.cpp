@@ -22,59 +22,6 @@
 
 namespace nvair {
 
-// nak_preprocess_nir runs nir_opt_barrier_modes, which strips explicit-IO memory modes
-// when no memory derefs exist; shadow those bits in read-only mode flags across the call.
-bool preserve_explicit_barrier_modes_intrin(nir_builder *, nir_intrinsic_instr *intrin, void *data) {
-    if (intrin->intrinsic != nir_intrinsic_barrier) {
-        return false;
-    }
-    const bool save = *static_cast<const bool *>(data);
-    unsigned modes = static_cast<unsigned>(nir_intrinsic_memory_modes(intrin));
-    if (save) {
-        unsigned tagged = modes;
-        if (modes & nir_var_mem_shared)
-            tagged |= nir_var_mem_constant;
-        if (modes & nir_var_mem_global)
-            tagged |= nir_var_mem_ubo;
-        if (modes & nir_var_mem_ssbo)
-            tagged |= nir_var_uniform;
-        if (modes & nir_var_image)
-            tagged |= nir_var_system_value;
-        if (modes & nir_var_mem_task_payload)
-            tagged |= nir_var_shader_in;
-        if (tagged != modes) {
-            nir_intrinsic_set_memory_modes(intrin, static_cast<nir_variable_mode>(tagged));
-            return true;
-        }
-        return false;
-    }
-    unsigned restored =
-        modes & ~(nir_var_mem_constant | nir_var_mem_ubo | nir_var_uniform | nir_var_system_value | nir_var_shader_in);
-    if (modes & nir_var_mem_constant)
-        restored |= nir_var_mem_shared;
-    if (modes & nir_var_mem_ubo)
-        restored |= nir_var_mem_global;
-    if (modes & nir_var_uniform)
-        restored |= nir_var_mem_ssbo;
-    if (modes & nir_var_system_value)
-        restored |= nir_var_image;
-    if (modes & nir_var_shader_in)
-        restored |= nir_var_mem_task_payload;
-    if (restored != modes) {
-        nir_intrinsic_set_memory_modes(intrin, static_cast<nir_variable_mode>(restored));
-        return true;
-    }
-    return false;
-}
-
-void run_nak_preprocess_preserving_barriers(nir_shader *nir, const struct nak_compiler *nak) {
-    bool save = true;
-    nir_shader_intrinsics_pass(nir, preserve_explicit_barrier_modes_intrin, nir_metadata_all, &save);
-    nak_preprocess_nir(nir, nak);
-    save = false;
-    nir_shader_intrinsics_pass(nir, preserve_explicit_barrier_modes_intrin, nir_metadata_all, &save);
-}
-
 bool trace_scratch_addr_rec(nir_def *d,
                             const nvair::ScratchLayoutInfo &layout,
                             std::vector<bool> &out,

@@ -1209,6 +1209,21 @@ nir_def *AirToNirConverter::ensure_const_global_backing(uint32_t gid, bool &out_
     return (off > 0u) ? nir_iadd_imm(&b, rodata_base, static_cast<int64_t>(off)) : rodata_base;
 }
 
+nir_def *AirToNirConverter::const_global_address(uint32_t vid, const ConstGlobalPtr &ptr, nir_variable *&lut) {
+    bool temp = false;
+    nir_def *base = ensure_const_global_backing(ptr.root_gid, temp);
+    lut = temp ? const_global_temp_vars[ptr.root_gid] : nullptr;
+    if (ptr.is_static)
+        return nir_iadd_imm(&b, base, ptr.static_byte_off);
+
+    nir_def *addr = get_val(vid);
+    if (temp || addr->bit_size == 64u)
+        return addr;
+    // Private AIR pointers carry only 32 bits. Recover the in-object displacement before adding it to the full VA.
+    nir_def *offset = nir_isub(&b, addr, nir_u2u32(&b, base));
+    return nir_iadd(&b, base, nir_u2u64(&b, offset));
+}
+
 nir_def *AirToNirConverter::load_from_const_temp_var(
     nir_variable *var, nir_def *byte_off, unsigned comps, unsigned bits, uint32_t align) {
     nir_deref_instr *base_deref = nir_build_deref_var(&b, var);
@@ -1409,10 +1424,13 @@ nir_def *AirToNirConverter::materialize_const(const AirValue &v) {
                     slot = refl.num_inline_samplers++;
                     refl.inline_samplers[slot] = decode_air_inline_sampler(raw_bits);
                 }
-                if (slot < NV_ROOT_CBUF_MAX_INLINE_SAMPLERS) {
-                    const uint32_t off = NV_ROOT_CBUF_INLINE_SAMPLERS_OFFSET + slot * 4u;
-                    return emit_ldc(&b, 1, 32, NV_ROOT_CBUF_INDEX, nir_imm_int(&b, static_cast<int>(off)), 4);
+                if (slot == NV_ROOT_CBUF_MAX_INLINE_SAMPLERS) {
+                    err = "too many inline samplers";
+                    fatal_status = NVAIR_ERR_UNSUPPORTED_IR;
+                    return nir_undef(&b, 1, 32);
                 }
+                const uint32_t off = NV_ROOT_CBUF_INLINE_SAMPLERS_OFFSET + slot * 4u;
+                return emit_ldc(&b, 1, 32, NV_ROOT_CBUF_INDEX, nir_imm_int(&b, static_cast<int>(off)), 4);
             }
         }
         if (v.addrspace == kAddrSpaceThreadgroup) {
@@ -2689,12 +2707,10 @@ void AirToNirConverter::lower_instruction(const AirInst &inst) {
                     bind_val(inst.result_val, v);
                     break;
                 }
-                bool is_temp = false;
-                ensure_const_global_backing(cgp.root_gid, is_temp);
-                nir_def *addr = get_val(ptr_vid);
-                nir_def *v =
-                    is_temp ? load_from_const_temp_var(const_global_temp_vars[cgp.root_gid], addr, comps, bits, align)
-                            : emit_load_global(&b, comps, bits, coerce_bits(&b, addr, 64u, false), align, true);
+                nir_variable *lut = nullptr;
+                nir_def *addr = const_global_address(ptr_vid, cgp, lut);
+                nir_def *v = lut ? load_from_const_temp_var(lut, addr, comps, bits, align)
+                                 : emit_load_global(&b, comps, bits, addr, align, true);
                 bind_val(inst.result_val, v);
                 break;
             }
@@ -3469,7 +3485,7 @@ NVAirStatus translate_air_to_nir(const AirModule &mod,
     if (stage == MESA_SHADER_COMPUTE || stage == MESA_SHADER_MESH || stage == MESA_SHADER_TASK) {
         uint16_t wg[3] {32, 1, 1};
         bool variable_wg = false;
-        if (opts && opts->workgroup_size_override[0] > 0) {
+        if (stage != MESA_SHADER_COMPUTE && opts && opts->workgroup_size_override[0] > 0) {
             wg[0] = opts->workgroup_size_override[0];
             wg[1] = opts->workgroup_size_override[1] ? opts->workgroup_size_override[1] : 1;
             wg[2] = opts->workgroup_size_override[2] ? opts->workgroup_size_override[2] : 1;
@@ -3478,13 +3494,8 @@ NVAirStatus translate_air_to_nir(const AirModule &mod,
             wg[1] = ep.workgroup_size[1] ? ep.workgroup_size[1] : 1;
             wg[2] = ep.workgroup_size[2] ? ep.workgroup_size[2] : 1;
         } else if (stage == MESA_SHADER_COMPUTE) {
-            // Default unconstrained Metal compute shaders to 512 threads (up to 128 GPRs/thread);
-            // callers dispatching larger threadgroups re-specialize with max_total_threads_per_threadgroup.
-            const uint16_t max_tg =
-                (opts && opts->max_total_threads_per_threadgroup > 0 && opts->max_total_threads_per_threadgroup <= 1024)
-                    ? opts->max_total_threads_per_threadgroup
-                    : 512u;
-            wg[0] = max_tg;
+            // The compile target controls register allocation. The PSO publishes the resulting residency limit.
+            wg[0] = ep.max_threads_per_threadgroup ? ep.max_threads_per_threadgroup : 512u;
             wg[1] = 1;
             wg[2] = 1;
             variable_wg = true;
