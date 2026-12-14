@@ -38,8 +38,12 @@ static int nvconvTf32Mode() {
     static int mode = -1;
     if (mode < 0) {
         const char *e = getenv("NVMTL_NVCONV_TF32");
-        const int v = (e && *e) ? atoi(e) : 0;
-        mode = (v >= 1 && v <= 3) ? v : 0;
+        if (e && *e) {
+            const int v = atoi(e);
+            mode = (v >= 1 && v <= 3) ? v : 0;
+        } else {
+            mode = 3;
+        }
     }
     return mode;
 }
