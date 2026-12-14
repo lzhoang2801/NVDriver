@@ -84,12 +84,28 @@ static inline void RusdCopyFunction(void *pDst, const void *pSrc, NvLength size)
 #pragma clang diagnostic pop
 }
 
+struct NVRMVaReservation {
+    uint64_t base;
+    uint64_t length;
+    NvHandle hVirtual;
+    NvHandle hMapped;
+};
+
+static constexpr uint32_t kVaReservationCount = 8;
+
 struct NVRMVASpaceHandle {
     volatile SInt32 refCount;
     NvHandle hVASpace;
     NvHandle hVirtMem;
     uint64_t vaBase;
     uint64_t vaSize;
+    IOLock *reservationLock;
+    uint32_t nextReservation;
+    NVRMVaReservation reservations[kVaReservationCount];
+#ifdef DEBUG
+    uint64_t reservationAttempts;
+    uint64_t reservedBinds;
+#endif
 };
 
 struct NVRMDisplaySurfaceHandle {
@@ -1420,6 +1436,7 @@ IOReturn rmVaspaceAlloc(NVRMOpenAdapter *adapter, uint64_t vaBase, uint64_t vaSi
         return kIOReturnNoResources;
     }
 
+    vas->reservationLock = IOLockAlloc();
     vas->refCount = 1;
     vas->hVASpace = hVASpace;
     vas->hVirtMem = hVirt;
@@ -1435,17 +1452,46 @@ void rmVaspaceRetain(NVRMVASpaceHandle *vaspace) {
     }
 }
 
+static bool rmDropReservation(NVRMOpenAdapter *adapter, NVRMVaReservation &slot) {
+    if (slot.hVirtual) {
+        const NV_STATUS status = rmFreeObj(adapter->rmClient, adapter->rmDevice, slot.hVirtual);
+        if (status != NV_OK) {
+            // Keep the handle for a later free, but never bind another backing through it.
+            slot.base = 0;
+            slot.length = 0;
+            slot.hMapped = 0;
+            NVRM_LOG("Failed to release GPU VA reservation (0x%x)", status);
+            return false;
+        }
+    }
+    slot = NVRMVaReservation {};
+    return true;
+}
+
 void rmVaspaceFree(NVRMOpenAdapter *adapter, NVRMVASpaceHandle *vaspace) {
     if (!adapter || !vaspace || OSDecrementAtomic(&vaspace->refCount) != 1) {
         return;
     }
+#ifdef DEBUG
+    if (vaspace->reservationAttempts) {
+        NVRM_DBG("Sysmem VA allocation attempts=%llu reserved binds=%llu",
+                 vaspace->reservationAttempts,
+                 vaspace->reservedBinds);
+    }
+#endif
     if (adapter->rmClientReady) {
+        for (auto &slot : vaspace->reservations) {
+            rmDropReservation(adapter, slot);
+        }
         if (vaspace->hVirtMem != 0) {
             rmFreeObj(adapter->rmClient, adapter->rmDevice, vaspace->hVirtMem);
         }
         if (vaspace->hVASpace != 0) {
             rmFreeObj(adapter->rmClient, adapter->rmDevice, vaspace->hVASpace);
         }
+    }
+    if (vaspace->reservationLock) {
+        IOLockFree(vaspace->reservationLock);
     }
     IOFree(vaspace, sizeof(NVRMVASpaceHandle));
 }
@@ -1886,19 +1932,8 @@ static IOReturn rmMemoryImportPhysInternal(NVRMOpenAdapter *adapter,
             releaseInputPages();
             return kIOReturnNoMemory;
         }
-        if (takeOwnership) {
-            imp->physPages = pagePhysAddrs;
-            pagePhysAddrs = nullptr;
-        } else {
-            imp->physPages = static_cast<uint64_t *>(IOMallocZero(sizeof(uint64_t) * pageCount));
-            if (imp->physPages == nullptr) {
-                IOFree(imp, sizeof(NVRMSgtImport));
-                return kIOReturnNoMemory;
-            }
-            memcpy(imp->physPages, pagePhysAddrs, sizeof(uint64_t) * pageCount);
-        }
+        imp->physPages = pagePhysAddrs;
         imp->pageCount = pageCount;
-        imp->ownsPages = true;
         imp->refCount = 1;
 
         NVOS32_DESCRIPTOR_TYPE_OS_SGT_PTR_PARAMETERS sgtParams {};
@@ -1910,11 +1945,10 @@ static IOReturn rmMemoryImportPhysInternal(NVRMOpenAdapter *adapter,
         osDesc.descriptorType = NVOS32_DESCRIPTOR_TYPE_OS_SGT_PTR;
         st = rmAllocObj(
             adapter->rmClient, adapter->rmDevice, hMem, NV01_MEMORY_SYSTEM_OS_DESCRIPTOR, &osDesc, sizeof(osDesc));
-        // Drop caller's initial ref; OGKM holds its own ref if nv_dma_import_sgt succeeded.
+        // Registration copies the list into the RM descriptor synchronously. Only the SGT token survives.
+        imp->physPages = nullptr;
+        releaseInputPages();
         releaseSgtImport(imp);
-        if (st != NV_OK) {
-            return kIOReturnIOError;
-        }
     }
 
     if (st != NV_OK) {
@@ -1984,6 +2018,77 @@ void rmMemoryRelease(NVRMOpenAdapter *adapter, NVRMMemoryHandle *handle) {
 
 void rmMemoryFree(NVRMOpenAdapter *adapter, NVRMMemoryHandle *handle) { rmMemoryRelease(adapter, handle); }
 
+static bool rmTryReserveSysmemVa(NVRMOpenAdapter *adapter, NVRMVASpaceHandle *vaspace, NVRMVaReservation &slot) {
+    NV_MEMORY_ALLOCATION_PARAMS params {};
+    params.owner = NVOS32_TYPE_OWNER_RM;
+    params.type = NVOS32_TYPE_IMAGE;
+    params.hVASpace = vaspace->hVASpace;
+    params.offset = slot.base;
+    params.size = slot.length;
+    params.alignment = 4096;
+    params.flags =
+        NVOS32_ALLOC_FLAGS_VIRTUAL | NVOS32_ALLOC_FLAGS_FIXED_ADDRESS_ALLOCATE | NVOS32_ALLOC_FLAGS_ALIGNMENT_FORCE;
+    params.attr = DRF_DEF(OS32, _ATTR, _PAGE_SIZE, _4KB);
+#ifdef DEBUG
+    if (gDebugLogging) {
+        ++vaspace->reservationAttempts;
+    }
+#endif
+    const NvHandle handle = rmAllocHandle(adapter);
+    if (rmAllocObj(adapter->rmClient, adapter->rmDevice, handle, NV50_MEMORY_VIRTUAL, &params, sizeof(params)) !=
+        NV_OK) {
+        return false;
+    }
+    slot.hVirtual = handle;
+    return params.offset == slot.base && params.size == slot.length;
+}
+
+// Only the empty VA allocation survives unmap. RM still binds each new backing and invalidates on every detach.
+static bool rmPrepareFixedVa(NVRMOpenAdapter *adapter,
+                             NVRMVASpaceHandle *vaspace,
+                             uint64_t base,
+                             uint64_t length,
+                             bool eligible,
+                             NVRMVaReservation *&selected) {
+    for (auto &slot : vaspace->reservations) {
+        if (base >= slot.base + slot.length || slot.base >= base + length) {
+            continue;
+        }
+        if (slot.hMapped) {
+            return false;
+        }
+        if (eligible && slot.base == base && slot.length == length) {
+            if (!slot.hVirtual && !rmTryReserveSysmemVa(adapter, vaspace, slot)) {
+                return rmDropReservation(adapter, slot);
+            }
+            selected = &slot;
+            return true;
+        }
+        if (!rmDropReservation(adapter, slot)) {
+            return false;
+        }
+    }
+    if (!eligible) {
+        return true;
+    }
+
+    // First use stays on the ordinary map path. Reserve page tables only for a recurring span.
+    for (uint32_t i = 0; i < kVaReservationCount; ++i) {
+        auto &slot = vaspace->reservations[vaspace->nextReservation];
+        vaspace->nextReservation = (vaspace->nextReservation + 1) % kVaReservationCount;
+        if (!slot.hMapped) {
+            if (!rmDropReservation(adapter, slot)) {
+                return false;
+            }
+            slot.base = base;
+            slot.length = length;
+            selected = &slot;
+            break;
+        }
+    }
+    return true;
+}
+
 IOReturn rmMemoryMapGpuVa(NVRMOpenAdapter *adapter,
                           NVRMVASpaceHandle *vaspace,
                           NVRMMemoryHandle *memory,
@@ -2044,8 +2149,45 @@ IOReturn rmMemoryMapGpuVa(NVRMOpenAdapter *adapter,
         dmaFlags |= DRF_DEF(OS46, _FLAGS, _DMA_OFFSET_FIXED, _TRUE);
     }
 
-    NV_STATUS st =
-        rmMapMemDma(adapter->rmClient, adapter->rmDevice, hDma, memory->hMemory, offsetBytes, mapLen, dmaFlags, &gpuVa);
+    NVScopedLock guard(vaspace && fixedGpuVa ? vaspace->reservationLock : nullptr);
+    NVRMVaReservation *slot = nullptr;
+    if (vaspace && fixedGpuVa && vaspace->reservationLock) {
+        // Bound the retained 4 KiB leaf coverage to 512 MiB per task.
+        const bool eligible = (memory->flags & (NVRM_MEM_FLAG_VIDMEM | NVRM_MEM_FLAG_SYSMEM)) == NVRM_MEM_FLAG_SYSMEM &&
+                              !offsetBytes &&
+                              mapLen == memory->sizeBytes &&
+                              !(fixedGpuVa & 4095ULL) &&
+                              !(mapLen & 4095ULL) &&
+                              mapLen >= kHugePageSizeBytes &&
+                              mapLen <= (64ULL << 20);
+        if (!rmPrepareFixedVa(adapter, vaspace, fixedGpuVa, mapLen, eligible, slot)) {
+            return kIOReturnIOError;
+        }
+    }
+    NV_STATUS st = rmMapMemDma(adapter->rmClient,
+                               adapter->rmDevice,
+                               slot && slot->hVirtual ? slot->hVirtual : hDma,
+                               memory->hMemory,
+                               offsetBytes,
+                               mapLen,
+                               dmaFlags,
+                               &gpuVa);
+    if (slot && slot->hVirtual && (st != NV_OK || gpuVa != fixedGpuVa)) {
+        if (st == NV_OK) {
+            st = rmUnmapMemDma(adapter->rmClient, adapter->rmDevice, slot->hVirtual, memory->hMemory, 0, gpuVa);
+            if (st != NV_OK) {
+                rmDropReservation(adapter, *slot);
+                return kIOReturnIOError;
+            }
+        }
+        if (!rmDropReservation(adapter, *slot)) {
+            return kIOReturnIOError;
+        }
+        slot = nullptr;
+        gpuVa = fixedGpuVa;
+        st = rmMapMemDma(
+            adapter->rmClient, adapter->rmDevice, hDma, memory->hMemory, offsetBytes, mapLen, dmaFlags, &gpuVa);
+    }
     if (st != NV_OK && tryHugeMap && allowBigMap) {
         NvU32 bigFlags = (dmaFlags & ~DRF_SHIFTMASK(NVOS46_FLAGS_PAGE_SIZE)) | DRF_DEF(OS46, _FLAGS, _PAGE_SIZE, _BIG);
         gpuVa = fixedGpuVa;
@@ -2059,6 +2201,18 @@ IOReturn rmMemoryMapGpuVa(NVRMOpenAdapter *adapter,
         gpuVa = fixedGpuVa;
         st = rmMapMemDma(
             adapter->rmClient, adapter->rmDevice, hDma, memory->hMemory, offsetBytes, mapLen, smallFlags, &gpuVa);
+    }
+    if (slot) {
+        if (st == NV_OK && gpuVa == fixedGpuVa) {
+            slot->hMapped = memory->hMemory;
+#ifdef DEBUG
+            if (gDebugLogging && slot->hVirtual) {
+                ++vaspace->reservedBinds;
+            }
+#endif
+        } else {
+            rmDropReservation(adapter, *slot);
+        }
     }
     if (st != NV_OK) {
         return kIOReturnIOError;
@@ -2079,7 +2233,32 @@ IOReturn rmMemoryUnmapGpuVa(NVRMOpenAdapter *adapter,
     if (vaspace && !vaspace->hVASpace) {
         return kIOReturnIOError;
     }
-    const NV_STATUS status = rmUnmapMemDma(adapter->rmClient, adapter->rmDevice, hDma, memory->hMemory, 0, gpuVa);
+    NVScopedLock guard(vaspace ? vaspace->reservationLock : nullptr);
+    NVRMVaReservation *mapped = nullptr;
+    if (vaspace && vaspace->reservationLock) {
+        for (auto &slot : vaspace->reservations) {
+            if (slot.base == gpuVa && slot.hMapped) {
+                if (slot.hMapped != memory->hMemory) {
+                    return kIOReturnBadArgument;
+                }
+                mapped = &slot;
+                break;
+            }
+        }
+    }
+    const NV_STATUS status = rmUnmapMemDma(adapter->rmClient,
+                                           adapter->rmDevice,
+                                           mapped && mapped->hVirtual ? mapped->hVirtual : hDma,
+                                           memory->hMemory,
+                                           0,
+                                           gpuVa);
+    if (mapped) {
+        if (status == NV_OK) {
+            mapped->hMapped = 0;
+        } else {
+            rmDropReservation(adapter, *mapped);
+        }
+    }
     return status == NV_OK ? kIOReturnSuccess : kIOReturnIOError;
 }
 

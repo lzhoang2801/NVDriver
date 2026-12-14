@@ -660,9 +660,7 @@ NV_STATUS NV_API_CALL nv_register_sgt(nv_state_t *nv,
         page_cnt > imp->pageCount) {
         return NV_ERR_INVALID_ARGUMENT;
     }
-    for (NvU64 i = 0; i < page_cnt; ++i) {
-        phys[i] = imp->physPages[i];
-    }
+    memcpy(phys, imp->physPages, sizeof(*phys) * page_cnt);
     *priv = imp;
     return NV_OK;
 }
