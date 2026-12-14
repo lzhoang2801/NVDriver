@@ -446,6 +446,7 @@ struct NVRMOpenAdapter {
     uint32_t tpcCount;
     volatile uint32_t fifoNotifySeq;
     volatile uint64_t bar1WcAllocatedBytes;
+    NVRMMemoryHandle *bar1Readback;
     uint64_t bar1StaticOffset;
     uint64_t bar1StaticBytes;
     uint64_t bar1DynamicBytes;

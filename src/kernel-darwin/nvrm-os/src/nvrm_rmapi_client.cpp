@@ -702,14 +702,30 @@ NvHandle rmAllocHandle(NVRMOpenAdapter *adapter) {
 static constexpr uint64_t kOfflineRangeBytes = 65536ULL;
 
 void rmSetUploadBudget(NVRMOpenAdapter *adapter) {
-    if (adapter->bar1StaticBytes || !adapter->bar1DynamicBytes || !adapter->rmClientReady) {
+    if (!adapter->rmClientReady || __atomic_load_n(&adapter->bar1Readback, __ATOMIC_ACQUIRE)) {
         return;
     }
-    uint64_t available = 0, largest = 0;
-    if (queryDynamicBar1(adapter, available, largest) && largest <= available) {
+    auto &budget = adapter->info.bar1WcBudgetBytes;
+    if (!adapter->bar1StaticBytes) {
+        uint64_t available = 0, largest = 0;
         const uint64_t capacity = adapter->bar1DynamicBytes;
+        if (!capacity || !queryDynamicBar1(adapter, available, largest) || largest > available) {
+            budget = 0;
+            return;
+        }
         const uint64_t usable = available < capacity ? available : capacity;
-        adapter->info.bar1WcBudgetBytes = (largest < usable ? largest : usable) & ~65535ULL;
+        budget = (largest < usable ? largest : usable) & ~65535ULL;
+    }
+    // Even a system-memory GPFIFO can reference descriptors and shaders written through BAR1.
+    if (budget) {
+        NVRMMemoryHandle *page = nullptr;
+        NVRMMemoryDesc desc {};
+        if (rmMemoryAlloc(adapter, 65536u, NVRM_MEM_FLAG_VIDMEM | NVRM_MEM_FLAG_CPU_VISIBLE, &page, &desc) !=
+            kIOReturnSuccess) {
+            budget = 0;
+            return;
+        }
+        __atomic_store_n(&adapter->bar1Readback, page, __ATOMIC_RELEASE);
     }
 }
 
@@ -1283,6 +1299,8 @@ void rmClientShutdown(NVRMOpenAdapter *adapter) {
     if (adapter == nullptr) {
         return;
     }
+    // Active channels are quiesced before RM releases their mappings.
+    rmMemoryFree(adapter, __atomic_exchange_n(&adapter->bar1Readback, nullptr, __ATOMIC_ACQ_REL));
     __atomic_store_n(&adapter->rmClientReady, false, __ATOMIC_RELEASE);
     void *rusdMap = nullptr;
     if (adapter->rmTelemetryLock != nullptr) {
@@ -2540,12 +2558,15 @@ void rmChannelFree(NVRMOpenAdapter *adapter, NVRMChannelHandle *ch) {
 }
 
 void rmChannelKickDoorbell(NVRMOpenAdapter *adapter, NVRMChannelHandle *ch, uint32_t gpPut) {
-    (void)adapter;
-    if (ch == nullptr) {
+    if (!adapter || !ch) {
         return;
     }
-    __asm__ __volatile__("sfence" ::: "memory");
+    __asm__ __volatile__("mfence" ::: "memory");
     if (ch->userdCpuAddr != nullptr) {
+        // Drain posted VRAM writes before the GPU can observe GPPut in coherent system memory.
+        if (const auto *page = __atomic_load_n(&adapter->bar1Readback, __ATOMIC_ACQUIRE)) {
+            (void)*static_cast<volatile const uint32_t *>(page->kernelCpuAddr);
+        }
         // NV_RAMUSERD_GP_PUT is at byte offset 0x8C (dword 0x23).
         ch->userdCpuAddr[0x23] = gpPut;
     }
