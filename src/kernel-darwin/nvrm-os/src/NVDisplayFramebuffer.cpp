@@ -773,6 +773,7 @@ void NVDADisplayFramebuffer::stop(IOService *provider) {
     }
     releaseHeadTeardownHandles(td);
 
+    NVRMOpenRegistry::nvkmsResetBacklight(_adapter, _headIndex);
     updatePanelHandler();
     super::stop(provider);
     fFrameBuffer = nullptr;
@@ -1069,10 +1070,6 @@ bool NVDADisplayFramebuffer::probeTopologyFromNvkms(NvKmsKapiDisplay filterDispl
             _adapter->headAssignedDisplay[_headIndex] = chosenDisplay;
             outSnap->connected = true;
             outSnap->displayHandle = chosenDisplay;
-            if (outSnap->internal) {
-                outSnap->hasBacklight =
-                    NVRMOpenRegistry::nvkmsProbeBacklight(_adapter, chosenDisplay, &outSnap->brightnessPercent);
-            }
             outSnap->connectorHandle = scratch->chosenStatic.connectorHandle;
             outSnap->vrrSupported = (scratch->dyn.vrrSupported != NV_FALSE);
             if (scratch->dyn.edid.bufferSize > 0) {
@@ -1090,6 +1087,14 @@ bool NVDADisplayFramebuffer::probeTopologyFromNvkms(NvKmsKapiDisplay filterDispl
                 outSnap->connectorType = ce->type;
             }
 
+            if (outSnap->internal) {
+                outSnap->hasBacklight =
+                    NVRMOpenRegistry::nvkmsProbeBacklight(_adapter,
+                                                          chosenDisplay,
+                                                          _headIndex,
+                                                          outSnap->signalFormat == NVKMS_CONNECTOR_SIGNAL_FORMAT_DP,
+                                                          &outSnap->brightnessPercent);
+            }
             for (uint32_t p = 0; p < _adapter->physicalPortCount; ++p) {
                 NVRMPhysicalPortEntry &pe = _adapter->physicalPorts[p];
                 if (pe.boundHead == static_cast<int32_t>(_headIndex) && pe.portId != outSnap->portId) {
@@ -1151,6 +1156,9 @@ bool NVDADisplayFramebuffer::probeTopologyFromNvkms(NvKmsKapiDisplay filterDispl
             }
         }
 
+        if (!outSnap->internal && _internalPanel) {
+            NVRMOpenRegistry::nvkmsResetBacklight(_adapter, _headIndex);
+        }
         probed = true;
     } while (false);
 

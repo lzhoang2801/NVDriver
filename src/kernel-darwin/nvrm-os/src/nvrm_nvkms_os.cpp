@@ -639,308 +639,333 @@ bool nvkmsQueryDpyAttribute(NVRMOpenAdapter *adapter,
     return getDpyAttributeLocked(adapter, displayHandle, attribute, outValue);
 }
 
-static bool probeEdpAuxBacklight(NVRMOpenAdapter *adapter, NvKmsKapiDisplay display, uint32_t *percent) {
-    uint8_t cap[4] {};
-    uint32_t len = sizeof(cap);
-    if (rmDisplayDpAuxNative(adapter, display, 0x0700U, false, cap, &len) != kIOReturnSuccess || len < 4U) {
-        return false;
-    }
-    // VESA eDP 1.2+: rev >= 1, 0x701 bit 0 = TCON_BKLGHT_ADJUST_CAP, 0x702 bit 1 = BRIGHT_AUX_SET_CAP.
-    if (cap[0] < 0x01U || (cap[1] & 0x01U) == 0U || (cap[2] & 0x02U) == 0U) {
-        return false;
-    }
-    const bool is16Bit = ((cap[2] & 0x04U) != 0U);
-    const bool auxEnCap = ((cap[1] & 0x04U) != 0U);
-    uint8_t regs[5] {};
-    len = sizeof(regs);
-    if (rmDisplayDpAuxNative(adapter, display, 0x0720U, false, regs, &len) != kIOReturnSuccess || len < 4U) {
-        return false;
-    }
-    uint8_t ctrl = regs[0];    // 0x720 EDP_DISPLAY_CTL
-    uint8_t modeSet = regs[1]; // 0x721 EDP_BKLGHT_MODE_SET
-    uint32_t maxVal = is16Bit ? 65535U : 255U;
-    if (is16Bit && len >= 5U && (cap[3] & 0x06U) == 0x04U) {
-        const uint32_t pwmBits = regs[4] & 0x1FU; // 0x724 EDP_PWMGEN_BIT_CNT (LSB-aligned)
-        if (pwmBits >= 8U && pwmBits < 16U) {
-            maxVal = (1U << pwmBits) - 1U;
+// Serialize panel transactions without holding the state lock across firmware calls.
+class NVBacklightOperation {
+public:
+    explicit NVBacklightOperation(NVRMOpenAdapter *adapter) : _adapter(adapter) {
+        NVScopedLock guard(adapter->backlightLock);
+        while (adapter->backlightBusy) {
+            IOLockSleep(adapter->backlightLock, &adapter->backlightBusy, THREAD_UNINT);
         }
+        adapter->backlightBusy = true;
     }
-    uint32_t curVal = is16Bit ? ((static_cast<uint32_t>(regs[2]) << 8) | regs[3]) : regs[2];
-    if (curVal > maxVal) {
-        curVal = maxVal;
+
+    ~NVBacklightOperation() {
+        NVScopedLock guard(_adapter->backlightLock);
+        _adapter->backlightBusy = false;
+        IOLockWakeup(_adapter->backlightLock, &_adapter->backlightBusy, true);
     }
-    uint32_t curPct = (curVal * 100U + maxVal / 2U) / maxVal;
-    if (curPct == 0U) {
-        curPct = 80U;
-    } else if (curPct > 100U) {
-        curPct = 100U;
+
+    NVBacklightOperation(const NVBacklightOperation &) = delete;
+    NVBacklightOperation &operator=(const NVBacklightOperation &) = delete;
+
+private:
+    NVRMOpenAdapter *_adapter;
+};
+
+static void releaseBacklight(NVRMBacklightState &state) {
+    OSSafeReleaseNULL(state.acpiLcdDev);
+    OSSafeReleaseNULL(state.acpiLevels);
+}
+
+static NVRMBacklightState detachBacklight(NVRMOpenAdapter *adapter, uint32_t head) {
+    NVScopedLock guard(adapter->backlightLock);
+    if (head != NVKMS_KAPI_MAX_HEADS && head != adapter->backlight.head) {
+        return {};
     }
-    // Select DPCD AUX brightness control mode (bits [1:0] = 0x2) while preserving upper bits.
-    if ((modeSet & 0x03U) != 0x02U && (modeSet & 0x03U) != 0x03U) {
-        modeSet = static_cast<uint8_t>((modeSet & ~0x03U) | 0x02U);
-        uint8_t wMode = modeSet;
-        uint32_t wLen = 1U;
-        if (rmDisplayDpAuxNative(adapter, display, 0x0721U, true, &wMode, &wLen) != kIOReturnSuccess) {
+    const auto old = adapter->backlight;
+    adapter->backlight = NVRMBacklightState {};
+    return old;
+}
+
+void nvkmsResetBacklight(NVRMOpenAdapter *adapter, uint32_t head) {
+    if (!adapter || !adapter->backlightLock) {
+        return;
+    }
+    NVBacklightOperation operation(adapter);
+    auto old = detachBacklight(adapter, head);
+    releaseBacklight(old);
+}
+
+static bool panelAux(
+    NVRMOpenAdapter *adapter, NvKmsKapiDisplay display, uint32_t address, bool write, uint8_t *data, uint32_t size) {
+    uint32_t length = size;
+    return !__atomic_load_n(&adapter->suspended, __ATOMIC_ACQUIRE) &&
+           rmDisplayDpAuxNative(adapter, display, address, write, data, &length) == kIOReturnSuccess &&
+           length == size;
+}
+
+static uint32_t edpRawLevel(const NVRMBacklightState &state, uint32_t percent) {
+    const uint32_t value = (percent * state.edpAuxMaxVal + 50U) / 100U;
+    return (value || !percent ? value : 1U) << state.edpAuxShift;
+}
+
+static uint32_t readEdpLevel(const NVRMBacklightState &state, const uint8_t *bytes) {
+    return state.edpAuxBytes == 2U ? (static_cast<uint32_t>(bytes[0]) << 8) | bytes[1] : bytes[0];
+}
+
+static bool writeEdpLevel(NVRMOpenAdapter *adapter, const NVRMBacklightState &state, uint32_t raw) {
+    uint8_t bytes[2] {static_cast<uint8_t>(raw >> 8), static_cast<uint8_t>(raw)};
+    return panelAux(adapter, state.display, 0x722U, true, bytes + 2U - state.edpAuxBytes, state.edpAuxBytes);
+}
+
+static bool restoreEdpControl(
+    NVRMOpenAdapter *adapter, const NVRMBacklightState &state, uint8_t mode, uint8_t ctrl, bool enable) {
+    if ((mode & 3U) != state.edpAuxMode) {
+        mode = static_cast<uint8_t>((mode & ~3U) | state.edpAuxMode);
+        if (!panelAux(adapter, state.display, 0x721U, true, &mode, 1U)) {
             return false;
         }
     }
-    if (auxEnCap && (ctrl & 0x01U) == 0U) {
-        ctrl |= 0x01U; // BACKLIGHT_ENABLE
-        uint8_t wCtrl = ctrl;
-        uint32_t wLen = 1U;
-        (void)rmDisplayDpAuxNative(adapter, display, 0x0720U, true, &wCtrl, &wLen);
+    if (state.edpAuxEnCap && ((ctrl & 1U) != 0) != enable) {
+        ctrl ^= 1U;
+        return panelAux(adapter, state.display, 0x720U, true, &ctrl, 1U);
     }
-    adapter->backlight.backend = kNVRMBacklightEdpAux;
-    adapter->backlight.display = display;
-    adapter->backlight.edpAux16Bit = is16Bit;
-    adapter->backlight.edpAuxEnCap = auxEnCap;
-    adapter->backlight.edpAuxCtrl = ctrl;
-    adapter->backlight.edpAuxModeSet = modeSet;
-    adapter->backlight.edpAuxMaxVal = maxVal;
-    adapter->backlight.lastPercent = curPct;
-    *percent = curPct;
-    NVRM_LOG("backlight: using eDP DPCD AUX (display=0x%x rev=0x%02x cap=0x%02x/0x%02x/0x%02x 16bit=%u max=%u current=%u%%)",
-             display,
-             cap[0],
-             cap[1],
-             cap[2],
-             cap[3],
-             is16Bit ? 1U : 0U,
-             maxVal,
-             curPct);
     return true;
 }
 
-static bool setEdpAuxBacklight(NVRMOpenAdapter *adapter, uint32_t percent) {
-    const NvKmsKapiDisplay display = adapter->backlight.display;
-    const bool is16Bit = adapter->backlight.edpAux16Bit;
-    const uint32_t maxVal = adapter->backlight.edpAuxMaxVal ? adapter->backlight.edpAuxMaxVal : (is16Bit ? 65535U : 255U);
-    uint8_t modeSet = static_cast<uint8_t>((adapter->backlight.edpAuxModeSet & ~0x03U) | 0x02U);
-    uint32_t mLen = 1U;
-    (void)rmDisplayDpAuxNative(adapter, display, 0x0721U, true, &modeSet, &mLen);
-
-    uint8_t valBuf[2] {};
-    uint32_t vLen = is16Bit ? 2U : 1U;
-    const uint32_t raw = (percent * maxVal + 50U) / 100U;
-    if (is16Bit) {
-        valBuf[0] = static_cast<uint8_t>((raw >> 8) & 0xFFU);
-        valBuf[1] = static_cast<uint8_t>(raw & 0xFFU);
-    } else {
-        valBuf[0] = static_cast<uint8_t>(raw & 0xFFU);
-    }
-    if (rmDisplayDpAuxNative(adapter, display, 0x0722U, true, valBuf, &vLen) != kIOReturnSuccess) {
+static bool probeEdpAuxBacklight(NVRMOpenAdapter *adapter, NVRMBacklightState &panel, const NVRMBacklightState &old) {
+    auto state = panel;
+    uint8_t cap[4] {};
+    uint8_t regs[7] {};
+    if (!panelAux(adapter, state.display, 0x700U, false, cap, sizeof(cap)) ||
+        !cap[0] ||
+        !(cap[1] & 1U) ||
+        !(cap[2] & 2U) ||
+        !panelAux(adapter, state.display, 0x720U, false, regs, sizeof(regs)) ||
+        !nvkmsOwnsPanel(adapter, state.display)) {
         return false;
     }
-    if (adapter->backlight.edpAuxEnCap) {
-        uint8_t ctrl = adapter->backlight.edpAuxCtrl;
-        if (percent == 0U) {
-            ctrl &= ~0x01U;
-        } else {
-            ctrl |= 0x01U;
-        }
-        uint32_t cLen = 1U;
-        (void)rmDisplayDpAuxNative(adapter, display, 0x0720U, true, &ctrl, &cLen);
-        adapter->backlight.edpAuxCtrl = ctrl;
+
+    state.edpAuxBytes = (cap[2] & 4U) ? 2U : 1U;
+    state.edpAuxEnCap = (cap[1] & 4U) != 0;
+    const uint32_t width = state.edpAuxBytes * 8U;
+    const uint32_t alignment = (cap[3] >> 1) & 3U;
+    const uint32_t minBits = regs[5] & 31U;
+    const uint32_t maxBits = regs[6] & 31U;
+    uint32_t bits = regs[4] & 31U;
+    if (bits < minBits && minBits <= maxBits && maxBits <= width) {
+        bits = minBits;
     }
-    adapter->backlight.lastPercent = percent;
+    // Byte count specifies the wire width. Only an explicit alignment locates a narrower PWM field.
+    if (!bits || bits > width || (alignment != 1U && alignment != 2U)) {
+        bits = width;
+    }
+    state.edpAuxShift = alignment == 1U ? static_cast<uint8_t>(width - bits) : 0U;
+    state.edpAuxMaxVal = (1U << bits) - 1U;
+    const uint32_t raw = readEdpLevel(state, regs + 2);
+    const uint32_t value = (raw >> state.edpAuxShift) & state.edpAuxMaxVal;
+    state.lastPercent = (value * 100U + state.edpAuxMaxVal / 2U) / state.edpAuxMaxVal;
+    if (value && !state.lastPercent) {
+        state.lastPercent = 1U;
+    }
+    // A TCON reset can change product mode to either PWM or plain AUX.
+    const uint8_t mode = regs[1] & 3U;
+    const bool resume = old.backend == kNVRMBacklightEdpAux && old.display == state.display;
+    state.edpAuxMode = mode == 3U || (resume && old.edpAuxMode == 3U) ? 3U : 2U;
+    if (mode < 2U) {
+        // Preload AUX brightness before leaving PWM mode so switching does not blank the panel.
+        uint32_t preload = raw;
+        if (resume || !value) {
+            state.lastPercent = resume ? old.lastPercent : 80U;
+            preload = edpRawLevel(state, state.lastPercent);
+        }
+        if (!writeEdpLevel(adapter, state, preload)) {
+            return false;
+        }
+    }
+    if (!restoreEdpControl(adapter, state, regs[1], regs[0], state.lastPercent != 0)) {
+        return false;
+    }
+    state.backend = kNVRMBacklightEdpAux;
+    panel = state;
     return true;
 }
 
-static bool probeAcpiLcdBacklight(NVRMOpenAdapter *adapter, NvKmsKapiDisplay display, uint32_t *percent) {
-    if (!adapter->pciDevice) {
-        return false;
-    }
-    IOACPIPlatformDevice *gpuAcpi = findPciAcpiDevice(adapter->pciDevice);
-    if (!gpuAcpi) {
-        return false;
-    }
-    IOACPIPlatformDevice *lcdDev = nullptr;
-    const IORegistryPlane *acpiPlane = IORegistryEntry::getPlane("IOACPIPlane");
-    if (acpiPlane) {
-        if (OSIterator *iter = gpuAcpi->getChildIterator(acpiPlane)) {
-            while (OSObject *obj = iter->getNextObject()) {
-                if (obj->metaCast("IOACPIPlatformDevice")) {
-                    auto *child = static_cast<IOACPIPlatformDevice *>(obj);
-                    if (child->validateObject("_BCL") == kIOReturnSuccess &&
-                        child->validateObject("_BCM") == kIOReturnSuccess) {
-                        lcdDev = child;
-                        lcdDev->retain();
-                        break;
-                    }
-                }
-            }
-            iter->release();
+static bool setEdpAuxBacklight(NVRMOpenAdapter *adapter,
+                               const NVRMBacklightState &state,
+                               uint32_t percent,
+                               bool restore) {
+    const uint32_t raw = edpRawLevel(state, percent);
+    uint8_t regs[4] {};
+    const bool updateEnable = state.edpAuxEnCap && ((percent == 0) != (state.lastPercent == 0));
+    if (restore || updateEnable) {
+        const uint32_t length = restore ? 2U + state.edpAuxBytes : 1U;
+        if (!panelAux(adapter, state.display, 0x720U, false, regs, length)) {
+            return false;
         }
     }
-    gpuAcpi->release();
-    if (!lcdDev) {
+    if ((!restore || readEdpLevel(state, regs + 2) != raw) && !writeEdpLevel(adapter, state, raw)) {
         return false;
     }
-    OSObject *bclObj = nullptr;
-    if (lcdDev->evaluateObject("_BCL", &bclObj) != kIOReturnSuccess || !bclObj) {
-        OSSafeReleaseNULL(bclObj);
-        lcdDev->release();
+    if (!restore && !updateEnable) {
+        return true;
+    }
+    return restoreEdpControl(adapter, state, restore ? regs[1] : state.edpAuxMode, regs[0], percent != 0);
+}
+
+static bool probeAcpiLcdBacklight(NVRMOpenAdapter *adapter, NVRMBacklightState &state) {
+    IOACPIPlatformDevice *gpu = findPciAcpiDevice(adapter->pciDevice);
+    if (!gpu) {
         return false;
     }
-    auto *arr = OSDynamicCast(OSArray, bclObj);
-    uint32_t levels[101] {};
-    uint32_t count = 0U;
-    if (arr && arr->getCount() > 2U) {
-        const unsigned int total = arr->getCount();
-        for (unsigned int i = 2U; i < total && count < 101U; ++i) {
-            if (auto *num = OSDynamicCast(OSNumber, arr->getObject(i))) {
-                levels[count++] = num->unsigned32BitValue();
+    const IORegistryPlane *plane = IORegistryEntry::getPlane("IOACPIPlane");
+    OSIterator *iter = plane ? gpu->getChildIterator(plane) : nullptr;
+    IOACPIPlatformDevice *lcd = nullptr;
+    if (iter) {
+        while (auto *obj = iter->getNextObject()) {
+            if (!obj->metaCast("IOACPIPlatformDevice")) {
+                continue;
+            }
+            auto *child = static_cast<IOACPIPlatformDevice *>(obj);
+            if (child->validateObject("_BCL") == kIOReturnSuccess &&
+                child->validateObject("_BCM") == kIOReturnSuccess) {
+                lcd = child;
+                lcd->retain();
+                break;
             }
         }
+        iter->release();
     }
-    bclObj->release();
-    if (count < 2U) {
-        lcdDev->release();
+    gpu->release();
+    if (!lcd) {
         return false;
     }
-    // Sort ascending so index 0 is minimum and count-1 is maximum.
-    for (uint32_t i = 0U; i < count; ++i) {
-        for (uint32_t j = i + 1U; j < count; ++j) {
-            if (levels[j] < levels[i]) {
-                const uint32_t tmp = levels[i];
-                levels[i] = levels[j];
-                levels[j] = tmp;
-            }
-        }
+    state.acpiLcdDev = lcd;
+    OSObject *result = nullptr;
+    if (lcd->evaluateObject("_BCL", &result) != kIOReturnSuccess || !OSDynamicCast(OSArray, result)) {
+        OSSafeReleaseNULL(result);
+        return false;
     }
-    uint32_t curPct = 80U;
-    UInt32 bqcVal = 0U;
-    if (lcdDev->evaluateInteger("_BQC", &bqcVal) == kIOReturnSuccess) {
-        const uint32_t lo = levels[0];
-        const uint32_t hi = levels[count - 1U];
-        if (hi > lo) {
-            const uint32_t clamped = (bqcVal < lo) ? lo : ((bqcVal > hi) ? hi : bqcVal);
-            curPct = ((clamped - lo) * 100U + (hi - lo) / 2U) / (hi - lo);
+    state.acpiLevels = static_cast<OSArray *>(result);
+    // The first two package entries are AC and battery defaults, not selectable levels.
+    uint32_t lo = UINT32_MAX, hi = 0;
+    for (unsigned i = 2; i < state.acpiLevels->getCount(); ++i) {
+        const auto *num = OSDynamicCast(OSNumber, state.acpiLevels->getObject(i));
+        if (!num || num->unsigned64BitValue() > UINT32_MAX) {
+            return false;
         }
+        const uint32_t value = num->unsigned32BitValue();
+        lo = value < lo ? value : lo;
+        hi = value > hi ? value : hi;
     }
-    OSSafeReleaseNULL(adapter->backlight.acpiLcdDev);
-    adapter->backlight.acpiLcdDev = lcdDev;
-    adapter->backlight.acpiLevelCount = count;
-    memcpy(adapter->backlight.acpiLevels, levels, count * sizeof(uint32_t));
-    adapter->backlight.backend = kNVRMBacklightAcpiLcd;
-    adapter->backlight.display = display;
-    adapter->backlight.lastPercent = curPct;
-    *percent = curPct;
-    NVRM_LOG("backlight: using ACPI %s (_BCL/_BCM levels=%u range=%u..%u current=%u%%)",
-             lcdDev->getName() ? lcdDev->getName() : "LCD0",
-             count,
-             levels[0],
-             levels[count - 1U],
-             curPct);
+    if (lo >= hi) {
+        return false;
+    }
+    state.acpiMin = lo;
+    state.acpiMax = hi;
+    state.lastPercent = 80U;
+    UInt32 current = 0;
+    if (lcd->evaluateInteger("_BQC", &current) == kIOReturnSuccess) {
+        const uint32_t value = current < lo ? lo : (current > hi ? hi : current);
+        state.lastPercent = static_cast<uint32_t>(((value - lo) * 100ULL + (hi - lo) / 2U) / (hi - lo));
+    }
+    state.backend = kNVRMBacklightAcpiLcd;
     return true;
 }
 
-static bool setAcpiLcdBacklight(NVRMOpenAdapter *adapter, uint32_t percent) {
-    IOACPIPlatformDevice *lcdDev = adapter->backlight.acpiLcdDev;
-    const uint32_t count = adapter->backlight.acpiLevelCount;
-    if (!lcdDev || count < 2U) {
-        return false;
-    }
-    const uint32_t lo = adapter->backlight.acpiLevels[0];
-    const uint32_t hi = adapter->backlight.acpiLevels[count - 1U];
-    const uint32_t target = lo + ((hi - lo) * percent + 50U) / 100U;
-    uint32_t best = adapter->backlight.acpiLevels[0];
-    uint32_t bestDiff = (target > best) ? (target - best) : (best - target);
-    for (uint32_t i = 1U; i < count; ++i) {
-        const uint32_t lv = adapter->backlight.acpiLevels[i];
-        const uint32_t diff = (target > lv) ? (target - lv) : (lv - target);
-        if (diff < bestDiff) {
-            best = lv;
-            bestDiff = diff;
+static bool setAcpiLcdBacklight(NVRMOpenAdapter *adapter, const NVRMBacklightState &state, uint32_t percent) {
+    const uint64_t span = state.acpiMax - state.acpiMin;
+    const uint32_t target = state.acpiMin + static_cast<uint32_t>((span * percent + 50U) / 100U);
+    uint32_t best = state.acpiMin;
+    uint32_t distance = target - best;
+    for (unsigned i = 2; i < state.acpiLevels->getCount(); ++i) {
+        const auto *num = static_cast<OSNumber *>(state.acpiLevels->getObject(i));
+        const uint32_t level = num->unsigned32BitValue();
+        const uint32_t delta = level > target ? level - target : target - level;
+        if (delta < distance || (delta == distance && level < best)) {
+            best = level;
+            distance = delta;
         }
     }
+
     OSNumber *arg = OSNumber::withNumber(static_cast<uint64_t>(best), 32);
     if (!arg) {
         return false;
     }
-    OSObject *params[1] = {arg};
-    const IOReturn rc = lcdDev->evaluateObject("_BCM", nullptr, params, 1);
+    OSObject *params[1] {arg};
+    const bool ok = !__atomic_load_n(&adapter->suspended, __ATOMIC_ACQUIRE) &&
+                    state.acpiLcdDev->evaluateObject("_BCM", nullptr, params, 1) == kIOReturnSuccess;
     arg->release();
-    if (rc == kIOReturnSuccess) {
-        adapter->backlight.lastPercent = percent;
-        return true;
-    }
-    return false;
+    return ok;
 }
 
-bool nvkmsProbeBacklight(NVRMOpenAdapter *adapter, NvKmsKapiDisplay display, uint32_t *percent) {
-    if (!adapter || !display || !percent) {
+static bool probeNvkmsBacklightLocked(NVRMOpenAdapter *adapter, NVRMBacklightState &state) {
+    NvKmsGetDpyAttributeValidValuesParams caps {};
+    caps.request.dpyId = nvNvU32ToDpyId(state.display);
+    caps.request.attribute = NV_KMS_DPY_ATTRIBUTE_BACKLIGHT_BRIGHTNESS;
+    const auto &values = caps.reply.common;
+    int64_t current = 0;
+    if (!displayIoctlLocked(adapter, NVKMS_IOCTL_GET_DPY_ATTRIBUTE_VALID_VALUES, caps) ||
+        !values.readable ||
+        !values.writable ||
+        values.type != NV_KMS_ATTRIBUTE_TYPE_RANGE ||
+        values.u.range.min != 0 ||
+        values.u.range.max != 100 ||
+        !getDpyAttributeLocked(adapter, state.display, caps.request.attribute, &current) ||
+        current < 0 ||
+        current > 100) {
         return false;
     }
-    bool ownsPanel = false;
+    state.backend = kNVRMBacklightNvkms;
+    state.lastPercent = static_cast<uint32_t>(current);
+    return true;
+}
+
+bool nvkmsProbeBacklight(
+    NVRMOpenAdapter *adapter, NvKmsKapiDisplay display, uint32_t head, bool isDp, uint32_t *percent) {
+    if (!adapter || !adapter->backlightLock) {
+        return false;
+    }
+    NVBacklightOperation operation(adapter);
+    auto old = detachBacklight(adapter, NVKMS_KAPI_MAX_HEADS);
+    releaseBacklight(old);
+    if (!display ||
+        !percent ||
+        head >= NVKMS_KAPI_MAX_HEADS ||
+        __atomic_load_n(&adapter->suspended, __ATOMIC_ACQUIRE)) {
+        return false;
+    }
+    NVRMBacklightState state {};
+    state.display = display;
+    state.head = head;
+    bool ready;
     {
         NVScopedLock guard(getNvkmsLock());
-        ownsPanel = ownsPanelLocked(adapter, display);
-        if (ownsPanel) {
-            NvKmsGetDpyAttributeValidValuesParams caps {};
-            caps.request.dpyId = nvNvU32ToDpyId(display);
-            caps.request.attribute = NV_KMS_DPY_ATTRIBUTE_BACKLIGHT_BRIGHTNESS;
-            const auto &values = caps.reply.common;
-            int64_t current = 0;
-            if (displayIoctlLocked(adapter, NVKMS_IOCTL_GET_DPY_ATTRIBUTE_VALID_VALUES, caps) &&
-                values.readable &&
-                values.writable &&
-                values.type == NV_KMS_ATTRIBUTE_TYPE_RANGE &&
-                values.u.range.min == 0 &&
-                values.u.range.max == 100 &&
-                getDpyAttributeLocked(adapter, display, caps.request.attribute, &current) &&
-                current >= 0 &&
-                current <= 100) {
-                adapter->backlight.backend = kNVRMBacklightNvkms;
-                adapter->backlight.display = display;
-                adapter->backlight.lastPercent = static_cast<uint32_t>(current);
-                *percent = static_cast<uint32_t>(current);
-                NVRM_LOG("backlight: using NVKMS backend (display=0x%x current=%u%%)", display, *percent);
-                return true;
-            }
+        if (!ownsPanelLocked(adapter, display)) {
+            return false;
         }
+        ready = probeNvkmsBacklightLocked(adapter, state);
     }
-    if (!ownsPanel) {
+    if (!ready && isDp) {
+        ready = probeEdpAuxBacklight(adapter, state, old);
+    }
+    if (!ready && !__atomic_load_n(&adapter->suspended, __ATOMIC_ACQUIRE)) {
+        ready = probeAcpiLcdBacklight(adapter, state) && nvkmsOwnsPanel(adapter, display);
+    }
+    if (!ready || __atomic_load_n(&adapter->suspended, __ATOMIC_ACQUIRE)) {
+        releaseBacklight(state);
+        NVRM_DBG("backlight: no backend for display=0x%x", display);
         return false;
     }
-    if (probeEdpAuxBacklight(adapter, display, percent)) {
-        return true;
+    {
+        NVScopedLock guard(adapter->backlightLock);
+        adapter->backlight = state;
     }
-    if (probeAcpiLcdBacklight(adapter, display, percent)) {
-        return true;
-    }
-    NVRM_LOG("backlight: probe failed on display=0x%x (NVKMS, eDP-AUX, and ACPI _BCL unavailable)", display);
-    return false;
+    *percent = state.lastPercent;
+    NVRM_DBG(
+        "backlight: display=0x%x backend=%u current=%u%%", display, static_cast<unsigned>(state.backend), *percent);
+    return true;
 }
 
-bool nvkmsSetBacklight(NVRMOpenAdapter *adapter, NvKmsKapiDisplay display, uint32_t percent, bool restore) {
-    if (!adapter || percent > 100U) {
-        return false;
-    }
-    const NVRMBacklightBackend backend = adapter->backlight.backend;
-    if (backend == kNVRMBacklightEdpAux) {
-        if (restore && adapter->backlight.lastPercent == percent) {
-            return true;
-        }
-        return setEdpAuxBacklight(adapter, percent);
-    }
-    if (backend == kNVRMBacklightAcpiLcd) {
-        if (restore && adapter->backlight.lastPercent == percent) {
-            return true;
-        }
-        return setAcpiLcdBacklight(adapter, percent);
-    }
-    if (backend != kNVRMBacklightNvkms) {
-        return false;
-    }
-    NVScopedLock guard(getNvkmsLock());
+static bool setNvkmsBacklightLocked(NVRMOpenAdapter *adapter,
+                                    NvKmsKapiDisplay display,
+                                    uint32_t percent,
+                                    bool restore) {
     NvKmsSetDpyAttributeParams params {};
     params.request.dpyId = nvNvU32ToDpyId(display);
     params.request.attribute = NV_KMS_DPY_ATTRIBUTE_BACKLIGHT_BRIGHTNESS;
     params.request.value = percent;
-    if (!ownsPanelLocked(adapter, display)) {
-        return false;
-    }
     if (restore) {
         int64_t current = 0;
         if (!getDpyAttributeLocked(adapter, display, params.request.attribute, &current) ||
@@ -953,6 +978,42 @@ bool nvkmsSetBacklight(NVRMOpenAdapter *adapter, NvKmsKapiDisplay display, uint3
         }
     }
     return displayIoctlLocked(adapter, NVKMS_IOCTL_SET_DPY_ATTRIBUTE, params);
+}
+
+bool nvkmsSetBacklight(NVRMOpenAdapter *adapter, NvKmsKapiDisplay display, uint32_t percent, bool restore) {
+    if (!adapter || !adapter->backlightLock || !display || percent > 100U) {
+        return false;
+    }
+    NVBacklightOperation operation(adapter);
+    NVRMBacklightState state {};
+    {
+        NVScopedLock guard(adapter->backlightLock);
+        if (adapter->backlight.display != display || __atomic_load_n(&adapter->suspended, __ATOMIC_ACQUIRE)) {
+            return false;
+        }
+        state = adapter->backlight;
+        if (state.acpiLcdDev) {
+            state.acpiLcdDev->retain();
+            state.acpiLevels->retain();
+        }
+    }
+    bool ok = false;
+    if (state.backend == kNVRMBacklightNvkms) {
+        NVScopedLock guard(getNvkmsLock());
+        ok = ownsPanelLocked(adapter, display) && setNvkmsBacklightLocked(adapter, display, percent, restore);
+    } else if (nvkmsOwnsPanel(adapter, display)) {
+        if (state.backend == kNVRMBacklightEdpAux) {
+            ok = setEdpAuxBacklight(adapter, state, percent, restore);
+        } else if (state.backend == kNVRMBacklightAcpiLcd) {
+            ok = setAcpiLcdBacklight(adapter, state, percent);
+        }
+    }
+    releaseBacklight(state);
+    if (ok) {
+        NVScopedLock guard(adapter->backlightLock);
+        adapter->backlight.lastPercent = percent;
+    }
+    return ok;
 }
 
 }

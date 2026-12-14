@@ -119,6 +119,7 @@ struct NVRMKernelMapping {
 };
 
 class IOACPIPlatformDevice;
+class OSArray;
 
 enum NVRMBacklightBackend : uint8_t {
     kNVRMBacklightNone = 0,
@@ -130,15 +131,17 @@ enum NVRMBacklightBackend : uint8_t {
 struct NVRMBacklightState {
     NVRMBacklightBackend backend;
     NvKmsKapiDisplay display;
-    bool edpAux16Bit;
+    uint32_t head;
     bool edpAuxEnCap;
-    uint8_t edpAuxModeSet;
-    uint8_t edpAuxCtrl;
+    uint8_t edpAuxBytes;
+    uint8_t edpAuxShift;
+    uint8_t edpAuxMode;
     uint32_t edpAuxMaxVal;
     uint32_t lastPercent;
     IOACPIPlatformDevice *acpiLcdDev;
-    uint32_t acpiLevelCount;
-    uint32_t acpiLevels[101];
+    OSArray *acpiLevels;
+    uint32_t acpiMin;
+    uint32_t acpiMax;
 };
 
 struct NVRMEventSlot {
@@ -445,6 +448,8 @@ struct NVRMOpenAdapter {
     void *rmRusdMap;
     IOLock *rmTelemetryLock;
     NVRMGpuTelemetry rmLiveTelemetryCache;
+    IOLock *backlightLock;
+    bool backlightBusy;
     NVRMBacklightState backlight;
     uint64_t rmLiveTelemetryNs;
     void *rmUsermodeMap;
@@ -548,7 +553,9 @@ void clearKernelKapiCopyinRange();
 bool nvkmsAllocQueryClient(NVRMOpenAdapter *adapter);
 void nvkmsFreeQueryClient(NVRMOpenAdapter *adapter);
 bool nvkmsOwnsPanel(NVRMOpenAdapter *adapter, NvKmsKapiDisplay display);
-bool nvkmsProbeBacklight(NVRMOpenAdapter *adapter, NvKmsKapiDisplay display, uint32_t *percent);
+void nvkmsResetBacklight(NVRMOpenAdapter *adapter, uint32_t head = NVKMS_KAPI_MAX_HEADS);
+bool nvkmsProbeBacklight(
+    NVRMOpenAdapter *adapter, NvKmsKapiDisplay display, uint32_t head, bool isDp, uint32_t *percent);
 bool nvkmsSetBacklight(NVRMOpenAdapter *adapter, NvKmsKapiDisplay display, uint32_t percent, bool restore);
 IOACPIPlatformDevice *findPciAcpiDevice(IOPCIDevice *pci);
 bool nvkmsQueryDpyAttribute(NVRMOpenAdapter *adapter,

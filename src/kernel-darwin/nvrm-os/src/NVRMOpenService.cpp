@@ -839,6 +839,7 @@ static void teardownNvkmsDevice(NVRMOpenAdapter *adapter) {
 
     stopDisplayEvents(adapter);
     drainNvkmsDevice(adapter);
+    nvkmsResetBacklight(adapter);
 
     auto *dev = adapter->nvkmsKapiDevice;
     if (dev == nullptr) {
@@ -1042,6 +1043,7 @@ bool NVRMOpen::start(IOService *provider) {
     _adapter->mmapLock = IOLockAlloc();
     _adapter->displayFlipLock = IOLockAlloc();
     _adapter->displayTopologyLock = IOLockAlloc();
+    _adapter->backlightLock = IOLockAlloc();
     _displayStartLock = IOLockAlloc();
     _adapter->rmTelemetryLock = IOLockAlloc();
     _adapter->eventLock = IOSimpleLockAlloc();
@@ -1062,6 +1064,7 @@ bool NVRMOpen::start(IOService *provider) {
         _adapter->mmapLock == nullptr ||
         _adapter->displayFlipLock == nullptr ||
         _adapter->displayTopologyLock == nullptr ||
+        _adapter->backlightLock == nullptr ||
         _displayStartLock == nullptr ||
         _adapter->rmTelemetryLock == nullptr ||
         _adapter->eventLock == nullptr ||
@@ -1229,7 +1232,6 @@ void NVRMOpen::teardown() {
     clearPciBars();
 
     if (_adapter != nullptr) {
-        OSSafeReleaseNULL(_adapter->backlight.acpiLcdDev);
         if (_adapter->workQueue != nullptr) {
             _adapter->nv.queue = nullptr;
             NVRMOpenRegistry::freeWorkQueue(_adapter->workQueue);
@@ -1251,6 +1253,10 @@ void NVRMOpen::teardown() {
         if (_displayStartLock) {
             IOLockFree(_displayStartLock);
             _displayStartLock = nullptr;
+        }
+        if (_adapter->backlightLock) {
+            IOLockFree(_adapter->backlightLock);
+            _adapter->backlightLock = nullptr;
         }
         if (_adapter->displayTopologyLock != nullptr) {
             IOLockFree(_adapter->displayTopologyLock);
@@ -2426,6 +2432,7 @@ void NVRMOpen::startDisplayClients(bool initial) {
                 &_adapter->heads[h].framebuffer, static_cast<NVDADisplayFramebuffer *>(nullptr), __ATOMIC_RELEASE);
             fb->detach(this);
         }
+        NVRMOpenRegistry::nvkmsResetBacklight(_adapter, h);
         fb->clearTopologyAssignment();
         fb->release();
     }
