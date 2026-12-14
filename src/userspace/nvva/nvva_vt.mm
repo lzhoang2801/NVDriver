@@ -6,12 +6,49 @@
 //
 
 #include "nvva_avd.hpp"
+#include <dlfcn.h>
+
+namespace {
+
+struct SystemAMD {
+    void *bundle = dlopen("/System/Library/Extensions/AMDRadeonVADriver2.bundle/Contents/MacOS/AMDRadeonVADriver2",
+                          RTLD_LAZY | RTLD_LOCAL | RTLD_FIRST);
+    decltype(&AVD_CreateAVDAccelerator) create =
+        bundle ? reinterpret_cast<decltype(create)>(dlsym(bundle, "AVD_CreateAVDAccelerator")) : nullptr;
+    decltype(&AVD_DestroyAVDAccelerator) destroy =
+        bundle ? reinterpret_cast<decltype(destroy)>(dlsym(bundle, "AVD_DestroyAVDAccelerator")) : nullptr;
+
+    ~SystemAMD() {
+        if (bundle)
+            dlclose(bundle);
+    }
+};
+
+const SystemAMD &systemAMD() {
+    static const SystemAMD amd;
+    return amd;
+}
+
+bool usesSystemAMD(io_service_t service) {
+    CFTypeRef name = IORegistryEntryCreateCFProperty(service, CFSTR("IODVDBundleName"), nullptr, 0);
+    if (!name)
+        return false;
+    const bool match = CFEqual(name, CFSTR("AMDRadeonVADriver2"));
+    CFRelease(name);
+    return match;
+}
+
+}
 
 int AVD_CreateAVDAccelerator(nvva::avd::Table **out, const nvva::avd::Input *input, nvva::avd::Reply *reply) {
     using namespace nvva::avd;
     if (!out)
         return Invalid;
     *out = nullptr;
+    if (reply && input && input->services && input->services[0] && usesSystemAMD(input->services[0])) {
+        const auto &amd = systemAMD();
+        return amd.create && amd.destroy ? amd.create(out, input, reply) : Failed;
+    }
     if (!reply ||
         !input ||
         input->index ||
@@ -56,7 +93,17 @@ int AVD_CreateAVDAccelerator(nvva::avd::Table **out, const nvva::avd::Input *inp
 
 int AVD_DestroyAVDAccelerator(nvva::avd::Table *table) {
     using namespace nvva::avd;
-    if (!table || !table->owner || table->create != Driver::create)
+    if (!table || !table->create)
+        return Invalid;
+    if (table->create != Driver::create) {
+        const auto &amd = systemAMD();
+        Dl_info creator {}, driver {};
+        if (amd.destroy && dladdr(reinterpret_cast<void *>(amd.create), &creator) &&
+            dladdr(reinterpret_cast<void *>(table->create), &driver) && creator.dli_fbase == driver.dli_fbase)
+            return amd.destroy(table);
+        return Invalid;
+    }
+    if (!table->owner)
         return Invalid;
     auto *accelerator = static_cast<Accelerator *>(table->owner);
     if (&accelerator->table != table)

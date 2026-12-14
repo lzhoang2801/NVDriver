@@ -18,6 +18,7 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <os/log.h>
 #include <vector>
 
 namespace nvva::avd {
@@ -148,6 +149,14 @@ struct Driver {
 
     uint32_t encodeMask, encodeClass, encodeDepth = 0, streamPool = 0, streamCount = 0;
     bool encoding = false;
+    bool gvaHevc = false;
+    std::unique_ptr<uint32_t[]> qpMap;
+    struct {
+        IOSurfaceRef input, recon;
+        int32_t poc;
+        uint32_t read, write, cost;
+        uint64_t ticket;
+    } lastHevc {};
 
     explicit Driver(uint32_t m, uint32_t enc = 0, uint32_t cls = 0)
         : catalog(m, enc), mask(m), encodeMask(enc), encodeClass(cls) {}
@@ -171,10 +180,12 @@ struct Driver {
         if (!out)
             return Invalid;
         *out = nullptr;
-        if (!in || in->index || !in->table || in->table->create != create || !in->table->owner)
+        if (!in || (in->index && in->index != UINT32_MAX) || !in->table || in->table->create != create ||
+            !in->table->owner)
             return Invalid;
         auto *owner = static_cast<Accelerator *>(in->table->owner);
-        if (&owner->table != in->table || !owner->service)
+        if (&owner->table != in->table || !owner->service ||
+            (in->index == UINT32_MAX && !(owner->encodeMask & kNVVideoCodecHEVC)))
             return Invalid;
         std::unique_ptr<Driver> driver(new (std::nothrow) Driver(owner->mask, owner->encodeMask, owner->encodeClass));
         if (!driver)
@@ -182,6 +193,9 @@ struct Driver {
         if (IOObjectRetain(owner->service) != KERN_SUCCESS)
             return Failed;
         driver->service = owner->service;
+        driver->gvaHevc = in->index == UINT32_MAX;
+        if (driver->gvaHevc)
+            os_log(OS_LOG_DEFAULT, "NVVADriver GVA HEVC driver, NVENC class 0x%x", owner->encodeClass);
         *out = driver.release();
         return Success;
     }
@@ -210,6 +224,8 @@ struct Driver {
         const auto &f = *c.functions.items[0];
         uint32_t codec = 0, depth = 8, w = 0, h = 0;
         const uint32_t enc = encodeCodec(f);
+        if (d->gvaHevc && enc != kNVVideoCodecHEVC)
+            return UnsupportedContext;
         if (enc && (enc & d->encodeMask)) {
             const auto &r = *reinterpret_cast<const FunctionRequest *>(&f);
             if (c.functions.count != 1 ||
@@ -261,7 +277,7 @@ struct Driver {
         if (enc) {
             d->width = w;
             d->height = h;
-            d->encodeDepth = depth;
+            d->encodeDepth = d->gvaHevc ? 0 : depth;
         }
         d->codec = codec;
         d->hevcWidth = codec == kNVVideoCodecHEVC ? w : 0;
@@ -298,12 +314,16 @@ struct Driver {
         d->vp9Width = d->vp9Height = d->vp9Depth = 0;
         for (auto &entry : d->pending)
             entry.release();
+        d->qpMap.reset();
+        d->lastHevc = {};
         d->releaseMbData();
         d->count = 0;
         return Success;
     }
 
     static int allocateEncodeStream(Driver *d, StreamPool *pool) {
+        if (d->gvaHevc && (pool->count != 1 || pool->pool))
+            return Invalid;
         if (!pool->buffers ||
             !matches(pool->format, raw) ||
             !pool->count ||
@@ -332,8 +352,16 @@ struct Driver {
     int submitEncode(const Command &c, uint64_t &token) {
         if (!device || c.context != device.get() || !stream || encodeCodec(c.function) != codec || serial == UINT64_MAX)
             return Invalid;
+        auto *payload = gvaHevc ? static_cast<HevcEncodePayload *>(const_cast<void *>(c.payload)) : nullptr;
+        uint32_t depth = encodeDepth;
+        if (payload) {
+            // The context predates pixel format negotiation in AppleGVAHEVCEncoder.
+            if (!payload->surface || !hevcOutput({IOSurfaceGetPixelFormat(payload->surface), 5}, depth) ||
+                (encodeDepth && depth != encodeDepth) || payload->read != payload->write)
+                return Invalid;
+        }
         EncodeFrame frame {};
-        if (!frame.parse(c, width, height, encodeDepth, bytes) ||
+        if (!frame.parse(c, width, height, depth, bytes) ||
             frame.index >= streamCount ||
             pending[frame.index].token)
             return Invalid;
@@ -360,10 +388,20 @@ struct Driver {
         const auto format = IOSurfaceGetPixelFormat(frame.surface);
         if (p.depth == 10 ? (format != 'x420' && format != 'xf20') : (format != '420v' && format != '420f'))
             return Invalid;
+        auto &entry = pending[frame.index];
+        if (payload && !p.idr && payload->recon && lastHevc.input == payload->surface && lastHevc.recon == payload->recon &&
+            lastHevc.poc == payload->poc && lastHevc.write == payload->read) {
+            // A rate-control retry must not advance NVENC's private reference chain.
+            payload->read = lastHevc.read;
+            payload->stats[15] = lastHevc.cost;
+            entry.ticket = lastHevc.ticket;
+            token = entry.token = ++serial;
+            return Success;
+        }
         uint8_t headers[512];
         uint32_t prefix = 0;
-        if (p.idr && codec == kNVVideoCodecH264) {
-            prefix = encodeHeaders(p, format == '420f', headers, sizeof(headers), encodeClass);
+        if (p.idr && (codec == kNVVideoCodecH264 || gvaHevc)) {
+            prefix = encodeHeaders(p, format == '420f' || format == 'xf20', headers, sizeof(headers), encodeClass);
             if (!prefix || prefix >= bytes)
                 return Invalid;
         }
@@ -376,7 +414,13 @@ struct Driver {
         if (!request.capacity || !device->encode(request, frame.surface, data, result, ticket) ||
             !frame.publish(buffer, headers, prefix, data, result))
             return Failed;
-        auto &entry = pending[frame.index];
+        if (payload) {
+            if (!encodeDepth)
+                os_log(OS_LOG_DEFAULT, "NVVADriver GVA HEVC first frame %ux%u depth %u, headers %u, slice %u",
+                       p.width, p.height, depth, prefix, result.bytes);
+            encodeDepth = depth;
+            lastHevc = {payload->surface, payload->recon, payload->poc, frame.read, uint32_t(payload->write), result.cost, ticket};
+        }
         entry.ticket = ticket;
         token = entry.token = ++serial;
         return Success;
@@ -443,6 +487,7 @@ struct Driver {
             return Invalid;
         free(d->stream);
         d->stream = nullptr;
+        d->lastHevc = {};
         d->streamPool = d->streamCount = 0;
         d->bytes = 0;
         return Success;
@@ -520,6 +565,25 @@ struct Driver {
     }
 
     static int allocatePixels(Driver *d, PixelPool *pool) {
+        if (d && pool && d->gvaHevc) {
+            std::lock_guard guard(d->lock);
+            if (!d->encoding || !d->device || d->qpMap || pool->pool != 27 || pool->count != 1 ||
+                !pool->records || pool->height != 1)
+                return Invalid;
+            auto &p = pool->records[0];
+            const auto cells = [&](unsigned block) {
+                return ((d->width + block - 1) / block) * ((d->height + block - 1) / block);
+            };
+            if (p.planes > 1 || !matches(p.format, raw) || !p.addresses ||
+                (pool->width != 4 * cells(64) && pool->width != 4 * cells(32)))
+                return Invalid;
+            d->qpMap.reset(new (std::nothrow) uint32_t[pool->width / 4] {});
+            if (!d->qpMap)
+                return NoMemory;
+            p.planes = 1;
+            p.addresses[0] = d->qpMap.get();
+            return Success;
+        }
         if (d && pool && pool->pool == 14) {
             std::lock_guard guard(d->lock);
             if (!d->encoding || !d->device || !pool->count || pool->count > 32 || !pool->records || d->count)
@@ -575,6 +639,13 @@ struct Driver {
     }
 
     static int freePixels(Driver *d, uint32_t pool) {
+        if (d && d->gvaHevc) {
+            std::lock_guard guard(d->lock);
+            if (pool != 27 || !d->qpMap)
+                return Invalid;
+            d->qpMap.reset();
+            return Success;
+        }
         if (d && pool == 14 && (d->encodeMask & kNVVideoCodecH264)) {
             std::lock_guard guard(d->lock);
             if (d->device && !d->encoding)
@@ -776,8 +847,12 @@ struct Driver {
         tokens->items[0] = 0;
         std::lock_guard guard(d->lock);
         const auto &c = *commands->items[0];
-        if (d->encoding)
-            return d->submitEncode(c, tokens->items[0]);
+        if (d->encoding) {
+            const int status = d->submitEncode(c, tokens->items[0]);
+            if (d->gvaHevc && status != Success)
+                os_log_error(OS_LOG_DEFAULT, "NVVADriver GVA HEVC schedule failed %d", status);
+            return status;
+        }
         if (d->codec == kNVVideoCodecHEVC)
             return scheduleHevc(d, c, tokens->items[0]);
         if (d->codec == kNVVideoCodecVP9)
@@ -845,6 +920,13 @@ struct Driver {
             return Invalid;
         std::lock_guard guard(d->lock);
         if (d->encoding && d->device) {
+            if (d->gvaHevc) {
+                const auto &item = list->items[0];
+                return list->count == 1 && encodeCodec(item.function) == kNVVideoCodecHEVC &&
+                               item.context == d->device.get() && item.key == 1 && item.value
+                           ? Success
+                           : Invalid;
+            }
             for (uint32_t i = 0; i < list->count; ++i)
                 if (encodeCodec(list->items[i].function) != d->codec ||
                     list->items[i].context != d->device.get() ||

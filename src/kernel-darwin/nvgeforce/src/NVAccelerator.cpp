@@ -408,6 +408,18 @@ void NVAccelerator::destroyPagingStageRing() {
     _pagingStageRetiredTotal = 0;
 }
 
+bool NVAccelerator::compareName(OSString *name, OSString **matched) const {
+    // The HEVC encoder compares the matched port with Metal's acceleratorPort.
+    if (!name || !name->isEqualTo("AMDRadeonX6000_AMDNavi23GraphicsAccelerator") ||
+        !_gpuInfo.nvencEngineCount || !nvVideoEncodeSupported(_gpuInfo.arch, _gpuInfo.classes.clsNvenc, kNVVideoCodecHEVC))
+        return super::compareName(name, matched);
+    if (matched) {
+        name->retain();
+        *matched = name;
+    }
+    return true;
+}
+
 bool NVAccelerator::start(IOService *provider) {
     _pciDevice = OSDynamicCast(IOPCIDevice, provider);
     if (_pciDevice == nullptr) {

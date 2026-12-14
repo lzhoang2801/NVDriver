@@ -215,12 +215,18 @@ struct AvcEncodePayload {
 };
 
 struct HevcEncodePayload {
-    uint8_t reserved[0x10];
+    uint32_t slot;
+    int32_t poc;
+    uint32_t marking, pad0c;
     IOSurfaceRef surface;
-    uint8_t references[0x33c - 0x18];
-    uint32_t nal, reserved340[3], slices;
+    HevcRef l0[16], l1[16];
+    const void *vps, *sps, *pps, *parameters;
+    uint32_t forbidden, nal, layer, temporalPlusOne, temporal, slices;
     const uint32_t *slice;
-    uint8_t reserved358[0x38];
+    uint8_t reserved358[0x28];
+    uint32_t reconSlot;
+    int32_t reconPoc;
+    uint32_t reconMarking, pad38c;
     IOSurfaceRef recon;
     uint32_t pool, index;
     uint64_t read, write;
@@ -236,9 +242,15 @@ static_assert(sizeof(AvcEncodePayload) == 0x338 &&
               offsetof(AvcEncodePayload, stats) == 0x330);
 static_assert(sizeof(HevcEncodePayload) == 0x3c8 &&
               offsetof(HevcEncodePayload, surface) == 0x10 &&
+              offsetof(HevcEncodePayload, l1) == 0x198 &&
+              offsetof(HevcEncodePayload, vps) == 0x318 &&
               offsetof(HevcEncodePayload, nal) == 0x33c &&
               offsetof(HevcEncodePayload, slice) == 0x350 &&
+              offsetof(HevcEncodePayload, recon) == 0x390 &&
+              offsetof(HevcEncodePayload, pool) == 0x398 &&
+              offsetof(HevcEncodePayload, read) == 0x3a0 &&
               offsetof(HevcEncodePayload, write) == 0x3a8 &&
+              offsetof(HevcEncodePayload, controls) == 0x3b0 &&
               offsetof(HevcEncodePayload, stats) == 0x3b8);
 
 struct Command {

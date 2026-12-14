@@ -22,6 +22,11 @@ clang++ "${FLAGS[@]}" "${INC[@]}" "$ROOT/tests/test_encode.cpp" "$ROOT/src/users
 clang++ "${FLAGS[@]}" "${INC[@]}" "$ROOT/tests/test_encode_avd.cpp" "$ROOT/src/userspace/nvva/nvva_encode.cpp" \
   -framework IOKit -framework CoreFoundation -o "$OUT/encode_avd"
 "$OUT/encode_avd"
+VA="$ROOT/src/userspace/nvva"
+clang++ "${FLAGS[@]}" "${INC[@]}" "$ROOT/tests/test_encode_gva.cpp" "$VA/nvva_vt.mm" \
+  "$VA/nvva_encode.cpp" "$VA/nvva_h264.cpp" "$VA/nvva_hevc.cpp" \
+  -framework IOKit -framework CoreFoundation -framework IOSurface -framework CoreMedia -o "$OUT/encode_gva"
+"$OUT/encode_gva"
 clang++ "${FLAGS[@]}" "${INC[@]}" "$ROOT/tests/test_tu10x.cpp" "$ROOT/src/userspace/nvva/nvva_encode.cpp" -o "$OUT/tu10x"
 python3 -B "$ROOT/tests/test_tu10x.py" "$OUT/tu10x"
 clang++ "${FLAGS[@]}" -O2 "${INC[@]}" "$ROOT/tests/test_tu10x_geometry.cpp" "$ROOT/src/userspace/nvva/nvva_encode.cpp" -o "$OUT/tu10x_geometry"

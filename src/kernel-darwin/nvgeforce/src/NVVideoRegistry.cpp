@@ -13,7 +13,7 @@
 #include "NVGeForce/NVVideoCodecs.hpp"
 #include "NVGeForce/NVVideoRegistry.hpp"
 
-static OSDictionary *capabilities(const NVVideoRegistryCodec &entry) {
+static OSDictionary *capabilities(const NVVideoRegistryCodec &entry, const char *levelKey = "VTMaxDecodeLevel") {
     OSDictionary *root = OSDictionary::withCapacity(2);
     OSArray *profiles = OSArray::withCapacity(entry.profileCount);
     OSDictionary *details = entry.maxLevel ? OSDictionary::withCapacity(entry.profileCount) : nullptr;
@@ -25,7 +25,7 @@ static OSDictionary *capabilities(const NVVideoRegistryCodec &entry) {
             char key[4] = {static_cast<char>('0' + entry.profiles[i]), 0, 0, 0};
             OSDictionary *level = OSDictionary::withCapacity(1);
             OSNumber *value = OSNumber::withNumber(static_cast<uint64_t>(entry.maxLevel), 32);
-            ok = level && value && level->setObject("VTMaxDecodeLevel", value) && details->setObject(key, level);
+            ok = level && value && level->setObject(levelKey, value) && details->setObject(key, level);
             OSSafeReleaseNULL(value);
             OSSafeReleaseNULL(level);
         }
@@ -56,19 +56,34 @@ void nvVideoPublishDecodeProperties(IORegistryEntry *node, uint32_t arch, uint32
     }
 }
 
+static bool setRatings(OSDictionary *caps) {
+    OSNumber *rating = OSNumber::withNumber(100ULL, 32);
+    OSNumber *quality = OSNumber::withNumber(80ULL, 32);
+    const bool ok = rating && quality && caps->setObject("VTRating", rating) &&
+                    caps->setObject("VTQualityRating", quality);
+    OSSafeReleaseNULL(quality);
+    OSSafeReleaseNULL(rating);
+    return ok;
+}
+
 void nvVideoPublishEncodeProperties(IORegistryEntry *node, uint32_t arch, uint32_t encodeClass) {
     const uint32_t mask = nvVideoImplementedEncodeMask(arch, encodeClass);
     node->setProperty("NVVideoEncodeMask", static_cast<uint64_t>(mask), 32);
+    constexpr NVVideoRegistryCodec hevc {
+        kNVVideoCodecHEVC, "IOGVAHEVCEncode", "2", "IOGVAHEVCEncodeCapabilities", {1, 2}, 2, 156};
+    OSDictionary *profiles = (mask & hevc.codec) ? capabilities(hevc, "VTMaxEncodeLevel") : nullptr;
+    if (!profiles || !setRatings(profiles) || !node->setProperty(hevc.capsKey, profiles) ||
+        !node->setProperty("IOGVACodec", "NVDEC-AMD2") || !node->setProperty(hevc.flagKey, hevc.flagValue)) {
+        node->removeProperty(hevc.flagKey);
+        node->removeProperty(hevc.capsKey);
+    }
+    OSSafeReleaseNULL(profiles);
     if (!(mask & kNVVideoCodecH264)) {
         node->removeProperty("IOGVAH264EncodeCapabilities");
         return;
     }
     OSDictionary *caps = OSDictionary::withCapacity(2);
-    OSNumber *rating = OSNumber::withNumber(100ULL, 32);
-    OSNumber *quality = OSNumber::withNumber(80ULL, 32);
-    if (caps && rating && quality && caps->setObject("VTRating", rating) && caps->setObject("VTQualityRating", quality))
+    if (caps && setRatings(caps))
         node->setProperty("IOGVAH264EncodeCapabilities", caps);
-    OSSafeReleaseNULL(quality);
-    OSSafeReleaseNULL(rating);
     OSSafeReleaseNULL(caps);
 }

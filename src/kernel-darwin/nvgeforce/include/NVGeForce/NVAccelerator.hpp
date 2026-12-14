@@ -407,6 +407,7 @@ public:
                               IOAccelMemory *destination,
                               bool publish,
                               NVMappingSnapshot &snapshot);
+    virtual bool compareName(OSString *name, OSString **matched = nullptr) const APPLE_KEXT_OVERRIDE;
     virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
     virtual void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
     virtual void free() APPLE_KEXT_OVERRIDE;

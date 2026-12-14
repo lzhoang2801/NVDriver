@@ -12,7 +12,7 @@ A macOS GPU driver stack for modern GSP-RM NVIDIA GPUs, built over unmodified up
 | `NVRMOpen.kext` | GSP-RM core, PCI/BAR management, and firmware loader over upstream OGKM |
 | `NVGeForce.kext` | Darwin accelerator, command queues, and VRAM/GART paging |
 | `NVMTLDriver.bundle` | Metal userspace plugin and AIR-to-NAK shader compiler over upstream Mesa |
-| `NVVADriver.bundle` | Hardware H.264, HEVC and VP9 decoding through NVDEC, AppleGVA and VideoToolbox |
+| `NVVADriver.bundle` | Hardware H.264, HEVC and VP9 decoding through NVDEC, and H.264 and HEVC encoding through NVENC, via AppleGVA and VideoToolbox |
 
 #### Compatibility
 
@@ -40,10 +40,10 @@ Supported GSP-RM NVIDIA GPU architectures:
    1. `Lilu.kext`
    2. `AMFIAnchor.kext`
    3. [`NVDriverAnchor.kext`](./assets/NVDriverAnchor.zip)
-2. From the extracted release folder, install the kexts and GPU bundles. The bundles go into `CoreTypes.bundle/Contents/Library` and are linked from `/Library/GPUBundles`, because Safari's sandboxed GPU process only loads code from system locations; without this Safari decodes video on the CPU:
+2. From the extracted release folder, install the kexts and GPU bundles. The bundles go into `CoreTypes.bundle/Contents/Library` and are linked from `/Library/GPUBundles`, because Safari's sandboxed GPU process only loads code from system locations; without this Safari decodes video on the CPU. `AMDRadeonVADriver2.bundle` holds only a relative link to `NVVADriver`. Apple's HEVC encoder (AppleGVAHEVCEncoder) loads it from `/Library/GPUBundles`, which enables hardware HEVC encoding in VideoToolbox. It must sit next to the `NVVADriver.bundle` link:
    ```sh
    L=/System/Library/CoreServices/CoreTypes.bundle/Contents/Library
-   sudo rm -rf /Library/Extensions/NVRMOpen.kext /Library/Extensions/NVGeForce.kext /Library/GPUBundles/NVMTLDriver.bundle /Library/GPUBundles/NVVADriver.bundle "$L/NVMTLDriver.bundle" "$L/NVVADriver.bundle"
+   sudo rm -rf /Library/Extensions/NVRMOpen.kext /Library/Extensions/NVGeForce.kext /Library/GPUBundles/NVMTLDriver.bundle /Library/GPUBundles/NVVADriver.bundle /Library/GPUBundles/AMDRadeonVADriver2.bundle "$L/NVMTLDriver.bundle" "$L/NVVADriver.bundle"
    sudo ditto NVRMOpen.kext /Library/Extensions/NVRMOpen.kext
    sudo ditto NVGeForce.kext /Library/Extensions/NVGeForce.kext
    sudo ditto NVMTLDriver.bundle "$L/NVMTLDriver.bundle"
@@ -51,6 +51,7 @@ Supported GSP-RM NVIDIA GPU architectures:
    sudo mkdir -p /Library/GPUBundles
    sudo ln -s "$L/NVMTLDriver.bundle" /Library/GPUBundles/NVMTLDriver.bundle
    sudo ln -s "$L/NVVADriver.bundle" /Library/GPUBundles/NVVADriver.bundle
+   sudo ditto AMDRadeonVADriver2.bundle /Library/GPUBundles/AMDRadeonVADriver2.bundle
    sudo chown -R root:wheel /Library/Extensions/NVRMOpen.kext /Library/Extensions/NVGeForce.kext "$L/NVMTLDriver.bundle" "$L/NVVADriver.bundle"
    sudo chmod -R 755 /Library/Extensions/NVRMOpen.kext /Library/Extensions/NVGeForce.kext "$L/NVMTLDriver.bundle" "$L/NVVADriver.bundle"
    sudo xattr -cr /Library/Extensions/NVRMOpen.kext /Library/Extensions/NVGeForce.kext "$L/NVMTLDriver.bundle" "$L/NVVADriver.bundle"
@@ -63,7 +64,7 @@ To uninstall, remove the installed bundles and rebuild the `AuxKC`:
 
 ```sh
 L=/System/Library/CoreServices/CoreTypes.bundle/Contents/Library
-sudo rm -rf /Library/Extensions/NVRMOpen.kext /Library/Extensions/NVGeForce.kext /Library/GPUBundles/NVMTLDriver.bundle /Library/GPUBundles/NVVADriver.bundle "$L/NVMTLDriver.bundle" "$L/NVVADriver.bundle"
+sudo rm -rf /Library/Extensions/NVRMOpen.kext /Library/Extensions/NVGeForce.kext /Library/GPUBundles/NVMTLDriver.bundle /Library/GPUBundles/NVVADriver.bundle /Library/GPUBundles/AMDRadeonVADriver2.bundle "$L/NVMTLDriver.bundle" "$L/NVVADriver.bundle"
 sudo kmutil rebuild
 ```
 
