@@ -371,7 +371,8 @@ struct NVMTLComputeUpload {
             _displayStatePort = acceleratorPort;
         }
     }
-    _staticBar1 = readIORegU64(_displayStatePort, CFSTR("NVBar1StaticBytes"), 0u) != 0u;
+    _staticBar1 = readIORegU64(_displayStatePort, CFSTR("NVBar1StaticBytes"), 0u) != 0u ||
+                  readIORegU64(_acceleratorPort, CFSTR("NVBar1StaticBytes"), 0u) != 0u;
     _bar1WcRingCap = readIORegU64(_acceleratorPort, CFSTR("NVBar1WcRingCap"), 0u);
     _internalBar1Bytes.store(0u, std::memory_order_relaxed);
     _compressionSupported = readIORegBool(_acceleratorPort, CFSTR("NVCompressionSupported"), NO);

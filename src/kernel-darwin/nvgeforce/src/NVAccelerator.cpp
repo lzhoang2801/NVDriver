@@ -3148,14 +3148,17 @@ void NVAccelerator::publishPropertyMirror() {
         "NVChipName", "NVArch", "NVSMVersion", "NVPMCBoot0", "NVHasTensorCores", "NVWcSysmemUncached",
         "NVBar1Length", "NVBar1WcRingCap", "NVCompressionSupported", "NVChannelResetGen", "NVClassGpfifo",
         "NVClassEng3D", "NVClassCompute", "NVClassCopy", "NVTPCCount", "NVDisplayConnectedMask", "NVClassNvdec",
-        "NVNvdecEngineCount", "NVClassNvenc", "NVNvencEngineCount",
+        "NVNvdecEngineCount", "NVClassNvenc", "NVNvencEngineCount", "NVChipset",
     };
-    OSDictionary *mirror = OSDictionary::withCapacity(sizeof(keys) / sizeof(keys[0]));
+    OSDictionary *mirror = OSDictionary::withCapacity(sizeof(keys) / sizeof(keys[0]) + 1);
     if (!mirror)
         return;
     for (const char *key : keys)
         if (OSObject *value = getProperty(key))
             mirror->setObject(key, value);
+    if (_pciDevice)
+        if (OSObject *value = _pciDevice->getProperty("NVBar1StaticBytes"))
+            mirror->setObject("NVBar1StaticBytes", value);
     setProperty("NVCLASS", mirror);
     mirror->release();
 }
