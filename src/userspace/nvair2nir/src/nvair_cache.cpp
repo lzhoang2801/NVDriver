@@ -38,7 +38,7 @@ static constexpr uint32_t kLegacyCacheFormatVersion = 37u;
 static constexpr uint32_t kPreMatrixCacheVersion = 42u;
 static constexpr uint32_t kMatrixCacheVersion = 43u;
 static constexpr uint32_t kCacheFormatVersion = 44u;
-static constexpr uint32_t kDiskCacheVersion = 64u;
+static constexpr uint32_t kDiskCacheVersion = 66u;
 
 #ifdef __APPLE__
 using Sha256Ctx = CC_SHA256_CTX;
