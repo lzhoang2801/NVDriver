@@ -9,10 +9,13 @@
 #define nvrmopen_display_framebuffer_hpp
 
 #include <IOKit/graphics/IOFramebuffer.h>
+#include <IOKit/graphics/IODisplay.h>
 #include <IOKit/i2c/IOI2CInterface.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLocks.h>
 #include "NVRMOpenInternal.hpp"
+
+class NVDisplayParameterHandler;
 
 struct NVDisplayModeEntry {
     IODisplayModeID modeId;
@@ -22,6 +25,18 @@ struct NVDisplayModeEntry {
     uint32_t strideBytes;
     bool hasKapiMode;
     bool preferred;
+    bool isDetailedMode;
+    bool interlaced;
+    uint16_t pixelEncoding;
+    uint16_t bitsPerColorComponent;
+    uint16_t colorimetry;
+    uint16_t dynamicRange;
+    uint32_t verticalBlankingExtension;
+    uint16_t vrrMaxStretch;
+    uint16_t vrrMaxShrink;
+    uint32_t scalerFlags;
+    uint32_t hInset;
+    uint32_t vInset;
     struct NvKmsKapiDisplayMode kapiMode;
 };
 
@@ -42,6 +57,13 @@ struct NVDisplayTopologySnapshot {
     uint32_t brightnessPercent;
     bool connected;
     bool vrrSupported;
+    bool hdrSupported;
+    bool hasEdidHdrMeta;
+    enum NvKmsDpyVRRType vrrType;
+    uint32_t vrrMinHz;
+    uint32_t vrrMaxHz;
+    uint32_t maxPixelClockKHz;
+    struct NvKmsHDRStaticMetadata defaultHdrMeta;
     NvKmsKapiDisplay displayHandle;
     NvKmsKapiConnector connectorHandle;
     uint32_t portId;
@@ -60,7 +82,7 @@ class NVDADisplayFramebuffer : public IOFramebuffer {
 
 private:
     static constexpr uint32_t kMaxDisplayModes = 64;
-    static constexpr uint32_t kMaxDetailedModes = 128;
+    static constexpr uint32_t kMaxDetailedModes = 1024;
     static constexpr uint32_t kMaxGammaEntries = 1025U;
 
     struct NVDetailedModeEntry {
@@ -72,6 +94,9 @@ private:
     IOLock *_refreshLock = nullptr;
     IOLock *_fbLock = nullptr;
     bool _stopping = false;
+    IOLock *_ddcLock = nullptr;
+    uint64_t _lastDdcOpNs = 0ULL;
+    NVDisplayParameterHandler *_paramHandler = nullptr;
     IODeviceMemory *_bootRange = nullptr;
     IODeviceMemory *_offlineRange = nullptr;
     IOSimpleLock *_vblLock = nullptr;
@@ -80,6 +105,7 @@ private:
     uint32_t _modeCount = 0;
     NVDetailedModeEntry *_detailedModes = nullptr;
     uint32_t _detailedModeCount = 0;
+    uint32_t _detailedModeCapacity = 0;
     IODisplayModeID _currentModeId = kOfflineModeId;
     IOIndex _currentDepth = 0;
     NvKmsKapiDisplay _displayHandle = 0;
@@ -101,6 +127,21 @@ private:
     friend class NVPanelParameters;
     bool _vrrSupported = false;
     bool _vrrEnabled = false;
+    bool _vrrAttrEnabled = false;
+    bool _modeVrrActive = false;
+    enum NvKmsDpyVRRType _vrrType = NVKMS_DPY_VRR_TYPE_NONE;
+    uint32_t _vrrMinHz = 0U;
+    uint32_t _vrrMaxHz = 0U;
+    uint32_t _activeVbe = 0U;
+    uint16_t _activeVrrMaxStretch = 0U;
+    uint16_t _activeVrrMaxShrink = 0U;
+    uint32_t _maxPixelClockKHz = 0U;
+    bool _hdrSupported = false;
+    bool _hasEdidHdrMeta = false;
+    bool _modeHdrActive = false;
+    uint16_t _activeColorimetry = kIOColorimetryNativeRGB;
+    uint16_t _activeDynamicRange = kIODynamicRangeSDR;
+    enum NvKmsRotation _activeRotation = NVKMS_ROTATION_0;
     bool _ownsBootConsole = false;
     bool _usingBootConsoleFallback = false;
     bool _dpmsOff = false;
@@ -115,6 +156,7 @@ private:
     bool _hdrEnabled = false;
     enum NvKmsInfoFrameEOTF _hdrEotf = NVKMS_INFOFRAME_EOTF_SDR_GAMMA;
     struct NvKmsHDRStaticMetadata _hdrMeta {};
+    struct NvKmsHDRStaticMetadata _defaultHdrMeta {};
     NVDisplayInterruptSlot _vblIntr[2] {};
     struct NvKmsKapiVblankIntrCallback *_vblankHandle = nullptr;
     NvHandle _rmVblankHandle = 0;
@@ -156,6 +198,7 @@ private:
     IOReturn syncRmVblankRoutingLocked();
     void unregisterVblankLocked();
     void publishControllerProperties();
+    uint32_t computeModeVbeLocked(const struct NvKmsKapiDisplayModeTimings &t) const;
 
     void dispatchVblankInterrupt();
     static void nvkmsVblankCallback(NvU64 clientData, NvU64 timestamp);
@@ -172,6 +215,7 @@ public:
     void handleSystemWake();
 
     uint32_t getHeadIndex() const { return _headIndex; }
+    bool isInternalPanel() const;
     bool isDisplayConnected() const;
     bool isVrrSupported() const;
     bool copyAgdcLinkInfo(IODisplayModeID *outModeId,
@@ -182,9 +226,16 @@ public:
                           NvKmsKapiDisplay *outDisplayHandle = nullptr,
                           uint32_t *outColorBpc = nullptr,
                           bool *outHdrEnabled = nullptr,
-                          uint16_t *outEncoding = nullptr);
+                          uint16_t *outEncoding = nullptr,
+                          uint32_t *outVbe = nullptr,
+                          uint16_t *outVrrMaxStretch = nullptr,
+                          uint16_t *outVrrMaxShrink = nullptr,
+                          uint16_t *outColorimetry = nullptr,
+                          uint16_t *outDynamicRange = nullptr);
     bool copyEdidBlock(uint32_t blockIndex, uint8_t outBlock[128]);
     NvKmsKapiDisplay getAssignedDisplayHandle() const;
+    bool ddcGetVcpFeature(uint8_t vcpCode, uint16_t *outCurrent, uint16_t *outMax);
+    bool ddcSetVcpFeature(uint8_t vcpCode, uint16_t value);
 
     virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
     virtual void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
@@ -256,6 +307,49 @@ public:
     virtual IOReturn unregisterInterrupt(void *interruptRef) APPLE_KEXT_OVERRIDE;
 #pragma clang diagnostic pop
     virtual IOReturn setInterruptState(void *interruptRef, UInt32 state) APPLE_KEXT_OVERRIDE;
+};
+
+// CoreDisplay::GetGPUVendorForFramebufferService() classifies IOFramebuffer drivers by matching
+// "Intel" (2), "AMD" (4), "AppleParavirt" (16), or "NVDA" (8) in IOObjectCopyClass(fb).
+// For vendor == 8 ("NVDA"), macOS hardcodes legacy Kepler/Maxwell limitations:
+//   - get_display_device_info() forces force8BPC = true (locks framebuffer to 8-bit ARGB8888)
+//   - complete_connect_change() selects DisplayOutputMode = 2 instead of 4 (breaks IsHDR10)
+//   - CGXIsHDRSupported() skips WSMachineIsAMD() and falls back to isSkylakeOrLater(), which
+//     checks "SGX" in machdep.cpu.leaf7_features and fails on AMD CPUs and Intel 11th+ / Xeon,
+//     forcing CoreDisplay::EnableEDR(false) and clamping PotentialHeadroom / CurrentHeadroom to 1.0.
+// Instantiating this thin leaf subclass enables macOS's full 10-bit/FP16/BT.2020/HDR10/EDR pipe
+// without affecting PCI, NVGeForce, or Metal device identity.
+class NVDisplayFramebufferAMD : public NVDADisplayFramebuffer {
+    OSDeclareDefaultStructors(NVDisplayFramebufferAMD);
+};
+
+class NVDisplayParameterHandler : public IODisplayParameterHandler {
+    OSDeclareDefaultStructors(NVDisplayParameterHandler);
+    typedef IODisplayParameterHandler super;
+
+private:
+    IOLock *_lock = nullptr;
+    NVDADisplayFramebuffer *_fb = nullptr;
+    IODisplay *_display = nullptr;
+    const OSSymbol *_paramsKey = nullptr;
+    const OSSymbol *_brightnessKey = nullptr;
+    const OSSymbol *_linearBrightnessKey = nullptr;
+    const OSSymbol *_commitKey = nullptr;
+    const OSSymbol *_capStringKey = nullptr;
+    bool _brightnessSupported = false;
+    uint16_t _maxBrightness = 100U;
+    uint16_t _currentBrightness = 0U;
+
+public:
+    static NVDisplayParameterHandler *withFramebuffer(NVDADisplayFramebuffer *fb);
+    void detachFramebuffer();
+    void refreshBrightness();
+
+    virtual void free() APPLE_KEXT_OVERRIDE;
+    virtual bool setDisplay(IODisplay *display) APPLE_KEXT_OVERRIDE;
+    virtual bool doIntegerSet(OSDictionary *params, const OSSymbol *paramName, UInt32 value) APPLE_KEXT_OVERRIDE;
+    virtual bool doDataSet(const OSSymbol *paramName, OSData *value) APPLE_KEXT_OVERRIDE;
+    virtual bool doUpdate(void) APPLE_KEXT_OVERRIDE;
 };
 
 #endif

@@ -16,6 +16,7 @@
 #include <IOKit/IOLocks.h>
 
 #include "NVRMOpen/NVRMOpenInternal.hpp"
+#include "NVRMOpen/NVHdrPqLut.hpp"
 
 extern "C" {
 extern NvBool NV_API_CALL os_is_administrator(void);
@@ -3050,6 +3051,99 @@ static uint16_t sampleLutInterpolated(
                                      static_cast<int64_t>(denom));
 }
 
+// Integer-only FP16 <-> S31.16 helpers avoid SSE/XMM instructions in kernel context.
+static int64_t fp16ToFixed16(uint16_t h) {
+    const bool neg = (h & 0x8000U) != 0U;
+    const uint32_t exp = (h >> 10) & 0x1FU;
+    const uint32_t frac = h & 0x03FFU;
+    if (exp == 0x1FU) {
+        if (frac != 0U) {
+            return 0LL; // NaN -> 0
+        }
+        return neg ? -(65504LL << 16) : (65504LL << 16);
+    }
+    uint64_t mag = 0ULL;
+    if (exp == 0U) {
+        // Subnormal: frac * 2^-24 -> scaled by 2^16 = frac >> 8.
+        mag = (static_cast<uint64_t>(frac) + 128ULL) >> 8;
+    } else {
+        const uint64_t mant = (1ULL << 10) | static_cast<uint64_t>(frac);
+        const int32_t shift = static_cast<int32_t>(exp) - 15 - 10 + 16; // exp - 9
+        if (shift >= 0) {
+            mag = mant << shift;
+        } else if (-shift < 64) {
+            const uint32_t rshift = static_cast<uint32_t>(-shift);
+            mag = (mant + (1ULL << (rshift - 1U))) >> rshift;
+        }
+    }
+    return neg ? -static_cast<int64_t>(mag) : static_cast<int64_t>(mag);
+}
+
+static uint16_t fixed16ToFp16(int64_t v) {
+    if (v == 0LL) {
+        return 0x0000U;
+    }
+    const uint16_t sign = (v < 0LL) ? 0x8000U : 0x0000U;
+    uint64_t mag = (v < 0LL) ? static_cast<uint64_t>(-v) : static_cast<uint64_t>(v);
+    // Clamp to max finite IEEE FP16 (65504.0).
+    if (mag >= (65504ULL << 16)) {
+        return static_cast<uint16_t>(sign | 0x7BFFU);
+    }
+    const int32_t msb = 63 - __builtin_clzll(mag);
+    const int32_t exp = (msb - 16) + 15; // msb - 1
+    if (exp <= 0) {
+        // Subnormal: value * 2^24 = mag * 2^8
+        const uint64_t sub = (mag << 8);
+        return static_cast<uint16_t>(sign | ((sub > 0x03FFULL) ? 0x03FFULL : sub));
+    }
+    if (exp >= 31) {
+        return static_cast<uint16_t>(sign | 0x7BFFU);
+    }
+    uint64_t mant = 0ULL;
+    if (msb > 10) {
+        const uint32_t rshift = static_cast<uint32_t>(msb - 10);
+        mant = ((mag + (1ULL << (rshift - 1U))) >> rshift);
+        if (mant >= (1ULL << 11)) {
+            mant >>= 1;
+            const int32_t nextExp = exp + 1;
+            if (nextExp >= 31) {
+                return static_cast<uint16_t>(sign | 0x7BFFU);
+            }
+            return static_cast<uint16_t>(sign | (static_cast<uint32_t>(nextExp) << 10) | (mant & 0x03FFU));
+        }
+    } else {
+        mant = mag << static_cast<uint32_t>(10 - msb);
+    }
+    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | (mant & 0x03FFU));
+}
+
+static uint16_t sampleLutFp16Interpolated(
+    const uint16_t *table, uint32_t inCount, uint32_t outIdx, uint32_t outCount) {
+    if (table == nullptr || inCount == 0U || outCount == 0U) {
+        const uint16_t lin = (outCount > 1U)
+                                 ? static_cast<uint16_t>((static_cast<uint64_t>(outIdx) * 65535ULL) / (outCount - 1U))
+                                 : 0xFFFFU;
+        return unorm16ToFp16(lin);
+    }
+    if (inCount == outCount) {
+        return table[outIdx];
+    }
+    if (inCount == 1U || outCount == 1U) {
+        return table[0];
+    }
+    const uint64_t posNum = static_cast<uint64_t>(outIdx) * static_cast<uint64_t>(inCount - 1U);
+    const uint64_t denom = static_cast<uint64_t>(outCount - 1U);
+    const uint32_t idx0 = static_cast<uint32_t>(posNum / denom);
+    const uint64_t rem = posNum % denom;
+    if (idx0 + 1U >= inCount || rem == 0ULL) {
+        return table[(idx0 < inCount) ? idx0 : (inCount - 1U)];
+    }
+    const int64_t v0 = fp16ToFixed16(table[idx0]);
+    const int64_t v1 = fp16ToFixed16(table[idx0 + 1U]);
+    const int64_t interp = v0 + ((v1 - v0) * static_cast<int64_t>(rem)) / static_cast<int64_t>(denom);
+    return fixed16ToFp16(interp);
+}
+
 IOReturn rmDisplayI2cTransfer(NVRMOpenAdapter *adapter,
                               uint32_t displayId,
                               uint8_t addr8Bit,
@@ -3734,7 +3828,9 @@ bool nvkmsUploadLutSurface(NVRMOpenAdapter *adapter,
                            bool enabled,
                            struct NvKmsKapiSurface **outSurf,
                            uint32_t *outVssSegments,
-                           uint32_t *outLutEntries) {
+                           uint32_t *outLutEntries,
+                           bool isFp16,
+                           NvKmsLutTransferMode tfMode) {
     if (adapter == nullptr ||
         headIndex >= NVKMS_KAPI_MAX_HEADS ||
         headIndex >= adapter->numHwHeads ||
@@ -3828,13 +3924,40 @@ bool nvkmsUploadLutSurface(NVRMOpenAdapter *adapter,
     const bool direct10 = (caps.lutEntries == 1025U);
     const uint32_t activeEntries = direct10 ? 1024U : caps.lutEntries;
     const bool encodeFp16 = !isOlut;
+    const uint16_t *gSrc = (g != nullptr) ? g : r;
+    const uint16_t *bSrc = (b != nullptr) ? b : r;
+    const bool synthesizeLinearPq = (isOlut && tfMode == NV_LUT_TF_LINEAR_TO_PQ && (r == nullptr || entryCount == 0U));
     for (uint32_t i = 0; i < activeEntries; ++i) {
-        const uint16_t rv = sampleLutInterpolated(r, entryCount, bitWidth, i, activeEntries);
-        const uint16_t gv = sampleLutInterpolated(g != nullptr ? g : r, entryCount, bitWidth, i, activeEntries);
-        const uint16_t bv = sampleLutInterpolated(b != nullptr ? b : r, entryCount, bitWidth, i, activeEntries);
-        dst[i * 4U + 0U] = encodeFp16 ? unorm16ToFp16(rv) : rv;
-        dst[i * 4U + 1U] = encodeFp16 ? unorm16ToFp16(gv) : gv;
-        dst[i * 4U + 2U] = encodeFp16 ? unorm16ToFp16(bv) : bv;
+        if (synthesizeLinearPq) {
+            const uint32_t denom = (activeEntries > 1U) ? (activeEntries - 1U) : 1U;
+            const uint16_t lin = static_cast<uint16_t>((i * 65535U + (denom / 2U)) / denom);
+            const uint16_t pq = nvLinearUnorm16ToPqUnorm16(lin);
+            dst[i * 4U + 0U] = pq;
+            dst[i * 4U + 1U] = pq;
+            dst[i * 4U + 2U] = pq;
+        } else if (encodeFp16 && isFp16) {
+            dst[i * 4U + 0U] = sampleLutFp16Interpolated(r, entryCount, i, activeEntries);
+            dst[i * 4U + 1U] = sampleLutFp16Interpolated(gSrc, entryCount, i, activeEntries);
+            dst[i * 4U + 2U] = sampleLutFp16Interpolated(bSrc, entryCount, i, activeEntries);
+        } else {
+            uint16_t rv = sampleLutInterpolated(r, entryCount, bitWidth, i, activeEntries);
+            uint16_t gv = sampleLutInterpolated(gSrc, entryCount, bitWidth, i, activeEntries);
+            uint16_t bv = sampleLutInterpolated(bSrc, entryCount, bitWidth, i, activeEntries);
+            if (isOlut) {
+                if (tfMode == NV_LUT_TF_SRGB_TO_PQ) {
+                    rv = nvSrgbUnorm16ToPqUnorm16(rv);
+                    gv = nvSrgbUnorm16ToPqUnorm16(gv);
+                    bv = nvSrgbUnorm16ToPqUnorm16(bv);
+                } else if (tfMode == NV_LUT_TF_LINEAR_TO_PQ) {
+                    rv = nvLinearUnorm16ToPqUnorm16(rv);
+                    gv = nvLinearUnorm16ToPqUnorm16(gv);
+                    bv = nvLinearUnorm16ToPqUnorm16(bv);
+                }
+            }
+            dst[i * 4U + 0U] = encodeFp16 ? unorm16ToFp16(rv) : rv;
+            dst[i * 4U + 1U] = encodeFp16 ? unorm16ToFp16(gv) : gv;
+            dst[i * 4U + 2U] = encodeFp16 ? unorm16ToFp16(bv) : bv;
+        }
         dst[i * 4U + 3U] = 0U;
     }
     if (direct10) {
@@ -3922,6 +4045,7 @@ void nvkmsFreeHeadAuxSurfaces(NVRMOpenAdapter *adapter, uint32_t headIndex, stru
     head.requestedCursor = head.cursor;
     head.pendingOlut = decltype(head.pendingOlut) {};
     head.olutEnabled = false;
+    head.olutOwnedByPipe = false;
     head.ilutEnabled = false;
     if (retainedDev) {
         releaseNvkmsDevice(adapter);
@@ -4023,6 +4147,7 @@ static bool repeatPrimary(const NVRMHeadDisplayState &head, NvKmsKapiHeadRequest
         return false;
     }
     lc.config.compParams.compMode = NVKMS_COMPOSITION_BLENDING_MODE_OPAQUE;
+    lc.config.rrParams.rotation = head.layerRotation;
     lc.config.minPresentInterval = 1U;
     lc.config.srcX = view.srcX;
     lc.config.srcY = view.srcY;
@@ -4038,6 +4163,120 @@ static bool repeatPrimary(const NVRMHeadDisplayState &head, NvKmsKapiHeadRequest
     lc.flags.dstXYChanged = NV_TRUE;
     lc.flags.dstWHChanged = NV_TRUE;
     return true;
+}
+
+bool nvkmsPopulatePrimaryLayerForModesetLocked(const NVRMHeadDisplayState &head,
+                                               struct NvKmsKapiHeadRequestedConfig &hc) {
+    const uint32_t pIdx = NVKMS_KAPI_LAYER_PRIMARY_IDX;
+    const NVRMDisplaySurfaceHandle *cached = head.activeCachedSurf[pIdx];
+    struct NvKmsKapiSurface *primarySurf = cached ? cached->surf : head.scanoutSurf;
+    if (primarySurf == nullptr) {
+        return false;
+    }
+    struct NvKmsKapiLayerRequestedConfig &primary = hc.layerRequestedConfig[pIdx];
+    primary.config.surface = primarySurf;
+    primary.config.compParams.compMode = NVKMS_COMPOSITION_BLENDING_MODE_OPAQUE;
+    primary.config.rrParams.rotation = head.layerRotation;
+    primary.config.minPresentInterval = 1U;
+    if (cached != nullptr && head.primaryViewport.srcWidth > 0U && head.primaryViewport.srcHeight > 0U &&
+        head.primaryViewport.dstWidth > 0U && head.primaryViewport.dstHeight > 0U) {
+        primary.config.srcX = head.primaryViewport.srcX;
+        primary.config.srcY = head.primaryViewport.srcY;
+        primary.config.srcWidth = head.primaryViewport.srcWidth;
+        primary.config.srcHeight = head.primaryViewport.srcHeight;
+        primary.config.dstX = head.primaryViewport.dstX;
+        primary.config.dstY = head.primaryViewport.dstY;
+        primary.config.dstWidth = head.primaryViewport.dstWidth;
+        primary.config.dstHeight = head.primaryViewport.dstHeight;
+    } else {
+        const uint32_t srcW =
+            cached ? cached->width
+                   : ((head.activeScanoutWidth > 0U) ? head.activeScanoutWidth : head.activeMode.timings.hVisible);
+        const uint32_t srcH =
+            cached ? cached->height
+                   : ((head.activeScanoutHeight > 0U) ? head.activeScanoutHeight : head.activeMode.timings.vVisible);
+        const uint32_t dstW = (head.activeMode.timings.hVisible > 0U) ? head.activeMode.timings.hVisible : srcW;
+        const uint32_t dstH = (head.activeMode.timings.vVisible > 0U) ? head.activeMode.timings.vVisible : srcH;
+        primary.config.srcX = 0U;
+        primary.config.srcY = 0U;
+        primary.config.srcWidth = static_cast<NvU16>(srcW);
+        primary.config.srcHeight = static_cast<NvU16>(srcH);
+        primary.config.dstX = 0;
+        primary.config.dstY = 0;
+        primary.config.dstWidth = static_cast<NvU16>(dstW);
+        primary.config.dstHeight = static_cast<NvU16>(dstH);
+    }
+    primary.flags.surfaceChanged = NV_TRUE;
+    primary.flags.srcXYChanged = NV_TRUE;
+    primary.flags.srcWHChanged = NV_TRUE;
+    primary.flags.dstXYChanged = NV_TRUE;
+    primary.flags.dstWHChanged = NV_TRUE;
+
+    if (head.layerFmtSwapActive[pIdx]) {
+        const bool isXr = (cached != nullptr && cached->pixelFormat == NVRM_DISPLAY_FMT_X2B10G10R10_XR);
+        primary.config.matrixOverrides.fmtCtm = makeSwapRbCscMatrix(isXr);
+        primary.config.matrixOverrides.enabled.fmtCtm = NV_TRUE;
+        primary.flags.matrixOverridesChanged = NV_TRUE;
+    }
+    if (head.layerWasFp16[pIdx] || (cached != nullptr && cached->isFp16)) {
+        primary.config.inputTf = NVKMS_INPUT_TF_LINEAR;
+        primary.config.inputColorSpace = NVKMS_INPUT_COLOR_SPACE_SCRGB;
+        primary.config.ilut.enabled = NV_FALSE;
+        primary.flags.inputTfChanged = NV_TRUE;
+        primary.flags.inputColorSpaceChanged = NV_TRUE;
+        primary.flags.ilutChanged = NV_TRUE;
+    } else if (head.ilutEnabled && head.ilutSurf[head.ilutSlot] != nullptr) {
+        primary.config.ilut.enabled = NV_TRUE;
+        primary.config.ilut.lutSurface = head.ilutSurf[head.ilutSlot];
+        primary.config.ilut.offset = 0;
+        primary.config.ilut.vssSegments = head.ilutVssSegments;
+        primary.config.ilut.lutEntries = head.ilutEntries;
+        primary.flags.ilutChanged = NV_TRUE;
+    }
+    return true;
+}
+
+IOReturn nvkmsCommitVrrStateLocked(NVRMOpenAdapter *adapter, uint32_t headIndex, struct NvKmsKapiDevice *dev) {
+    if (adapter == nullptr ||
+        dev == nullptr ||
+        headIndex >= NVKMS_KAPI_MAX_HEADS ||
+        headIndex >= adapter->numHwHeads ||
+        adapter->displayFlipScratch == nullptr ||
+        adapter->nvkmsKapiTable.applyModeSetConfig == nullptr ||
+        __atomic_load_n(&adapter->suspended, __ATOMIC_ACQUIRE)) {
+        return kIOReturnNotReady;
+    }
+    auto &head = adapter->heads[headIndex];
+    if (!head.modeActive || head.dpmsOff || !head.activeDisplay) {
+        return kIOReturnSuccess;
+    }
+    if (head.flip.busy()) {
+        // The next WindowServer flip will apply head.vrrEnabled automatically.
+        return kIOReturnSuccess;
+    }
+    auto &scratch = *adapter->displayFlipScratch;
+    memset(&scratch, 0, sizeof(scratch));
+    scratch.cfg.headsMask = 1U << headIndex;
+    auto &hc = scratch.cfg.headRequestedConfig[headIndex];
+    hc.modeSetConfig.bActive = NV_TRUE;
+    hc.modeSetConfig.numDisplays = 1;
+    hc.modeSetConfig.displays[0] = head.activeDisplay;
+    hc.modeSetConfig.mode = head.activeMode;
+    hc.modeSetConfig.vrrEnabled = head.vrrEnabled ? NV_TRUE : NV_FALSE;
+    hc.modeSetConfig.olutFpNormScale = NVKMS_OLUT_FP_NORM_SCALE_DEFAULT;
+    hc.modeSetConfig.colorFormat = NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_UNKNOWN;
+    hc.flags.vrrEnabledChanged = NV_TRUE;
+    if (!adapter->flipEventsEnabled || !repeatPrimary(head, hc) || !armNvkmsFlip(dev, headIndex)) {
+        return kIOReturnNotReady;
+    }
+    __atomic_add_fetch(&head.flip.attempt, 1ULL, __ATOMIC_RELEASE);
+    if (!adapter->nvkmsKapiTable.applyModeSetConfig(dev, &scratch.cfg, &scratch.reply, NV_TRUE) ||
+        scratch.reply.flipResult != NV_KMS_FLIP_RESULT_SUCCESS) {
+        return kIOReturnIOError;
+    }
+    head.acceptPresentation(hc);
+    head.flip.accept(1U << NVKMS_KAPI_LAYER_PRIMARY_IDX);
+    return kIOReturnSuccess;
 }
 
 IOReturn nvkmsCommitAuxLocked(NVRMOpenAdapter *adapter, uint32_t headIndex, struct NvKmsKapiDevice *dev) {
@@ -4188,6 +4427,25 @@ IOReturn nvkmsDisplayFlipEx(NVRMOpenAdapter *adapter, const NVRMDisplayFlipReque
         struct NvKmsKapiSurface *olutSurf = nullptr;
         uint32_t vssSegs = 0U;
         uint32_t lutEntries = 0U;
+        const bool st2084Active = (head.hdrEnabled && head.hdrEotf == NVKMS_INFOFRAME_EOTF_ST2084);
+        NvKmsLutTransferMode olutTf = NV_LUT_TF_NONE;
+        bool uploadEnabled = (req->postLut.enabled != 0U);
+        if (st2084Active) {
+            if (req->postLut.enabled != 0U) {
+                if (!nvLutLooksAlreadyPq(req->postLut.red,
+                                         req->postLut.green,
+                                         req->postLut.blue,
+                                         req->postLut.entryCount,
+                                         req->postLut.bitWidth)) {
+                    olutTf = NV_LUT_TF_SRGB_TO_PQ;
+                }
+            } else {
+                // If CoreDisplay bypasses postLut while ST.2084 is active (e.g. GPU pipe linear RGhA),
+                // encode linear [0..1] (0..10000 nits) into ST.2084 PQ in the hardware OLUT.
+                olutTf = NV_LUT_TF_LINEAR_TO_PQ;
+                uploadEnabled = true;
+            }
+        }
         if (nvkmsUploadLutSurface(adapter,
                                   req->headIndex,
                                   true,
@@ -4196,11 +4454,30 @@ IOReturn nvkmsDisplayFlipEx(NVRMOpenAdapter *adapter, const NVRMDisplayFlipReque
                                   req->postLut.blue,
                                   req->postLut.entryCount,
                                   req->postLut.bitWidth,
-                                  req->postLut.enabled != 0U,
+                                  uploadEnabled,
                                   &olutSurf,
                                   &vssSegs,
-                                  &lutEntries)) {
-            hc.modeSetConfig.olut.enabled = (req->postLut.enabled != 0U && olutSurf != nullptr) ? NV_TRUE : NV_FALSE;
+                                  &lutEntries,
+                                  false,
+                                  olutTf)) {
+            static uint8_t sLastLoggedTf[NVKMS_KAPI_MAX_HEADS] {};
+            if (sLastLoggedTf[req->headIndex] != static_cast<uint8_t>(olutTf)) {
+                sLastLoggedTf[req->headIndex] = static_cast<uint8_t>(olutTf);
+                const uint32_t inEnd = (req->postLut.green != nullptr && req->postLut.entryCount > 0U)
+                                           ? req->postLut.green[req->postLut.entryCount - 1U]
+                                           : 0U;
+                const uint32_t outEnd =
+                    (olutTf == NV_LUT_TF_SRGB_TO_PQ)
+                        ? nvSrgbUnorm16ToPqUnorm16(static_cast<uint16_t>(inEnd))
+                        : ((olutTf == NV_LUT_TF_LINEAR_TO_PQ) ? 65535U : inEnd);
+                NVRM_LOG("head[%u]: OLUT hdrSt2084=%d tfMode=%u inEnd=%u outEnd=%u",
+                         req->headIndex,
+                         st2084Active ? 1 : 0,
+                         static_cast<uint32_t>(olutTf),
+                         inEnd,
+                         outEnd);
+            }
+            hc.modeSetConfig.olut.enabled = (uploadEnabled && olutSurf != nullptr) ? NV_TRUE : NV_FALSE;
             hc.modeSetConfig.olut.lutSurface = olutSurf;
             hc.modeSetConfig.olut.offset = 0;
             hc.modeSetConfig.olut.vssSegments = vssSegs;
@@ -4228,7 +4505,8 @@ IOReturn nvkmsDisplayFlipEx(NVRMOpenAdapter *adapter, const NVRMDisplayFlipReque
                                            req->preLut.enabled != 0U,
                                            &preLutSurf,
                                            &preVssSegs,
-                                           &preLutEntries);
+                                           &preLutEntries,
+                                           req->preLut.isFp16 != 0U);
         if (!havePreLut) {
             IOLockUnlock(adapter->displayFlipLock);
             return kIOReturnIOError;
@@ -4269,6 +4547,7 @@ IOReturn nvkmsDisplayFlipEx(NVRMOpenAdapter *adapter, const NVRMDisplayFlipReque
                                            compMode == NVKMS_COMPOSITION_BLENDING_MODE_PREMULT_ALPHA ||
                                            compMode == NVKMS_COMPOSITION_BLENDING_MODE_NON_PREMULT_ALPHA);
         lc.config.compParams.surfaceAlpha = disallowSurfaceAlpha ? 0U : in.surfaceAlpha;
+        lc.config.rrParams.rotation = head.layerRotation;
         lc.config.minPresentInterval = in.minPresentInterval;
         lc.config.tearing = in.tearing ? NV_TRUE : NV_FALSE;
         lc.config.srcX = in.srcX;
@@ -4395,6 +4674,9 @@ IOReturn nvkmsDisplayFlipEx(NVRMOpenAdapter *adapter, const NVRMDisplayFlipReque
     vrrFlipOut = (scratch->reply.vrrFlip != NV_FALSE);
     if (req->commit) {
         head.acceptPresentation(hc);
+        if (req->hasPostLut) {
+            head.olutOwnedByPipe = (req->postLut.enabled != 0U);
+        }
         flipSeq = head.flip.accept(expected);
         // A native pipe may terminate while the head is still reading its prepared resources.
         if (req->readerOwner && !head.readerOwner && req->layerCount) {

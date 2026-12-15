@@ -255,6 +255,7 @@ struct NVRMHeadDisplayState {
     uint32_t olutEntries;
     uint32_t olutVssSegments;
     bool olutEnabled;
+    bool olutOwnedByPipe;
     struct NvKmsKapiMemory *ilutMem[2];
     struct NvKmsKapiSurface *ilutSurf[2];
     void *ilutCpu[2];
@@ -264,11 +265,18 @@ struct NVRMHeadDisplayState {
     bool ilutEnabled;
     bool vrrSupported;
     bool vrrEnabled;
+    enum NvKmsDpyVRRType vrrType;
+    uint32_t vrrMinHz;
+    uint32_t vrrMaxHz;
+    uint32_t verticalBlankingExtension;
+    bool hdrSupported;
     bool hdrEnabled;
     enum NvKmsInfoFrameEOTF hdrEotf;
     struct NvKmsHDRStaticMetadata hdrMeta;
     enum NvKmsOutputColorimetry colorimetry;
+    uint32_t colorFormat;
     uint32_t colorBpc;
+    enum NvKmsRotation layerRotation;
     bool layerCscActive[NVRM_DISPLAY_MAX_FLIP_LAYERS];
     bool layerFmtSwapActive[NVRM_DISPLAY_MAX_FLIP_LAYERS];
     bool layerWasFp16[NVRM_DISPLAY_MAX_FLIP_LAYERS];
@@ -562,6 +570,12 @@ bool nvkmsQueryDpyAttribute(NVRMOpenAdapter *adapter,
                             NvKmsKapiDisplay displayHandle,
                             enum NvKmsDpyAttribute attribute,
                             int64_t *outValue);
+bool nvkmsQueryDpyDynamicData(NVRMOpenAdapter *adapter,
+                              NvKmsKapiDisplay displayHandle,
+                              enum NvKmsDpyVRRType *outVrrType,
+                              bool *outSupportsHdr,
+                              uint32_t *outMaxPixelClockKHz = nullptr,
+                              NvKmsDpyOutputColorFormatInfo *outColorFormats = nullptr);
 void nvkmsNotifyHeadEvent(NVRMOpenAdapter *adapter, uint32_t headIndex, uint32_t eventType, uint64_t data);
 
 IOReturn rmDisplayI2cTransfer(NVRMOpenAdapter *adapter,
@@ -655,6 +669,9 @@ IOReturn nvkmsDisplaySurfaceCreate(NVRMOpenAdapter *adapter,
 void nvkmsDisplaySurfaceRetain(NVRMDisplaySurfaceHandle *surface);
 void nvkmsDisplaySurfaceDestroy(NVRMOpenAdapter *adapter, NVRMDisplaySurfaceHandle *surface);
 IOReturn nvkmsCommitAuxLocked(NVRMOpenAdapter *adapter, uint32_t headIndex, struct NvKmsKapiDevice *dev);
+IOReturn nvkmsCommitVrrStateLocked(NVRMOpenAdapter *adapter, uint32_t headIndex, struct NvKmsKapiDevice *dev);
+bool nvkmsPopulatePrimaryLayerForModesetLocked(const NVRMHeadDisplayState &head,
+                                               struct NvKmsKapiHeadRequestedConfig &hc);
 IOReturn nvkmsDisplayFlipEx(NVRMOpenAdapter *adapter, const NVRMDisplayFlipRequestEx *req);
 uint64_t nvkmsDisplayGetCompletedFlipSeq(NVRMOpenAdapter *adapter, uint32_t headIndex);
 bool nvkmsDisplaySemaphoreTryInit(NVRMOpenAdapter *adapter, uint32_t semIndex);
@@ -668,6 +685,12 @@ void nvkmsDisplayUnregisterHeadCb(NVRMOpenAdapter *adapter,
                                   uint32_t headIndex,
                                   NVRMDisplayHeadEventFn callback,
                                   void *context);
+enum NvKmsLutTransferMode : uint8_t {
+    NV_LUT_TF_NONE = 0,
+    NV_LUT_TF_SRGB_TO_PQ = 1,
+    NV_LUT_TF_LINEAR_TO_PQ = 2,
+};
+
 bool nvkmsUploadLutSurface(NVRMOpenAdapter *adapter,
                            uint32_t headIndex,
                            bool isOlut,
@@ -679,7 +702,9 @@ bool nvkmsUploadLutSurface(NVRMOpenAdapter *adapter,
                            bool enabled,
                            struct NvKmsKapiSurface **outSurf,
                            uint32_t *outVssSegments,
-                           uint32_t *outLutEntries);
+                           uint32_t *outLutEntries,
+                           bool isFp16 = false,
+                           NvKmsLutTransferMode tfMode = NV_LUT_TF_NONE);
 void nvkmsFreeHeadAuxSurfaces(NVRMOpenAdapter *adapter,
                               uint32_t headIndex,
                               struct NvKmsKapiDevice *devOverride = nullptr);
