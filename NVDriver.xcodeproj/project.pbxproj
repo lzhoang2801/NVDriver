@@ -551,6 +551,7 @@
 			);
 			inputPaths = (
 				"$(PROJECT_DIR)/tools/build_ogkm_core.py",
+				"$(PROJECT_DIR)/src/kernel-darwin/nvrm-os/include/NVRMOpen/NVHdmiMode.h",
 				"$(OGKM_ROOT)/version.mk",
 				"$(OGKM_ROOT)/src/nvidia/srcs.mk",
 				"$(OGKM_ROOT)/src/nvidia-modeset/srcs.mk",

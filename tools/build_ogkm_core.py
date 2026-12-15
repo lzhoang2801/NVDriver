@@ -583,7 +583,13 @@ def build_nvkms_core(
             continue
         src = (kms_dir / norm).resolve()
         obj = make_obj_path(obj_dir, norm)
-        jobs.append((src, obj, [cc, *common_flags, *c_only, "-c", str(src), "-o", str(obj)], ()))
+        flags = [cc, *common_flags, *c_only]
+        deps = ()
+        if norm == "src/nvkms-modepool.c":
+            policy = ROOT / "src/kernel-darwin/nvrm-os/include/NVRMOpen/NVHdmiMode.h"
+            flags.extend(["-include", str(policy)])
+            deps = (policy,)
+        jobs.append((src, obj, [*flags, "-c", str(src), "-o", str(obj)], deps))
 
     for rel in cxx_srcs:
         norm = rel.replace("\\", "/")
