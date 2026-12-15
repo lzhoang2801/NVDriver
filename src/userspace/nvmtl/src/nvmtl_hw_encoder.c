@@ -779,55 +779,31 @@ bool nvmtl_emit_render_pass_begin(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, 
     P_IMMD(&p, NV9097, SET_ANTI_ALIAS, to_hw_anti_alias(sample_count));
     P_MTHD(&p, NVB197, SET_ANTI_ALIAS_SAMPLE_POSITIONS(0));
     if (rp->has_custom_sample_positions) {
-        uint8_t px[16];
-        uint8_t py[16];
-        for (uint32_t si = 0u; si < 16u; ++si) {
-            if (si < sample_count && si < 8u) {
-                px[si] = rp->sample_pos_x[si] & 0xFu;
-                py[si] = rp->sample_pos_y[si] & 0xFu;
-            } else {
-                px[si] = 8u;
-                py[si] = 8u;
-            }
+        uint32_t positions[4] = {0};
+        for (uint32_t i = 0u; i < 16u; ++i) {
+            const uint32_t sample = i & (sample_count - 1u) & 7u;
+            const uint32_t x = rp->sample_pos_x[sample] & 0xfu;
+            const uint32_t y = rp->sample_pos_y[sample] & 0xfu;
+            positions[i / 4u] |= (x | (y << 4u)) << ((i % 4u) * 8u);
         }
-        for (uint32_t sp = 0u; sp < 4u; ++sp) {
-            uint32_t b = sp * 4u;
-            P_NVB197_SET_ANTI_ALIAS_SAMPLE_POSITIONS(&p,
-                                                     sp,
-                                                     {
-                                                         .x0 = px[b + 0u],
-                                                         .y0 = py[b + 0u],
-                                                         .x1 = px[b + 1u],
-                                                         .y1 = py[b + 1u],
-                                                         .x2 = px[b + 2u],
-                                                         .y2 = py[b + 2u],
-                                                         .x3 = px[b + 3u],
-                                                         .y3 = py[b + 3u],
-                                                     });
-        }
+        P_INLINE_ARRAY(&p, positions, 4);
     } else if (sample_count == 2u) {
-        P_NVB197_SET_ANTI_ALIAS_SAMPLE_POSITIONS(
-            &p, 0, {.x0 = 4u, .y0 = 4u, .x1 = 12u, .y1 = 12u, .x2 = 8u, .y2 = 8u, .x3 = 8u, .y3 = 8u});
-        for (uint32_t sp = 1u; sp < 4u; ++sp) {
+        for (uint32_t sp = 0u; sp < 4u; ++sp) {
             P_NVB197_SET_ANTI_ALIAS_SAMPLE_POSITIONS(
-                &p, sp, {.x0 = 8u, .y0 = 8u, .x1 = 8u, .y1 = 8u, .x2 = 8u, .y2 = 8u, .x3 = 8u, .y3 = 8u});
+                &p, sp, {.x0 = 4u, .y0 = 4u, .x1 = 12u, .y1 = 12u, .x2 = 4u, .y2 = 4u, .x3 = 12u, .y3 = 12u});
         }
     } else if (sample_count == 4u) {
-        P_NVB197_SET_ANTI_ALIAS_SAMPLE_POSITIONS(
-            &p, 0, {.x0 = 6u, .y0 = 2u, .x1 = 14u, .y1 = 6u, .x2 = 2u, .y2 = 10u, .x3 = 10u, .y3 = 14u});
-        for (uint32_t sp = 1u; sp < 4u; ++sp) {
+        for (uint32_t sp = 0u; sp < 4u; ++sp) {
             P_NVB197_SET_ANTI_ALIAS_SAMPLE_POSITIONS(
-                &p, sp, {.x0 = 8u, .y0 = 8u, .x1 = 8u, .y1 = 8u, .x2 = 8u, .y2 = 8u, .x3 = 8u, .y3 = 8u});
+                &p, sp, {.x0 = 6u, .y0 = 2u, .x1 = 14u, .y1 = 6u, .x2 = 2u, .y2 = 10u, .x3 = 10u, .y3 = 14u});
         }
-    } else if (sample_count >= 8u) {
-        P_NVB197_SET_ANTI_ALIAS_SAMPLE_POSITIONS(
-            &p, 0, {.x0 = 9u, .y0 = 5u, .x1 = 7u, .y1 = 11u, .x2 = 13u, .y2 = 9u, .x3 = 5u, .y3 = 3u});
-        P_NVB197_SET_ANTI_ALIAS_SAMPLE_POSITIONS(
-            &p, 1, {.x0 = 3u, .y0 = 13u, .x1 = 1u, .y1 = 7u, .x2 = 11u, .y2 = 15u, .x3 = 15u, .y3 = 1u});
-        P_NVB197_SET_ANTI_ALIAS_SAMPLE_POSITIONS(
-            &p, 2, {.x0 = 8u, .y0 = 8u, .x1 = 8u, .y1 = 8u, .x2 = 8u, .y2 = 8u, .x3 = 8u, .y3 = 8u});
-        P_NVB197_SET_ANTI_ALIAS_SAMPLE_POSITIONS(
-            &p, 3, {.x0 = 8u, .y0 = 8u, .x1 = 8u, .y1 = 8u, .x2 = 8u, .y2 = 8u, .x3 = 8u, .y3 = 8u});
+    } else if (sample_count == 8u) {
+        for (uint32_t sp = 0u; sp < 4u; sp += 2u) {
+            P_NVB197_SET_ANTI_ALIAS_SAMPLE_POSITIONS(
+                &p, sp, {.x0 = 9u, .y0 = 5u, .x1 = 7u, .y1 = 11u, .x2 = 13u, .y2 = 9u, .x3 = 5u, .y3 = 3u});
+            P_NVB197_SET_ANTI_ALIAS_SAMPLE_POSITIONS(
+                &p, sp + 1u, {.x0 = 3u, .y0 = 13u, .x1 = 1u, .y1 = 7u, .x2 = 11u, .y2 = 15u, .x3 = 15u, .y3 = 1u});
+        }
     } else {
         for (uint32_t sp = 0u; sp < 4u; ++sp) {
             P_NVB197_SET_ANTI_ALIAS_SAMPLE_POSITIONS(

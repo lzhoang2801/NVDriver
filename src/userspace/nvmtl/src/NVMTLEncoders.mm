@@ -1520,7 +1520,7 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
         wantLocs[0] = 0xeaa26e26u;
     } else if (sc >= 8u) {
         wantLocs[0] = 0x359db759u;
-        wantLocs[1] = 0x1ffbc1d3u;
+        wantLocs[1] = 0x1ffb71d3u;
     }
     if (memcmp(_fsCbuf.sample_masks, wantMasks, sizeof(wantMasks)) != 0 ||
         memcmp(_fsCbuf.sample_locs, wantLocs, sizeof(wantLocs)) != 0) {
@@ -1648,7 +1648,7 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
         wantLocs[0] = 0xeaa26e26u;
     } else if (sc >= 8u) {
         wantLocs[0] = 0x359db759u;
-        wantLocs[1] = 0x1ffbc1d3u;
+        wantLocs[1] = 0x1ffb71d3u;
     }
     if (memcmp(_fsCbuf.sample_masks, wantMasks, sizeof(wantMasks)) != 0 ||
         memcmp(_fsCbuf.sample_locs, wantLocs, sizeof(wantLocs)) != 0) {
