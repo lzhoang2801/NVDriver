@@ -16,6 +16,92 @@ static uintptr_t connectionDepthMask(uint16_t encoding, uint32_t bpc) {
     return static_cast<uintptr_t>(colorBpcToMask(bpc)) << shift;
 }
 
+uint32_t NVDisplayOutput::modes() const {
+    uint32_t mask = (_caps.depths & 0xffU) ? RGB : 0U;
+    if (_caps.depths & 0xff00U) {
+        mask |= YCbCr444;
+    }
+    if (_caps.depths & 0xff0000U) {
+        mask |= YCbCr422;
+    }
+    return _caps.selectableRange ? mask | RGBLimited : mask;
+}
+
+void NVDisplayOutput::update(const NVRMOutputCaps &caps) {
+    _caps = caps;
+    if (!(modes() & _mode)) {
+        _mode = Auto;
+    }
+    _depths &= caps.depths;
+    _controllerLimits = 0;
+}
+
+IOReturn NVDisplayOutput::request(IOSelect attribute, uintptr_t value) {
+    if (value > UINT32_MAX) {
+        return kIOReturnBadArgument;
+    }
+    const auto mask = static_cast<uint32_t>(value);
+    if (attribute == kConnectionColorMode) {
+        if (mask != Auto && (!(mask & modes()) || (mask & (mask - 1U)))) {
+            return kIOReturnUnsupported;
+        }
+        _mode = mask;
+        return kIOReturnSuccess;
+    }
+    if (attribute == kConnectionColorDepthsSupported) {
+        // IOGraphics forwards the sink mask immediately before its per-encoding depth ceilings.
+        _controllerLimits = 0;
+        for (unsigned shift = 0; shift <= 16; shift += 8) {
+            const auto bits = mask & _caps.depths & (0xffU << shift);
+            if (bits) {
+                _controllerLimits |= 1U << (31U - __builtin_clz(bits));
+            }
+        }
+        return kIOReturnSuccess;
+    }
+    const bool limits = _controllerLimits && mask == _controllerLimits;
+    _controllerLimits = 0;
+    if (!mask || (mask & ~_caps.depths)) {
+        return kIOReturnUnsupported;
+    }
+    for (unsigned shift = 0; shift <= 16; shift += 8) {
+        const auto bits = mask & (0xffU << shift);
+        if (bits & (bits - 1U)) {
+            return kIOReturnBadArgument;
+        }
+    }
+    _depths = limits ? 0 : mask;
+    return kIOReturnSuccess;
+}
+
+NVDisplayOutput::Choice NVDisplayOutput::choose(uint64_t clockHz, bool hdr, bool needs420) const {
+    if (needs420) {
+        return {NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_UNKNOWN, hdr ? 10U : 8U, false};
+    }
+    const bool y422 = _mode == YCbCr422;
+    const bool y444 = _mode == YCbCr444;
+    const unsigned shift = y422 ? 16U : y444 ? 8U : 0U;
+    const auto format = y422   ? NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_YCbCr422
+                        : y444 ? NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_YCbCr444
+                               : NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_RGB;
+    const uint32_t requested = (_depths >> shift) & 0xffU;
+    if (!_caps.hdmi && !requested && _mode == Auto) {
+        return {NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_UNKNOWN, hdr ? 10U : 0U, false};
+    }
+    const uint32_t available = (_caps.depths >> shift) & 0xffU;
+    const uint32_t ceiling = requested ? requested : colorBpcToMask(hdr ? 12U : 8U);
+    for (uint32_t bpc = 12; bpc >= 6; bpc -= 2) {
+        const uint32_t bit = colorBpcToMask(bpc);
+        if (bit > ceiling || !(available & bit) || (hdr && bpc < 10)) {
+            continue;
+        }
+        if (!_caps.tmdsKHz || clockHz <= static_cast<uint64_t>(_caps.tmdsKHz) * 8000U / (y422 ? 8U : bpc)) {
+            return {format, bpc, _mode == RGBLimited};
+        }
+    }
+    return {format, 0U, false};
+}
+
 IOReturn NVDADisplayFramebuffer::changePower(bool off, const unsigned long *powerState) {
     return transition([&](NVHeadTeardownHandles &td) {
         const auto rc = _head.applyDpms(sink(), off, td);
@@ -124,9 +210,6 @@ IOReturn NVDADisplayFramebuffer::setAttribute(IOSelect attribute, uintptr_t valu
 }
 
 IOReturn NVDADisplayFramebuffer::getAttributeForConnection(IOIndex connectIndex, IOSelect attribute, uintptr_t *value) {
-    static constexpr uintptr_t kModeRGB = 0x01U;
-    static constexpr uintptr_t kModeYCbCr422 = 0x10U;
-    static constexpr uintptr_t kModeYCbCr444 = 0x100U;
     if (connectIndex != 0) {
         return kIOReturnBadArgument;
     }
@@ -152,11 +235,13 @@ IOReturn NVDADisplayFramebuffer::getAttributeForConnection(IOIndex connectIndex,
             *value = isDisplayConnected();
         }
         return kIOReturnSuccess;
-    case kConnectionColorModesSupported:
+    case kConnectionColorModesSupported: {
+        NVScopedLock guard(_fbLock);
         if (value) {
-            *value = kModeRGB | kModeYCbCr422 | kModeYCbCr444;
+            *value = _head.output().modes();
         }
         return kIOReturnSuccess;
+    }
     case kConnectionColorMode:
     case kConnectionControllerColorDepth: {
         NVScopedLock fbGuard(_fbLock);
@@ -166,9 +251,10 @@ IOReturn NVDADisplayFramebuffer::getAttributeForConnection(IOIndex connectIndex,
         }
         if (value) {
             if (attribute == kConnectionColorMode) {
-                *value = _head.pixelEncoding() == kIOPixelEncodingYCbCr422   ? kModeYCbCr422
-                         : _head.pixelEncoding() == kIOPixelEncodingYCbCr444 ? kModeYCbCr444
-                                                                             : kModeRGB;
+                *value = _head.pixelEncoding() == kIOPixelEncodingYCbCr422   ? NVDisplayOutput::YCbCr422
+                         : _head.pixelEncoding() == kIOPixelEncodingYCbCr444 ? NVDisplayOutput::YCbCr444
+                         : _head.limitedRange()                              ? NVDisplayOutput::RGBLimited
+                                                                             : NVDisplayOutput::RGB;
             } else {
                 *value = connectionDepthMask(_head.pixelEncoding(), _head.colorBpc());
             }
@@ -179,12 +265,7 @@ IOReturn NVDADisplayFramebuffer::getAttributeForConnection(IOIndex connectIndex,
     case kConnectionControllerDepthsSupported:
         if (value) {
             NVScopedLock fbGuard(_fbLock);
-            *value = kIODisplayRGBColorComponentBits8 |
-                     kIODisplayRGBColorComponentBits10 |
-                     kIODisplayRGBColorComponentBits12;
-            if (_head.pixelEncoding() != kIOPixelEncodingYCbCr420) {
-                *value |= connectionDepthMask(_head.pixelEncoding(), _head.colorBpc());
-            }
+            *value = _head.output().depths();
         }
         return kIOReturnSuccess;
     case kConnectionControllerDitherControl:
@@ -194,7 +275,8 @@ IOReturn NVDADisplayFramebuffer::getAttributeForConnection(IOIndex connectIndex,
         return kIOReturnSuccess;
     case kConnectionEnableAudio:
         if (value) {
-            *value = 1U;
+            NVScopedLock guard(_fbLock);
+            *value = _head.output().audio();
         }
         return kIOReturnSuccess;
     default:
@@ -217,10 +299,14 @@ IOReturn NVDADisplayFramebuffer::setAttributeForConnection(IOIndex connectIndex,
             refreshDisplays(_adapter, 0);
         }
         return kIOReturnSuccess;
+    case kConnectionColorMode:
+    case kConnectionColorDepthsSupported:
+    case kConnectionControllerColorDepth: {
+        NVScopedLock guard(_fbLock);
+        return _head.requestColor(attribute, value);
+    }
     case kConnectionPostWake:
     case kConnectionEnableAudio:
-    case kConnectionColorMode:
-    case kConnectionControllerColorDepth:
     case kConnectionControllerDitherControl:
         return kIOReturnSuccess;
     default:

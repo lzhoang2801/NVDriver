@@ -152,6 +152,14 @@ struct NVRMDisplayFlipScratch {
     struct NvKmsKapiModeSetReplyConfig reply;
 };
 
+struct NVRMOutputCaps {
+    uint32_t depths;
+    uint32_t tmdsKHz;
+    bool hdmi;
+    bool audio;
+    bool selectableRange;
+};
+
 struct NVRMConnectorEntry {
     NvKmsKapiConnector handle;
     NvKmsConnectorType type;
@@ -297,6 +305,8 @@ public:
         bool hdrEnabled;
         struct NvKmsHDRStaticMetadata hdrMeta;
         uint32_t colorBpc;
+        uint32_t colorFormat;
+        bool limitedRgb;
         bool vrrEnabled;
         bool modeActive;
         bool dpmsOff;
@@ -501,7 +511,8 @@ public:
                     uint32_t depth,
                     NVHeadTeardownHandles &td,
                     uint32_t newPitch,
-                    bool keepPrimary) {
+                    bool keepPrimary,
+                    bool limitedRgb = false) {
         if (newPitch) {
             auto *oldSurf = _state.scanoutSurf;
             auto *oldRange = _state.scanoutRange;
@@ -528,6 +539,8 @@ public:
         _state.hdrEnabled = cfg.hdrInfoFrame.enabled;
         _state.hdrMeta = cfg.hdrInfoFrame.staticMetadata;
         _state.colorBpc = cfg.colorBpc;
+        _state.colorFormat = cfg.colorFormat;
+        _state.limitedRgb = limitedRgb;
         _state.modeActive = true;
         _state.dpmsOff = false;
     }
@@ -754,6 +767,13 @@ bool nvkmsProbeBacklight(
     NVRMOpenAdapter *adapter, NvKmsKapiDisplay display, uint32_t head, bool isDp, uint32_t *percent);
 bool nvkmsSetBacklight(NVRMOpenAdapter *adapter, NvKmsKapiDisplay display, uint32_t percent, bool restore);
 IOACPIPlatformDevice *findPciAcpiDevice(IOPCIDevice *pci);
+bool nvkmsReadOutput(NVRMOpenAdapter *adapter,
+                     NvKmsKapiDevice *device,
+                     NvKmsKapiDynamicDisplayParams &display,
+                     NvKmsConnectorSignalFormat signal,
+                     NVRMOutputCaps &caps);
+bool nvkmsApplyHead(NVRMOpenAdapter *adapter, NvKmsKapiDevice *device, uint32_t head, bool limited);
+bool nvkmsNeeds420(NvKmsKapiDevice *device, NvKmsKapiDisplay display, const NvKmsKapiDisplayModeTimings &timing);
 bool nvkmsQueryDpyAttribute(NVRMOpenAdapter *adapter,
                             NvKmsKapiDisplay displayHandle,
                             enum NvKmsDpyAttribute attribute,

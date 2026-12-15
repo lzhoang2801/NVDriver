@@ -286,11 +286,14 @@ IOReturn NVDisplayModeCatalog::buildTimingInfo(IODisplayModeID displayMode,
             d.verticalSyncOffset = (t.vSyncStart > t.vVisible) ? (t.vSyncStart - t.vVisible) : 0U;
             d.verticalSyncPulseWidth = (t.vSyncEnd > t.vSyncStart) ? (t.vSyncEnd - t.vSyncStart) : 0U;
             d.verticalSyncConfig = t.flags.vSyncPos ? kIOSyncPositivePolarity : 0U;
-            d.pixelEncoding = encoding;
-            d.bitsPerColorComponent = colorBpcToMask(bpc);
-            d.colorimetry = hdr ? kIOColorimetryBT2100 : kIOColorimetryNativeRGB;
-            d.dynamicRange = kIODynamicRangeSDR;
         }
+    }
+    if (timing.flags & kIODetailedTimingValid) {
+        auto &d = timing.detailedInfo.v2;
+        d.pixelEncoding = encoding;
+        d.bitsPerColorComponent = colorBpcToMask(bpc);
+        d.colorimetry = linkColorimetry(encoding, d.verticalActive, hdr);
+        d.dynamicRange = hdr ? kIODynamicRangeHDR10 : kIODynamicRangeSDR;
     }
     memcpy(output, &timing, sizeof(timing));
     return kIOReturnSuccess;

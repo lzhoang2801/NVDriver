@@ -208,7 +208,7 @@ IOReturn NVDC::handleLinkConfig(void *outBuf, unsigned long *outSize) {
         lc->vSyncWidth = (t.vSyncEnd > t.vSyncStart) ? (t.vSyncEnd - t.vSyncStart) : 0U;
         lc->pixelEncoding = link.encoding;
         lc->bitsPerColorComponent = colorBpcToMask(link.colorBpc);
-        lc->colorimetry = link.hdrEnabled ? kIOColorimetryBT2100 : kIOColorimetryNativeRGB;
+        lc->colorimetry = linkColorimetry(link.encoding, t.vVisible, link.hdrEnabled);
         lc->dynamicRange = link.hdrEnabled ? kIODynamicRangeHDR10 : kIODynamicRangeSDR;
         lc->streamAddr.port = link.portId;
         lc->streamAddr.stream = 0U;

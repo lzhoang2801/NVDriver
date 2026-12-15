@@ -181,6 +181,7 @@ void NVDADisplayFramebuffer::refreshDisplayState(NvKmsKapiDisplay filterDisplay,
         _catalog.clearDetailed();
         _head.onSinkReset();
     }
+    _head.updateOutput(snap->output);
     _catalog.replaceStandard(snap->modes, snap->modeCount);
     _head.syncFallbackAndDefaultSelection(_catalog);
     _head.setVrrSupported(snap->connected && snap->vrrSupported, delta.newSink);
@@ -429,8 +430,13 @@ IOReturn NVDADisplayFramebuffer::setDisplayMode(IODisplayModeID id, IOIndex dept
 
 IOReturn NVDADisplayFramebuffer::getTimingInfoForDisplayMode(IODisplayModeID id, IOTimingInformation *info) {
     NVScopedLock guard(_fbLock);
-    return _catalog.buildTimingInfo(
-        id, _head.resolve(_catalog, id), _head.pixelEncoding(), _head.colorBpc(), _head.hdrEnabled(), info);
+    const auto ref = _head.resolve(_catalog, id);
+    uint16_t encoding = 0;
+    uint32_t bpc = 0;
+    if (ref.mode) {
+        _head.describeOutput(_topology.displayHandle(), *ref.mode, encoding, bpc);
+    }
+    return _catalog.buildTimingInfo(id, ref, encoding, bpc, _head.hdrEnabled(), info);
 }
 
 IOReturn NVDADisplayFramebuffer::validateDetailedTiming(void *description, IOByteCount size) {

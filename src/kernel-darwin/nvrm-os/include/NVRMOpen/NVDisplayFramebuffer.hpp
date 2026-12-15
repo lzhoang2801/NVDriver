@@ -33,6 +33,14 @@ static inline uint16_t colorBpcToMask(uint32_t bpc) {
 
 static constexpr uint32_t kPanelMax = 1024U;
 
+static inline uint16_t linkColorimetry(uint16_t encoding, uint32_t height, bool hdr) {
+    if (hdr) {
+        return kIOColorimetryBT2100;
+    }
+    return encoding == kIOPixelEncodingRGB444 ? kIOColorimetryNativeRGB
+                                              : (height > 576U ? kIOColorimetryBT709 : kIOColorimetryBT601);
+}
+
 struct NVDisplayModeEntry {
     IODisplayModeID modeId;
     uint32_t width;
@@ -170,6 +178,7 @@ struct NVDisplayTopologySnapshot {
     bool internal;
     bool connected;
     bool vrrSupported;
+    NVRMOutputCaps output;
     NvKmsKapiDisplay displayHandle;
     NvKmsKapiConnector connectorHandle;
     uint32_t portId;
@@ -250,6 +259,29 @@ struct NVDisplayLinkState {
     bool hdrEnabled;
 };
 
+class NVDisplayOutput {
+public:
+    struct Choice {
+        uint32_t format;
+        uint32_t bpc;
+        bool limited;
+    };
+    enum : uint32_t { RGB = 1, YCbCr422 = 0x10, YCbCr444 = 0x100, RGBLimited = 0x1000, Auto = 0x10000000 };
+    void update(const NVRMOutputCaps &caps);
+    uint32_t depths() const { return _caps.depths; }
+    uint32_t modes() const;
+    bool audio() const { return _caps.audio; }
+    bool hdmi() const { return _caps.hdmi; }
+    IOReturn request(IOSelect attribute, uintptr_t value);
+    Choice choose(uint64_t clockHz, bool hdr, bool needs420) const;
+
+private:
+    NVRMOutputCaps _caps {};
+    uint32_t _mode = Auto;
+    uint32_t _depths = 0;
+    uint32_t _controllerLimits = 0;
+};
+
 class NVDisplayHeadController {
 public:
     bool init(NVRMOpenAdapter *adapter, uint32_t headIndex);
@@ -269,6 +301,14 @@ public:
     IOIndex depth() const { return _depth; }
     bool dpmsOff() const { return _dpmsOff; }
     bool hdrEnabled() const { return _hdr.enabled; }
+    void updateOutput(const NVRMOutputCaps &caps) { _output.update(caps); }
+    const NVDisplayOutput &output() const { return _output; }
+    IOReturn requestColor(IOSelect attribute, uintptr_t value) { return _output.request(attribute, value); }
+    bool limitedRange() const { return _limitedRange; }
+    void describeOutput(NvKmsKapiDisplay display,
+                        const NVDisplayModeEntry &mode,
+                        uint16_t &encoding,
+                        uint32_t &bpc) const;
     uint32_t colorBpc() const { return _colorBpc; }
     uint16_t pixelEncoding() const { return _pixelEncoding; }
     NVDisplayModeRef resolve(const NVDisplayModeCatalog &catalog, IODisplayModeID id) const;
@@ -312,13 +352,17 @@ private:
                               const NVDisplayModeEntry &entry,
                               IOIndex depth,
                               HeadChange change,
-                              bool keepAperture) const;
+                              bool keepAperture,
+                              bool linkChanged) const;
     IOReturn reconcile(NVDisplaySink sink,
                        const NVDisplayModeEntry &entry,
                        IOIndex depth,
                        NVHeadTeardownHandles &td,
                        HeadChange change = HeadChange::Mode);
     IOReturn commitOlutUpdate();
+    NVDisplayOutput::Choice chooseOutput(NvKmsKapiDevice *dev,
+                                         NvKmsKapiDisplay display,
+                                         const NVDisplayModeEntry &entry) const;
     void refreshLinkColor(NvKmsKapiDisplay display);
     bool uploadCachedOlut(decltype(NvKmsKapiHeadModeSetConfig::olut) &lut);
     IODeviceMemory *activeScanoutLocked(NvKmsKapiDisplay display) const;
@@ -339,6 +383,8 @@ private:
     uint16_t _bootWidth = 0;
     uint16_t _bootHeight = 0;
     uint32_t _bootPitch = 0;
+    NVDisplayOutput _output {};
+    bool _limitedRange = false;
     uint32_t _colorBpc = 8U;
     uint16_t _pixelEncoding = kIOPixelEncodingRGB444;
 };

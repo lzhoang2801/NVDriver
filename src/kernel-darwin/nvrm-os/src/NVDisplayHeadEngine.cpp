@@ -312,6 +312,8 @@ void NVDisplayHeadController::onSinkReset() {
     _depth = 0;
     _dpmsOff = false;
     _hdr = HdrState {};
+    _output = NVDisplayOutput {};
+    _limitedRange = false;
     _colorBpc = 8U;
     _pixelEncoding = kIOPixelEncodingRGB444;
     NVScopedLock guard(_adapter->displayFlipLock);
@@ -436,7 +438,8 @@ NVDisplayHeadController::Transition NVDisplayHeadController::planTransition(cons
                                                                             const NVDisplayModeEntry &entry,
                                                                             IOIndex depth,
                                                                             HeadChange change,
-                                                                            bool keepAperture) const {
+                                                                            bool keepAperture,
+                                                                            bool linkChanged) const {
     const bool active = head.drives(display);
     const auto &hdr = _hdr;
     const bool hdrChanged = head.committed().hdrEnabled != hdr.enabled ||
@@ -458,13 +461,50 @@ NVDisplayHeadController::Transition NVDisplayHeadController::planTransition(cons
         head.layer(NVKMS_KAPI_LAYER_PRIMARY_IDX).fp16 != (depth == 2)) {
         return Transition::FullModeset;
     }
-    if (NVDisplayModeCatalog::sameSignalTimings(head.committed().activeMode.timings, wire)) {
+    if (!linkChanged && NVDisplayModeCatalog::sameSignalTimings(head.committed().activeMode.timings, wire)) {
         return Transition::NoOp;
     }
     // Only a latched primary can be replayed without changing the pipe's reader pins.
     return !head.flip.busy() && head.activeLayers() == (1U << NVKMS_KAPI_LAYER_PRIMARY_IDX)
                ? Transition::RetimeKeepPrimary
                : Transition::FullModeset;
+}
+
+static void configureScanoutPrimary(NvKmsKapiHeadRequestedConfig &hc,
+                                    const NVDisplayModeEntry &entry,
+                                    IOIndex depth,
+                                    NvKmsKapiSurface *surface) {
+    struct NvKmsKapiLayerRequestedConfig &primary = hc.layerRequestedConfig[NVKMS_KAPI_LAYER_PRIMARY_IDX];
+    primary.config.surface = surface;
+    primary.config.compParams.compMode = NVKMS_COMPOSITION_BLENDING_MODE_OPAQUE;
+    primary.config.minPresentInterval = 1;
+    primary.config.srcX = 0;
+    primary.config.srcY = 0;
+    primary.config.srcWidth = static_cast<NvU16>(entry.width);
+    primary.config.srcHeight = static_cast<NvU16>(entry.height);
+    primary.config.dstX = 0;
+    primary.config.dstY = 0;
+    primary.config.dstWidth = entry.kapiMode.timings.hVisible;
+    primary.config.dstHeight = entry.kapiMode.timings.vVisible;
+    primary.flags.surfaceChanged = NV_TRUE;
+    primary.flags.srcXYChanged = NV_TRUE;
+    primary.flags.srcWHChanged = NV_TRUE;
+    primary.flags.dstXYChanged = NV_TRUE;
+    primary.flags.dstWHChanged = NV_TRUE;
+    primary.flags.cscChanged = NV_TRUE;
+    if (depth == 1) {
+        primary.config.matrixOverrides.fmtCtm = makeSwapRbCscMatrix(false);
+        primary.config.matrixOverrides.enabled.fmtCtm = NV_TRUE;
+    } else {
+        primary.config.matrixOverrides.enabled.fmtCtm = NV_FALSE;
+    }
+    primary.flags.matrixOverridesChanged = NV_TRUE;
+    if (depth == 2) {
+        primary.config.inputTf = NVKMS_INPUT_TF_LINEAR;
+        primary.config.ilut.enabled = NV_FALSE;
+        primary.flags.inputTfChanged = NV_TRUE;
+        primary.flags.ilutChanged = NV_TRUE;
+    }
 }
 
 IOReturn NVDisplayHeadController::reconcile(
@@ -495,15 +535,21 @@ IOReturn NVDisplayHeadController::reconcile(
     if (sink.internal && !NVRMOpenRegistry::nvkmsOwnsPanel(_adapter, sink.display)) {
         return kIOReturnNotReady;
     }
-    const struct NvKmsKapiFunctionsTable &kapi = _adapter->nvkmsKapiTable;
     NVScopedLock flipGuard(_adapter->displayFlipLock);
     if (!_adapter->nvkmsKapiReady || __atomic_load_n(&_adapter->suspended, __ATOMIC_ACQUIRE)) {
         return kIOReturnNotReady;
     }
     auto &head = _adapter->heads[_headIndex];
-    const bool swapRb = depth == 1;
     const bool keepAperture = head.hasScanout(sink.display, entry.width, entry.height, depth);
-    const auto transition = planTransition(head, sink.display, entry, depth, change, keepAperture);
+    const auto color = chooseOutput(dev, sink.display, entry);
+    const auto &old = head.committed();
+    const bool formatChanged = !old.modeActive || color.format != old.colorFormat || color.limited != old.limitedRgb;
+    const bool bpcChanged = !old.modeActive || color.bpc != old.colorBpc;
+    if (!color.bpc && color.format != NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_UNKNOWN) {
+        return kIOReturnUnsupported;
+    }
+    const auto transition =
+        planTransition(head, sink.display, entry, depth, change, keepAperture, formatChanged || bpcChanged);
     if (transition == Transition::NoOp) {
         return kIOReturnSuccess;
     }
@@ -560,8 +606,8 @@ IOReturn NVDisplayHeadController::reconcile(
     hc.modeSetConfig.mode = colorOnly ? head.committed().activeMode : entry.kapiMode;
     hc.modeSetConfig.vrrEnabled = head.vrrRequested();
     hc.modeSetConfig.olutFpNormScale = NVKMS_OLUT_FP_NORM_SCALE_DEFAULT;
-    hc.modeSetConfig.colorFormat = NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_UNKNOWN;
-    hc.modeSetConfig.colorBpc = NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_UNKNOWN;
+    hc.modeSetConfig.colorFormat = color.format;
+    hc.modeSetConfig.colorBpc = color.bpc;
     hc.flags.activeChanged = !colorOnly;
     hc.flags.displaysChanged = !colorOnly;
     hc.flags.modeChanged = !colorOnly;
@@ -573,12 +619,10 @@ IOReturn NVDisplayHeadController::reconcile(
     cfg.hdrInfoFrame.eotf = _hdr.enabled ? NVKMS_INFOFRAME_EOTF_ST2084 : NVKMS_INFOFRAME_EOTF_SDR_GAMMA;
     cfg.hdrInfoFrame.staticMetadata = _hdr.metadata;
     cfg.colorimetry = _hdr.enabled ? NVKMS_OUTPUT_COLORIMETRY_BT2100 : NVKMS_OUTPUT_COLORIMETRY_DEFAULT;
-    if (_hdr.enabled && sink.signal == NVKMS_CONNECTOR_SIGNAL_FORMAT_DP) {
-        cfg.colorBpc = NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_10;
-    }
     hc.flags.hdrInfoFrameChanged = colorOnly || _hdr.enabled || head.committed().hdrEnabled;
     hc.flags.colorimetryChanged = hc.flags.hdrInfoFrameChanged;
-    hc.flags.colorBpcChanged = cfg.colorBpc != head.committed().colorBpc;
+    hc.flags.colorFormatChanged = formatChanged || (_limitedRange && hc.flags.colorimetryChanged);
+    hc.flags.colorBpcChanged = bpcChanged;
 
     head.configureAux(hc, true);
     if (!colorOnly && _gammaDirty) {
@@ -593,39 +637,9 @@ IOReturn NVDisplayHeadController::reconcile(
             return kIOReturnNotReady;
         }
     } else {
-        struct NvKmsKapiLayerRequestedConfig &primary = hc.layerRequestedConfig[NVKMS_KAPI_LAYER_PRIMARY_IDX];
-        primary.config.surface = keepAperture ? head.committed().scanoutSurf : td.scanoutSurf;
-        primary.config.compParams.compMode = NVKMS_COMPOSITION_BLENDING_MODE_OPAQUE;
-        primary.config.minPresentInterval = 1;
-        primary.config.srcX = 0;
-        primary.config.srcY = 0;
-        primary.config.srcWidth = static_cast<NvU16>(entry.width);
-        primary.config.srcHeight = static_cast<NvU16>(entry.height);
-        primary.config.dstX = 0;
-        primary.config.dstY = 0;
-        primary.config.dstWidth = entry.kapiMode.timings.hVisible;
-        primary.config.dstHeight = entry.kapiMode.timings.vVisible;
-        primary.flags.surfaceChanged = NV_TRUE;
-        primary.flags.srcXYChanged = NV_TRUE;
-        primary.flags.srcWHChanged = NV_TRUE;
-        primary.flags.dstXYChanged = NV_TRUE;
-        primary.flags.dstWHChanged = NV_TRUE;
-        primary.flags.cscChanged = NV_TRUE;
-        if (swapRb) {
-            primary.config.matrixOverrides.fmtCtm = makeSwapRbCscMatrix(false);
-            primary.config.matrixOverrides.enabled.fmtCtm = NV_TRUE;
-        } else {
-            primary.config.matrixOverrides.enabled.fmtCtm = NV_FALSE;
-        }
-        primary.flags.matrixOverridesChanged = NV_TRUE;
-        if (depth == 2) {
-            primary.config.inputTf = NVKMS_INPUT_TF_LINEAR;
-            primary.config.ilut.enabled = NV_FALSE;
-            primary.flags.inputTfChanged = NV_TRUE;
-            primary.flags.ilutChanged = NV_TRUE;
-        }
+        configureScanoutPrimary(hc, entry, depth, keepAperture ? head.committed().scanoutSurf : td.scanoutSurf);
     }
-    if (!kapi.applyModeSetConfig(dev, &scratch->cfg, &scratch->reply, NV_TRUE) ||
+    if (!NVRMOpenRegistry::nvkmsApplyHead(_adapter, dev, _headIndex, color.limited) ||
         scratch->reply.flipResult != NV_KMS_FLIP_RESULT_SUCCESS) {
         NVRM_DBG("head[%u]: modeset %ux%u depth=%d failed", _headIndex, entry.width, entry.height, depth);
         return kIOReturnIOError;
@@ -635,10 +649,10 @@ IOReturn NVDisplayHeadController::reconcile(
     }
     _adapter->firstModesetCommitted = true;
     const bool needDisableConsole = !__atomic_exchange_n(&_adapter->consoleDisabled, true, __ATOMIC_ACQ_REL);
-    head.acceptMode(hc, entry.width, entry.height, depth, td, pitch, keepPrimary);
+    head.acceptMode(hc, entry.width, entry.height, depth, td, pitch, keepPrimary, color.limited);
     flipGuard.unlock();
-    if (needDisableConsole && kapi.framebufferConsoleDisabled) {
-        kapi.framebufferConsoleDisabled(dev);
+    if (needDisableConsole && _adapter->nvkmsKapiTable.framebufferConsoleDisabled) {
+        _adapter->nvkmsKapiTable.framebufferConsoleDisabled(dev);
     }
     td.syncRouting = true;
     td.restorePanel = !colorOnly;
@@ -670,6 +684,39 @@ void NVDisplayHeadController::refreshLinkColor(NvKmsKapiDisplay display) {
         (bpcVal == 6 || bpcVal == 8 || bpcVal == 10 || bpcVal == 12)) {
         _colorBpc = static_cast<uint32_t>(bpcVal);
     }
+    int64_t range = -1;
+    if (NVRMOpenRegistry::nvkmsQueryDpyAttribute(_adapter, display, NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_RANGE, &range)) {
+        _limitedRange = range == NV_KMS_DPY_ATTRIBUTE_COLOR_RANGE_LIMITED;
+    }
+    NVRM_DBG("head[%u] display=%x output format=%lld bpc=%lld range=%lld", _headIndex, display, format, bpcVal, range);
+}
+
+NVDisplayOutput::Choice NVDisplayHeadController::chooseOutput(NvKmsKapiDevice *dev,
+                                                              NvKmsKapiDisplay display,
+                                                              const NVDisplayModeEntry &entry) const {
+    const auto &wire = entry.kapiMode.timings;
+    return _output.choose(
+        wire.pixelClockHz, _hdr.enabled, _output.hdmi() && NVRMOpenRegistry::nvkmsNeeds420(dev, display, wire));
+}
+
+void NVDisplayHeadController::describeOutput(NvKmsKapiDisplay display,
+                                             const NVDisplayModeEntry &mode,
+                                             uint16_t &encoding,
+                                             uint32_t &bpc) const {
+    const auto &timing = mode.kapiMode.timings;
+    if (current() && NVDisplayModeCatalog::sameSignalTimings(current()->kapiMode.timings, timing)) {
+        encoding = _pixelEncoding;
+        bpc = _colorBpc;
+        return;
+    }
+    NVNvkmsDeviceRef dev(_adapter);
+    const auto choice = chooseOutput(dev.get(), display, mode);
+    const bool packed = _output.hdmi() && choice.format == NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_UNKNOWN;
+    encoding = packed                                                                  ? kIOPixelEncodingYCbCr420
+               : choice.format == NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_YCbCr422 ? kIOPixelEncodingYCbCr422
+               : choice.format == NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_YCbCr444 ? kIOPixelEncodingYCbCr444
+                                                                                       : kIOPixelEncodingRGB444;
+    bpc = choice.bpc ? choice.bpc : _colorBpc;
 }
 
 bool NVDisplayHeadController::uploadCachedOlut(decltype(NvKmsKapiHeadModeSetConfig::olut) &lut) {

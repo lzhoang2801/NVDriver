@@ -254,6 +254,10 @@ bool NVDisplayTopologyController::probe(NVRMOpenAdapter *adapter,
                 memcpy(outSnap->edidData, scratch->dyn.edid.buffer, outSnap->edidLength);
             }
 
+            if (!NVRMOpenRegistry::nvkmsReadOutput(
+                    adapter, dev, scratch->dyn, outSnap->signalFormat, outSnap->output)) {
+                break;
+            }
             outSnap->modeCount =
                 NVDisplayModeCatalog::collectStandard(kapi, dev, outSnap->displayHandle, outSnap->modes);
         }
