@@ -23,13 +23,7 @@ class NVDisplayMachine : public IOAccelDisplayMachine {
     OSDeclareDefaultStructors(NVDisplayMachine);
     typedef IOAccelDisplayMachine super;
 
-private:
-    NVAccelerator *_accel = nullptr;
-
 public:
-    static NVDisplayMachine *withAccelerator(NVAccelerator *accel);
-
-    virtual void free() APPLE_KEXT_OVERRIDE;
     virtual bool displayModeWillChange() APPLE_KEXT_OVERRIDE;
     virtual bool displayModeDidChange() APPLE_KEXT_OVERRIDE;
 };
@@ -49,9 +43,7 @@ private:
     };
 
     NVAccelerator *_accel = nullptr;
-    IOFramebuffer *_fb = nullptr;
     IOLock *_flipLock = nullptr;
-    uint32_t _pipeIndex = 0;
     uint32_t _headIndex = 0;
     int32_t _displayStampIndex = -1;
     bool _callbackRegistered = false;
@@ -95,7 +87,6 @@ public:
     virtual IOReturn validateTransaction(IOAccelDisplayPipeTransaction2 *txn) APPLE_KEXT_OVERRIDE;
     virtual IOReturn performTransaction(IOAccelDisplayPipeTransaction2 *txn) APPLE_KEXT_OVERRIDE;
     virtual bool isTransactionComplete(IOAccelDisplayPipeTransaction2 *txn) APPLE_KEXT_OVERRIDE;
-    virtual IOReturn submitTransaction(IOAccelDisplayPipeTransaction2 *txn) APPLE_KEXT_OVERRIDE;
 };
 
 class NVShared : public IOAccelShared2 {

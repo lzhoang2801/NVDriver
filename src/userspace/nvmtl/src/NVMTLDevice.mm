@@ -250,7 +250,6 @@ struct NVMTLComputeUpload {
     BOOL _compressionSupported;
     std::atomic<bool> _descPoolReady;
     io_service_t _acceleratorPort;
-    io_service_t _displayStatePort;
     NVMTLBuffer *_statusPageBuffer;
     const NVSharedStatusPage *_statusPage;
 
@@ -342,7 +341,7 @@ struct NVMTLComputeUpload {
     std::string chip = readIORegString(acceleratorPort, CFSTR("NVChipName"), "NVIDIA GPU");
 
     _acceleratorPort = IO_OBJECT_NULL;
-    _displayStatePort = IO_OBJECT_NULL;
+    _staticBar1 = false;
     _statusPageBuffer = nil;
     _statusPage = nullptr;
     if (acceleratorPort != IO_OBJECT_NULL) {
@@ -351,13 +350,10 @@ struct NVMTLComputeUpload {
         io_service_t parent = IO_OBJECT_NULL;
         if (IORegistryEntryGetParentEntry(acceleratorPort, kIOServicePlane, &parent) == KERN_SUCCESS &&
             parent != IO_OBJECT_NULL) {
-            _displayStatePort = parent;
-        } else {
-            IOObjectRetain(acceleratorPort);
-            _displayStatePort = acceleratorPort;
+            _staticBar1 = readIORegU64(parent, CFSTR("NVBar1StaticBytes"), 0u) != 0u;
+            IOObjectRelease(parent);
         }
     }
-    _staticBar1 = readIORegU64(_displayStatePort, CFSTR("NVBar1StaticBytes"), 0u) != 0u;
     _bar1WcRingCap = readIORegU64(_acceleratorPort, CFSTR("NVBar1WcRingCap"), 0u);
     _internalBar1Bytes.store(0u, std::memory_order_relaxed);
     _compressionSupported = readIORegBool(_acceleratorPort, CFSTR("NVCompressionSupported"), NO);
@@ -646,10 +642,6 @@ static IOAccelResourceRef resolveDeviceResourceRef(MTLIOAccelResource *res) {
     if (_acceleratorPort != IO_OBJECT_NULL) {
         IOObjectRelease(_acceleratorPort);
         _acceleratorPort = IO_OBJECT_NULL;
-    }
-    if (_displayStatePort != IO_OBJECT_NULL) {
-        IOObjectRelease(_displayStatePort);
-        _displayStatePort = IO_OBJECT_NULL;
     }
 }
 
@@ -1912,12 +1904,6 @@ static bool copySurfaceRows(IOSurfaceRef surface,
 }
 - (BOOL)isLowPower {
     return NO;
-}
-- (BOOL)isHeadless {
-    if (_statusPage != nullptr) {
-        return (__atomic_load_n(&_statusPage->displayConnectedMask, __ATOMIC_ACQUIRE) == 0u) ? YES : NO;
-    }
-    return (readIORegU32(_displayStatePort, CFSTR("NVDisplayConnectedMask"), 0u) == 0u) ? YES : NO;
 }
 - (BOOL)isRemovable {
     return NO;

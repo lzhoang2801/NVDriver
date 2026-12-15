@@ -27,7 +27,6 @@ class NVSysMemory;
 class NVMappingSnapshot;
 class NVVidMemory;
 class NVAccelerator;
-class IOSurfaceSharedEvent;
 struct NVPagingZeroRange;
 struct NVPagingLinearCopyRange;
 struct NVPagingTexBlitDesc;
@@ -72,7 +71,7 @@ struct NVSharedStatusPage {
     uint32_t magic;
     uint32_t version;
     uint32_t channelResetGen;
-    uint32_t displayConnectedMask;
+    uint32_t reservedDisplayMask;
     uint32_t ptimerSeq;
     uint32_t reserved;
     uint64_t ptimerCalibHostNs;
@@ -222,7 +221,6 @@ private:
     NVVramSlab *_vramSlabs = nullptr;
 
     void applyAcceleratorProperties();
-    void syncDisplayConnectedMask(bool updateProperty);
     void updateDisplayProperties();
     void setPtimerActive(bool active);
     void calibratePtimerLocked();
@@ -416,6 +414,7 @@ public:
     virtual IOMemoryDescriptor *getStampMemory(unsigned int *outOffset) APPLE_KEXT_OVERRIDE;
     virtual IOAccelEventMachine2 *newEventMachine() APPLE_KEXT_OVERRIDE;
     virtual IOAccelTask *createUserGPUTask() APPLE_KEXT_OVERRIDE;
+    virtual bool configIsHeadless() APPLE_KEXT_OVERRIDE;
     virtual void populateAccelConfig(IOAccelConfig *config) APPLE_KEXT_OVERRIDE;
     virtual uint64_t calcMaxGPUPhysicalMemoryBytes(unsigned long long totalSysMem) APPLE_KEXT_OVERRIDE;
     virtual bool configureDevice(IOPCIDevice *pci) APPLE_KEXT_OVERRIDE;

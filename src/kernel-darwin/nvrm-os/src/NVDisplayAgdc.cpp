@@ -1,0 +1,600 @@
+//
+// NVDisplayAgdc.cpp
+// NVRMOpen
+//
+// Copyright © 2026 lzhoang2801. All rights reserved.
+//
+
+#include <string.h>
+#include <IOKit/IOLib.h>
+#include <IOKit/graphics/IOGraphicsInterfaceTypes.h>
+
+#include "NVRMOpen/NVDisplayFramebuffer.hpp"
+#include "NVRMOpen/NVAGDC.hpp"
+
+OSDefineMetaClassAndStructors(NVDC, AppleGraphicsDeviceControl);
+
+NVDC *NVDC::withAdapter(NVRMOpenAdapter *adapter) {
+    if (adapter == nullptr) {
+        return nullptr;
+    }
+    auto *agdc = OSTypeAlloc(NVDC);
+    if (agdc == nullptr) {
+        return nullptr;
+    }
+    if (!agdc->init()) {
+        agdc->release();
+        return nullptr;
+    }
+    agdc->_adapter = adapter;
+    return agdc;
+}
+
+bool NVDC::start(IOService *provider) {
+    if (_adapter == nullptr || provider == nullptr) {
+        return false;
+    }
+    return super::start(provider);
+}
+
+void NVDC::stop(IOService *provider) {
+    super::stop(provider);
+    _adapter = nullptr;
+}
+
+NVDADisplayFramebuffer *NVDC::framebufferForIndex(uint32_t index) const {
+    if (index >= _adapter->numHeads || index >= NVKMS_KAPI_MAX_HEADS) {
+        return nullptr;
+    }
+    return __atomic_load_n(&_adapter->heads[index].framebuffer, __ATOMIC_ACQUIRE);
+}
+
+static bool findPhysicalPort(NVRMOpenAdapter *adapter, uint32_t port, NVRMPhysicalPortEntry &out) {
+    NVScopedLock guard(adapter->displayTopologyLock);
+    for (uint32_t i = 0; i < adapter->physicalPortCount; ++i) {
+        const auto &entry = adapter->physicalPorts[i];
+        if (entry.portId == port) {
+            out = entry;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool portStreamActive(NVRMOpenAdapter *adapter, const NVRMPhysicalPortEntry &port) {
+    if (!port.connected || port.boundHead < 0 || static_cast<uint32_t>(port.boundHead) >= adapter->numHwHeads) {
+        return false;
+    }
+    // Topology can name a new sink before the old modeset retires.
+    NVScopedLock guard(adapter->displayFlipLock);
+    return adapter->heads[port.boundHead].drives(port.connectedDisplay);
+}
+static void fillAgdcDpLinkConfig(NVRMOpenAdapter *adapter,
+                                 NvKmsKapiDisplay displayHandle,
+                                 bool connected,
+                                 bool active,
+                                 bool isDp,
+                                 AGDCDPLinkConfig_t *outCfg) {
+    memset(outCfg, 0, sizeof(*outCfg));
+    outCfg->version = 0x0102U;
+    outCfg->maxLinkRate = 0x1EU; // HBR3 (8.1 Gbps)
+    outCfg->maxLaneCount = 4U;
+    outCfg->maxBpcMask = 0x06U; // 10-bit (0x04) + 12-bit (0x02)
+    outCfg->active = active ? 1U : 0U;
+
+    if (!connected || displayHandle == 0 || adapter == nullptr) {
+        return;
+    }
+    if (isDp) {
+        int64_t rate10Mhz = 0;
+        if (NVRMOpenRegistry::nvkmsQueryDpyAttribute(
+                adapter, displayHandle, NV_KMS_DPY_ATTRIBUTE_DISPLAYPORT_LINK_RATE_10MHZ, &rate10Mhz) &&
+            rate10Mhz > 0) {
+            outCfg->curLinkRate = static_cast<uint8_t>(rate10Mhz / 27LL);
+        }
+        int64_t linkType = 0;
+        if (NVRMOpenRegistry::nvkmsQueryDpyAttribute(
+                adapter, displayHandle, NV_KMS_DPY_ATTRIBUTE_DIGITAL_LINK_TYPE, &linkType)) {
+            if (linkType == NV_KMS_DPY_ATTRIBUTE_DIGITAL_LINK_TYPE_QUAD) {
+                outCfg->curLaneCount = 4U;
+            } else if (linkType == NV_KMS_DPY_ATTRIBUTE_DIGITAL_LINK_TYPE_DUAL) {
+                outCfg->curLaneCount = 2U;
+            } else if (linkType == NV_KMS_DPY_ATTRIBUTE_DIGITAL_LINK_TYPE_SINGLE) {
+                outCfg->curLaneCount = 1U;
+            }
+        }
+    }
+}
+
+IOReturn NVDC::handleVendorInfo(void *outBuf, unsigned long *outSize) {
+    if (outBuf == nullptr || outSize == nullptr || *outSize < sizeof(AGDCVendorInfo_t)) {
+        return kIOReturnBadArgument;
+    }
+    auto *vi = static_cast<AGDCVendorInfo_t *>(outBuf);
+    memset(vi, 0, sizeof(*vi));
+    vi->version = 0x00030000U;
+    strlcpy(vi->name, "NVIDIA", sizeof(vi->name));
+    vi->vendorID = 0x10DEU;
+    vi->vendorType = 2U;
+    *outSize = sizeof(AGDCVendorInfo_t);
+    return kIOReturnSuccess;
+}
+
+IOReturn NVDC::handleGPUCapability(void *outBuf, unsigned long *outSize) {
+    if (_adapter == nullptr || outBuf == nullptr || outSize == nullptr || *outSize < sizeof(AGDCGPUCapability_t)) {
+        return kIOReturnBadArgument;
+    }
+    auto *cap = static_cast<AGDCGPUCapability_t *>(outBuf);
+    memset(cap, 0, sizeof(*cap));
+
+    uint64_t portMap = 0ULL;
+    uint64_t dpPortMap = 0ULL;
+    uint64_t mstPortMap = 0ULL;
+    uint64_t nonDpPortMap = 0ULL;
+    uint32_t dpCount = 0U;
+    uint32_t nonDpCount = 0U;
+
+    {
+        NVScopedLock topoGuard(_adapter->displayTopologyLock);
+        for (uint32_t i = 0; i < _adapter->physicalPortCount && i < 63U; ++i) {
+            const NVRMPhysicalPortEntry &pe = _adapter->physicalPorts[i];
+            const uint64_t bit = 1ULL << pe.portId;
+            portMap |= bit;
+            if (pe.hasDp) {
+                dpPortMap |= bit;
+                if (!pe.internal) {
+                    mstPortMap |= bit;
+                }
+                dpCount++;
+            }
+            if (pe.hasNonDp) {
+                nonDpPortMap |= bit;
+                nonDpCount++;
+            }
+        }
+    }
+
+    cap->portMap = portMap;
+    cap->mstPortMap = mstPortMap;
+    cap->nonDpPortMap = nonDpPortMap;
+    cap->dpPortMap = dpPortMap;
+    cap->maxNonDpStreams = (nonDpCount > 0U) ? _adapter->numHwHeads : 0U;
+    cap->maxDpStreams = (dpCount > 0U) ? _adapter->numHwHeads : 0U;
+    cap->maxMstStreams = (mstPortMap != 0) ? _adapter->numHwHeads : 0U;
+    cap->maxTotalStreams = _adapter->numHwHeads;
+    cap->fbCount = (_adapter->numHeads <= 8U) ? _adapter->numHeads : 8U;
+    cap->gpuProviderPtr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(_adapter->pciDevice));
+    for (uint32_t h = 0; h < cap->fbCount && h < NVKMS_KAPI_MAX_HEADS; ++h) {
+        cap->fbPtrs[h] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(_adapter->heads[h].framebuffer));
+    }
+    *outSize = sizeof(AGDCGPUCapability_t);
+    return kIOReturnSuccess;
+}
+
+IOReturn NVDC::handleLinkConfig(void *outBuf, unsigned long *outSize) {
+    if (_adapter == nullptr || outBuf == nullptr || outSize == nullptr || *outSize < sizeof(AGDCLinkConfig_t)) {
+        return kIOReturnBadArgument;
+    }
+    auto *lc = static_cast<AGDCLinkConfig_t *>(outBuf);
+    const uint32_t fbIndex = lc->fbIndex;
+    auto *fb = framebufferForIndex(fbIndex);
+    if (!fb) {
+        return kIOReturnBadArgument;
+    }
+
+    const auto link = fb->copyAgdcLinkInfo();
+    const auto &t = link.timings;
+    memset(lc, 0, sizeof(*lc));
+    lc->fbIndex = fbIndex;
+    // Detailed timing IDs have the sign bit set.
+    if (!link.online || link.modeId == 0 || link.modeId == -1 || link.modeId == NVDisplayModeCatalog::kOfflineModeId) {
+        lc->modeID = -1;
+        lc->flags = 0x0AULL;
+        lc->streamState = 0x80000000U;
+    } else {
+        lc->modeID = link.modeId;
+        // Display sleep disables the stream without releasing its port association.
+        lc->flags = 0x0DULL | ((link.active || t.hVisible) ? 0x10ULL : 0ULL);
+        lc->pixelClockHz = t.pixelClockHz;
+        lc->minPixelClockHz = t.pixelClockHz;
+        lc->maxPixelClockHz = t.pixelClockHz;
+        lc->hActive = t.hVisible;
+        lc->hBlank = (t.hTotal > t.hVisible) ? (t.hTotal - t.hVisible) : 0U;
+        lc->hSyncOffset = (t.hSyncStart > t.hVisible) ? (t.hSyncStart - t.hVisible) : 0U;
+        lc->hSyncWidth = (t.hSyncEnd > t.hSyncStart) ? (t.hSyncEnd - t.hSyncStart) : 0U;
+        lc->vActive = t.vVisible;
+        lc->vBlank = (t.vTotal > t.vVisible) ? (t.vTotal - t.vVisible) : 0U;
+        lc->vSyncOffset = (t.vSyncStart > t.vVisible) ? (t.vSyncStart - t.vVisible) : 0U;
+        lc->vSyncWidth = (t.vSyncEnd > t.vSyncStart) ? (t.vSyncEnd - t.vSyncStart) : 0U;
+        lc->pixelEncoding = link.encoding;
+        lc->bitsPerColorComponent = colorBpcToMask(link.colorBpc);
+        lc->colorimetry = link.hdrEnabled ? kIOColorimetryBT2100 : kIOColorimetryNativeRGB;
+        lc->dynamicRange = link.hdrEnabled ? kIODynamicRangeHDR10 : kIODynamicRangeSDR;
+        lc->streamAddr.port = link.portId;
+        lc->streamAddr.stream = 0U;
+        lc->streamState = link.active ? 1U : 0x80000000U;
+    }
+    *outSize = sizeof(AGDCLinkConfig_t);
+    return kIOReturnSuccess;
+}
+
+static inline void writeU32(uint8_t *base, size_t off, uint32_t v) { memcpy(base + off, &v, sizeof(v)); }
+static inline void writeU64(uint8_t *base, size_t off, uint64_t v) { memcpy(base + off, &v, sizeof(v)); }
+
+IOReturn NVDC::handleExtendedCapability(void *outBuf, unsigned long *outSize) {
+    if (_adapter == nullptr ||
+        outBuf == nullptr ||
+        outSize == nullptr ||
+        *outSize < sizeof(AGDCFBGetExtendedCapability_t)) {
+        return kIOReturnBadArgument;
+    }
+    auto *ext = static_cast<AGDCFBGetExtendedCapability_t *>(outBuf);
+    auto *fb = framebufferForIndex(ext->fbIndex);
+    const uint32_t capType = ext->capType;
+    if (!fb) {
+        return kIOReturnBadArgument;
+    }
+    memset(ext->entries, 0, sizeof(ext->entries));
+    ext->count = 0U;
+
+    const uint32_t maxW = (_adapter->nvkmsResInfo != nullptr && _adapter->nvkmsResInfo->caps.maxWidthInPixels > 0U)
+                              ? _adapter->nvkmsResInfo->caps.maxWidthInPixels
+                              : 7680U;
+    const uint32_t maxH = (_adapter->nvkmsResInfo != nullptr && _adapter->nvkmsResInfo->caps.maxHeightInPixels > 0U)
+                              ? _adapter->nvkmsResInfo->caps.maxHeightInPixels
+                              : 4320U;
+    const uint32_t ilutEntries =
+        (_adapter->nvkmsResInfo != nullptr &&
+         _adapter->nvkmsResInfo->lutCaps.layer[NVKMS_KAPI_LAYER_PRIMARY_IDX].ilut.lutEntries > 0U)
+            ? _adapter->nvkmsResInfo->lutCaps.layer[NVKMS_KAPI_LAYER_PRIMARY_IDX].ilut.lutEntries
+            : 1025U;
+
+    // IEEE-754 bit patterns avoid floating-point instructions in kernel mode.
+    static constexpr uint32_t kF32Zero = 0x00000000U;
+    static constexpr uint32_t kF32One = 0x3F800000U;
+    static constexpr uint32_t kF32NegOne = 0xBF800000U;
+    static constexpr uint32_t kFmtMaskAll = 0x01070007U; // 8b + 10b + 16F
+
+    switch (capType) {
+    case kAGDCExtCapPlaneScaler: {
+        ext->count = 1U;
+        uint8_t *e = ext->entries[0];
+        writeU64(e, 0x00, 0x80004ULL);
+        writeU64(e, 0x1C, 3ULL);  // src sub-entries count
+        writeU64(e, 0x1A4, 1ULL); // dst sub-entries count
+
+        const uint32_t srcMasks[3] {0x00050005U, 0x00020002U, 0x01000000U};
+        for (uint32_t i = 0; i < 3U; ++i) {
+            uint8_t *s = e + 0x24 + (i * 0x20U);
+            writeU32(s, 0x00, 16U);
+            writeU32(s, 0x04, 16U);
+            writeU32(s, 0x08, maxH);
+            writeU32(s, 0x0C, maxW);
+            writeU32(s, 0x10, srcMasks[i]);
+            writeU32(s, 0x14, 0x4U); // scaling supported
+        }
+        uint8_t *d = e + 0x1AC;
+        writeU32(d, 0x00, 16U);
+        writeU32(d, 0x04, 16U);
+        writeU32(d, 0x08, maxH);
+        writeU32(d, 0x0C, maxW);
+        writeU32(d, 0x10, kFmtMaskAll);
+        writeU32(d, 0x14, 0x4U);
+        break;
+    }
+
+    case kAGDCExtCapCSC: {
+        ext->count = 1U;
+        uint8_t *e = ext->entries[0];
+        writeU32(e, 0x00, 0x80005U);
+        writeU64(e, 0x04, 1ULL);
+        writeU64(e, 0x0C, 0x800000000ULL);
+        writeU32(e, 0x20, kFmtMaskAll);
+        writeU32(e, 0x24, kF32NegOne);
+        writeU32(e, 0x28, kF32One);
+        break;
+    }
+
+    case kAGDCExtCapGamma: {
+        ext->count = 1U;
+        uint8_t *e0 = ext->entries[0];
+        writeU32(e0, 0x00, 0x88005U);
+        writeU64(e0, 0x04, 1ULL);
+        writeU64(e0, 0x0C, 0x1000000000ULL);
+        writeU32(e0, 0x20, kF32Zero);
+        writeU32(e0, 0x24, kF32One);
+        writeU64(e0, 0x28, 256ULL);
+        break;
+    }
+
+    case kAGDCExtCapDegamma: {
+        ext->count = 1U;
+        uint8_t *e = ext->entries[0];
+        writeU32(e, 0x00, 0x88005U);
+        writeU64(e, 0x04, 1ULL);
+        writeU32(e, 0x10, 0x08U);
+        writeU32(e, 0x20, kF32Zero);
+        writeU32(e, 0x24, kF32One);
+        writeU64(e, 0x28, ilutEntries);
+        break;
+    }
+
+    case kAGDCExtCapCursor: {
+        const uint32_t maxCursor = fb->cursorDimension();
+        if (!maxCursor) {
+            break;
+        }
+        ext->count = 1U;
+        uint8_t *e = ext->entries[0];
+        writeU32(e, 0x00, 0xE5U);
+        writeU32(e, 0x14, maxCursor);
+        writeU32(e, 0x18, maxCursor);
+        break;
+    }
+
+    default:
+        return kIOReturnUnsupported;
+    }
+
+    *outSize = sizeof(AGDCFBGetExtendedCapability_t);
+    return kIOReturnSuccess;
+}
+
+IOReturn NVDC::handlePortStatus(void *outBuf, unsigned long *outSize) {
+    if (_adapter == nullptr || outBuf == nullptr || outSize == nullptr || *outSize < sizeof(AGDCPortStatus_t)) {
+        return kIOReturnBadArgument;
+    }
+    auto *ps = static_cast<AGDCPortStatus_t *>(outBuf);
+    ps->status = 0U;
+    NVRMPhysicalPortEntry port;
+    if (!findPhysicalPort(_adapter, ps->addr.port, port)) {
+        return kIOReturnNotFound;
+    }
+    ps->status = port.connected;
+    *outSize = sizeof(AGDCPortStatus_t);
+    return kIOReturnSuccess;
+}
+
+IOReturn NVDC::handlePortCapability(void *outBuf, unsigned long *outSize) {
+    if (_adapter == nullptr || outBuf == nullptr || outSize == nullptr || *outSize < sizeof(AGDCPortCapability_t)) {
+        return kIOReturnBadArgument;
+    }
+    auto *pc = static_cast<AGDCPortCapability_t *>(outBuf);
+    const AGDCStreamAddress_t addr = pc->addr;
+    memset(pc, 0, sizeof(*pc));
+    pc->addr = addr;
+    NVRMPhysicalPortEntry port;
+    if (!findPhysicalPort(_adapter, addr.port, port)) {
+        return kIOReturnNotFound;
+    }
+    if (port.internal) {
+        pc->flags = port.hasDp ? 3U : 0U;
+    } else if (port.hasDp) {
+        pc->flags = 0x0003141BU;
+        pc->flags2 = 0U;
+    } else {
+        pc->flags = 0x01000000U;
+        pc->flags2 = 0x0000000DU;
+    }
+    *outSize = sizeof(AGDCPortCapability_t);
+    return kIOReturnSuccess;
+}
+
+IOReturn NVDC::handlePortEnabledFeature(void *outBuf, unsigned long *outSize) {
+    if (_adapter == nullptr || outBuf == nullptr || outSize == nullptr || *outSize < sizeof(AGDCPortEnabledFeature_t)) {
+        return kIOReturnBadArgument;
+    }
+    auto *pf = static_cast<AGDCPortEnabledFeature_t *>(outBuf);
+    const AGDCStreamAddress_t addr = pf->addr;
+    memset(pf, 0, sizeof(*pf));
+    pf->addr = addr;
+
+    NVRMPhysicalPortEntry port;
+    if (!findPhysicalPort(_adapter, addr.port, port)) {
+        return kIOReturnNotFound;
+    }
+    pf->featureFlags = portStreamActive(_adapter, port);
+    *outSize = sizeof(AGDCPortEnabledFeature_t);
+    return kIOReturnSuccess;
+}
+
+IOReturn NVDC::handleDPStreamConfig(void *outBuf, unsigned long *outSize) {
+    if (_adapter == nullptr || outBuf == nullptr || outSize == nullptr || *outSize < sizeof(AGDCDPStreamConfig_t)) {
+        return kIOReturnBadArgument;
+    }
+    auto *cfg = static_cast<AGDCDPStreamConfig_t *>(outBuf);
+    NVRMPhysicalPortEntry port;
+    if (!findPhysicalPort(_adapter, cfg->addr.port, port)) {
+        return kIOReturnNotFound;
+    }
+    fillAgdcDpLinkConfig(_adapter,
+                         port.connectedDisplay,
+                         port.connected,
+                         portStreamActive(_adapter, port),
+                         port.activeSignalFormat == NVKMS_CONNECTOR_SIGNAL_FORMAT_DP,
+                         &cfg->link);
+    *outSize = sizeof(AGDCDPStreamConfig_t);
+    return kIOReturnSuccess;
+}
+
+IOReturn NVDC::handleFBDPLinkConfig(void *outBuf, unsigned long *outSize) {
+    if (_adapter == nullptr || outBuf == nullptr || outSize == nullptr || *outSize < sizeof(AGDCFBDPLinkConfig_t)) {
+        return kIOReturnBadArgument;
+    }
+    auto *cfg = static_cast<AGDCFBDPLinkConfig_t *>(outBuf);
+    auto *fb = framebufferForIndex(cfg->fbIndex);
+    if (!fb) {
+        return kIOReturnBadArgument;
+    }
+    const auto link = fb->copyAgdcLinkInfo();
+    fillAgdcDpLinkConfig(_adapter, link.display, link.online, link.active, link.isDp, &cfg->link);
+    *outSize = sizeof(AGDCFBDPLinkConfig_t);
+    return kIOReturnSuccess;
+}
+
+IOReturn NVDC::handleVrrCapability(void *outBuf, unsigned long *outSize) {
+    if (_adapter == nullptr || outBuf == nullptr || outSize == nullptr || *outSize < sizeof(AGDCVrrCapability_t)) {
+        return kIOReturnBadArgument;
+    }
+    auto *vrr = static_cast<AGDCVrrCapability_t *>(outBuf);
+    memset(vrr, 0, sizeof(*vrr));
+    for (uint32_t h = 0; h < _adapter->numHeads && h < NVKMS_KAPI_MAX_HEADS; ++h) {
+        NVDADisplayFramebuffer *fb = _adapter->heads[h].framebuffer;
+        if (fb != nullptr && fb->isDisplayConnected() && fb->isVrrSupported()) {
+            vrr->vrrCapFlags = 1U;
+            break;
+        }
+    }
+    *outSize = sizeof(AGDCVrrCapability_t);
+    return kIOReturnSuccess;
+}
+
+IOReturn NVDC::handleStreamGetEDID(void *outBuf, unsigned long *outSize) {
+    if (_adapter == nullptr || outBuf == nullptr || outSize == nullptr || *outSize < sizeof(AGDCStreamGetEDID_t)) {
+        return kIOReturnBadArgument;
+    }
+    auto *req = static_cast<AGDCStreamGetEDID_t *>(outBuf);
+    memset(req->edid, 0, sizeof(req->edid));
+    req->status = 1U;
+
+    NVRMPhysicalPortEntry port;
+    if (!findPhysicalPort(_adapter, req->addr.port, port)) {
+        return kIOReturnBadArgument;
+    }
+    auto *fb = framebufferForIndex(static_cast<uint32_t>(port.boundHead));
+    if (fb != nullptr && fb->copyEdidBlock(req->blockIndex, req->edid)) {
+        req->status = 0U;
+    }
+    *outSize = sizeof(AGDCStreamGetEDID_t);
+    return kIOReturnSuccess;
+}
+
+IOReturn NVDC::vendor_doDeviceAttribute(uint32_t attribute,
+                                        unsigned long *inBuf,
+                                        unsigned long inSize,
+                                        unsigned long *outBuf,
+                                        unsigned long *outSize,
+                                        IOExternalMethodArguments *args) {
+    (void)args;
+    if (_adapter == nullptr) {
+        return kIOReturnNotReady;
+    }
+
+    const unsigned long capacity = outSize ? *outSize : 0;
+    const bool set = !outBuf && !capacity;
+    auto request = [&]() {
+        if (inBuf && outBuf && inBuf != outBuf && inSize && inSize <= capacity) {
+            memmove(outBuf, inBuf, inSize);
+        }
+        return outBuf;
+    };
+    switch (attribute) {
+    case kAGDCRegisterLinkControl:
+        return set && inBuf && inSize == 2 * sizeof(uintptr_t) ? kIOReturnUnsupported : kIOReturnBadArgument;
+    case kAGDCCallbackCapabilities:
+        if (!outBuf ||
+            capacity != sizeof(AGDCCallbackCapabilityFlags_t) ||
+            (inBuf ? inSize != capacity : inSize != 0)) {
+            return kIOReturnBadArgument;
+        }
+        reinterpret_cast<AGDCCallbackCapabilityFlags_t *>(outBuf)->flags = 0;
+        return kIOReturnSuccess;
+    case kAGDCAuxStreamTransfer: {
+        const auto *aux = reinterpret_cast<const AGDCAuxStreamTransfer_t *>(inBuf);
+        if (!aux || !outBuf || inSize != sizeof(*aux) || capacity != sizeof(*aux) || aux->count > sizeof(aux->data)) {
+            return kIOReturnBadArgument;
+        }
+        return kIOReturnUnsupported;
+    }
+    case kAGDCPortEnableStatus:
+    case kAGDCStreamState:
+    case kAGDCStreamAssociate: {
+        static_assert(sizeof(AGDCStreamAssociate_t) == sizeof(AGDCStreamState_t));
+        if (!inBuf || inSize != sizeof(AGDCStreamState_t)) {
+            return kIOReturnBadArgument;
+        }
+        if (set) {
+            return kIOReturnUnsupported;
+        }
+        if (!outBuf || capacity != inSize) {
+            return kIOReturnBadArgument;
+        }
+        if (attribute == kAGDCStreamAssociate) {
+            auto *sa = reinterpret_cast<AGDCStreamAssociate_t *>(request());
+            auto *fb = framebufferForIndex(sa->fbIndex);
+            if (!fb) {
+                return kIOReturnBadArgument;
+            }
+            sa->addr.port = fb->copyAgdcLinkInfo().portId;
+            sa->addr.stream = 0U;
+            return kIOReturnSuccess;
+        }
+        auto *state = reinterpret_cast<AGDCStreamState_t *>(request());
+        if (state->addr.stream) {
+            return kIOReturnUnsupported;
+        }
+        NVRMPhysicalPortEntry port;
+        if (!findPhysicalPort(_adapter, state->addr.port, port)) {
+            return kIOReturnNotFound;
+        }
+        state->value = portStreamActive(_adapter, port);
+        return kIOReturnSuccess;
+    }
+    case kAGDCVendorInfo:
+        return handleVendorInfo(outBuf, outSize);
+
+    case kAGDCVendorControllerEnable:
+        if (inBuf != nullptr && inSize >= sizeof(uint32_t)) {
+            uint32_t val = 0U;
+            memcpy(&val, inBuf, sizeof(val));
+            _controllerEnabled = val;
+        }
+        if (outBuf != nullptr && outSize != nullptr && *outSize >= sizeof(uint32_t)) {
+            memcpy(outBuf, &_controllerEnabled, sizeof(_controllerEnabled));
+            *outSize = sizeof(uint32_t);
+        }
+        return kIOReturnSuccess;
+
+    case kAGDCGPUCapability:
+        return handleGPUCapability(outBuf, outSize);
+
+    case kAGDCLinkConfig:
+        return handleLinkConfig(request(), outSize);
+
+    case kAGDCFBGetExtendedCapability:
+        return handleExtendedCapability(request(), outSize);
+
+    case kAGDCPortStatus:
+        return handlePortStatus(request(), outSize);
+
+    case kAGDCPortCapability:
+        return handlePortCapability(request(), outSize);
+
+    case kAGDCPortEnabledFeature:
+        return handlePortEnabledFeature(request(), outSize);
+
+    case kAGDCDPStreamConfig:
+        return handleDPStreamConfig(request(), outSize);
+
+    case kAGDCFBDPLinkConfig:
+        return handleFBDPLinkConfig(request(), outSize);
+
+    case kAGDCFBSDPPacket: {
+        const auto *sdp = reinterpret_cast<const AGDCFBSDPPacket_t *>(inBuf);
+        if (!set || !sdp || inSize != sizeof(*sdp) || !framebufferForIndex(sdp->fbIndex)) {
+            return kIOReturnBadArgument;
+        }
+        // This packet carries EDR reference white and backlight controls.
+        return kIOReturnUnsupported;
+    }
+
+    case kAGDCVrrCapability:
+        return handleVrrCapability(outBuf, outSize);
+
+    case kAGDCStreamGetEDID:
+        return handleStreamGetEDID(request(), outSize);
+
+    default:
+        return kIOReturnUnsupported;
+    }
+}

@@ -14,6 +14,7 @@
 
 struct AGDCClientState_t;
 struct NVRMOpenAdapter;
+class NVDADisplayFramebuffer;
 
 class AppleGraphicsDeviceControl : public IOService {
     OSDeclareAbstractStructors(AppleGraphicsDeviceControl);
@@ -62,6 +63,7 @@ enum : uint32_t {
     kAGDCFBGetExtendedCapability = 0x0711U,
     kAGDCFBSDPPacket = 0x0713U,
     kAGDCLinkConfig = 0x0921U,
+    kAGDCRegisterLinkControl = 0x0923U,
     kAGDCPortStatus = 0x0925U,
     kAGDCCallbackCapabilities = 0x0927U,
     kAGDCPortEnableStatus = 0x0940U,
@@ -70,7 +72,7 @@ enum : uint32_t {
     kAGDCVrrCapability = 0x0979U,
     kAGDCGPUCapability = 0x0980U,
     kAGDCStreamAssociate = 0x0981U,
-    kAGDCStreamAssociation = 0x0985U,
+    kAGDCAuxStreamTransfer = 0x0985U,
     kAGDCStreamGetEDID = 0x0986U,
     kAGDCStreamState = 0x0987U,
     kAGDCDPStreamConfig = 0x0988U,
@@ -203,11 +205,11 @@ struct __attribute__((packed)) AGDCCallbackCapabilityFlags_t {
 };
 static_assert(sizeof(AGDCCallbackCapabilityFlags_t) == 0x04, "AGDCCallbackCapabilityFlags_t size mismatch");
 
-struct __attribute__((packed)) AGDCPortEnable_t {
+struct __attribute__((packed)) AGDCStreamState_t {
     AGDCStreamAddress_t addr;
-    uint32_t enabled;
+    uint32_t value;
 };
-static_assert(sizeof(AGDCPortEnable_t) == 0x0c, "AGDCPortEnable_t size mismatch");
+static_assert(sizeof(AGDCStreamState_t) == 0x0c, "AGDCStreamState_t size mismatch");
 
 struct __attribute__((packed)) AGDCPortEnabledFeature_t {
     AGDCStreamAddress_t addr;
@@ -215,12 +217,6 @@ struct __attribute__((packed)) AGDCPortEnabledFeature_t {
     uint8_t reserved[0x20];
 };
 static_assert(sizeof(AGDCPortEnabledFeature_t) == 0x2c, "AGDCPortEnabledFeature_t size mismatch");
-
-struct __attribute__((packed)) AGDCStreamSetState_t {
-    AGDCStreamAddress_t addr;
-    uint32_t state;
-};
-static_assert(sizeof(AGDCStreamSetState_t) == 0x0c, "AGDCStreamSetState_t size mismatch");
 
 struct __attribute__((packed)) AGDCVrrCapability_t {
     uint32_t vrrCapFlags;
@@ -233,6 +229,16 @@ struct __attribute__((packed)) AGDCStreamAssociate_t {
     AGDCStreamAddress_t addr;
 };
 static_assert(sizeof(AGDCStreamAssociate_t) == 0x0c, "AGDCStreamAssociate_t size mismatch");
+
+struct __attribute__((packed)) AGDCAuxStreamTransfer_t {
+    AGDCStreamAddress_t addr;
+    uint32_t address;
+    uint8_t count;
+    uint8_t direction;
+    uint16_t status;
+    uint8_t data[64];
+};
+static_assert(sizeof(AGDCAuxStreamTransfer_t) == 0x50, "AGDCAuxStreamTransfer_t size mismatch");
 
 struct __attribute__((packed)) AGDCStreamGetEDID_t {
     AGDCStreamAddress_t addr;
@@ -255,24 +261,19 @@ private:
     __attribute__((noinline)) IOReturn handleLinkConfig(void *outBuf, unsigned long *outSize);
     __attribute__((noinline)) IOReturn handleExtendedCapability(void *outBuf, unsigned long *outSize);
     __attribute__((noinline)) IOReturn handlePortStatus(void *outBuf, unsigned long *outSize);
-    __attribute__((noinline)) IOReturn handleCallbackCapabilities(void *outBuf, unsigned long *outSize);
-    __attribute__((noinline)) IOReturn handlePortEnableStatus(void *inOutBuf, unsigned long *inOutSize, bool isSet);
     __attribute__((noinline)) IOReturn handlePortCapability(void *outBuf, unsigned long *outSize);
     __attribute__((noinline)) IOReturn handlePortEnabledFeature(void *outBuf, unsigned long *outSize);
     __attribute__((noinline)) IOReturn handleDPStreamConfig(void *outBuf, unsigned long *outSize);
     __attribute__((noinline)) IOReturn handleFBDPLinkConfig(void *outBuf, unsigned long *outSize);
-    __attribute__((noinline)) IOReturn handleSDPPacket(void *inOutBuf, unsigned long bufSize);
+    NVDADisplayFramebuffer *framebufferForIndex(uint32_t index) const;
     __attribute__((noinline)) IOReturn handleVrrCapability(void *outBuf, unsigned long *outSize);
-    __attribute__((noinline)) IOReturn handleStreamAssociate(void *outBuf, unsigned long *outSize);
     __attribute__((noinline)) IOReturn handleStreamGetEDID(void *outBuf, unsigned long *outSize);
-    __attribute__((noinline)) IOReturn handleStreamState(void *inOutBuf, unsigned long *inOutSize, bool isSet);
 
 public:
     static NVDC *withAdapter(NVRMOpenAdapter *adapter);
 
     virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
     virtual void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
-    virtual void free() APPLE_KEXT_OVERRIDE;
 
     using AppleGraphicsDeviceControl::vendor_doDeviceAttribute;
     virtual IOReturn vendor_doDeviceAttribute(uint32_t attribute,

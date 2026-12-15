@@ -71,7 +71,7 @@ typedef struct NVSharedStatusPage {
     uint32_t magic;
     uint32_t version;
     uint32_t channelResetGen;
-    uint32_t displayConnectedMask;
+    uint32_t reservedDisplayMask;
     uint32_t ptimerSeq;
     uint32_t reserved;
     uint64_t ptimerCalibHostNs;

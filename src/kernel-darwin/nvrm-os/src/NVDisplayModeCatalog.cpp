@@ -1,0 +1,462 @@
+//
+// NVDisplayModeCatalog.cpp
+// NVRMOpen
+//
+// Copyright © 2026 lzhoang2801. All rights reserved.
+//
+
+#include <string.h>
+#include <IOKit/IOLib.h>
+#include <IOKit/graphics/IOGraphicsInterfaceTypes.h>
+#include <IOKit/graphics/IOGraphicsTypes.h>
+#include <IOKit/ndrvsupport/IOMacOSVideo.h>
+#include <libkern/c++/OSArray.h>
+#include <libkern/c++/OSData.h>
+
+#include "NVRMOpen/NVDisplayFramebuffer.hpp"
+
+bool NVDisplayModeCatalog::init() {
+    _standard = static_cast<NVDisplayModeEntry *>(IOMallocZero(sizeof(*_standard) * kMaxDisplayModes));
+    _detailed = static_cast<NVDetailedModeEntry *>(IOMallocZero(sizeof(*_detailed) * kMaxDetailedModes));
+    return _standard && _detailed;
+}
+
+void NVDisplayModeCatalog::destroy() {
+    if (_standard) {
+        IOFree(_standard, sizeof(*_standard) * kMaxDisplayModes);
+        _standard = nullptr;
+    }
+    if (_detailed) {
+        IOFree(_detailed, sizeof(*_detailed) * kMaxDetailedModes);
+        _detailed = nullptr;
+    }
+    _count = 0;
+    clearDetailed();
+}
+
+uint32_t NVDisplayModeCatalog::collectStandard(const NvKmsKapiFunctionsTable &kapi,
+                                               NvKmsKapiDevice *dev,
+                                               NvKmsKapiDisplay display,
+                                               StandardModes &modes) {
+    if (!kapi.getDisplayMode) {
+        return 0;
+    }
+    uint32_t count = 0;
+    for (NvU32 index = 0; count < kMaxDisplayModes; ++index) {
+        auto &entry = modes[count];
+        entry = NVDisplayModeEntry {};
+        NvBool valid = NV_FALSE;
+        NvBool preferred = NV_FALSE;
+        const int more = kapi.getDisplayMode(dev, display, index, &entry.kapiMode, &valid, &preferred);
+        if (more < 0) {
+            break;
+        }
+        const auto &t = entry.kapiMode.timings;
+        if (valid && t.hVisible && t.vVisible) {
+            entry.modeId = static_cast<IODisplayModeID>(++count);
+            entry.width = t.hVisible;
+            entry.height = t.vVisible;
+            entry.refreshHz16_16 = static_cast<uint32_t>((static_cast<uint64_t>(t.refreshRate) << 16) / 1000ULL);
+            entry.strideBytes = alignPitch256(entry.width, 4U);
+            entry.hasKapiMode = true;
+            entry.preferred = preferred != NV_FALSE;
+        }
+        if (more == 0) {
+            break;
+        }
+    }
+    return count;
+}
+
+void NVDisplayModeCatalog::replaceStandard(const NVDisplayModeEntry *modes, uint32_t count) {
+    _count = count < kMaxDisplayModes ? count : kMaxDisplayModes;
+    if (_count) {
+        memcpy(_standard, modes, sizeof(*_standard) * _count);
+    }
+}
+
+const NVDisplayModeEntry *NVDisplayModeCatalog::preferredMode() const {
+    for (uint32_t i = 0; i < _count; ++i) {
+        if (_standard[i].preferred) {
+            return &_standard[i];
+        }
+    }
+    return _count ? _standard : nullptr;
+}
+
+NVDisplayModeRef NVDisplayModeCatalog::find(IODisplayModeID id) const {
+    if (id > 0 && static_cast<uint32_t>(id) <= _count) {
+        return {&_standard[id - 1], nullptr};
+    }
+    for (uint32_t i = 0; i < _detailedCount; ++i) {
+        const auto &entry = _detailed[i];
+        if (entry.mode.modeId == id) {
+            return {&entry.mode, &entry.timing};
+        }
+    }
+    return {};
+}
+
+IOReturn NVDisplayModeCatalog::copyModeIds(IODisplayModeID *allDisplayModes) const {
+    if (!allDisplayModes) {
+        return kIOReturnBadArgument;
+    }
+    if (_count == 0) {
+        allDisplayModes[0] = kOfflineModeId;
+    } else {
+        for (uint32_t i = 0; i < _count; ++i) {
+            allDisplayModes[i] = _standard[i].modeId;
+        }
+    }
+    return kIOReturnSuccess;
+}
+
+static void describeDisplayMode(const NVDisplayModeEntry &mode, IODisplayModeInformation *info) {
+    memset(info, 0, sizeof(*info));
+    info->nominalWidth = mode.width;
+    info->nominalHeight = mode.height;
+    info->refreshRate = mode.refreshHz16_16;
+    info->maxDepthIndex = mode.hasKapiMode ? 2 : 0;
+    info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | (mode.preferred ? kDisplayModeDefaultFlag : 0U);
+}
+
+IOReturn NVDisplayModeCatalog::describeMode(IODisplayModeID displayMode,
+                                            const NVDisplayModeEntry *m,
+                                            IODisplayModeInformation *info) {
+    if (!info || displayMode == 0 || displayMode == -1) {
+        return kIOReturnBadArgument;
+    }
+    if (displayMode == kOfflineModeId) {
+        memset(info, 0, sizeof(*info));
+        return kIOReturnSuccess;
+    }
+    if (!m) {
+        return kIOReturnBadArgument;
+    }
+    describeDisplayMode(*m, info);
+    return kIOReturnSuccess;
+}
+
+IOReturn NVDisplayModeCatalog::pixelInfo(IODisplayModeID displayMode,
+                                         const NVDisplayModeEntry *m,
+                                         IOIndex depth,
+                                         IOPixelAperture aperture,
+                                         IOPixelInformation *pixelInfo) {
+    if (!pixelInfo || depth < 0 || depth > 2 || displayMode == 0 || displayMode == -1) {
+        return kIOReturnBadArgument;
+    }
+    if (aperture != kIOFBSystemAperture) {
+        return kIOReturnUnsupportedMode;
+    }
+    memset(pixelInfo, 0, sizeof(*pixelInfo));
+    uint32_t bppBytes = 4U;
+    if (depth == 0) {
+        pixelInfo->bitsPerPixel = 32;
+        pixelInfo->pixelType = kIORGBDirectPixels;
+        pixelInfo->componentCount = 3;
+        pixelInfo->bitsPerComponent = 8;
+        pixelInfo->componentMasks[0] = 0x00FF0000;
+        pixelInfo->componentMasks[1] = 0x0000FF00;
+        pixelInfo->componentMasks[2] = 0x000000FF;
+        strlcpy(pixelInfo->pixelFormat, IO32BitDirectPixels, sizeof(pixelInfo->pixelFormat));
+    } else if (depth == 1) {
+        pixelInfo->bitsPerPixel = 32;
+        pixelInfo->pixelType = kIORGBDirectPixels;
+        pixelInfo->componentCount = 3;
+        pixelInfo->bitsPerComponent = 10;
+        pixelInfo->componentMasks[0] = 0x3FF00000;
+        pixelInfo->componentMasks[1] = 0x000FFC00;
+        pixelInfo->componentMasks[2] = 0x000003FF;
+        strlcpy(pixelInfo->pixelFormat, kIO30BitDirectPixels, sizeof(pixelInfo->pixelFormat));
+    } else {
+        bppBytes = 8U;
+        pixelInfo->bitsPerPixel = 64;
+        pixelInfo->pixelType = 6; // kIORGBSignedFloatingPointPixels
+        pixelInfo->componentCount = 3;
+        pixelInfo->bitsPerComponent = 16;
+        pixelInfo->componentMasks[0] = 0x0000FFFF;
+        pixelInfo->componentMasks[3] = 0xFFFF0000;
+        pixelInfo->componentMasks[5] = 0x0000FFFF;
+        strlcpy(pixelInfo->pixelFormat, "-16FR16FG16FB16", sizeof(pixelInfo->pixelFormat));
+    }
+
+    if (displayMode == kOfflineModeId) {
+        return kIOReturnSuccess;
+    }
+    if (!m) {
+        return kIOReturnBadArgument;
+    }
+    if (!m->hasKapiMode && depth != 0) {
+        return kIOReturnUnsupported;
+    }
+    pixelInfo->bytesPerRow = depth == 0 ? m->strideBytes : alignPitch256(m->width, bppBytes);
+    pixelInfo->activeWidth = m->width;
+    pixelInfo->activeHeight = m->height;
+    return kIOReturnSuccess;
+}
+
+IOReturn NVDisplayModeCatalog::buildTimingInfo(IODisplayModeID displayMode,
+                                               NVDisplayModeRef ref,
+                                               uint16_t encoding,
+                                               uint32_t bpc,
+                                               bool hdr,
+                                               IOTimingInformation *info) {
+    if (!info || displayMode == 0 || displayMode == -1) {
+        return kIOReturnBadArgument;
+    }
+    // The output can be embedded in a packed mode description.
+    void *output = info;
+    IOTimingInformation timing {};
+    timing.appleTimingID = kIOTimingIDInvalid;
+    if (displayMode == kOfflineModeId) {
+        timing.appleTimingID = kIOTimingIDApple_0x0_0hz_Offline;
+    } else if (ref.timing) {
+        timing.flags = kIODetailedTimingValid;
+        timing.detailedInfo.v2 = *ref.timing;
+    } else {
+        const NVDisplayModeEntry *m = ref.mode;
+        if (!m) {
+            return kIOReturnBadArgument;
+        }
+        if (m->hasKapiMode) {
+            const struct NvKmsKapiDisplayModeTimings &t = m->kapiMode.timings;
+            timing.flags = kIODetailedTimingValid;
+            auto &d = timing.detailedInfo.v2;
+            d.pixelClock = t.pixelClockHz;
+            d.minPixelClock = t.pixelClockHz;
+            d.maxPixelClock = t.pixelClockHz;
+            d.signalConfig = kIODigitalSignal;
+            d.horizontalActive = t.hVisible;
+            d.horizontalBlanking = (t.hTotal > t.hVisible) ? (t.hTotal - t.hVisible) : 0U;
+            d.horizontalSyncOffset = (t.hSyncStart > t.hVisible) ? (t.hSyncStart - t.hVisible) : 0U;
+            d.horizontalSyncPulseWidth = (t.hSyncEnd > t.hSyncStart) ? (t.hSyncEnd - t.hSyncStart) : 0U;
+            d.horizontalSyncConfig = t.flags.hSyncPos ? kIOSyncPositivePolarity : 0U;
+            d.verticalActive = t.vVisible;
+            d.verticalBlanking = (t.vTotal > t.vVisible) ? (t.vTotal - t.vVisible) : 0U;
+            d.verticalSyncOffset = (t.vSyncStart > t.vVisible) ? (t.vSyncStart - t.vVisible) : 0U;
+            d.verticalSyncPulseWidth = (t.vSyncEnd > t.vSyncStart) ? (t.vSyncEnd - t.vSyncStart) : 0U;
+            d.verticalSyncConfig = t.flags.vSyncPos ? kIOSyncPositivePolarity : 0U;
+            d.pixelEncoding = encoding;
+            d.bitsPerColorComponent = colorBpcToMask(bpc);
+            d.colorimetry = hdr ? kIOColorimetryBT2100 : kIOColorimetryNativeRGB;
+            d.dynamicRange = kIODynamicRangeSDR;
+        }
+    }
+    memcpy(output, &timing, sizeof(timing));
+    return kIOReturnSuccess;
+}
+
+bool NVDisplayModeCatalog::decodeTiming(const IODetailedTimingInformationV2 &dt,
+                                        NVDisplayModeEntry &mode,
+                                        const NvKmsKapiDeviceResourcesInfo *resources) {
+    if ((dt.signalConfig & kIOInterlacedCEATiming) != 0U ||
+        !dt.horizontalActive ||
+        !dt.verticalActive ||
+        !dt.pixelClock ||
+        dt.pixelClock > UINT32_MAX ||
+        static_cast<uint64_t>(dt.horizontalActive) + dt.horizontalBlanking > UINT16_MAX ||
+        static_cast<uint64_t>(dt.verticalActive) + dt.verticalBlanking > UINT16_MAX ||
+        dt.horizontalSyncOffset > dt.horizontalBlanking ||
+        dt.horizontalSyncPulseWidth > dt.horizontalBlanking - dt.horizontalSyncOffset ||
+        dt.verticalSyncOffset > dt.verticalBlanking ||
+        dt.verticalSyncPulseWidth > dt.verticalBlanking - dt.verticalSyncOffset) {
+        return false;
+    }
+    const uint32_t logicalW = (dt.horizontalScaled > 0U) ? dt.horizontalScaled : dt.horizontalActive;
+    const uint32_t logicalH = (dt.verticalScaled > 0U) ? dt.verticalScaled : dt.verticalActive;
+    if (logicalW > UINT16_MAX ||
+        logicalH > UINT16_MAX ||
+        (resources && ((resources->caps.maxWidthInPixels && logicalW > resources->caps.maxWidthInPixels) ||
+                       (resources->caps.maxHeightInPixels && logicalH > resources->caps.maxHeightInPixels)))) {
+        return false;
+    }
+    mode.width = logicalW;
+    mode.height = logicalH;
+    mode.strideBytes = alignPitch256(logicalW, 4U);
+    mode.preferred = false;
+    mode.hasKapiMode = true;
+
+    struct NvKmsKapiDisplayModeTimings &t = mode.kapiMode.timings;
+    t.pixelClockHz = static_cast<NvU32>(dt.pixelClock);
+    t.hVisible = dt.horizontalActive;
+    t.hSyncStart = dt.horizontalActive + dt.horizontalSyncOffset;
+    t.hSyncEnd = t.hSyncStart + dt.horizontalSyncPulseWidth;
+    t.hTotal = dt.horizontalActive + dt.horizontalBlanking;
+    t.vVisible = dt.verticalActive;
+    t.vSyncStart = dt.verticalActive + dt.verticalSyncOffset;
+    t.vSyncEnd = t.vSyncStart + dt.verticalSyncPulseWidth;
+    t.vTotal = dt.verticalActive + dt.verticalBlanking;
+    const uint64_t totalPx = static_cast<uint64_t>(t.hTotal) * static_cast<uint64_t>(t.vTotal);
+    const uint64_t refresh = (dt.pixelClock << 16) / totalPx;
+    if (refresh > UINT32_MAX) {
+        return false;
+    }
+    t.refreshRate = static_cast<NvU32>((dt.pixelClock * 1000ULL) / totalPx);
+    mode.refreshHz16_16 = static_cast<uint32_t>(refresh);
+    if ((dt.horizontalSyncConfig & kIOSyncPositivePolarity) != 0U) {
+        t.flags.hSyncPos = 1;
+    } else {
+        t.flags.hSyncNeg = 1;
+    }
+    if ((dt.verticalSyncConfig & kIOSyncPositivePolarity) != 0U) {
+        t.flags.vSyncPos = 1;
+    } else {
+        t.flags.vSyncNeg = 1;
+    }
+    return true;
+}
+
+IOReturn NVDisplayModeCatalog::validateTiming(NVRMOpenAdapter *adapter,
+                                              NvKmsKapiDevice *dev,
+                                              NvKmsKapiDisplay display,
+                                              void *description,
+                                              IOByteCount descripSize) {
+    if (description == nullptr) {
+        return kIOReturnBadArgument;
+    }
+    const void *timing = description;
+    if (descripSize == sizeof(IOFBDisplayModeDescription)) {
+        timing = static_cast<const uint8_t *>(description) +
+                 offsetof(IOFBDisplayModeDescription, timingInfo.detailedInfo.v2);
+    } else if (descripSize != sizeof(IODetailedTimingInformationV2)) {
+        return kIOReturnBadArgument;
+    }
+
+    // A packed display mode can place the 64-bit timing fields at a four-byte boundary.
+    IODetailedTimingInformationV2 dt;
+    memcpy(&dt, timing, sizeof(dt));
+    if (!adapter || !dev || !display || !adapter->nvkmsKapiTable.validateDisplayMode) {
+        return kIOReturnUnsupportedMode;
+    }
+    NVDisplayModeEntry mode {};
+    if (!decodeTiming(dt, mode, adapter->nvkmsResInfo)) {
+        return kIOReturnUnsupportedMode;
+    }
+    if (!adapter->nvkmsKapiTable.validateDisplayMode(dev, display, &mode.kapiMode)) {
+        return kIOReturnUnsupportedMode;
+    }
+    if (descripSize == sizeof(IOFBDisplayModeDescription)) {
+        IODisplayModeInformation info {};
+        describeDisplayMode(mode, &info);
+        memcpy(static_cast<uint8_t *>(description) + offsetof(IOFBDisplayModeDescription, info), &info, sizeof(info));
+    }
+    return kIOReturnSuccess;
+}
+
+IOReturn NVDisplayModeCatalog::replaceDetailed(OSArray *array, const NvKmsKapiDeviceResourcesInfo *resources) {
+    clearDetailed();
+    if (array == nullptr) {
+        return kIOReturnSuccess;
+    }
+
+    const unsigned int count = array->getCount();
+    for (unsigned int i = 0; i < count && _detailedCount < kMaxDetailedModes; ++i) {
+        OSData *data = OSDynamicCast(OSData, array->getObject(i));
+        if (data == nullptr || data->getLength() < sizeof(IODetailedTimingInformationV2)) {
+            continue;
+        }
+        const void *bytes = data->getBytesNoCopy();
+        if (bytes == nullptr) {
+            continue;
+        }
+        NVDetailedModeEntry &dst = _detailed[_detailedCount];
+        memset(&dst, 0, sizeof(dst));
+        memcpy(&dst.timing, bytes, sizeof(IODetailedTimingInformationV2));
+
+        const IODetailedTimingInformationV2 &dt = dst.timing;
+        // Public headers name offset 0 __reservedA[0]; IOGraphicsFamily stores detailedTimingModeID there.
+        const auto modeId = static_cast<IODisplayModeID>(dt.__reservedA[0]);
+        if (modeId == 0 || modeId == -1 || modeId == kOfflineModeId || !decodeTiming(dt, dst.mode, resources)) {
+            continue;
+        }
+        dst.mode.modeId = modeId;
+        ++_detailedCount;
+    }
+    return kIOReturnSuccess;
+}
+
+void NVDisplayModeCatalog::publishLimits(IOService *provider, const NvKmsKapiDeviceResourcesInfo *resources) {
+    const uint32_t maxW =
+        (resources != nullptr && resources->caps.maxWidthInPixels > 0U) ? resources->caps.maxWidthInPixels : 7680U;
+    const uint32_t maxH =
+        (resources != nullptr && resources->caps.maxHeightInPixels > 0U) ? resources->caps.maxHeightInPixels : 4320U;
+
+    auto *range = static_cast<IODisplayTimingRange *>(IOMallocZero(sizeof(IODisplayTimingRange)));
+    if (range != nullptr) {
+        range->version = kIOTimingRangeV1;
+        range->minPixelClock = 40000ULL;
+        range->maxPixelClock = 1500000000ULL;
+        range->maxPixelError = 1000000U;
+        range->supportedSyncFlags = kIORangeSupportsSeparateSyncs;
+        range->supportedSignalLevels = 0;
+        range->supportedSignalConfigs = 0;
+        range->minFrameRate = 10U;
+        range->maxFrameRate = 500U;
+        range->minLineRate = 10000U;
+        range->maxLineRate = 500000U;
+        range->maxHorizontalTotal = maxW + 4096U;
+        range->maxVerticalTotal = maxH + 1024U;
+        range->charSizeHorizontalActive = 1U;
+        range->charSizeHorizontalBlanking = 1U;
+        range->charSizeHorizontalSyncOffset = 1U;
+        range->charSizeHorizontalSyncPulse = 1U;
+        range->charSizeVerticalActive = 1U;
+        range->charSizeVerticalBlanking = 1U;
+        range->charSizeVerticalSyncOffset = 1U;
+        range->charSizeVerticalSyncPulse = 1U;
+        range->charSizeHorizontalBorderLeft = 1U;
+        range->charSizeHorizontalBorderRight = 1U;
+        range->charSizeVerticalBorderTop = 1U;
+        range->charSizeVerticalBorderBottom = 1U;
+        range->charSizeHorizontalTotal = 1U;
+        range->charSizeVerticalTotal = 1U;
+        range->minHorizontalActiveClocks = 320U;
+        range->maxHorizontalActiveClocks = maxW;
+        range->minHorizontalBlankingClocks = 8U;
+        range->maxHorizontalBlankingClocks = 4096U;
+        range->minHorizontalSyncOffsetClocks = 1U;
+        range->maxHorizontalSyncOffsetClocks = 1024U;
+        range->minHorizontalPulseWidthClocks = 1U;
+        range->maxHorizontalPulseWidthClocks = 1024U;
+        range->minVerticalActiveClocks = 200U;
+        range->maxVerticalActiveClocks = maxH;
+        range->minVerticalBlankingClocks = 1U;
+        range->maxVerticalBlankingClocks = 1024U;
+        range->minVerticalSyncOffsetClocks = 1U;
+        range->maxVerticalSyncOffsetClocks = 256U;
+        range->minVerticalPulseWidthClocks = 1U;
+        range->maxVerticalPulseWidthClocks = 256U;
+        range->maxNumLinks = 1U;
+        range->minLink0PixelClock = static_cast<UInt32>(range->minPixelClock / 1000ULL);
+        range->maxLink0PixelClock = static_cast<UInt32>(range->maxPixelClock / 1000ULL);
+        range->minLink1PixelClock = range->minLink0PixelClock;
+        range->maxLink1PixelClock = range->maxLink0PixelClock;
+        range->supportedPixelEncoding = kIORangePixelEncodingRGB444 |
+                                        kIORangePixelEncodingYCbCr444 |
+                                        kIORangePixelEncodingYCbCr422 |
+                                        kIORangePixelEncodingYCbCr420;
+        range->supportedBitsPerColorComponent =
+            kIORangeBitsPerColorComponent8 | kIORangeBitsPerColorComponent10 | kIORangeBitsPerColorComponent12;
+        range->supportedColorimetryModes = kIORangeColorimetryNativeRGB |
+                                           kIORangeColorimetrysRGB |
+                                           kIORangeColorimetryDCIP3 |
+                                           kIORangeColorimetryBT601 |
+                                           kIORangeColorimetryBT709 |
+                                           kIORangeColorimetryBT2020;
+        range->supportedDynamicRangeModes = kIORangeDynamicRangeSDR | kIORangeDynamicRangeHDR10;
+        if (OSData *data = OSData::withBytes(range, sizeof(IODisplayTimingRange))) {
+            provider->setProperty(kIOFBTimingRangeKey, data);
+            data->release();
+        }
+        IOFree(range, sizeof(IODisplayTimingRange));
+    }
+
+    IODisplayScalerInformation scaler {};
+    scaler.scalerFeatures = kIOScaleCanUpSamplePixels | kIOScaleCanDownSamplePixels | kIOScaleCanSupportInset;
+    scaler.maxHorizontalPixels = maxW;
+    scaler.maxVerticalPixels = maxH;
+    if (OSData *scalerData = OSData::withBytes(&scaler, sizeof(scaler))) {
+        provider->setProperty(kIOFBScalerInfoKey, scalerData);
+        scalerData->release();
+    }
+}

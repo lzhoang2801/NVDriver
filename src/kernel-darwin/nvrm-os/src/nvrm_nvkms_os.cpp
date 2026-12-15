@@ -646,7 +646,8 @@ bool nvkmsQueryDpyAttribute(NVRMOpenAdapter *adapter,
     return getDpyAttributeLocked(adapter, displayHandle, attribute, outValue);
 }
 
-// Serialize panel transactions without holding the state lock across firmware calls.
+// The operation exclusively owns the adapter's backlight state, including its ACPI references.
+// The wait lock is never held across firmware calls.
 class NVBacklightOperation {
 public:
     explicit NVBacklightOperation(NVRMOpenAdapter *adapter) : _adapter(adapter) {
@@ -666,8 +667,27 @@ public:
     NVBacklightOperation(const NVBacklightOperation &) = delete;
     NVBacklightOperation &operator=(const NVBacklightOperation &) = delete;
 
+    void reset(uint32_t head);
+    bool probe(NvKmsKapiDisplay display, uint32_t head, bool isDp, uint32_t &percent);
+    bool set(NvKmsKapiDisplay display, uint32_t percent, bool restore);
+
 private:
-    NVRMOpenAdapter *_adapter;
+    enum class Result { Ready, Unavailable, Detached };
+
+    // Firmware can sleep while the MUX moves. Only an unavailable backend permits trying the next one.
+    template <typename F> Result firmware(NVScopedLock &route, NvKmsKapiDisplay display, F call) const {
+        route.unlock();
+        const bool ok = call();
+        route.lock();
+        if (!ownsPanelLocked(_adapter, display)) {
+            return Result::Detached;
+        }
+        return ok ? Result::Ready : Result::Unavailable;
+    }
+
+    bool selectBackend(NVRMBacklightState &candidate, bool isDp);
+
+    NVRMOpenAdapter *const _adapter;
 };
 
 static void releaseBacklight(NVRMBacklightState &state) {
@@ -675,23 +695,18 @@ static void releaseBacklight(NVRMBacklightState &state) {
     OSSafeReleaseNULL(state.acpiLevels);
 }
 
-static NVRMBacklightState detachBacklight(NVRMOpenAdapter *adapter, uint32_t head) {
-    NVScopedLock guard(adapter->backlightLock);
-    if (head != NVKMS_KAPI_MAX_HEADS && head != adapter->backlight.head) {
-        return {};
+void NVBacklightOperation::reset(uint32_t head) {
+    auto &state = _adapter->backlight;
+    if (head == NVKMS_KAPI_MAX_HEADS || state.head == head) {
+        releaseBacklight(state);
+        state = NVRMBacklightState {};
     }
-    const auto old = adapter->backlight;
-    adapter->backlight = NVRMBacklightState {};
-    return old;
 }
 
 void nvkmsResetBacklight(NVRMOpenAdapter *adapter, uint32_t head) {
-    if (!adapter || !adapter->backlightLock) {
-        return;
+    if (adapter && adapter->backlightLock) {
+        NVBacklightOperation(adapter).reset(head);
     }
-    NVBacklightOperation operation(adapter);
-    auto old = detachBacklight(adapter, head);
-    releaseBacklight(old);
 }
 
 static bool panelAux(
@@ -919,50 +934,47 @@ static bool probeNvkmsBacklightLocked(NVRMOpenAdapter *adapter, NVRMBacklightSta
     return true;
 }
 
+bool NVBacklightOperation::selectBackend(NVRMBacklightState &candidate, bool isDp) {
+    NVScopedLock route(getNvkmsLock());
+    if (!ownsPanelLocked(_adapter, candidate.display)) {
+        return false;
+    }
+    if (probeNvkmsBacklightLocked(_adapter, candidate)) {
+        return true;
+    }
+
+    if (isDp) {
+        const auto result = firmware(
+            route, candidate.display, [&] { return probeEdpAuxBacklight(_adapter, candidate, _adapter->backlight); });
+        if (result != Result::Unavailable) {
+            return result == Result::Ready;
+        }
+    }
+    return firmware(route, candidate.display, [&] { return probeAcpiLcdBacklight(_adapter, candidate); }) ==
+           Result::Ready;
+}
+
+bool NVBacklightOperation::probe(NvKmsKapiDisplay display, uint32_t head, bool isDp, uint32_t &percent) {
+    NVRMBacklightState candidate {};
+    candidate.display = display;
+    candidate.head = head;
+    const bool ready = selectBackend(candidate, isDp);
+    reset(NVKMS_KAPI_MAX_HEADS);
+    if (!ready || __atomic_load_n(&_adapter->suspended, __ATOMIC_ACQUIRE)) {
+        releaseBacklight(candidate);
+        return false;
+    }
+    _adapter->backlight = candidate;
+    percent = candidate.lastPercent;
+    return true;
+}
+
 bool nvkmsProbeBacklight(
     NVRMOpenAdapter *adapter, NvKmsKapiDisplay display, uint32_t head, bool isDp, uint32_t *percent) {
-    if (!adapter || !adapter->backlightLock) {
+    if (!adapter || !adapter->backlightLock || !display || !percent || head >= NVKMS_KAPI_MAX_HEADS) {
         return false;
     }
-    NVBacklightOperation operation(adapter);
-    auto old = detachBacklight(adapter, NVKMS_KAPI_MAX_HEADS);
-    releaseBacklight(old);
-    if (!display ||
-        !percent ||
-        head >= NVKMS_KAPI_MAX_HEADS ||
-        __atomic_load_n(&adapter->suspended, __ATOMIC_ACQUIRE)) {
-        return false;
-    }
-    NVRMBacklightState state {};
-    state.display = display;
-    state.head = head;
-    bool ready;
-    {
-        NVScopedLock guard(getNvkmsLock());
-        if (!ownsPanelLocked(adapter, display)) {
-            return false;
-        }
-        ready = probeNvkmsBacklightLocked(adapter, state);
-    }
-    if (!ready && isDp) {
-        ready = probeEdpAuxBacklight(adapter, state, old);
-    }
-    if (!ready && !__atomic_load_n(&adapter->suspended, __ATOMIC_ACQUIRE)) {
-        ready = probeAcpiLcdBacklight(adapter, state) && nvkmsOwnsPanel(adapter, display);
-    }
-    if (!ready || __atomic_load_n(&adapter->suspended, __ATOMIC_ACQUIRE)) {
-        releaseBacklight(state);
-        NVRM_DBG("backlight: no backend for display=0x%x", display);
-        return false;
-    }
-    {
-        NVScopedLock guard(adapter->backlightLock);
-        adapter->backlight = state;
-    }
-    *percent = state.lastPercent;
-    NVRM_DBG(
-        "backlight: display=0x%x backend=%u current=%u%%", display, static_cast<unsigned>(state.backend), *percent);
-    return true;
+    return NVBacklightOperation(adapter).probe(display, head, isDp, *percent);
 }
 
 static bool setNvkmsBacklightLocked(NVRMOpenAdapter *adapter,
@@ -987,40 +999,39 @@ static bool setNvkmsBacklightLocked(NVRMOpenAdapter *adapter,
     return displayIoctlLocked(adapter, NVKMS_IOCTL_SET_DPY_ATTRIBUTE, params);
 }
 
+bool NVBacklightOperation::set(NvKmsKapiDisplay display, uint32_t percent, bool restore) {
+    auto &state = _adapter->backlight;
+    if (state.display != display) {
+        return false;
+    }
+    NVScopedLock route(getNvkmsLock());
+    if (!ownsPanelLocked(_adapter, display)) {
+        return false;
+    }
+    if (state.backend == kNVRMBacklightNvkms) {
+        if (!setNvkmsBacklightLocked(_adapter, display, percent, restore)) {
+            return false;
+        }
+    } else {
+        const auto result = firmware(route, display, [&] {
+            if (state.backend == kNVRMBacklightEdpAux) {
+                return setEdpAuxBacklight(_adapter, state, percent, restore);
+            }
+            return state.backend == kNVRMBacklightAcpiLcd && setAcpiLcdBacklight(_adapter, state, percent);
+        });
+        if (result != Result::Ready) {
+            return false;
+        }
+    }
+    state.lastPercent = percent;
+    return true;
+}
+
 bool nvkmsSetBacklight(NVRMOpenAdapter *adapter, NvKmsKapiDisplay display, uint32_t percent, bool restore) {
     if (!adapter || !adapter->backlightLock || !display || percent > 100U) {
         return false;
     }
-    NVBacklightOperation operation(adapter);
-    NVRMBacklightState state {};
-    {
-        NVScopedLock guard(adapter->backlightLock);
-        if (adapter->backlight.display != display || __atomic_load_n(&adapter->suspended, __ATOMIC_ACQUIRE)) {
-            return false;
-        }
-        state = adapter->backlight;
-        if (state.acpiLcdDev) {
-            state.acpiLcdDev->retain();
-            state.acpiLevels->retain();
-        }
-    }
-    bool ok = false;
-    if (state.backend == kNVRMBacklightNvkms) {
-        NVScopedLock guard(getNvkmsLock());
-        ok = ownsPanelLocked(adapter, display) && setNvkmsBacklightLocked(adapter, display, percent, restore);
-    } else if (nvkmsOwnsPanel(adapter, display)) {
-        if (state.backend == kNVRMBacklightEdpAux) {
-            ok = setEdpAuxBacklight(adapter, state, percent, restore);
-        } else if (state.backend == kNVRMBacklightAcpiLcd) {
-            ok = setAcpiLcdBacklight(adapter, state, percent);
-        }
-    }
-    releaseBacklight(state);
-    if (ok) {
-        NVScopedLock guard(adapter->backlightLock);
-        adapter->backlight.lastPercent = percent;
-    }
-    return ok;
+    return NVBacklightOperation(adapter).set(display, percent, restore);
 }
 
 }
