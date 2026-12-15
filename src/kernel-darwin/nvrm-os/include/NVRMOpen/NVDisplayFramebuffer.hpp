@@ -194,12 +194,14 @@ public:
         bool newSink;
         bool changed;
     };
+    enum class Scan { All, Retain, Assign };
     bool probe(NVRMOpenAdapter *adapter,
                uint32_t headIndex,
                bool ownsBootConsole,
                NvKmsKapiDisplay filterDisplay,
-               NVDisplayTopologySnapshot *outSnap);
-    Delta applySnapshot(const NVDisplayTopologySnapshot &snapshot);
+               NVDisplayTopologySnapshot *outSnap,
+               Scan scan = Scan::All);
+    Delta applySnapshot(const NVDisplayTopologySnapshot &snapshot, bool hotplug = false);
     static void clearAssignment(NVRMOpenAdapter *adapter, uint32_t headIndex);
     const OSSymbol *copyPreferenceKey(IOPCIDevice *pci) const;
     bool copyEdidBlock(uint32_t blockIndex, uint8_t outBlock[128]) const;
@@ -362,7 +364,11 @@ private:
     NVDisplayVblankController _vblank;
 
     NVDisplaySink sink() const { return {_topology.displayHandle(), _topology.signalFormat(), _panel.internal()}; }
-    void refreshDisplayState(NvKmsKapiDisplay filterDisplay, bool notifyListeners, bool forceNotify = false);
+    using Scan = NVDisplayTopologyController::Scan;
+    void refreshDisplayState(NvKmsKapiDisplay filterDisplay,
+                             bool notifyListeners,
+                             bool forceNotify = false,
+                             Scan scan = Scan::All);
     void stopControllers();
     IOReturn replayHead();
     void finishTransition(const NVHeadTeardownHandles &td);
@@ -388,7 +394,9 @@ public:
 
     bool hasAcceleratorBacking();
     void prepareDisplay();
-    void handleHotplugEvent(NvKmsKapiDisplay changedDisplay = 0);
+    static void refreshDisplays(NVRMOpenAdapter *adapter,
+                                NvKmsKapiDisplay changedDisplay,
+                                NVDADisplayFramebuffer *probe = nullptr);
     void clearTopologyAssignment();
     void handleSystemWake();
 

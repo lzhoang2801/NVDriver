@@ -372,9 +372,9 @@ IOReturn NVDC::handlePortCapability(void *outBuf, unsigned long *outSize) {
     } else if (port.hasDp) {
         pc->flags = 0x0003141BU;
         pc->flags2 = 0U;
-    } else {
+    } else if (port.hdmi6G) {
         pc->flags = 0x01000000U;
-        pc->flags2 = 0x0000000DU;
+        pc->flags2 = 0x00000009U;
     }
     *outSize = sizeof(AGDCPortCapability_t);
     return kIOReturnSuccess;

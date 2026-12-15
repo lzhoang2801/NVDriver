@@ -2205,14 +2205,7 @@ void NVRMOpen::nvkmsEventCallback(const struct NvKmsKapiEvent *event) {
     if (!__atomic_load_n(&adapter->numHeads, __ATOMIC_ACQUIRE)) {
         self->startDisplayClients(false);
     }
-    // A dynamic disconnect has no display payload, so refresh every head.
-    const uint32_t numHeads = __atomic_load_n(&adapter->numHeads, __ATOMIC_ACQUIRE);
-    for (uint32_t i = 0; i < numHeads && i < NVKMS_KAPI_MAX_HEADS; ++i) {
-        auto *fb = __atomic_load_n(&adapter->heads[i].framebuffer, __ATOMIC_ACQUIRE);
-        if (fb) {
-            fb->handleHotplugEvent(changed);
-        }
-    }
+    NVDADisplayFramebuffer::refreshDisplays(adapter, changed);
 }
 
 void NVRMOpen::populateConnectorTopology() {
@@ -2235,6 +2228,7 @@ void NVRMOpen::populateConnectorTopology() {
         return;
     }
 
+    const bool hdmi20 = NVRMOpenRegistry::rmDisplayHdmi20(_adapter);
     const uint32_t totalConn =
         (res->numConnectors <= NVKMS_KAPI_MAX_CONNECTORS) ? res->numConnectors : NVKMS_KAPI_MAX_CONNECTORS;
     for (uint32_t i = 0; i < totalConn; ++i) {
@@ -2244,6 +2238,7 @@ void NVRMOpen::populateConnectorTopology() {
         }
         NVRMConnectorEntry &ce = _adapter->connectors[_adapter->connectorCount++];
         ce.handle = ci.handle;
+        ce.type = ci.type;
         ce.physicalIndex = ci.physicalIndex;
         ce.signalFormat = ci.signalFormat;
         ce.numIncompatible = (ci.numIncompatibleConnectors <= NVKMS_KAPI_MAX_CONNECTORS) ? ci.numIncompatibleConnectors
@@ -2268,6 +2263,13 @@ void NVRMOpen::populateConnectorTopology() {
         }
         if (port != nullptr) {
             ce.portId = port->portId;
+            port->hdmi6G |= hdmi20 && ce.type == NVKMS_CONNECTOR_TYPE_HDMI;
+            NVRM_DBG("port[%u] physical=%u connector=%u type=%s signal=%u",
+                     ce.portId,
+                     ce.physicalIndex,
+                     ce.handle,
+                     NvKmsConnectorTypeString(ce.type),
+                     static_cast<unsigned>(ce.signalFormat));
             if (ci.signalFormat == NVKMS_CONNECTOR_SIGNAL_FORMAT_DP) {
                 port->hasDp = true;
             } else {
@@ -2434,6 +2436,7 @@ void NVRMOpen::stopDisplayClients() {
     }
 
     if (_adapter != nullptr) {
+        NVScopedLock guard(_adapter->displayTopologyLock);
         for (uint32_t h = 0; h < NVKMS_KAPI_MAX_HEADS; ++h) {
             __atomic_store_n(
                 &_adapter->heads[h].framebuffer, static_cast<NVDADisplayFramebuffer *>(nullptr), __ATOMIC_RELEASE);

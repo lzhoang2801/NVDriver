@@ -54,6 +54,7 @@ extern NvBool NV_API_CALL os_is_administrator(void);
 #include <ctrl/ctrl0000/ctrl0000gpu.h>
 #include <ctrl/ctrl0000/ctrl0000unix.h>
 #include <ctrl/ctrl0073/ctrl0073specific.h>
+#include <ctrl/ctrl0073/ctrl0073system.h>
 #include <ctrl/ctrl0073/ctrl0073dp.h>
 #include <ctrl/ctrl0080/ctrl0080fb.h>
 #include <ctrl/ctrl0080/ctrl0080gpu.h>
@@ -3048,6 +3049,30 @@ static uint16_t sampleLutInterpolated(
     return static_cast<uint16_t>(v0 +
                                  ((static_cast<int64_t>(v1) - static_cast<int64_t>(v0)) * static_cast<int64_t>(rem)) /
                                      static_cast<int64_t>(denom));
+}
+
+bool rmDisplayHdmi20(NVRMOpenAdapter *adapter) {
+    if (!adapter->rmDisplayCommon) {
+        return false;
+    }
+#ifdef DEBUG
+    if (gDebugLogging) {
+        NV0073_CTRL_SYSTEM_GET_SET_HOTPLUG_CONFIG_PARAMS hp {};
+        const auto status = rmControl(
+            adapter->rmClient, adapter->rmDisplayCommon, NV0073_CTRL_CMD_SYSTEM_GET_HOTPLUG_CONFIG, &hp, sizeof(hp));
+        NVRM_DBG("HPD status=%x irq=%x poll=%x events=%x attached=%x",
+                 status,
+                 hp.hotplugInterruptible,
+                 hp.hotplugPollable,
+                 hp.hotplugEventMask,
+                 hp.hotplugAlwaysAttached);
+    }
+#endif
+    NV0073_CTRL_SYSTEM_GET_CAPS_V2_PARAMS caps {};
+    return rmControl(
+               adapter->rmClient, adapter->rmDisplayCommon, NV0073_CTRL_CMD_SYSTEM_GET_CAPS_V2, &caps, sizeof(caps)) ==
+               NV_OK &&
+           NV0073_CTRL_SYSTEM_GET_CAP(caps.capsTbl, NV0073_CTRL_SYSTEM_CAPS_HDMI_2_0_SUPPORTED);
 }
 
 IOReturn rmDisplayI2cTransfer(NVRMOpenAdapter *adapter,

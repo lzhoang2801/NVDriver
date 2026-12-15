@@ -154,6 +154,7 @@ struct NVRMDisplayFlipScratch {
 
 struct NVRMConnectorEntry {
     NvKmsKapiConnector handle;
+    NvKmsConnectorType type;
     uint32_t physicalIndex;
     uint32_t portId; // 1-based physical port ID
     NvKmsConnectorSignalFormat signalFormat;
@@ -166,6 +167,7 @@ struct NVRMPhysicalPortEntry {
     uint32_t physicalIndex;
     bool hasDp;
     bool hasNonDp;
+    bool hdmi6G;
     bool internal;
     bool connected;
     NvKmsConnectorSignalFormat activeSignalFormat;
@@ -758,6 +760,7 @@ bool nvkmsQueryDpyAttribute(NVRMOpenAdapter *adapter,
                             int64_t *outValue);
 void nvkmsNotifyHeadEvent(NVRMOpenAdapter *adapter, uint32_t headIndex, uint32_t eventType, uint64_t data);
 
+bool rmDisplayHdmi20(NVRMOpenAdapter *adapter);
 IOReturn rmDisplayI2cTransfer(NVRMOpenAdapter *adapter,
                               uint32_t displayId,
                               uint8_t addr8Bit,

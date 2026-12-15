@@ -210,11 +210,11 @@ IOReturn NVDADisplayFramebuffer::setAttributeForConnection(IOIndex connectIndex,
     case kConnectionPower:
         return changePower(value == kIODisplayPowerStateOff);
     case kConnectionProbe:
-        refreshDisplayState(0, true, true);
+        refreshDisplays(_adapter, 0, this);
         return kIOReturnSuccess;
     case kConnectionHandleDisplayPortEvent:
         if (value == kIODPEventStart || value == kIODPEventForceRetrain) {
-            refreshDisplayState(0, true);
+            refreshDisplays(_adapter, 0);
         }
         return kIOReturnSuccess;
     case kConnectionPostWake:

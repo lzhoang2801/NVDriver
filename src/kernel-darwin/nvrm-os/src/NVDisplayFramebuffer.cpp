@@ -150,7 +150,8 @@ void NVDADisplayFramebuffer::finishTransition(const NVHeadTeardownHandles &td) {
 
 void NVDADisplayFramebuffer::refreshDisplayState(NvKmsKapiDisplay filterDisplay,
                                                  bool notifyListeners,
-                                                 bool forceNotify) {
+                                                 bool forceNotify,
+                                                 Scan scan) {
     // Serialize each head through registry publication without blocking framebuffer readers during discovery.
     auto refreshGuard = _topology.serializeRefresh();
     if (_stopping) {
@@ -161,7 +162,7 @@ void NVDADisplayFramebuffer::refreshDisplayState(NvKmsKapiDisplay filterDisplay,
         return;
     }
 
-    const bool probed = _topology.probe(_adapter, _headIndex, _head.ownsBootConsole(), filterDisplay, snap);
+    const bool probed = _topology.probe(_adapter, _headIndex, _head.ownsBootConsole(), filterDisplay, snap, scan);
     if (!probed && (notifyListeners || !_head.hasBootRange())) {
         IOFree(snap, sizeof(*snap));
         return;
@@ -172,7 +173,8 @@ void NVDADisplayFramebuffer::refreshDisplayState(NvKmsKapiDisplay filterDisplay,
     IOService *retired = nullptr;
     NVScopedLock fbGuard(_fbLock);
     const bool identityChanged = _panel.internal() != snap->internal;
-    const auto delta = _topology.applySnapshot(*snap);
+    const bool busChanged = _pmRegistered && _topology.signalFormat() != snap->signalFormat;
+    const auto delta = _topology.applySnapshot(*snap, filterDisplay && filterDisplay == snap->displayHandle);
     const bool panelChanged = _panel.applyPanel(snap->internal, hasBacklight, brightness, delta.newSink, retired);
     const bool changed = delta.changed || panelChanged;
     if (delta.newSink || !snap->connected) {
@@ -189,6 +191,9 @@ void NVDADisplayFramebuffer::refreshDisplayState(NvKmsKapiDisplay filterDisplay,
     finishTransition(td);
     fbGuard.unlock();
 
+    if (busChanged) {
+        NVDisplayTopologyController::publishBus(this, snap->signalFormat);
+    }
     if (identityChanged) {
         if (snap->internal) {
             uint32_t type = 2;
@@ -222,8 +227,32 @@ void NVDADisplayFramebuffer::refreshDisplayState(NvKmsKapiDisplay filterDisplay,
     }
 }
 
-void NVDADisplayFramebuffer::handleHotplugEvent(NvKmsKapiDisplay changedDisplay) {
-    refreshDisplayState(changedDisplay, true);
+void NVDADisplayFramebuffer::refreshDisplays(NVRMOpenAdapter *adapter,
+                                             NvKmsKapiDisplay changedDisplay,
+                                             NVDADisplayFramebuffer *probe) {
+    NVDADisplayFramebuffer *heads[NVKMS_KAPI_MAX_HEADS] {};
+    {
+        NVScopedLock guard(adapter->displayTopologyLock);
+        const uint32_t count = __atomic_load_n(&adapter->numHeads, __ATOMIC_ACQUIRE);
+        for (uint32_t h = 0; h < count && h < NVKMS_KAPI_MAX_HEADS; ++h) {
+            heads[h] = __atomic_load_n(&adapter->heads[h].framebuffer, __ATOMIC_ACQUIRE);
+            if (heads[h]) {
+                heads[h]->retain();
+            }
+        }
+    }
+    // Release stale assignments before any head can claim a sibling on the same socket.
+    for (auto *fb : heads) {
+        if (fb) {
+            fb->refreshDisplayState(changedDisplay, true, fb == probe, Scan::Retain);
+        }
+    }
+    for (auto *fb : heads) {
+        if (fb) {
+            fb->refreshDisplayState(changedDisplay, true, fb == probe, Scan::Assign);
+            fb->release();
+        }
+    }
 }
 
 void NVDADisplayFramebuffer::clearTopologyAssignment() { _topology.clearAssignment(_adapter, _headIndex); }
@@ -292,14 +321,15 @@ IOReturn NVDADisplayFramebuffer::enableController() {
     setProperty(kIOFBProbeOptionsKey, 0ULL, 32);
 
     NVDisplayModeCatalog::publishLimits(this, _adapter->nvkmsResInfo);
-    NVScopedLock guard(_fbLock);
-    const auto signal = _topology.signalFormat();
-    guard.unlock();
-    NVDisplayTopologyController::publishBus(this, signal);
-    if (_pmRegistered) {
-        return replayHead();
+    {
+        auto refresh = _topology.serializeRefresh();
+        if (_pmRegistered) {
+            refresh.unlock();
+            return replayHead();
+        }
+        NVDisplayTopologyController::publishBus(this, _topology.signalFormat());
+        _pmRegistered = true;
     }
-    _pmRegistered = true;
     registerPowerDriver(this, kNVFBPowerStates, 3);
     temporaryPowerClampOn();
     changePowerStateTo(1);

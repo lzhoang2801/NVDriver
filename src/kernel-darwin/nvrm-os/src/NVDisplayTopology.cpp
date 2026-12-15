@@ -90,7 +90,8 @@ bool NVDisplayTopologyController::probe(NVRMOpenAdapter *adapter,
                                         uint32_t headIndex,
                                         bool ownsBootConsole,
                                         NvKmsKapiDisplay filterDisplay,
-                                        NVDisplayTopologySnapshot *outSnap) {
+                                        NVDisplayTopologySnapshot *outSnap,
+                                        Scan scan) {
     if (adapter == nullptr ||
         outSnap == nullptr ||
         headIndex >= adapter->numHwHeads ||
@@ -121,6 +122,10 @@ bool NVDisplayTopologyController::probe(NVRMOpenAdapter *adapter,
             break;
         }
         const NvKmsKapiDisplay prevAssigned = adapter->headAssignedDisplay[headIndex];
+
+        if ((scan == Scan::Retain && !prevAssigned) || (scan == Scan::Assign && prevAssigned)) {
+            break;
+        }
 
         // Skip untouched active heads when an unrelated display fires a hotplug event.
         if (filterDisplay &&
@@ -162,7 +167,8 @@ bool NVDisplayTopologyController::probe(NVRMOpenAdapter *adapter,
 
         // Keep a live assignment, then prefer the firmware boot output, then the internal panel, then external outputs.
         const bool hasPass0 = preferredDisplay != 0 || bootDisplays != 0U;
-        for (uint32_t pass = hasPass0 ? 0U : 1U; pass < 3U && !outSnap->connected; ++pass) {
+        for (uint32_t pass = hasPass0 ? 0U : 1U; pass < (scan == Scan::Retain ? 1U : 4U) && !outSnap->connected;
+             ++pass) {
             for (NvU32 i = 0; i < numDisplays; ++i) {
                 const NvKmsKapiDisplay dpy = scratch->displays[i];
                 const bool preferred = preferredDisplay ? (dpy == preferredDisplay) : ((bootDisplays & dpy) != 0U);
@@ -182,13 +188,21 @@ bool NVDisplayTopologyController::probe(NVRMOpenAdapter *adapter,
                     continue;
                 }
 
-                if (!kapi.getStaticDisplayInfo(dev, dpy, &scratch->si) || !(scratch->si.headMask & (1U << headIndex))) {
+                if (!kapi.getStaticDisplayInfo(dev, dpy, &scratch->si)) {
+                    if (scan == Scan::Retain) {
+                        IOFree(scratch, sizeof(*scratch));
+                        return false;
+                    }
+                    continue;
+                }
+                if (!(scratch->si.headMask & (1U << headIndex))) {
                     continue;
                 }
                 const NVRMConnectorEntry *connector = nullptr;
                 const auto port = findConnectorInfo(adapter, scratch->si.connectorHandle, &connector);
                 const bool panel = isInternalPanel(scratch->si, connector);
-                if ((pass == 1 && !panel) || (pass == 2 && panel)) {
+                const bool analog = connector && connector->signalFormat == NVKMS_CONNECTOR_SIGNAL_FORMAT_VGA;
+                if (pass && pass != (panel ? 1U : analog ? 3U : 2U)) {
                     continue;
                 }
                 if (scratch->si.internal && (!panel || !NVRMOpenRegistry::nvkmsOwnsPanel(adapter, dpy))) {
@@ -208,7 +222,14 @@ bool NVDisplayTopologyController::probe(NVRMOpenAdapter *adapter,
 
                 memset(&scratch->dyn, 0, sizeof(scratch->dyn));
                 scratch->dyn.handle = dpy;
-                if (!kapi.getDynamicDisplayInfo(dev, &scratch->dyn) || !scratch->dyn.connected) {
+                if (!kapi.getDynamicDisplayInfo(dev, &scratch->dyn)) {
+                    if (scan == Scan::Retain) {
+                        IOFree(scratch, sizeof(*scratch));
+                        return false;
+                    }
+                    continue;
+                }
+                if (!scratch->dyn.connected) {
                     continue;
                 }
 
@@ -244,15 +265,23 @@ bool NVDisplayTopologyController::probe(NVRMOpenAdapter *adapter,
     return probed;
 }
 
-NVDisplayTopologyController::Delta NVDisplayTopologyController::applySnapshot(const NVDisplayTopologySnapshot &snap) {
-    const bool newSink = _displayHandle != snap.displayHandle || _connectorHandle != snap.connectorHandle;
+NVDisplayTopologyController::Delta NVDisplayTopologyController::applySnapshot(const NVDisplayTopologySnapshot &snap,
+                                                                              bool hotplug) {
+    const auto length =
+        snap.edidLength <= sizeof(_edidData) ? snap.edidLength : static_cast<uint32_t>(sizeof(_edidData));
+    const bool newSink = _displayHandle != snap.displayHandle ||
+                         _connectorHandle != snap.connectorHandle ||
+                         _signalFormat != snap.signalFormat ||
+                         _edidLength != length ||
+                         memcmp(_edidData, snap.edidData, length) ||
+                         (hotplug && snap.connected);
     const bool changed = newSink || _connected != snap.connected;
     _connected = snap.connected;
     _displayHandle = snap.displayHandle;
     _connectorHandle = snap.connectorHandle;
     _portId = snap.portId;
     _signalFormat = snap.signalFormat;
-    _edidLength = snap.edidLength <= sizeof(_edidData) ? snap.edidLength : sizeof(_edidData);
+    _edidLength = length;
     if (_edidLength > 0) {
         memcpy(_edidData, snap.edidData, _edidLength);
     }
