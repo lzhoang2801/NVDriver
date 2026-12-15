@@ -3084,7 +3084,7 @@ static uint16_t fixed16ToFp16(int64_t v) {
         return 0x0000U;
     }
     const uint16_t sign = (v < 0LL) ? 0x8000U : 0x0000U;
-    uint64_t mag = (v < 0LL) ? static_cast<uint64_t>(-v) : static_cast<uint64_t>(v);
+    uint64_t mag = (v < 0LL) ? (0ULL - static_cast<uint64_t>(v)) : static_cast<uint64_t>(v);
     // Clamp to max finite IEEE FP16 (65504.0).
     if (mag >= (65504ULL << 16)) {
         return static_cast<uint16_t>(sign | 0x7BFFU);
@@ -4046,6 +4046,7 @@ void nvkmsFreeHeadAuxSurfaces(NVRMOpenAdapter *adapter, uint32_t headIndex, stru
     head.pendingOlut = decltype(head.pendingOlut) {};
     head.olutEnabled = false;
     head.olutOwnedByPipe = false;
+    head.lastLoggedOlutTf = 0xFFU;
     head.ilutEnabled = false;
     if (retainedDev) {
         releaseNvkmsDevice(adapter);
@@ -4162,77 +4163,6 @@ static bool repeatPrimary(const NVRMHeadDisplayState &head, NvKmsKapiHeadRequest
     lc.flags.srcWHChanged = NV_TRUE;
     lc.flags.dstXYChanged = NV_TRUE;
     lc.flags.dstWHChanged = NV_TRUE;
-    return true;
-}
-
-bool nvkmsPopulatePrimaryLayerForModesetLocked(const NVRMHeadDisplayState &head,
-                                               struct NvKmsKapiHeadRequestedConfig &hc) {
-    const uint32_t pIdx = NVKMS_KAPI_LAYER_PRIMARY_IDX;
-    const NVRMDisplaySurfaceHandle *cached = head.activeCachedSurf[pIdx];
-    struct NvKmsKapiSurface *primarySurf = cached ? cached->surf : head.scanoutSurf;
-    if (primarySurf == nullptr) {
-        return false;
-    }
-    struct NvKmsKapiLayerRequestedConfig &primary = hc.layerRequestedConfig[pIdx];
-    primary.config.surface = primarySurf;
-    primary.config.compParams.compMode = NVKMS_COMPOSITION_BLENDING_MODE_OPAQUE;
-    primary.config.rrParams.rotation = head.layerRotation;
-    primary.config.minPresentInterval = 1U;
-    if (cached != nullptr && head.primaryViewport.srcWidth > 0U && head.primaryViewport.srcHeight > 0U &&
-        head.primaryViewport.dstWidth > 0U && head.primaryViewport.dstHeight > 0U) {
-        primary.config.srcX = head.primaryViewport.srcX;
-        primary.config.srcY = head.primaryViewport.srcY;
-        primary.config.srcWidth = head.primaryViewport.srcWidth;
-        primary.config.srcHeight = head.primaryViewport.srcHeight;
-        primary.config.dstX = head.primaryViewport.dstX;
-        primary.config.dstY = head.primaryViewport.dstY;
-        primary.config.dstWidth = head.primaryViewport.dstWidth;
-        primary.config.dstHeight = head.primaryViewport.dstHeight;
-    } else {
-        const uint32_t srcW =
-            cached ? cached->width
-                   : ((head.activeScanoutWidth > 0U) ? head.activeScanoutWidth : head.activeMode.timings.hVisible);
-        const uint32_t srcH =
-            cached ? cached->height
-                   : ((head.activeScanoutHeight > 0U) ? head.activeScanoutHeight : head.activeMode.timings.vVisible);
-        const uint32_t dstW = (head.activeMode.timings.hVisible > 0U) ? head.activeMode.timings.hVisible : srcW;
-        const uint32_t dstH = (head.activeMode.timings.vVisible > 0U) ? head.activeMode.timings.vVisible : srcH;
-        primary.config.srcX = 0U;
-        primary.config.srcY = 0U;
-        primary.config.srcWidth = static_cast<NvU16>(srcW);
-        primary.config.srcHeight = static_cast<NvU16>(srcH);
-        primary.config.dstX = 0;
-        primary.config.dstY = 0;
-        primary.config.dstWidth = static_cast<NvU16>(dstW);
-        primary.config.dstHeight = static_cast<NvU16>(dstH);
-    }
-    primary.flags.surfaceChanged = NV_TRUE;
-    primary.flags.srcXYChanged = NV_TRUE;
-    primary.flags.srcWHChanged = NV_TRUE;
-    primary.flags.dstXYChanged = NV_TRUE;
-    primary.flags.dstWHChanged = NV_TRUE;
-
-    if (head.layerFmtSwapActive[pIdx]) {
-        const bool isXr = (cached != nullptr && cached->pixelFormat == NVRM_DISPLAY_FMT_X2B10G10R10_XR);
-        primary.config.matrixOverrides.fmtCtm = makeSwapRbCscMatrix(isXr);
-        primary.config.matrixOverrides.enabled.fmtCtm = NV_TRUE;
-        primary.flags.matrixOverridesChanged = NV_TRUE;
-    }
-    if (head.layerWasFp16[pIdx] || (cached != nullptr && cached->isFp16)) {
-        primary.config.inputTf = NVKMS_INPUT_TF_LINEAR;
-        primary.config.inputColorSpace = NVKMS_INPUT_COLOR_SPACE_SCRGB;
-        primary.config.ilut.enabled = NV_FALSE;
-        primary.flags.inputTfChanged = NV_TRUE;
-        primary.flags.inputColorSpaceChanged = NV_TRUE;
-        primary.flags.ilutChanged = NV_TRUE;
-    } else if (head.ilutEnabled && head.ilutSurf[head.ilutSlot] != nullptr) {
-        primary.config.ilut.enabled = NV_TRUE;
-        primary.config.ilut.lutSurface = head.ilutSurf[head.ilutSlot];
-        primary.config.ilut.offset = 0;
-        primary.config.ilut.vssSegments = head.ilutVssSegments;
-        primary.config.ilut.lutEntries = head.ilutEntries;
-        primary.flags.ilutChanged = NV_TRUE;
-    }
     return true;
 }
 
@@ -4460,17 +4390,20 @@ IOReturn nvkmsDisplayFlipEx(NVRMOpenAdapter *adapter, const NVRMDisplayFlipReque
                                   &lutEntries,
                                   false,
                                   olutTf)) {
-            static uint8_t sLastLoggedTf[NVKMS_KAPI_MAX_HEADS] {};
-            if (sLastLoggedTf[req->headIndex] != static_cast<uint8_t>(olutTf)) {
-                sLastLoggedTf[req->headIndex] = static_cast<uint8_t>(olutTf);
-                const uint32_t inEnd = (req->postLut.green != nullptr && req->postLut.entryCount > 0U)
-                                           ? req->postLut.green[req->postLut.entryCount - 1U]
-                                           : 0U;
+            if (head.lastLoggedOlutTf != static_cast<uint8_t>(olutTf)) {
+                head.lastLoggedOlutTf = static_cast<uint8_t>(olutTf);
+                const uint16_t *logCh = req->postLut.green
+                                            ? req->postLut.green
+                                            : (req->postLut.red ? req->postLut.red : req->postLut.blue);
+                const uint32_t inEnd =
+                    (logCh != nullptr && req->postLut.entryCount > 0U)
+                        ? nvNormLutSample16(logCh, req->postLut.entryCount - 1U, req->postLut.bitWidth)
+                        : 0U;
                 const uint32_t outEnd =
                     (olutTf == NV_LUT_TF_SRGB_TO_PQ)
                         ? nvSrgbUnorm16ToPqUnorm16(static_cast<uint16_t>(inEnd))
                         : ((olutTf == NV_LUT_TF_LINEAR_TO_PQ) ? 65535U : inEnd);
-                NVRM_LOG("head[%u]: OLUT hdrSt2084=%d tfMode=%u inEnd=%u outEnd=%u",
+                NVRM_DBG("head[%u]: OLUT hdrSt2084=%d tfMode=%u inEnd=%u outEnd=%u",
                          req->headIndex,
                          st2084Active ? 1 : 0,
                          static_cast<uint32_t>(olutTf),
@@ -4675,7 +4608,7 @@ IOReturn nvkmsDisplayFlipEx(NVRMOpenAdapter *adapter, const NVRMDisplayFlipReque
     if (req->commit) {
         head.acceptPresentation(hc);
         if (req->hasPostLut) {
-            head.olutOwnedByPipe = (req->postLut.enabled != 0U);
+            head.olutOwnedByPipe = (hc.modeSetConfig.olut.enabled != NV_FALSE);
         }
         flipSeq = head.flip.accept(expected);
         // A native pipe may terminate while the head is still reading its prepared resources.

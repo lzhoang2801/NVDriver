@@ -35,8 +35,6 @@ struct NVDisplayModeEntry {
     uint16_t vrrMaxStretch;
     uint16_t vrrMaxShrink;
     uint32_t scalerFlags;
-    uint32_t hInset;
-    uint32_t vInset;
     struct NvKmsKapiDisplayMode kapiMode;
 };
 
@@ -126,7 +124,6 @@ private:
     NVPanelParameters *_panelHandler = nullptr;
     friend class NVPanelParameters;
     bool _vrrSupported = false;
-    bool _vrrEnabled = false;
     bool _vrrAttrEnabled = false;
     bool _modeVrrActive = false;
     enum NvKmsDpyVRRType _vrrType = NVKMS_DPY_VRR_TYPE_NONE;
@@ -141,7 +138,6 @@ private:
     bool _modeHdrActive = false;
     uint16_t _activeColorimetry = kIOColorimetryNativeRGB;
     uint16_t _activeDynamicRange = kIODynamicRangeSDR;
-    enum NvKmsRotation _activeRotation = NVKMS_ROTATION_0;
     bool _ownsBootConsole = false;
     bool _usingBootConsoleFallback = false;
     bool _dpmsOff = false;
@@ -190,7 +186,10 @@ private:
     IOReturn applyNvkmsDpms(bool dpmsOff, NVHeadTeardownHandles &td);
     IOReturn commitOlutUpdate();
     void refreshLinkColor();
-    IOReturn commitHdrUpdate(bool enabled, NvKmsInfoFrameEOTF eotf, const NvKmsHDRStaticMetadata &metadata);
+    IOReturn commitHdrUpdate(bool enabled,
+                             NvKmsInfoFrameEOTF eotf,
+                             const NvKmsHDRStaticMetadata &metadata,
+                             NVHeadTeardownHandles &td);
     bool disableNvkmsHeadLocked(NVHeadTeardownHandles &td);
     void releaseHeadTeardownHandles(const NVHeadTeardownHandles &td);
     IODeviceMemory *copyScanoutRangeLocked();
@@ -215,7 +214,7 @@ public:
     void handleSystemWake();
 
     uint32_t getHeadIndex() const { return _headIndex; }
-    bool isInternalPanel() const;
+    bool isInternalDisplay() const;
     bool isDisplayConnected() const;
     bool isVrrSupported() const;
     bool copyAgdcLinkInfo(IODisplayModeID *outModeId,
@@ -337,14 +336,18 @@ private:
     const OSSymbol *_commitKey = nullptr;
     const OSSymbol *_capStringKey = nullptr;
     bool _brightnessSupported = false;
+    uint32_t _generation = 0U;
+    uint32_t _probeAttempts = 0U;
     uint16_t _maxBrightness = 100U;
     uint16_t _currentBrightness = 0U;
 
 public:
     static NVDisplayParameterHandler *withFramebuffer(NVDADisplayFramebuffer *fb);
     void detachFramebuffer();
+    void resetForDisplayChange();
     void refreshBrightness();
 
+    virtual void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
     virtual void free() APPLE_KEXT_OVERRIDE;
     virtual bool setDisplay(IODisplay *display) APPLE_KEXT_OVERRIDE;
     virtual bool doIntegerSet(OSDictionary *params, const OSSymbol *paramName, UInt32 value) APPLE_KEXT_OVERRIDE;

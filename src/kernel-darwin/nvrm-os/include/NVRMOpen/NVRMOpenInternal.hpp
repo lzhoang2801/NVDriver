@@ -256,6 +256,7 @@ struct NVRMHeadDisplayState {
     uint32_t olutVssSegments;
     bool olutEnabled;
     bool olutOwnedByPipe;
+    uint8_t lastLoggedOlutTf;
     struct NvKmsKapiMemory *ilutMem[2];
     struct NvKmsKapiSurface *ilutSurf[2];
     void *ilutCpu[2];
@@ -670,8 +671,6 @@ void nvkmsDisplaySurfaceRetain(NVRMDisplaySurfaceHandle *surface);
 void nvkmsDisplaySurfaceDestroy(NVRMOpenAdapter *adapter, NVRMDisplaySurfaceHandle *surface);
 IOReturn nvkmsCommitAuxLocked(NVRMOpenAdapter *adapter, uint32_t headIndex, struct NvKmsKapiDevice *dev);
 IOReturn nvkmsCommitVrrStateLocked(NVRMOpenAdapter *adapter, uint32_t headIndex, struct NvKmsKapiDevice *dev);
-bool nvkmsPopulatePrimaryLayerForModesetLocked(const NVRMHeadDisplayState &head,
-                                               struct NvKmsKapiHeadRequestedConfig &hc);
 IOReturn nvkmsDisplayFlipEx(NVRMOpenAdapter *adapter, const NVRMDisplayFlipRequestEx *req);
 uint64_t nvkmsDisplayGetCompletedFlipSeq(NVRMOpenAdapter *adapter, uint32_t headIndex);
 bool nvkmsDisplaySemaphoreTryInit(NVRMOpenAdapter *adapter, uint32_t semIndex);

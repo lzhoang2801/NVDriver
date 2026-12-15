@@ -1022,11 +1022,7 @@ bool nvkmsQueryDpyDynamicData(NVRMOpenAdapter *adapter,
                               bool *outSupportsHdr,
                               uint32_t *outMaxPixelClockKHz,
                               NvKmsDpyOutputColorFormatInfo *outColorFormats) {
-    if (adapter == nullptr ||
-        displayHandle == 0 ||
-        adapter->nvkmsQueryOpen == nullptr ||
-        adapter->nvkmsQueryDevHandle == 0 ||
-        adapter->nvkmsQueryDispHandle == 0) {
+    if (adapter == nullptr || displayHandle == 0) {
         return false;
     }
     IOLock *kmsLock = getNvkmsLock();
@@ -1038,21 +1034,15 @@ bool nvkmsQueryDpyDynamicData(NVRMOpenAdapter *adapter,
     if (params == nullptr) {
         return false;
     }
-    params->request.deviceHandle = adapter->nvkmsQueryDevHandle;
-    params->request.dispHandle = adapter->nvkmsQueryDispHandle;
     params->request.dpyId = nvNvU32ToDpyId(displayHandle);
 
-    NvBool ok = NV_FALSE;
-    IOLockLock(kmsLock);
-    if (adapter->nvkmsQueryOpen != nullptr && adapter->nvkmsQueryOpen->nvkmsData != nullptr) {
-        ok = nvKmsIoctl(adapter->nvkmsQueryOpen->nvkmsData,
-                        NVKMS_IOCTL_QUERY_DPY_DYNAMIC_DATA,
-                        reinterpret_cast<NvU64>(params),
-                        sizeof(*params));
+    bool ok = false;
+    {
+        NVScopedLock guard(kmsLock);
+        ok = displayIoctlLocked(adapter, NVKMS_IOCTL_QUERY_DPY_DYNAMIC_DATA, *params);
     }
-    IOLockUnlock(kmsLock);
 
-    const bool valid = (ok != NV_FALSE) && (params->reply.connected != NV_FALSE);
+    const bool valid = ok && (params->reply.connected != NV_FALSE);
     if (valid) {
         if (outVrrType != nullptr) {
             *outVrrType = params->reply.vrrType;

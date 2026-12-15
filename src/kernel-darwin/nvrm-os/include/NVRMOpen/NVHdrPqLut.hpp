@@ -298,33 +298,37 @@ static inline uint16_t nvLinearUnorm16ToPqUnorm16(uint16_t v) {
 }
 
 static inline uint16_t nvNormLutSample16(const uint16_t *table, uint32_t idx, uint32_t bitWidth) {
+    if (bitWidth == 0U) {
+        return 0U;
+    }
     const uint32_t raw = table[idx];
     if (bitWidth >= 16U) {
         return static_cast<uint16_t>(raw);
     }
     const uint32_t maxIn = (1U << bitWidth) - 1U;
-    return static_cast<uint16_t>((raw * 65535U + (maxIn / 2U)) / maxIn);
+    const uint32_t clamped = (raw > maxIn) ? maxIn : raw;
+    return static_cast<uint16_t>((clamped * 65535U + (maxIn / 2U)) / maxIn);
 }
 
-// Distinguish an already-PQ-encoded OLUT (steeply concave-down: mid/end >= 0.63 and ~1% input >= 0.05*end)
-// from an sRGB/gamma OLUT scaled by SDR_nits/10000 (mid/end <= 0.55 and ~1% input < 0.01*end).
+// Distinguish an already-PQ-encoded OLUT (steeply concave-down: mid/end >= 0.78 and ~1% input >= 0.15*end)
+// from an sRGB/gamma OLUT (pure sRGB has mid/end ~0.735, low/end ~0.100; SDR-scaled sRGB is even lower).
 static inline bool nvLutLooksAlreadyPq(const uint16_t *r,
                                        const uint16_t *g,
                                        const uint16_t *b,
                                        uint32_t entryCount,
                                        uint32_t bitWidth) {
     const uint16_t *ch = (g != nullptr) ? g : ((r != nullptr) ? r : b);
-    if (ch == nullptr || entryCount < 16U) {
+    if (ch == nullptr || entryCount < 16U || bitWidth == 0U) {
         return false;
     }
     const uint32_t end = nvNormLutSample16(ch, entryCount - 1U, bitWidth);
-    if (end < 4096U) {
+    if (end < 256U) {
         return false;
     }
     const uint32_t mid = nvNormLutSample16(ch, entryCount / 2U, bitWidth);
     const uint32_t lowIdx = (entryCount >= 100U) ? (entryCount / 100U) : 1U;
     const uint32_t low = nvNormLutSample16(ch, lowIdx, bitWidth);
-    return (mid * 100U >= end * 63U) && (low * 100U >= end * 5U);
+    return (mid * 100U >= end * 78U) && (low * 100U >= end * 15U);
 }
 
 } // namespace NVRMOpenRegistry

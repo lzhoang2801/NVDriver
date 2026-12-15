@@ -567,7 +567,7 @@ static uint16_t f32BitsToFp16(uint32_t bits) {
         const uint32_t mant = (1U << 23) | frac;
         const uint32_t shift = static_cast<uint32_t>(-14 - unbiased) + 13U;
         const uint32_t sub = (mant + (1U << (shift - 1U))) >> shift;
-        return static_cast<uint16_t>(sign | (sub & 0x03FFU));
+        return static_cast<uint16_t>(sign | sub);
     }
     const uint32_t hExp = static_cast<uint32_t>(unbiased + 15);
     uint32_t hMant = (frac + 0x00001000U) >> 13;
@@ -1037,7 +1037,9 @@ static bool translateFramebufferFormat(uint32_t pipeFormat, uint16_t bytesPerPix
     } else if (pipeFormat == 4U && (bytesPerPixel == 4U || bytesPerPixel == 8U)) {
         *format = bytesPerPixel == 8U ? NVRM_DISPLAY_FMT_RF16GF16BF16AF16 : NVRM_DISPLAY_FMT_A8R8G8B8;
     } else {
+#ifdef DEBUG
         NVGFX_LOG("translateFramebufferFormat unsupported pipeFormat=0x%x bpp=%u", pipeFormat, bytesPerPixel);
+#endif
         return false;
     }
     return true;
@@ -1111,10 +1113,12 @@ void NVDisplayPipe::enableTransactionInterrupt() {
         seq = _activeTxnSeq;
         quiesced = seq != 0ULL && _quiescedThrough >= seq;
     }
+    NVRMOpenAdapter *adapter = _accel->getRmAdapter();
     if (quiesced ||
         __atomic_load_n(&_poweredOff, __ATOMIC_ACQUIRE) ||
         __atomic_load_n(&_modeChanging, __ATOMIC_ACQUIRE) ||
-        (seq && nvrm_kpi_display_get_completed_flip_seq(_accel->getRmAdapter(), _headIndex) >= seq)) {
+        (seq && nvrm_kpi_display_get_completed_flip_seq(adapter, _headIndex) >= seq) ||
+        (!seq && adapter && !nvrm_kpi_display_is_flip_pending(adapter, _headIndex))) {
         signalTransactionInterrupt(nullptr);
     }
 }
@@ -1241,15 +1245,14 @@ IOReturn NVDisplayPipe::executeTransaction(IOAccelDisplayPipeTransaction2 *txn, 
     static constexpr uint64_t kDirtyPreCscVid = 0x200ULL;
     static constexpr uint64_t kDirtyPostCscVid = 0x400ULL;
     if (dirtyBits & (kDirtyPlane1Gamma | kDirtyPreCscVid | kDirtyPostCscVid)) {
-        static uint32_t sRejectedDirtyMask = 0U;
-        const uint32_t bit = static_cast<uint32_t>(dirtyBits & 0xFFFFULL);
-        if ((sRejectedDirtyMask & bit) != bit) {
-            sRejectedDirtyMask |= bit;
+#ifdef DEBUG
+        if (displayDebugEnabled()) {
             NVGFX_LOG("head[%u] executeTransaction rejected dirtyBits=0x%llx commit=%d",
                       _headIndex,
                       dirtyBits,
                       commit ? 1 : 0);
         }
+#endif
         return kIOReturnUnsupported;
     }
 
@@ -1379,11 +1382,10 @@ IOReturn NVDisplayPipe::executeTransaction(IOAccelDisplayPipeTransaction2 *txn, 
     }
 
     uint64_t flipSeq = 0ULL;
-    bool vrrFlip = false;
     req->headIndex = _headIndex;
     req->commit = commit ? 1U : 0U;
     req->outFlipSeq = &flipSeq;
-    req->outVrrFlip = &vrrFlip;
+    req->outVrrFlip = nullptr;
 
     req->readerOwner = static_cast<OSObject *>(this);
     IOReturn rc = prepRc;
@@ -1434,42 +1436,25 @@ IOReturn NVDisplayPipe::executeTransaction(IOAccelDisplayPipeTransaction2 *txn, 
 #endif
     if (commit && rc == kIOReturnSuccess) {
 #ifdef DEBUG
-        if (displayDebugEnabled()) {
-            static uint32_t sLastFmt = 0U;
-            static uint32_t sLastCscDiag = 0U;
-            static uint32_t sLastPostSig = 0U;
-            const uint32_t cscDiag = req->hasCscMatrix ? static_cast<uint32_t>(req->cscMatrix.m[0][0]) : sLastCscDiag;
-            const uint32_t postSig =
-                req->hasPostLut ? ((post1Log >> 8) | ((postMidLog >> 8) << 8) | ((postEndLog >> 8) << 16))
-                                : sLastPostSig;
-            const bool fmtChanged = (plane0Fmt != 0U && plane0Fmt != sLastFmt);
-            const bool cscChanged = (req->hasCscMatrix && cscDiag != sLastCscDiag);
-            const bool isLinearFade = (postEndLog > 0U && postEndLog < 65000U &&
-                                       postMidLog * 2U + 64U >= postEndLog && postMidLog * 2U <= postEndLog + 64U);
-            const bool postShapeChanged = (req->hasPostLut && postSig != sLastPostSig && !isLinearFade);
-            if (fmtChanged || cscChanged || postShapeChanged) {
-                if (plane0Fmt != 0U) sLastFmt = plane0Fmt;
-                if (req->hasCscMatrix) sLastCscDiag = cscDiag;
-                if (req->hasPostLut) sLastPostSig = postSig;
-                NVGFX_LOG("head[%u] pipe dirty=0x%llx fmt=0x%08x csc=%u(diag=0x%x,0x%x,0x%x) pre=%u(cnt=%u,mid=0x%x,end=0x%x) post=%u(cnt=%u,i1=%u,i10=%u,mid=%u,end=%u)",
-                          _headIndex,
-                          dirtyBits,
-                          plane0Fmt,
-                          req->hasCscMatrix,
-                          static_cast<uint32_t>(req->cscMatrix.m[0][0]),
-                          static_cast<uint32_t>(req->cscMatrix.m[1][1]),
-                          static_cast<uint32_t>(req->cscMatrix.m[2][2]),
-                          req->hasPreLut,
-                          preCntLog,
-                          preMidLog,
-                          preEndLog,
-                          req->hasPostLut,
-                          postCntLog,
-                          post1Log,
-                          post10Log,
-                          postMidLog,
-                          postEndLog);
-            }
+        if (displayDebugEnabled() && (req->hasCscMatrix || req->hasPreLut || req->hasPostLut)) {
+            NVGFX_LOG("head[%u] pipe dirty=0x%llx fmt=0x%08x csc=%u(diag=0x%x,0x%x,0x%x) pre=%u(cnt=%u,mid=0x%x,end=0x%x) post=%u(cnt=%u,i1=%u,i10=%u,mid=%u,end=%u)",
+                      _headIndex,
+                      dirtyBits,
+                      plane0Fmt,
+                      req->hasCscMatrix,
+                      static_cast<uint32_t>(req->cscMatrix.m[0][0]),
+                      static_cast<uint32_t>(req->cscMatrix.m[1][1]),
+                      static_cast<uint32_t>(req->cscMatrix.m[2][2]),
+                      req->hasPreLut,
+                      preCntLog,
+                      preMidLog,
+                      preEndLog,
+                      req->hasPostLut,
+                      postCntLog,
+                      post1Log,
+                      post10Log,
+                      postMidLog,
+                      postEndLog);
         }
 #endif
         {
