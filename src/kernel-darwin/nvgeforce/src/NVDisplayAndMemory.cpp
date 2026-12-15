@@ -547,6 +547,39 @@ static uint16_t f32BitsToUnorm16(uint32_t bits) {
     return (rounded >= 65535ULL) ? 65535U : static_cast<uint16_t>(rounded);
 }
 
+// Convert IEEE-754 binary32 bits to finite binary16 without SSE/XMM instructions, preserving EDR values > 1.0.
+static uint16_t f32BitsToFp16(uint32_t bits) {
+    const uint16_t sign = static_cast<uint16_t>((bits >> 16) & 0x8000U);
+    const uint32_t exp = (bits >> 23) & 0xFFU;
+    const uint32_t frac = bits & 0x7FFFFFU;
+    if (exp == 0xFFU) {
+        return (frac != 0U) ? 0x0000U : static_cast<uint16_t>(sign | 0x7BFFU);
+    }
+    const int32_t unbiased = static_cast<int32_t>(exp) - 127;
+    if (unbiased > 15) {
+        return static_cast<uint16_t>(sign | 0x7BFFU);
+    }
+    if (unbiased < -24) {
+        return sign;
+    }
+    if (unbiased < -14) {
+        // Subnormal binary16.
+        const uint32_t mant = (1U << 23) | frac;
+        const uint32_t shift = static_cast<uint32_t>(-14 - unbiased) + 13U;
+        const uint32_t sub = (mant + (1U << (shift - 1U))) >> shift;
+        return static_cast<uint16_t>(sign | sub);
+    }
+    const uint32_t hExp = static_cast<uint32_t>(unbiased + 15);
+    uint32_t hMant = (frac + 0x00001000U) >> 13;
+    if (hMant >= 0x0400U) {
+        if (hExp + 1U >= 31U) {
+            return static_cast<uint16_t>(sign | 0x7BFFU);
+        }
+        return static_cast<uint16_t>(sign | ((hExp + 1U) << 10));
+    }
+    return static_cast<uint16_t>(sign | (hExp << 10) | hMant);
+}
+
 static bool translateIOSurfacePixelFormat(uint32_t fourcc, uint32_t *outFmt) {
     if (outFmt == nullptr) {
         return false;
@@ -581,7 +614,8 @@ static bool translateIOSurfacePixelFormat(uint32_t fourcc, uint32_t *outFmt) {
 __attribute__((noinline)) static bool unpackDisplayPipeGammaTable(IOAccelDisplayPipeGammaTable2 *gt,
                                                                   NVRMDisplayLutUpdate *outLut,
                                                                   uint16_t **outBuf,
-                                                                  size_t *outBufBytes) {
+                                                                  size_t *outBufBytes,
+                                                                  bool encodeFp16) {
     if (outLut == nullptr || outBuf == nullptr || outBufBytes == nullptr) {
         return false;
     }
@@ -613,9 +647,15 @@ __attribute__((noinline)) static bool unpackDisplayPipeGammaTable(IOAccelDisplay
         uint32_t gb = 0U;
         uint32_t bb = 0U;
         if (gt->readEntryBits(i, &rb, &gb, &bb)) {
-            r[i] = f32BitsToUnorm16(rb);
-            g[i] = f32BitsToUnorm16(gb);
-            b[i] = f32BitsToUnorm16(bb);
+            if (encodeFp16) {
+                r[i] = f32BitsToFp16(rb);
+                g[i] = f32BitsToFp16(gb);
+                b[i] = f32BitsToFp16(bb);
+            } else {
+                r[i] = f32BitsToUnorm16(rb);
+                g[i] = f32BitsToUnorm16(gb);
+                b[i] = f32BitsToUnorm16(bb);
+            }
         } else {
             IOFree(buf, bytes);
             return false;
@@ -627,6 +667,7 @@ __attribute__((noinline)) static bool unpackDisplayPipeGammaTable(IOAccelDisplay
     outLut->entryCount = count;
     outLut->bitWidth = 16U;
     outLut->enabled = 1U;
+    outLut->isFp16 = encodeFp16 ? 1U : 0U;
     *outBuf = buf;
     *outBufBytes = bytes;
     return true;
@@ -996,6 +1037,9 @@ static bool translateFramebufferFormat(uint32_t pipeFormat, uint16_t bytesPerPix
     } else if (pipeFormat == 4U && (bytesPerPixel == 4U || bytesPerPixel == 8U)) {
         *format = bytesPerPixel == 8U ? NVRM_DISPLAY_FMT_RF16GF16BF16AF16 : NVRM_DISPLAY_FMT_A8R8G8B8;
     } else {
+#ifdef DEBUG
+        NVGFX_LOG("translateFramebufferFormat unsupported pipeFormat=0x%x bpp=%u", pipeFormat, bytesPerPixel);
+#endif
         return false;
     }
     return true;
@@ -1069,10 +1113,12 @@ void NVDisplayPipe::enableTransactionInterrupt() {
         seq = _activeTxnSeq;
         quiesced = seq != 0ULL && _quiescedThrough >= seq;
     }
+    NVRMOpenAdapter *adapter = _accel->getRmAdapter();
     if (quiesced ||
         __atomic_load_n(&_poweredOff, __ATOMIC_ACQUIRE) ||
         __atomic_load_n(&_modeChanging, __ATOMIC_ACQUIRE) ||
-        (seq && nvrm_kpi_display_get_completed_flip_seq(_accel->getRmAdapter(), _headIndex) >= seq)) {
+        (seq && nvrm_kpi_display_get_completed_flip_seq(adapter, _headIndex) >= seq) ||
+        (!seq && adapter && !nvrm_kpi_display_is_flip_pending(adapter, _headIndex))) {
         signalTransactionInterrupt(nullptr);
     }
 }
@@ -1199,6 +1245,14 @@ IOReturn NVDisplayPipe::executeTransaction(IOAccelDisplayPipeTransaction2 *txn, 
     static constexpr uint64_t kDirtyPreCscVid = 0x200ULL;
     static constexpr uint64_t kDirtyPostCscVid = 0x400ULL;
     if (dirtyBits & (kDirtyPlane1Gamma | kDirtyPreCscVid | kDirtyPostCscVid)) {
+#ifdef DEBUG
+        if (displayDebugEnabled()) {
+            NVGFX_LOG("head[%u] executeTransaction rejected dirtyBits=0x%llx commit=%d",
+                      _headIndex,
+                      dirtyBits,
+                      commit ? 1 : 0);
+        }
+#endif
         return kIOReturnUnsupported;
     }
 
@@ -1292,22 +1346,37 @@ IOReturn NVDisplayPipe::executeTransaction(IOAccelDisplayPipeTransaction2 *txn, 
     size_t preLutBytes = 0;
     uint16_t *postLutBuf = nullptr;
     size_t postLutBytes = 0;
+    if (!commit) {
+        if (dirtyBits & (kDirtyPipePreGamma | kDirtyPlane0Gamma)) {
+            auto *table = (dirtyBits & kDirtyPipePreGamma) ? txn->getPipePreGammaTable() : txn->getPlaneGammaTable(0U);
+            if (table != nullptr && table->getTableCount() > 0x20000U) {
+                prepRc = kIOReturnBadArgument;
+            }
+        }
+        if (prepRc == kIOReturnSuccess && (dirtyBits & kDirtyPipePostGamma)) {
+            auto *table = txn->getPipePostGammaTable();
+            if (table != nullptr && table->getTableCount() > 0x20000U) {
+                prepRc = kIOReturnBadArgument;
+            }
+        }
+    }
     if (commit && (dirtyBits & (kDirtyPipePreGamma | kDirtyPlane0Gamma))) {
         auto *table = (dirtyBits & kDirtyPipePreGamma) ? txn->getPipePreGammaTable() : txn->getPlaneGammaTable(0U);
-        if (unpackDisplayPipeGammaTable(table, &req->preLut, &preLutBuf, &preLutBytes)) {
+        if (unpackDisplayPipeGammaTable(table, &req->preLut, &preLutBuf, &preLutBytes, true)) {
             req->hasPreLut = 1U;
         } else {
             prepRc = kIOReturnIOError;
         }
     }
     if (commit && prepRc == kIOReturnSuccess && (dirtyBits & kDirtyPipePostGamma)) {
-        if (unpackDisplayPipeGammaTable(txn->getPipePostGammaTable(), &req->postLut, &postLutBuf, &postLutBytes)) {
+        if (unpackDisplayPipeGammaTable(
+                txn->getPipePostGammaTable(), &req->postLut, &postLutBuf, &postLutBytes, false)) {
             req->hasPostLut = 1U;
         } else {
             prepRc = kIOReturnIOError;
         }
     }
-    if (!commit && req->layerCount == 0U && req->hasCscMatrix == 0U) {
+    if (!commit && prepRc == kIOReturnSuccess && req->layerCount == 0U && req->hasCscMatrix == 0U) {
         IOFree(req, sizeof(NVRMDisplayFlipRequestEx));
         return kIOReturnSuccess;
     }
@@ -1316,6 +1385,7 @@ IOReturn NVDisplayPipe::executeTransaction(IOAccelDisplayPipeTransaction2 *txn, 
     req->headIndex = _headIndex;
     req->commit = commit ? 1U : 0U;
     req->outFlipSeq = &flipSeq;
+    req->outVrrFlip = nullptr;
 
     req->readerOwner = static_cast<OSObject *>(this);
     IOReturn rc = prepRc;
@@ -1330,6 +1400,20 @@ IOReturn NVDisplayPipe::executeTransaction(IOAccelDisplayPipeTransaction2 *txn, 
     if (rc == kIOReturnSuccess) {
         rc = nvrm_kpi_display_flip_ex(adapter, req);
     }
+#ifdef DEBUG
+    const uint32_t postCntLog = req->hasPostLut ? req->postLut.entryCount : 0U;
+    const uint32_t post1Log = (postCntLog > 1U && req->postLut.red) ? req->postLut.red[1] : 0U;
+    const uint32_t post10Log = (postCntLog > 10U && req->postLut.red) ? req->postLut.red[10] : 0U;
+    const uint32_t postMidLog = (postCntLog > 2U && req->postLut.red) ? req->postLut.red[postCntLog / 2U] : 0U;
+    const uint32_t postEndLog = (postCntLog > 0U && req->postLut.red) ? req->postLut.red[postCntLog - 1U] : 0U;
+    const uint32_t preCntLog = req->hasPreLut ? req->preLut.entryCount : 0U;
+    const uint32_t preMidLog = (preCntLog > 2U && req->preLut.red) ? req->preLut.red[preCntLog / 2U] : 0U;
+    const uint32_t preEndLog = (preCntLog > 0U && req->preLut.red) ? req->preLut.red[preCntLog - 1U] : 0U;
+    uint32_t plane0Fmt = 0U;
+    if (IOSurface *s0 = txn->getPlaneIOSurface(0U, 0U)) {
+        plane0Fmt = s0->getPixelFormat();
+    }
+#endif
     if (postLutBuf != nullptr) {
         IOFree(postLutBuf, postLutBytes);
     }
@@ -1337,7 +1421,42 @@ IOReturn NVDisplayPipe::executeTransaction(IOAccelDisplayPipeTransaction2 *txn, 
         IOFree(preLutBuf, preLutBytes);
     }
 
+#ifdef DEBUG
+    if (commit && rc != kIOReturnSuccess && rc != kIOReturnBusy && displayDebugEnabled()) {
+        NVGFX_LOG("head[%u] pipe flip ERR rc=0x%x dirty=0x%llx fmt=0x%08x layers=%u csc=%u pre=%u post=%u",
+                  _headIndex,
+                  rc,
+                  dirtyBits,
+                  plane0Fmt,
+                  req->layerCount,
+                  req->hasCscMatrix,
+                  req->hasPreLut,
+                  req->hasPostLut);
+    }
+#endif
     if (commit && rc == kIOReturnSuccess) {
+#ifdef DEBUG
+        if (displayDebugEnabled() && (req->hasCscMatrix || req->hasPreLut || req->hasPostLut)) {
+            NVGFX_LOG("head[%u] pipe dirty=0x%llx fmt=0x%08x csc=%u(diag=0x%x,0x%x,0x%x) pre=%u(cnt=%u,mid=0x%x,end=0x%x) post=%u(cnt=%u,i1=%u,i10=%u,mid=%u,end=%u)",
+                      _headIndex,
+                      dirtyBits,
+                      plane0Fmt,
+                      req->hasCscMatrix,
+                      static_cast<uint32_t>(req->cscMatrix.m[0][0]),
+                      static_cast<uint32_t>(req->cscMatrix.m[1][1]),
+                      static_cast<uint32_t>(req->cscMatrix.m[2][2]),
+                      req->hasPreLut,
+                      preCntLog,
+                      preMidLog,
+                      preEndLog,
+                      req->hasPostLut,
+                      postCntLog,
+                      post1Log,
+                      post10Log,
+                      postMidLog,
+                      postEndLog);
+        }
+#endif
         {
             NVScopedLock guard(_flipLock);
             for (uint32_t i = 0; i < NVRM_DISPLAY_MAX_FLIP_LAYERS; ++i) {
@@ -1374,6 +1493,12 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn) 
         // NotReady leaves this queue entry asleep until the next transaction interrupt.
         if (!retireCompletedPins()) {
             return kIOReturnNotReady;
+        }
+        // Defer while an aux cursor/OLUT flip is still pending on this head (prevents VRR kIOReturnBusy storms).
+        if (NVRMOpenAdapter *adapter = _accel ? _accel->getRmAdapter() : nullptr) {
+            if (nvrm_kpi_display_is_flip_pending(adapter, _headIndex)) {
+                return kIOReturnNotReady;
+            }
         }
         rc = executeTransaction(txn, true, &flipSeq);
         if (rc == kIOReturnBusy && retireCompletedPins()) {

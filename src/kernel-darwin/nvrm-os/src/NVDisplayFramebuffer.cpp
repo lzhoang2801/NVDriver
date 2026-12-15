@@ -25,9 +25,274 @@
 #include "NVRMOpen/NVAGDC.hpp"
 
 OSDefineMetaClassAndStructors(NVDADisplayFramebuffer, super);
+OSDefineMetaClassAndStructors(NVDisplayFramebufferAMD, NVDADisplayFramebuffer);
 
 static constexpr const char kNVPixelFormats[] = IO32BitDirectPixels "\0" kIO30BitDirectPixels "\0"
                                                                     "-16FR16FG16FB16\0";
+
+// macOS SDK IOGRAPHICSTYPES_REV 72..76 & IOGraphicsFamily constants absent from MacKernelSDK (REV 71).
+static constexpr uint32_t kNVRangeSupportsVRR = 0x00000010U;
+static constexpr uint16_t kNVDynamicRangeTraditionalGammaSDR = 0x0020U;
+static constexpr uint16_t kNVRangeDynamicRangeTraditionalGammaSDR = 0x0020U;
+static constexpr uint32_t kNVFBSetTransformOption = 0x00000400U; // kIOFBSetTransform in IOFBProbeOptions
+static constexpr uint32_t kNVMaxVrrVerticalBlanking = 16384U;
+
+static inline bool isDynamicRangeHdr(uint16_t dynRange) {
+    return (dynRange == kIODynamicRangeHDR10) || (dynRange == kIODynamicRangeTraditionalGammaHDR);
+}
+
+static inline uint32_t maskToColorBpc(uint16_t mask) {
+    if (mask & kIOBitsPerColorComponent12) {
+        return 12U;
+    }
+    if (mask & kIOBitsPerColorComponent10) {
+        return 10U;
+    }
+    if (mask & kIOBitsPerColorComponent8) {
+        return 8U;
+    }
+    if (mask & kIOBitsPerColorComponent6) {
+        return 6U;
+    }
+    return 0U;
+}
+
+static inline uint32_t encodingToNvkmsColorFormat(uint16_t encoding) {
+    switch (encoding) {
+    case kIOPixelEncodingRGB444:
+        return NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_RGB;
+    case kIOPixelEncodingYCbCr444:
+        return NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_YCbCr444;
+    case kIOPixelEncodingYCbCr422:
+        return NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_YCbCr422;
+    case kIOPixelEncodingYCbCr420:
+    default:
+        return NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_UNKNOWN;
+    }
+}
+
+static inline uint32_t bpcToNvkmsColorBpc(uint32_t bpc) {
+    switch (bpc) {
+    case 6U:
+        return NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_6;
+    case 8U:
+        return NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_8;
+    case 10U:
+        return NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_10;
+    case 12U:
+        return NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_12;
+    default:
+        return NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_UNKNOWN;
+    }
+}
+
+static inline uint16_t ceaLuminanceCodeToNits(uint8_t cv) {
+    if (cv == 0U) {
+        return 0U;
+    }
+    // CTA-861-G: L = 50 * 2^(CV / 32). Integer approximation via 32-step 2^(k/32) LUT (Q12).
+    static constexpr uint16_t kPow2FracQ12[32] {
+        4096, 4186, 4277, 4371, 4467, 4565, 4665, 4767, 4871, 4978, 5087, 5198, 5312, 5429, 5548, 5669,
+        5793, 5920, 6049, 6182, 6317, 6455, 6597, 6741, 6889, 7040, 7194, 7351, 7512, 7677, 7845, 8017,
+    };
+    const uint32_t whole = static_cast<uint32_t>(cv) >> 5;
+    const uint32_t frac = static_cast<uint32_t>(cv) & 31U;
+    const uint64_t val =
+        (whole < 16U) ? (((50ULL * static_cast<uint64_t>(kPow2FracQ12[frac])) << whole) >> 12) : 10000ULL;
+    return (val > 10000ULL) ? 10000U : static_cast<uint16_t>(val);
+}
+
+static void parseEdidVrrAndHdrCaps(const uint8_t *edid,
+                                   uint32_t edidLen,
+                                   bool isDp,
+                                   bool nvkmsVrrSupported,
+                                   uint32_t *outVrrMinHz,
+                                   uint32_t *outVrrMaxHz,
+                                   bool *outEdidHdrSupported,
+                                   bool *outHasHdrMeta,
+                                   struct NvKmsHDRStaticMetadata *outHdrMeta) {
+    if (outVrrMinHz) {
+        *outVrrMinHz = 0U;
+    }
+    if (outVrrMaxHz) {
+        *outVrrMaxHz = 0U;
+    }
+    if (outEdidHdrSupported) {
+        *outEdidHdrSupported = false;
+    }
+    if (outHasHdrMeta) {
+        *outHasHdrMeta = false;
+    }
+    if (outHdrMeta) {
+        memset(outHdrMeta, 0, sizeof(*outHdrMeta));
+    }
+    if (edid == nullptr || edidLen < 128U) {
+        return;
+    }
+    static constexpr uint8_t kEdidHeader[8] {0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00};
+    if (memcmp(edid, kEdidHeader, sizeof(kEdidHeader)) != 0) {
+        return;
+    }
+
+    uint32_t rangeMinHz = 0U;
+    uint32_t rangeMaxHz = 0U;
+    uint32_t hfMinHz = 0U;
+    uint32_t hfMaxHz = 0U;
+    uint32_t fsMinHz = 0U;
+    uint32_t fsMaxHz = 0U;
+    uint32_t didMinHz = 0U;
+    uint32_t didMaxHz = 0U;
+
+    // EDID 1.4 base block Display Descriptors (0xFD = Monitor Range Limits).
+    for (uint32_t off = 54U; off + 18U <= 126U; off += 18U) {
+        const uint8_t *d = edid + off;
+        if (d[0] == 0U && d[1] == 0U && d[2] == 0U && d[3] == 0xFDU) {
+            const uint8_t flags = d[4];
+            const uint32_t minV = static_cast<uint32_t>(d[5]) + ((flags & 0x01U) ? 255U : 0U);
+            const uint32_t maxV = static_cast<uint32_t>(d[6]) + ((flags & 0x02U) ? 255U : 0U);
+            if (minV >= 20U && maxV > minV && maxV <= 1000U) {
+                rangeMinHz = minV;
+                rangeMaxHz = maxV;
+            }
+        }
+    }
+
+    // Parse CTA-861 and DisplayID extension blocks.
+    const uint32_t numBlocks = edidLen / 128U;
+    for (uint32_t blk = 1U; blk < numBlocks; ++blk) {
+        const uint8_t *b = edid + (blk * 128U);
+        if (b[0] == 0x02U) {
+            // CTA-861 extension block.
+            const uint32_t dtdStart = (b[2] <= 127U) ? static_cast<uint32_t>(b[2]) : 127U;
+            uint32_t pos = 4U;
+            while (pos < dtdStart) {
+                const uint8_t hdr = b[pos];
+                const uint8_t tag = (hdr >> 5) & 0x07U;
+                const uint32_t len = hdr & 0x1FU;
+                if (pos + 1U + len > dtdStart) {
+                    break;
+                }
+                const uint8_t *p = b + pos + 1U;
+                if (tag == 3U && len >= 3U) {
+                    const uint32_t oui = (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[1]) << 8) |
+                                         static_cast<uint32_t>(p[0]);
+                    if (oui == 0xC45DD8U && len >= 10U) {
+                        // HDMI Forum VSDB (HDMI 2.1 VRR).
+                        const uint32_t vMin = p[8] & 0x3FU;
+                        const uint32_t vMax = ((static_cast<uint32_t>(p[8] >> 6) & 0x03U) << 8) | p[9];
+                        if (vMin >= 20U && vMin <= 63U) {
+                            hfMinHz = vMin;
+                            if (vMax > vMin && vMax <= 1000U) {
+                                hfMaxHz = vMax;
+                            }
+                        }
+                    } else if (oui == 0x00001AU && len >= 7U) {
+                        // AMD FreeSync VSDB (used by many DP Adaptive-Sync monitors to report exact min/max Hz).
+                        const uint32_t vMin = p[5];
+                        const uint32_t vMax = p[6];
+                        if (vMin >= 20U && vMax > vMin && vMax <= 1000U) {
+                            fsMinHz = vMin;
+                            fsMaxHz = vMax;
+                        }
+                    }
+                } else if (tag == 7U && len >= 2U && p[0] == 0x06U) {
+                    // CTA-861 HDR Static Metadata Data Block.
+                    const uint8_t eotfMask = p[1];
+                    const bool supportsPq = (eotfMask & 0x04U) != 0U;
+                    const bool supportsTradHdr = (eotfMask & 0x02U) != 0U;
+                    if (supportsPq || supportsTradHdr) {
+                        if (outEdidHdrSupported) {
+                            *outEdidHdrSupported = true;
+                        }
+                        if (outHdrMeta) {
+                            // Standard BT.2020 primaries + D65 white point (0.00002 units) as fallback defaults.
+                            outHdrMeta->displayPrimaries[0].x = 35400U;
+                            outHdrMeta->displayPrimaries[0].y = 14600U;
+                            outHdrMeta->displayPrimaries[1].x = 8500U;
+                            outHdrMeta->displayPrimaries[1].y = 39850U;
+                            outHdrMeta->displayPrimaries[2].x = 6550U;
+                            outHdrMeta->displayPrimaries[2].y = 2300U;
+                            outHdrMeta->whitePoint.x = 15635U;
+                            outHdrMeta->whitePoint.y = 16450U;
+                            const uint16_t maxLum = (len >= 4U) ? ceaLuminanceCodeToNits(p[3]) : 0U;
+                            const uint16_t avgLum = (len >= 5U) ? ceaLuminanceCodeToNits(p[4]) : 0U;
+                            outHdrMeta->maxDisplayMasteringLuminance = (maxLum > 0U) ? maxLum : 1000U;
+                            outHdrMeta->minDisplayMasteringLuminance = 50U; // 0.005 nit (0.0001 nit units)
+                            outHdrMeta->maxCLL = (maxLum > 0U) ? maxLum : 1000U;
+                            outHdrMeta->maxFALL = (avgLum > 0U) ? avgLum : 400U;
+                            if (outHasHdrMeta) {
+                                *outHasHdrMeta = true;
+                            }
+                        }
+                    }
+                }
+                pos += 1U + len;
+            }
+        } else if (b[0] == 0x70U) {
+            // DisplayID extension block: byte 2 = payload length.
+            const uint32_t payloadEnd = (static_cast<uint32_t>(b[2]) + 5U <= 127U) ? (static_cast<uint32_t>(b[2]) + 5U)
+                                                                                   : 127U;
+            uint32_t pos = 5U;
+            while (pos + 3U <= payloadEnd) {
+                const uint8_t dTag = b[pos];
+                const uint32_t dLen = b[pos + 2U];
+                if (pos + 3U + dLen > payloadEnd) {
+                    break;
+                }
+                const uint8_t *dp = b + pos + 3U;
+                if (dTag == 0x09U && dLen >= 15U) {
+                    // DisplayID 1.3 Video Timing Range Limits (tag 0x09).
+                    const uint32_t vMin = dp[10];
+                    const uint32_t vMax = dp[11];
+                    if (vMin >= 20U && vMax > vMin && vMax <= 1000U) {
+                        didMinHz = vMin;
+                        didMaxHz = vMax;
+                    }
+                } else if (dTag == 0x25U && dLen >= 9U) {
+                    // DisplayID 2.0 Dynamic Video Timing Range Limits (tag 0x25; 10-bit max rate).
+                    const uint32_t vMin = dp[6];
+                    const uint32_t vMax = (static_cast<uint32_t>(dp[8] & 0x03U) << 8) | dp[7];
+                    if (vMin >= 20U && vMax > vMin && vMax <= 1000U) {
+                        didMinHz = vMin;
+                        didMaxHz = vMax;
+                    }
+                }
+                pos += 3U + dLen;
+            }
+        }
+    }
+
+    if (nvkmsVrrSupported) {
+        uint32_t vMin = 0U;
+        uint32_t vMax = 0U;
+        if (!isDp && hfMinHz > 0U) {
+            // HDMI 2.1 Forum VRR.
+            vMin = hfMinHz;
+            vMax = (hfMaxHz > vMin) ? hfMaxHz : rangeMaxHz;
+        } else if (isDp) {
+            // DP Adaptive-Sync / G-Sync: prefer explicit FreeSync/DisplayID bounds, else EDID range limits.
+            if (fsMinHz > 0U) {
+                vMin = fsMinHz;
+                vMax = fsMaxHz;
+            } else if (didMinHz > 0U) {
+                vMin = didMinHz;
+                vMax = didMaxHz;
+            } else if (rangeMinHz > 0U) {
+                vMin = rangeMinHz;
+                vMax = rangeMaxHz;
+            }
+        } else if (rangeMinHz > 0U) {
+            vMin = rangeMinHz;
+            vMax = rangeMaxHz;
+        }
+        if (outVrrMinHz) {
+            *outVrrMinHz = vMin;
+        }
+        if (outVrrMaxHz) {
+            *outVrrMaxHz = vMax;
+        }
+    }
+}
 
 static IOPMPowerState kNVFBPowerStates[3] {
     {kIOPMPowerStateVersion1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
@@ -635,7 +900,11 @@ NVDADisplayFramebuffer *NVDADisplayFramebuffer::withAdapter(NVRMOpenAdapter *ada
     if (adapter == nullptr || headIndex >= NVKMS_KAPI_MAX_HEADS) {
         return nullptr;
     }
-    auto *fb = OSTypeAlloc(NVDADisplayFramebuffer);
+    uint32_t legacyNvdaFb = 0U;
+    PE_parse_boot_argn("nvrm_legacy_nvda_fb", &legacyNvdaFb, sizeof(legacyNvdaFb));
+    NVDADisplayFramebuffer *fb = legacyNvdaFb
+                                     ? OSTypeAlloc(NVDADisplayFramebuffer)
+                                     : static_cast<NVDADisplayFramebuffer *>(OSTypeAlloc(NVDisplayFramebufferAMD));
     if (fb == nullptr) {
         return nullptr;
     }
@@ -643,15 +912,19 @@ NVDADisplayFramebuffer *NVDADisplayFramebuffer::withAdapter(NVRMOpenAdapter *ada
         fb->release();
         return nullptr;
     }
+    static constexpr uint32_t kInitialDetailedModeCapacity = 256U;
     fb->_refreshLock = IOLockAlloc();
     fb->_fbLock = IOLockAlloc();
+    fb->_ddcLock = IOLockAlloc();
     fb->_vblLock = IOSimpleLockAlloc();
     fb->_modes = static_cast<NVDisplayModeEntry *>(IOMallocZero(sizeof(NVDisplayModeEntry) * kMaxDisplayModes));
-    fb->_detailedModes =
-        static_cast<NVDetailedModeEntry *>(IOMallocZero(sizeof(NVDetailedModeEntry) * kMaxDetailedModes));
+    fb->_detailedModes = static_cast<NVDetailedModeEntry *>(
+        IOMallocZero(sizeof(NVDetailedModeEntry) * kInitialDetailedModeCapacity));
+    fb->_detailedModeCapacity = (fb->_detailedModes != nullptr) ? kInitialDetailedModeCapacity : 0U;
     fb->_gammaCache = static_cast<uint16_t *>(IOMallocZero(sizeof(uint16_t) * 3U * kMaxGammaEntries));
     if (fb->_refreshLock == nullptr ||
         fb->_fbLock == nullptr ||
+        fb->_ddcLock == nullptr ||
         fb->_vblLock == nullptr ||
         fb->_modes == nullptr ||
         fb->_detailedModes == nullptr ||
@@ -666,6 +939,10 @@ NVDADisplayFramebuffer *NVDADisplayFramebuffer::withAdapter(NVRMOpenAdapter *ada
 
 void NVDADisplayFramebuffer::free() {
     OSSafeReleaseNULL(_panelHandler);
+    if (_paramHandler != nullptr) {
+        _paramHandler->detachFramebuffer();
+        OSSafeReleaseNULL(_paramHandler);
+    }
     OSSafeReleaseNULL(_bootRange);
     if (_offlineRange) {
         OSSafeReleaseNULL(_offlineRange);
@@ -676,8 +953,9 @@ void NVDADisplayFramebuffer::free() {
         _gammaCache = nullptr;
     }
     if (_detailedModes != nullptr) {
-        IOFree(_detailedModes, sizeof(NVDetailedModeEntry) * kMaxDetailedModes);
+        IOFree(_detailedModes, sizeof(NVDetailedModeEntry) * _detailedModeCapacity);
         _detailedModes = nullptr;
+        _detailedModeCapacity = 0U;
     }
     if (_modes != nullptr) {
         IOFree(_modes, sizeof(NVDisplayModeEntry) * kMaxDisplayModes);
@@ -690,6 +968,10 @@ void NVDADisplayFramebuffer::free() {
     if (_refreshLock != nullptr) {
         IOLockFree(_refreshLock);
         _refreshLock = nullptr;
+    }
+    if (_ddcLock != nullptr) {
+        IOLockFree(_ddcLock);
+        _ddcLock = nullptr;
     }
     if (_fbLock != nullptr) {
         IOLockFree(_fbLock);
@@ -741,26 +1023,59 @@ bool NVDADisplayFramebuffer::start(IOService *provider) {
     }
     _offlineRange = allocOfflineRange(_adapter);
     updatePanelHandler();
-    if (super::start(provider)) {
-        return true;
+    if (!super::start(provider)) {
+        {
+            NVScopedLock refreshGuard(_refreshLock);
+            NVScopedLock fbGuard(_fbLock);
+            _stopping = true;
+            _hasBacklight = false;
+        }
+        updatePanelHandler();
+        return false;
     }
-    {
-        NVScopedLock refreshGuard(_refreshLock);
-        NVScopedLock fbGuard(_fbLock);
-        _stopping = true;
-        _hasBacklight = false;
+
+    NVDisplayParameterHandler *handler = NVDisplayParameterHandler::withFramebuffer(this);
+    if (handler != nullptr) {
+        if (handler->attach(this)) {
+            if (handler->start(this)) {
+                bool installed = false;
+                {
+                    NVScopedLock fbGuard(_fbLock);
+                    if (!_stopping && _paramHandler == nullptr) {
+                        _paramHandler = handler;
+                        handler->retain();
+                        installed = true;
+                    }
+                }
+                if (installed) {
+                    handler->registerService();
+                } else {
+                    handler->detachFramebuffer();
+                    handler->stop(this);
+                    handler->detach(this);
+                }
+            } else {
+                handler->detachFramebuffer();
+                handler->detach(this);
+            }
+        } else {
+            handler->detachFramebuffer();
+        }
+        handler->release();
     }
-    updatePanelHandler();
-    return false;
+    return true;
 }
 
 void NVDADisplayFramebuffer::stop(IOService *provider) {
+    NVDisplayParameterHandler *paramHandler = nullptr;
     NVHeadTeardownHandles td {};
     {
         NVScopedLock refreshGuard(_refreshLock);
         NVScopedLock fbGuard(_fbLock);
         _stopping = true;
         _hasBacklight = false;
+        paramHandler = _paramHandler;
+        _paramHandler = nullptr;
         unregisterVblankLocked();
         for (auto &slot : _vblIntr) {
             clearVblankSlotLocked(slot);
@@ -770,6 +1085,11 @@ void NVDADisplayFramebuffer::stop(IOService *provider) {
         _connectIntr.ref = nullptr;
         _connectIntr.enabled = false;
         disableNvkmsHeadLocked(td);
+    }
+    if (paramHandler != nullptr) {
+        paramHandler->detachFramebuffer();
+        paramHandler->terminate(kIOServiceRequired);
+        paramHandler->release();
     }
     releaseHeadTeardownHandles(td);
 
@@ -1095,6 +1415,35 @@ bool NVDADisplayFramebuffer::probeTopologyFromNvkms(NvKmsKapiDisplay filterDispl
                                                           outSnap->signalFormat == NVKMS_CONNECTOR_SIGNAL_FORMAT_DP,
                                                           &outSnap->brightnessPercent);
             }
+
+            enum NvKmsDpyVRRType dynVrrType = NVKMS_DPY_VRR_TYPE_NONE;
+            bool dynSupportsHdr = false;
+            uint32_t dynMaxPclkKHz = 0U;
+            const bool haveDynData = NVRMOpenRegistry::nvkmsQueryDpyDynamicData(
+                _adapter, chosenDisplay, &dynVrrType, &dynSupportsHdr, &dynMaxPclkKHz);
+            if (haveDynData) {
+                outSnap->vrrType = dynVrrType;
+                if (dynVrrType != NVKMS_DPY_VRR_TYPE_NONE) {
+                    outSnap->vrrSupported = true;
+                }
+                outSnap->hdrSupported = dynSupportsHdr;
+                outSnap->maxPixelClockKHz = dynMaxPclkKHz;
+            }
+
+            const bool isDp = (outSnap->signalFormat == NVKMS_CONNECTOR_SIGNAL_FORMAT_DP);
+            bool edidHdrSupported = false;
+            parseEdidVrrAndHdrCaps(outSnap->edidData,
+                                   outSnap->edidLength,
+                                   isDp,
+                                   outSnap->vrrSupported,
+                                   &outSnap->vrrMinHz,
+                                   &outSnap->vrrMaxHz,
+                                   &edidHdrSupported,
+                                   &outSnap->hasEdidHdrMeta,
+                                   &outSnap->defaultHdrMeta);
+            if (!haveDynData && edidHdrSupported) {
+                outSnap->hdrSupported = true;
+            }
             for (uint32_t p = 0; p < _adapter->physicalPortCount; ++p) {
                 NVRMPhysicalPortEntry &pe = _adapter->physicalPorts[p];
                 if (pe.boundHead == static_cast<int32_t>(_headIndex) && pe.portId != outSnap->portId) {
@@ -1169,6 +1518,10 @@ bool NVDADisplayFramebuffer::probeTopologyFromNvkms(NvKmsKapiDisplay filterDispl
 void NVDADisplayFramebuffer::applyTopologySnapshot(const NVDisplayTopologySnapshot &snap, bool *outChanged) {
     const bool prevConnected = _connected;
     const NvKmsKapiDisplay prevDisplay = _displayHandle;
+    const bool prevVrrSupported = _vrrSupported;
+    const bool prevHdrSupported = _hdrSupported;
+    const NvKmsConnectorSignalFormat prevSignalFormat = _signalFormat;
+    const bool displayReplaced = !snap.connected || (prevDisplay != snap.displayHandle);
 
     const bool samePanel = _internalPanel &&
                            snap.internal &&
@@ -1189,11 +1542,33 @@ void NVDADisplayFramebuffer::applyTopologySnapshot(const NVDisplayTopologySnapsh
     _hasBacklight = snap.hasBacklight;
     _connected = snap.connected;
     _vrrSupported = snap.vrrSupported;
-    if (!_vrrSupported) {
-        _vrrEnabled = false;
+    _vrrType = snap.vrrType;
+    _vrrMinHz = snap.vrrMinHz;
+    _vrrMaxHz = snap.vrrMaxHz;
+    _maxPixelClockKHz = snap.maxPixelClockKHz;
+    _hdrSupported = snap.hdrSupported;
+    _hasEdidHdrMeta = snap.hasEdidHdrMeta;
+    _defaultHdrMeta = snap.defaultHdrMeta;
+
+    if (!_vrrSupported || displayReplaced) {
+        _vrrAttrEnabled = false;
+        _modeVrrActive = false;
+        _activeVbe = 0U;
+        _activeVrrMaxStretch = 0U;
+        _activeVrrMaxShrink = 0U;
     }
-    if (!_connected || prevDisplay != snap.displayHandle) {
+    if (!_hdrSupported || displayReplaced) {
+        _hdrEnabled = false;
+        _modeHdrActive = false;
+        _hdrEotf = NVKMS_INFOFRAME_EOTF_SDR_GAMMA;
+        memset(&_hdrMeta, 0, sizeof(_hdrMeta));
+        _activeColorimetry = kIOColorimetryNativeRGB;
+        _activeDynamicRange = kIODynamicRangeSDR;
+    }
+    if (displayReplaced) {
         _detailedModeCount = 0;
+        _colorBpc = 8U;
+        _pixelEncoding = kIOPixelEncodingRGB444;
     }
     _displayHandle = snap.displayHandle;
     _connectorHandle = snap.connectorHandle;
@@ -1262,13 +1637,35 @@ void NVDADisplayFramebuffer::applyTopologySnapshot(const NVDisplayTopologySnapsh
         head.activeSignalFormat = _signalFormat;
         head.activeConnectorType = _connectorType;
         head.vrrSupported = _vrrSupported;
-        if (!_vrrSupported) {
+        head.vrrType = _vrrType;
+        head.vrrMinHz = _vrrMinHz;
+        head.vrrMaxHz = _vrrMaxHz;
+        head.hdrSupported = _hdrSupported;
+        if (!_vrrSupported || displayReplaced) {
             head.vrrEnabled = false;
+            head.verticalBlankingExtension = 0U;
+        }
+        if (!_hdrSupported || displayReplaced) {
+            head.hdrEnabled = false;
+            head.hdrEotf = NVKMS_INFOFRAME_EOTF_SDR_GAMMA;
+            memset(&head.hdrMeta, 0, sizeof(head.hdrMeta));
+            head.colorimetry = NVKMS_OUTPUT_COLORIMETRY_DEFAULT;
+        }
+        if (displayReplaced) {
+            head.colorFormat = NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_UNKNOWN;
+            head.colorBpc = NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_UNKNOWN;
+            head.layerRotation = NVKMS_ROTATION_0;
+            head.lastLoggedOlutTf = 0xFFU;
         }
     }
 
     if (outChanged != nullptr) {
-        *outChanged = panelChanged || (prevConnected != _connected) || (prevDisplay != _displayHandle);
+        *outChanged = panelChanged ||
+                      (prevConnected != _connected) ||
+                      (prevDisplay != _displayHandle) ||
+                      (prevVrrSupported != _vrrSupported) ||
+                      (prevHdrSupported != _hdrSupported) ||
+                      (prevSignalFormat != _signalFormat);
     }
 }
 
@@ -1301,6 +1698,12 @@ void NVDADisplayFramebuffer::refreshDisplayState(NvKmsKapiDisplay filterDisplay,
 
     NVScopedLock fbGuard(_fbLock);
     const bool identityChanged = _internalPanel != snap->internal;
+    const bool displayReplaced = !snap->connected || (_displayHandle != snap->displayHandle);
+    NVDisplayParameterHandler *resetParamHandler = nullptr;
+    if (displayReplaced && _paramHandler != nullptr) {
+        resetParamHandler = _paramHandler;
+        resetParamHandler->retain();
+    }
     NVPanelParameters *retired = nullptr;
     if (_panelHandler &&
         (!snap->hasBacklight || snap->displayHandle != _displayHandle || snap->connectorHandle != _connectorHandle)) {
@@ -1317,6 +1720,11 @@ void NVDADisplayFramebuffer::refreshDisplayState(NvKmsKapiDisplay filterDisplay,
     intrEnabled = _connectIntr.enabled;
     const bool connected = _connected || _usingBootConsoleFallback;
     fbGuard.unlock();
+
+    if (resetParamHandler != nullptr) {
+        resetParamHandler->resetForDisplayChange();
+        resetParamHandler->release();
+    }
 
     if (identityChanged) {
         if (snap->internal) {
@@ -1345,6 +1753,10 @@ void NVDADisplayFramebuffer::refreshDisplayState(NvKmsKapiDisplay filterDisplay,
     releaseHeadTeardownHandles(td);
     if (retired || (notifyListeners && changed)) {
         updatePanelHandler(retired);
+    }
+
+    if (changed) {
+        publishControllerProperties();
     }
 
     if (notifyListeners && _adapter) {
@@ -1403,6 +1815,14 @@ void NVDADisplayFramebuffer::handleSystemWake() {
     releaseHeadTeardownHandles(td);
 }
 
+bool NVDADisplayFramebuffer::isInternalDisplay() const {
+    if (_fbLock == nullptr) {
+        return false;
+    }
+    NVScopedLock fbGuard(_fbLock);
+    return _internalPanel;
+}
+
 bool NVDADisplayFramebuffer::isDisplayConnected() const {
     if (_fbLock == nullptr) {
         return false;
@@ -1435,7 +1855,12 @@ bool NVDADisplayFramebuffer::copyAgdcLinkInfo(IODisplayModeID *outModeId,
                                               NvKmsKapiDisplay *outDisplayHandle,
                                               uint32_t *outColorBpc,
                                               bool *outHdrEnabled,
-                                              uint16_t *outEncoding) {
+                                              uint16_t *outEncoding,
+                                              uint32_t *outVbe,
+                                              uint16_t *outVrrMaxStretch,
+                                              uint16_t *outVrrMaxShrink,
+                                              uint16_t *outColorimetry,
+                                              uint16_t *outDynamicRange) {
     if (_fbLock == nullptr) {
         return false;
     }
@@ -1475,10 +1900,25 @@ bool NVDADisplayFramebuffer::copyAgdcLinkInfo(IODisplayModeID *outModeId,
         *outColorBpc = _colorBpc;
     }
     if (outHdrEnabled != nullptr) {
-        *outHdrEnabled = _hdrEnabled;
+        *outHdrEnabled = _hdrEnabled || _modeHdrActive;
     }
     if (outEncoding) {
         *outEncoding = _pixelEncoding;
+    }
+    if (outVbe != nullptr) {
+        *outVbe = _vrrSupported ? _activeVbe : 0U;
+    }
+    if (outVrrMaxStretch != nullptr) {
+        *outVrrMaxStretch = _vrrSupported ? _activeVrrMaxStretch : 0U;
+    }
+    if (outVrrMaxShrink != nullptr) {
+        *outVrrMaxShrink = _vrrSupported ? _activeVrrMaxShrink : 0U;
+    }
+    if (outColorimetry != nullptr) {
+        *outColorimetry = _activeColorimetry;
+    }
+    if (outDynamicRange != nullptr) {
+        *outDynamicRange = _activeDynamicRange;
     }
     return online;
 }
@@ -1579,7 +2019,14 @@ bool NVDADisplayFramebuffer::disableNvkmsHeadLocked(NVHeadTeardownHandles &td) {
         head.activeScanoutWidth = 0U;
         head.activeScanoutHeight = 0U;
         head.activeScanoutSwapRB = false;
-        head.colorBpc = 0U;
+        head.colorFormat = NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_UNKNOWN;
+        head.colorBpc = NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_UNKNOWN;
+        head.colorimetry = NVKMS_OUTPUT_COLORIMETRY_DEFAULT;
+        head.hdrEnabled = false;
+        head.olutOwnedByPipe = false;
+        head.vrrEnabled = false;
+        head.verticalBlankingExtension = 0U;
+        head.layerRotation = NVKMS_ROTATION_0;
         head.modeActive = false;
         head.dpmsOff = false;
         td.sequence = head.flip.submitted;
@@ -1620,6 +2067,83 @@ void NVDADisplayFramebuffer::releaseHeadTeardownHandles(const NVHeadTeardownHand
     }
     NVRMOpenRegistry::drainScanoutBackings(_adapter, dev, false);
     NVRMOpenRegistry::releaseNvkmsDevice(_adapter);
+}
+
+uint32_t NVDADisplayFramebuffer::computeModeVbeLocked(const struct NvKmsKapiDisplayModeTimings &t) const {
+    if (!_vrrSupported || _vrrMinHz == 0U || t.hTotal == 0U || t.vTotal == 0U || t.pixelClockHz == 0U) {
+        return 0U;
+    }
+    const uint64_t totalPx = static_cast<uint64_t>(t.hTotal) * static_cast<uint64_t>(t.vTotal);
+    const uint32_t modeHzMilli =
+        (t.refreshRate > 0U) ? t.refreshRate : static_cast<uint32_t>((static_cast<uint64_t>(t.pixelClockHz) * 1000ULL) / totalPx);
+    // Match NVKMS VRR eligibility: RR >= 1.1 * vrrMinHz, and HDMI requires >= 720p @ >= 50 Hz.
+    if (modeHzMilli < _vrrMinHz * 1100U) {
+        return 0U;
+    }
+    const bool isDp = (_signalFormat == NVKMS_CONNECTOR_SIGNAL_FORMAT_DP);
+    if (!isDp && (t.vVisible < 720U || modeHzMilli < 49500U)) {
+        return 0U;
+    }
+    if (_vrrMaxHz > 0U && modeHzMilli > (_vrrMaxHz + 2U) * 1000U) {
+        return 0U;
+    }
+    const uint64_t denom = static_cast<uint64_t>(t.hTotal) * static_cast<uint64_t>(_vrrMinHz);
+    if (denom == 0ULL) {
+        return 0U;
+    }
+    const uint64_t maxVTotal = static_cast<uint64_t>(t.pixelClockHz) / denom;
+    if (maxVTotal <= t.vTotal) {
+        return 0U;
+    }
+    uint64_t vbe = maxVTotal - t.vTotal;
+    const uint32_t vBlank = (t.vTotal > t.vVisible) ? (t.vTotal - t.vVisible) : 0U;
+    if (vBlank >= kNVMaxVrrVerticalBlanking) {
+        return 0U;
+    }
+    const uint64_t maxVbe = static_cast<uint64_t>(kNVMaxVrrVerticalBlanking - vBlank);
+    if (vbe > maxVbe) {
+        vbe = maxVbe;
+    }
+    if (t.vTotal + vbe > 32767ULL) {
+        vbe = (32767ULL > t.vTotal) ? (32767ULL - t.vTotal) : 0ULL;
+    }
+    return static_cast<uint32_t>(vbe);
+}
+
+static void resolveLinkColorConfig(const NVRMOpenAdapter *adapter,
+                                   NvKmsConnectorSignalFormat signalFormat,
+                                   const NVDisplayModeEntry *entry,
+                                   bool wantHdr,
+                                   enum NvKmsOutputColorimetry *outColorimetry,
+                                   uint32_t *outColorFormat,
+                                   uint32_t *outColorBpc) {
+    const bool isDp = (signalFormat == NVKMS_CONNECTOR_SIGNAL_FORMAT_DP);
+    const bool isTuring = (adapter != nullptr && adapter->info.arch == NVRM_ARCH_TURING);
+
+    enum NvKmsOutputColorimetry colorimetry = NVKMS_OUTPUT_COLORIMETRY_DEFAULT;
+    if (entry != nullptr) {
+        if (entry->colorimetry == kIOColorimetryBT2100 || entry->colorimetry == kIOColorimetryBT2020) {
+            colorimetry = NVKMS_OUTPUT_COLORIMETRY_BT2100;
+        }
+    } else if (wantHdr) {
+        colorimetry = NVKMS_OUTPUT_COLORIMETRY_BT2100;
+    }
+
+    uint32_t reqBpc = (entry != nullptr) ? maskToColorBpc(entry->bitsPerColorComponent) : 0U;
+    if (wantHdr && reqBpc < 10U) {
+        reqBpc = 10U;
+    }
+    // Turing EVO3 (nvEvoC5) has supportsHDMI10BPC == FALSE; promote 10bpc on Turing HDMI to 12bpc.
+    if (isTuring && !isDp && reqBpc == 10U) {
+        reqBpc = 12U;
+    }
+
+    uint32_t reqFmt = (entry != nullptr) ? encodingToNvkmsColorFormat(entry->pixelEncoding)
+                                         : NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_UNKNOWN;
+
+    *outColorimetry = colorimetry;
+    *outColorFormat = reqFmt;
+    *outColorBpc = bpcToNvkmsColorBpc(reqBpc);
 }
 
 IOReturn NVDADisplayFramebuffer::applyNvkmsMode(const NVDisplayModeEntry &entry,
@@ -1669,6 +2193,29 @@ IOReturn NVDADisplayFramebuffer::applyNvkmsMode(const NVDisplayModeEntry &entry,
     // The framebuffer's 30-bit red mask occupies the blue field of A2B10G10R10.
     const bool swapRb = depth == 1;
 
+    const bool modeWantsHdr = _hdrSupported && isDynamicRangeHdr(entry.dynamicRange);
+    const bool wantHdr = _hdrSupported && (_hdrEnabled || modeWantsHdr);
+    const enum NvKmsInfoFrameEOTF wantEotf =
+        !wantHdr ? NVKMS_INFOFRAME_EOTF_SDR_GAMMA
+                 : (_hdrEnabled ? _hdrEotf
+                                : ((entry.dynamicRange == kIODynamicRangeTraditionalGammaHDR)
+                                       ? NVKMS_INFOFRAME_EOTF_HDR_GAMMA
+                                       : NVKMS_INFOFRAME_EOTF_ST2084));
+    const struct NvKmsHDRStaticMetadata wantMeta =
+        _hdrEnabled ? _hdrMeta : (_hasEdidHdrMeta ? _defaultHdrMeta : NvKmsHDRStaticMetadata {});
+
+    const bool modeWantsVrr = _vrrSupported && (entry.verticalBlankingExtension > 0U);
+    const bool wantVrr = _vrrSupported && (_vrrAttrEnabled || modeWantsVrr);
+    const uint32_t activeVbe = (_vrrSupported && entry.isDetailedMode) ? entry.verticalBlankingExtension : 0U;
+    const enum NvKmsRotation wantRot =
+        ((entry.scalerFlags & kIOScaleRotateFlags) == kIOScaleRotate180) ? NVKMS_ROTATION_180 : NVKMS_ROTATION_0;
+
+    enum NvKmsOutputColorimetry reqColorimetry = NVKMS_OUTPUT_COLORIMETRY_DEFAULT;
+    uint32_t reqColorFormat = NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_UNKNOWN;
+    uint32_t reqColorBpc = NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_UNKNOWN;
+    resolveLinkColorConfig(
+        _adapter, _signalFormat, &entry, wantHdr, &reqColorimetry, &reqColorFormat, &reqColorBpc);
+
     uint64_t quiescedSeq = 0;
     bool aborted = false;
     {
@@ -1694,28 +2241,23 @@ IOReturn NVDADisplayFramebuffer::applyNvkmsMode(const NVDisplayModeEntry &entry,
             hc.modeSetConfig.numDisplays = 1;
             hc.modeSetConfig.displays[0] = _displayHandle;
             hc.modeSetConfig.mode = entry.kapiMode;
-            hc.modeSetConfig.vrrEnabled = (_vrrSupported && _vrrEnabled) ? NV_TRUE : NV_FALSE;
+            hc.modeSetConfig.vrrEnabled = wantVrr ? NV_TRUE : NV_FALSE;
             hc.modeSetConfig.olutFpNormScale = NVKMS_OLUT_FP_NORM_SCALE_DEFAULT;
-            hc.modeSetConfig.colorFormat = NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_UNKNOWN;
-            hc.modeSetConfig.colorBpc = NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_UNKNOWN;
+            hc.modeSetConfig.colorFormat = reqColorFormat;
+            hc.modeSetConfig.colorBpc = reqColorBpc;
+            hc.modeSetConfig.colorimetry = reqColorimetry;
+            hc.modeSetConfig.hdrInfoFrame.enabled = wantHdr ? NV_TRUE : NV_FALSE;
+            hc.modeSetConfig.hdrInfoFrame.eotf = wantEotf;
+            hc.modeSetConfig.hdrInfoFrame.staticMetadata = wantMeta;
             hc.flags.activeChanged = NV_TRUE;
             hc.flags.displaysChanged = NV_TRUE;
             hc.flags.modeChanged = NV_TRUE;
             hc.flags.vrrEnabledChanged = NV_TRUE;
             hc.flags.olutFpNormScaleChanged = NV_TRUE;
-
-            if (_hdrEnabled) {
-                hc.modeSetConfig.hdrInfoFrame.enabled = NV_TRUE;
-                hc.modeSetConfig.hdrInfoFrame.eotf = _hdrEotf;
-                hc.modeSetConfig.hdrInfoFrame.staticMetadata = _hdrMeta;
-                hc.modeSetConfig.colorimetry = NVKMS_OUTPUT_COLORIMETRY_BT2100;
-                hc.modeSetConfig.colorBpc = (_signalFormat == NVKMS_CONNECTOR_SIGNAL_FORMAT_DP)
-                                                ? NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_10
-                                                : NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_UNKNOWN;
-                hc.flags.hdrInfoFrameChanged = NV_TRUE;
-                hc.flags.colorimetryChanged = NV_TRUE;
-                hc.flags.colorBpcChanged = NV_TRUE;
-            }
+            hc.flags.hdrInfoFrameChanged = NV_TRUE;
+            hc.flags.colorimetryChanged = NV_TRUE;
+            hc.flags.colorFormatChanged = NV_TRUE;
+            hc.flags.colorBpcChanged = NV_TRUE;
 
             head.configureAux(hc, true);
             if (_gammaDirty) {
@@ -1743,6 +2285,7 @@ IOReturn NVDADisplayFramebuffer::applyNvkmsMode(const NVDisplayModeEntry &entry,
             struct NvKmsKapiLayerRequestedConfig &primary = hc.layerRequestedConfig[NVKMS_KAPI_LAYER_PRIMARY_IDX];
             primary.config.surface = newSurf;
             primary.config.compParams.compMode = NVKMS_COMPOSITION_BLENDING_MODE_OPAQUE;
+            primary.config.rrParams.rotation = wantRot;
             primary.config.minPresentInterval = 1;
             primary.config.srcX = 0;
             primary.config.srcY = 0;
@@ -1780,8 +2323,22 @@ IOReturn NVDADisplayFramebuffer::applyNvkmsMode(const NVDisplayModeEntry &entry,
 
             ok = kapi.applyModeSetConfig(dev, &scratch->cfg, &scratch->reply, NV_TRUE) &&
                  scratch->reply.flipResult == NV_KMS_FLIP_RESULT_SUCCESS;
+            if (!ok && hc.modeSetConfig.colorFormat != NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_UNKNOWN) {
+                hc.modeSetConfig.colorFormat = NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_UNKNOWN;
+                memset(&scratch->reply, 0, sizeof(scratch->reply));
+                ok = kapi.applyModeSetConfig(dev, &scratch->cfg, &scratch->reply, NV_TRUE) &&
+                     scratch->reply.flipResult == NV_KMS_FLIP_RESULT_SUCCESS;
+            }
+            if (!ok && hc.modeSetConfig.colorBpc != NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_UNKNOWN) {
+                hc.modeSetConfig.colorBpc = NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_UNKNOWN;
+                memset(&scratch->reply, 0, sizeof(scratch->reply));
+                ok = kapi.applyModeSetConfig(dev, &scratch->cfg, &scratch->reply, NV_TRUE) &&
+                     scratch->reply.flipResult == NV_KMS_FLIP_RESULT_SUCCESS;
+            }
             if (ok) {
                 head.acceptPresentation(hc);
+                head.olutOwnedByPipe = false;
+                head.lastLoggedOlutTf = 0xFFU;
                 head.cursor = head.requestedCursor;
                 _gammaDirty = false;
                 _adapter->firstModesetCommitted = true;
@@ -1799,12 +2356,15 @@ IOReturn NVDADisplayFramebuffer::applyNvkmsMode(const NVDisplayModeEntry &entry,
                 head.activeScanoutWidth = entry.width;
                 head.activeScanoutHeight = entry.height;
                 head.activeScanoutSwapRB = swapRb;
-                head.vrrEnabled = (_vrrSupported && _vrrEnabled);
-                head.hdrEnabled = _hdrEnabled;
-                head.hdrEotf = _hdrEotf;
-                head.hdrMeta = _hdrMeta;
+                head.vrrEnabled = wantVrr;
+                head.verticalBlankingExtension = activeVbe;
+                head.hdrEnabled = wantHdr;
+                head.hdrEotf = wantEotf;
+                head.hdrMeta = wantMeta;
+                head.colorFormat = hc.modeSetConfig.colorFormat;
                 head.colorBpc = hc.modeSetConfig.colorBpc;
                 head.colorimetry = hc.modeSetConfig.colorimetry;
+                head.layerRotation = wantRot;
                 head.modeActive = true;
                 head.dpmsOff = false;
                 quiescedSeq = head.flip.submitted;
@@ -1830,6 +2390,15 @@ IOReturn NVDADisplayFramebuffer::applyNvkmsMode(const NVDisplayModeEntry &entry,
         kapi.framebufferConsoleDisabled(dev);
     }
 
+    _modeVrrActive = modeWantsVrr;
+    _activeVbe = activeVbe;
+    _activeVrrMaxStretch = entry.vrrMaxStretch;
+    _activeVrrMaxShrink = entry.vrrMaxShrink;
+    _modeHdrActive = modeWantsHdr;
+    _activeColorimetry = (entry.colorimetry != 0U) ? entry.colorimetry
+                                                   : (wantHdr ? kIOColorimetryBT2100 : kIOColorimetryNativeRGB);
+    _activeDynamicRange = wantHdr ? ((entry.dynamicRange != 0U) ? entry.dynamicRange : kIODynamicRangeHDR10)
+                                  : ((entry.dynamicRange != 0U) ? entry.dynamicRange : kIODynamicRangeSDR);
     _dpmsOff = false;
     (void)syncRmVblankRoutingLocked();
     refreshLinkColor();
@@ -1976,6 +2545,12 @@ IOReturn NVDADisplayFramebuffer::commitOlutUpdate() {
     if (!head.modeActive || head.dpmsOff || head.activeDisplay == 0) {
         return kIOReturnSuccess;
     }
+    if (head.readerOwner != nullptr && head.olutOwnedByPipe) {
+        // CoreDisplay resets legacy FB gamma to identity after taking ownership of the DisplayPipe OLUT
+        // (e.g. PQ OETF / calibration). Preserve the DisplayPipe's active OLUT while it owns the head.
+        _gammaDirty = false;
+        return kIOReturnSuccess;
+    }
     _gammaDirty = false;
     decltype(head.pendingOlut) lut {};
     const uint16_t *r = _gammaCache;
@@ -2002,7 +2577,11 @@ IOReturn NVDADisplayFramebuffer::commitOlutUpdate() {
 
 IOReturn NVDADisplayFramebuffer::commitHdrUpdate(bool enabled,
                                                  NvKmsInfoFrameEOTF eotf,
-                                                 const NvKmsHDRStaticMetadata &metadata) {
+                                                 const NvKmsHDRStaticMetadata &metadata,
+                                                 NVHeadTeardownHandles &td) {
+    if (enabled && !_hdrSupported) {
+        return kIOReturnUnsupported;
+    }
     if (_adapter == nullptr ||
         _headIndex >= _adapter->numHwHeads ||
         _adapter->displayFlipScratch == nullptr ||
@@ -2014,7 +2593,33 @@ IOReturn NVDADisplayFramebuffer::commitHdrUpdate(bool enabled,
     if (dev == nullptr) {
         return kIOReturnSuccess;
     }
+
+    const NVDisplayModeEntry *curMode = findModeLocked(_currentModeId);
+    enum NvKmsOutputColorimetry desiredColorimetry = NVKMS_OUTPUT_COLORIMETRY_DEFAULT;
+    uint32_t desiredFormat = NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_UNKNOWN;
+    uint32_t desiredBpc = NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_UNKNOWN;
+    resolveLinkColorConfig(
+        _adapter, _signalFormat, curMode, enabled, &desiredColorimetry, &desiredFormat, &desiredBpc);
+
     NVScopedLock flipGuard(_adapter->displayFlipLock);
+    for (uint32_t waitMs = 0U; waitMs < 50U; ++waitMs) {
+        if (!_adapter->nvkmsKapiReady ||
+            _adapter->nvkmsKapiDevice != dev ||
+            __atomic_load_n(&_adapter->suspended, __ATOMIC_ACQUIRE)) {
+            return kIOReturnSuccess;
+        }
+        NVRMHeadDisplayState &head = _adapter->heads[_headIndex];
+        if (!head.modeActive || head.dpmsOff || head.activeDisplay == 0) {
+            return kIOReturnSuccess;
+        }
+        if (!head.flip.busy()) {
+            break;
+        }
+        flipGuard.unlock();
+        IOSleep(1);
+        flipGuard.lock();
+    }
+
     if (!_adapter->nvkmsKapiReady ||
         _adapter->nvkmsKapiDevice != dev ||
         __atomic_load_n(&_adapter->suspended, __ATOMIC_ACQUIRE)) {
@@ -2024,16 +2629,29 @@ IOReturn NVDADisplayFramebuffer::commitHdrUpdate(bool enabled,
     if (!head.modeActive || head.dpmsOff || head.activeDisplay == 0) {
         return kIOReturnSuccess;
     }
-
-    // An HDR modeset reconstructs the legacy primary. Do not displace an accelerated plane behind its pipe.
-    if (head.flip.busy() || head.activeCachedSurf[0] || head.activeCachedSurf[1]) {
+    if (head.flip.busy()) {
         return kIOReturnBusy;
     }
-    const uint32_t desiredBpc = (enabled && _signalFormat == NVKMS_CONNECTOR_SIGNAL_FORMAT_DP)
-                                    ? NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_10
-                                    : NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_UNKNOWN;
-    const bool bpcChanged = (desiredBpc != head.colorBpc);
 
+    const bool bpcChanged = (desiredBpc != head.colorBpc);
+    const bool fmtChanged = (desiredFormat != head.colorFormat);
+    if (head.hdrEnabled == enabled &&
+        head.hdrEotf == eotf &&
+        head.colorimetry == desiredColorimetry &&
+        !bpcChanged &&
+        !fmtChanged &&
+        memcmp(&head.hdrMeta, &metadata, sizeof(metadata)) == 0) {
+        _activeColorimetry = enabled ? kIOColorimetryBT2100 : kIOColorimetryNativeRGB;
+        _activeDynamicRange = enabled ? kIODynamicRangeHDR10 : kIODynamicRangeSDR;
+        return kIOReturnSuccess;
+    }
+    if (head.scanoutSurf == nullptr) {
+        return kIOReturnNotReady;
+    }
+
+    // Force a deterministic KmsSetMode path (modeChanged = NV_TRUE) with the framebuffer's own
+    // scanoutSurf and full layer detach/quiesce so flip tracking and overlay layers stay in sync
+    // across both flip-synchronized and non-flip-synchronized EVO generations.
     NVRMDisplayFlipScratch *scratch = _adapter->displayFlipScratch;
     memset(scratch, 0, sizeof(*scratch));
     scratch->cfg.headsMask = (1U << _headIndex);
@@ -2045,61 +2663,97 @@ IOReturn NVDADisplayFramebuffer::commitHdrUpdate(bool enabled,
     hc.modeSetConfig.mode = head.activeMode;
     hc.modeSetConfig.vrrEnabled = head.vrrEnabled ? NV_TRUE : NV_FALSE;
     hc.modeSetConfig.olutFpNormScale = NVKMS_OLUT_FP_NORM_SCALE_DEFAULT;
-    hc.modeSetConfig.colorFormat = NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_UNKNOWN;
+    hc.modeSetConfig.colorFormat = desiredFormat;
     hc.modeSetConfig.colorBpc = desiredBpc;
     hc.modeSetConfig.hdrInfoFrame.enabled = enabled ? NV_TRUE : NV_FALSE;
     hc.modeSetConfig.hdrInfoFrame.eotf = eotf;
     hc.modeSetConfig.hdrInfoFrame.staticMetadata = metadata;
-    hc.modeSetConfig.colorimetry = enabled ? NVKMS_OUTPUT_COLORIMETRY_BT2100 : NVKMS_OUTPUT_COLORIMETRY_DEFAULT;
+    hc.modeSetConfig.colorimetry = desiredColorimetry;
+    hc.flags.modeChanged = NV_TRUE;
     hc.flags.hdrInfoFrameChanged = NV_TRUE;
     hc.flags.colorimetryChanged = NV_TRUE;
+    hc.flags.colorFormatChanged = fmtChanged ? NV_TRUE : NV_FALSE;
     hc.flags.colorBpcChanged = bpcChanged ? NV_TRUE : NV_FALSE;
     hc.flags.olutFpNormScaleChanged = NV_TRUE;
 
     head.configureAux(hc, true);
-    struct NvKmsKapiSurface *primarySurf = head.scanoutSurf;
-    if (primarySurf != nullptr) {
-        struct NvKmsKapiLayerRequestedConfig &primary = hc.layerRequestedConfig[NVKMS_KAPI_LAYER_PRIMARY_IDX];
-        const uint32_t srcW =
-            (head.activeScanoutWidth > 0U) ? head.activeScanoutWidth : head.activeMode.timings.hVisible;
-        const uint32_t srcH =
-            (head.activeScanoutHeight > 0U) ? head.activeScanoutHeight : head.activeMode.timings.vVisible;
-        const uint32_t dstW = (head.activeMode.timings.hVisible > 0U) ? head.activeMode.timings.hVisible : srcW;
-        const uint32_t dstH = (head.activeMode.timings.vVisible > 0U) ? head.activeMode.timings.vVisible : srcH;
-        primary.config.surface = primarySurf;
-        primary.config.compParams.compMode = NVKMS_COMPOSITION_BLENDING_MODE_OPAQUE;
-        primary.config.minPresentInterval = 1;
-        primary.config.srcX = 0;
-        primary.config.srcY = 0;
-        primary.config.srcWidth = static_cast<NvU16>(srcW);
-        primary.config.srcHeight = static_cast<NvU16>(srcH);
-        primary.config.dstX = 0;
-        primary.config.dstY = 0;
-        primary.config.dstWidth = static_cast<NvU16>(dstW);
-        primary.config.dstHeight = static_cast<NvU16>(dstH);
-        if (head.layerFmtSwapActive[NVKMS_KAPI_LAYER_PRIMARY_IDX]) {
-            writeSwapRbCscMatrix(&primary.config.matrixOverrides.fmtCtm);
-            primary.config.matrixOverrides.enabled.fmtCtm = NV_TRUE;
-        }
-        if (head.layerWasFp16[NVKMS_KAPI_LAYER_PRIMARY_IDX]) {
-            primary.config.inputTf = NVKMS_INPUT_TF_LINEAR;
-            primary.config.ilut.enabled = NV_FALSE;
-        } else if (head.ilutEnabled && head.ilutSurf[head.ilutSlot] != nullptr) {
-            primary.config.ilut.enabled = NV_TRUE;
-            primary.config.ilut.lutSurface = head.ilutSurf[head.ilutSlot];
-            primary.config.ilut.offset = 0;
-            primary.config.ilut.vssSegments = head.ilutVssSegments;
-            primary.config.ilut.lutEntries = head.ilutEntries;
-        }
+
+    const uint32_t pIdx = NVKMS_KAPI_LAYER_PRIMARY_IDX;
+    struct NvKmsKapiLayerRequestedConfig &primary = hc.layerRequestedConfig[pIdx];
+    primary.config.surface = head.scanoutSurf;
+    primary.config.compParams.compMode = NVKMS_COMPOSITION_BLENDING_MODE_OPAQUE;
+    primary.config.rrParams.rotation = head.layerRotation;
+    primary.config.minPresentInterval = 1U;
+    const uint32_t srcW = (head.activeScanoutWidth > 0U) ? head.activeScanoutWidth : head.activeMode.timings.hVisible;
+    const uint32_t srcH = (head.activeScanoutHeight > 0U) ? head.activeScanoutHeight : head.activeMode.timings.vVisible;
+    const uint32_t dstW = (head.activeMode.timings.hVisible > 0U) ? head.activeMode.timings.hVisible : srcW;
+    const uint32_t dstH = (head.activeMode.timings.vVisible > 0U) ? head.activeMode.timings.vVisible : srcH;
+    primary.config.srcX = 0U;
+    primary.config.srcY = 0U;
+    primary.config.srcWidth = static_cast<NvU16>(srcW);
+    primary.config.srcHeight = static_cast<NvU16>(srcH);
+    primary.config.dstX = 0;
+    primary.config.dstY = 0;
+    primary.config.dstWidth = static_cast<NvU16>(dstW);
+    primary.config.dstHeight = static_cast<NvU16>(dstH);
+    writeIdentityCscMatrix(&primary.config.csc);
+    primary.config.cscUseMain = NV_FALSE;
+    primary.flags.surfaceChanged = NV_TRUE;
+    primary.flags.srcXYChanged = NV_TRUE;
+    primary.flags.srcWHChanged = NV_TRUE;
+    primary.flags.dstXYChanged = NV_TRUE;
+    primary.flags.dstWHChanged = NV_TRUE;
+    primary.flags.cscChanged = NV_TRUE;
+    if (head.activeScanoutSwapRB) {
+        writeSwapRbCscMatrix(&primary.config.matrixOverrides.fmtCtm);
+        primary.config.matrixOverrides.enabled.fmtCtm = NV_TRUE;
+    } else {
+        primary.config.matrixOverrides.enabled.fmtCtm = NV_FALSE;
+    }
+    primary.flags.matrixOverridesChanged = NV_TRUE;
+    if (_currentDepth == 2) {
+        primary.config.inputTf = NVKMS_INPUT_TF_LINEAR;
+        primary.config.ilut.enabled = NV_FALSE;
+        primary.flags.inputTfChanged = NV_TRUE;
+        primary.flags.ilutChanged = NV_TRUE;
     }
 
-    const NvBool ok = _adapter->nvkmsKapiTable.applyModeSetConfig(dev, &scratch->cfg, &scratch->reply, NV_TRUE);
-    if (ok && scratch->reply.flipResult == NV_KMS_FLIP_RESULT_SUCCESS) {
+    NvBool ok = _adapter->nvkmsKapiTable.applyModeSetConfig(dev, &scratch->cfg, &scratch->reply, NV_TRUE) &&
+                scratch->reply.flipResult == NV_KMS_FLIP_RESULT_SUCCESS;
+    if (!ok && hc.modeSetConfig.colorFormat != NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_UNKNOWN) {
+        hc.modeSetConfig.colorFormat = NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_UNKNOWN;
+        hc.flags.colorFormatChanged = NV_TRUE;
+        memset(&scratch->reply, 0, sizeof(scratch->reply));
+        ok = _adapter->nvkmsKapiTable.applyModeSetConfig(dev, &scratch->cfg, &scratch->reply, NV_TRUE) &&
+             scratch->reply.flipResult == NV_KMS_FLIP_RESULT_SUCCESS;
+    }
+    if (!ok && hc.modeSetConfig.colorBpc != NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_UNKNOWN) {
+        hc.modeSetConfig.colorBpc = NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_UNKNOWN;
+        hc.flags.colorBpcChanged = NV_TRUE;
+        memset(&scratch->reply, 0, sizeof(scratch->reply));
+        ok = _adapter->nvkmsKapiTable.applyModeSetConfig(dev, &scratch->cfg, &scratch->reply, NV_TRUE) &&
+             scratch->reply.flipResult == NV_KMS_FLIP_RESULT_SUCCESS;
+    }
+    if (ok) {
+        head.acceptPresentation(hc);
+        head.olutOwnedByPipe = false;
+        head.lastLoggedOlutTf = 0xFFU;
+        head.cursor = head.requestedCursor;
+        head.flip.quiesce();
+        td.dev = devRef.detach();
+        td.detachLayers(head);
+        head.layerFmtSwapActive[pIdx] = head.activeScanoutSwapRB;
+        head.layerWasFp16[pIdx] = (_currentDepth == 2);
         head.hdrEnabled = enabled;
         head.hdrEotf = eotf;
         head.hdrMeta = metadata;
-        head.colorBpc = desiredBpc;
+        head.colorFormat = hc.modeSetConfig.colorFormat;
+        head.colorBpc = hc.modeSetConfig.colorBpc;
         head.colorimetry = hc.modeSetConfig.colorimetry;
+        td.notify = true;
+        td.sequence = head.flip.submitted;
+        _activeColorimetry = enabled ? kIOColorimetryBT2100 : kIOColorimetryNativeRGB;
+        _activeDynamicRange = enabled ? kIODynamicRangeHDR10 : kIODynamicRangeSDR;
         flipGuard.unlock();
         (void)syncRmVblankRoutingLocked();
         refreshLinkColor();
@@ -2109,10 +2763,46 @@ IOReturn NVDADisplayFramebuffer::commitHdrUpdate(bool enabled,
 }
 
 void NVDADisplayFramebuffer::publishControllerProperties() {
+    bool connected = false;
+    bool vrrSupported = false;
+    bool hdrSupported = false;
+    NvKmsConnectorSignalFormat sigFmt = NVKMS_CONNECTOR_SIGNAL_FORMAT_UNKNOWN;
+    NvKmsConnectorType connType = NVKMS_CONNECTOR_TYPE_UNKNOWN;
+    uint32_t dpyMaxPclkKHz = 0U;
+    if (_fbLock != nullptr) {
+        NVScopedLock fbGuard(_fbLock);
+        connected = _connected;
+        vrrSupported = _vrrSupported;
+        hdrSupported = _hdrSupported;
+        sigFmt = _signalFormat;
+        connType = _connectorType;
+        dpyMaxPclkKHz = _maxPixelClockKHz;
+    }
+
+    const uint32_t olutEntries = (_adapter != nullptr &&
+                                  _adapter->nvkmsResInfo != nullptr &&
+                                  _adapter->nvkmsResInfo->lutCaps.olut.supported &&
+                                  _adapter->nvkmsResInfo->lutCaps.olut.lutEntries > 0U &&
+                                  _adapter->nvkmsResInfo->lutCaps.olut.lutEntries <= kMaxGammaEntries)
+                                     ? _adapter->nvkmsResInfo->lutCaps.olut.lutEntries
+                                     : 256U;
     setProperty("IOFBGammaHeaderSize", 0ULL, 32);
-    setProperty(kIOFBGammaWidthKey, 12ULL, 32);
-    setProperty(kIOFBGammaCountKey, 256ULL, 32);
-    setProperty(kIOFBProbeOptionsKey, 0ULL, 32);
+    setProperty(kIOFBGammaWidthKey, 16ULL, 32);
+    setProperty(kIOFBGammaCountKey, static_cast<uint64_t>(olutEntries), 32);
+    // Bit 10 (kIOFBSetTransform) enables 90/180/270 display rotation in macOS System Settings.
+    setProperty(kIOFBProbeOptionsKey, static_cast<uint64_t>(kNVFBSetTransformOption), 32);
+
+    uint32_t avSignalType = kIOFBAVSignalTypeUnknown;
+    if (sigFmt == NVKMS_CONNECTOR_SIGNAL_FORMAT_DP) {
+        avSignalType = kIOFBAVSignalTypeDP;
+    } else if (sigFmt == NVKMS_CONNECTOR_SIGNAL_FORMAT_TMDS) {
+        avSignalType = (connType == NVKMS_CONNECTOR_TYPE_DVI_I || connType == NVKMS_CONNECTOR_TYPE_DVI_D)
+                           ? kIOFBAVSignalTypeDVI
+                           : kIOFBAVSignalTypeHDMI;
+    } else if (sigFmt == NVKMS_CONNECTOR_SIGNAL_FORMAT_VGA) {
+        avSignalType = kIOFBAVSignalTypeVGA;
+    }
+    setProperty(kIOFBAVSignalTypeKey, static_cast<uint64_t>(avSignalType), 32);
 
     const uint32_t maxW =
         (_adapter != nullptr && _adapter->nvkmsResInfo != nullptr && _adapter->nvkmsResInfo->caps.maxWidthInPixels > 0U)
@@ -2123,22 +2813,27 @@ void NVDADisplayFramebuffer::publishControllerProperties() {
                            _adapter->nvkmsResInfo->caps.maxHeightInPixels > 0U)
                               ? _adapter->nvkmsResInfo->caps.maxHeightInPixels
                               : 4320U;
+    uint64_t maxPixelClockHz = 2500000000ULL;
+    if (dpyMaxPclkKHz > 0U && static_cast<uint64_t>(dpyMaxPclkKHz) * 1000ULL > maxPixelClockHz) {
+        maxPixelClockHz = static_cast<uint64_t>(dpyMaxPclkKHz) * 1000ULL;
+    }
+    const bool advertiseHdr = !connected || hdrSupported;
 
     auto *range = static_cast<IODisplayTimingRange *>(IOMallocZero(sizeof(IODisplayTimingRange)));
     if (range != nullptr) {
         range->version = kIOTimingRangeV1;
         range->minPixelClock = 40000ULL;
-        range->maxPixelClock = 1500000000ULL;
+        range->maxPixelClock = maxPixelClockHz;
         range->maxPixelError = 1000000U;
-        range->supportedSyncFlags = kIORangeSupportsSeparateSyncs;
+        range->supportedSyncFlags = kIORangeSupportsSeparateSyncs | (vrrSupported ? kNVRangeSupportsVRR : 0U);
         range->supportedSignalLevels = 0;
         range->supportedSignalConfigs = kIORangeSupportsInterlacedCEATiming;
         range->minFrameRate = 10U;
         range->maxFrameRate = 500U;
         range->minLineRate = 10000U;
-        range->maxLineRate = 500000U;
+        range->maxLineRate = 1000000U;
         range->maxHorizontalTotal = maxW + 4096U;
-        range->maxVerticalTotal = maxH + 1024U;
+        range->maxVerticalTotal = maxH + kNVMaxVrrVerticalBlanking;
         range->charSizeHorizontalActive = 1U;
         range->charSizeHorizontalBlanking = 1U;
         range->charSizeHorizontalSyncOffset = 1U;
@@ -2164,12 +2859,14 @@ void NVDADisplayFramebuffer::publishControllerProperties() {
         range->minVerticalActiveClocks = 200U;
         range->maxVerticalActiveClocks = maxH;
         range->minVerticalBlankingClocks = 1U;
-        range->maxVerticalBlankingClocks = 1024U;
+        range->maxVerticalBlankingClocks = kNVMaxVrrVerticalBlanking;
         range->minVerticalSyncOffsetClocks = 1U;
         range->maxVerticalSyncOffsetClocks = 256U;
         range->minVerticalPulseWidthClocks = 1U;
         range->maxVerticalPulseWidthClocks = 256U;
-        range->maxNumLinks = 1U;
+        // CoreDisplay's CheckTimingWithRange skips maxNumLinks only for "NVDA"-named FBs;
+        // for AMD/Intel FBs, any mode >165 MHz has numLinks >= 2 and fails with error 0x23 if maxNumLinks == 1.
+        range->maxNumLinks = 4U;
         range->minLink0PixelClock = static_cast<UInt32>(range->minPixelClock / 1000ULL);
         range->maxLink0PixelClock = static_cast<UInt32>(range->maxPixelClock / 1000ULL);
         range->minLink1PixelClock = range->minLink0PixelClock;
@@ -2185,8 +2882,11 @@ void NVDADisplayFramebuffer::publishControllerProperties() {
                                            kIORangeColorimetryDCIP3 |
                                            kIORangeColorimetryBT601 |
                                            kIORangeColorimetryBT709 |
-                                           kIORangeColorimetryBT2020;
-        range->supportedDynamicRangeModes = kIORangeDynamicRangeSDR | kIORangeDynamicRangeHDR10;
+                                           kIORangeColorimetryBT2020 |
+                                           (advertiseHdr ? kIORangeColorimetryBT2100 : 0U);
+        range->supportedDynamicRangeModes =
+            kIORangeDynamicRangeSDR | kNVRangeDynamicRangeTraditionalGammaSDR |
+            (advertiseHdr ? (kIORangeDynamicRangeHDR10 | kIORangeDynamicRangeTraditionalGammaHDR) : 0U);
         if (OSData *data = OSData::withBytes(range, sizeof(IODisplayTimingRange))) {
             setProperty(kIOFBTimingRangeKey, data);
             data->release();
@@ -2207,7 +2907,7 @@ void NVDADisplayFramebuffer::publishControllerProperties() {
     if (OSArray *busArray = OSArray::withCapacity(1)) {
         if (OSDictionary *busDict = OSDictionary::withCapacity(4)) {
             const uint32_t busType =
-                (_signalFormat == NVKMS_CONNECTOR_SIGNAL_FORMAT_DP) ? kIOI2CBusTypeDisplayPort : kIOI2CBusTypeI2C;
+                (sigFmt == NVKMS_CONNECTOR_SIGNAL_FORMAT_DP) ? kIOI2CBusTypeDisplayPort : kIOI2CBusTypeI2C;
             const uint32_t supportedTypes = (1U << kIOI2CNoTransactionType) |
                                             (1U << kIOI2CSimpleTransactionType) |
                                             (1U << kIOI2CDDCciReplyTransactionType) |
@@ -2339,7 +3039,18 @@ static void describeDisplayMode(const NVDisplayModeEntry &mode, IODisplayModeInf
     info->nominalHeight = mode.height;
     info->refreshRate = mode.refreshHz16_16;
     info->maxDepthIndex = mode.hasKapiMode ? 2 : 0;
-    info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | (mode.preferred ? kDisplayModeDefaultFlag : 0U);
+    uint32_t flags = kDisplayModeValidFlag | kDisplayModeSafeFlag;
+    if (mode.preferred) {
+        flags |= kDisplayModeDefaultFlag | kDisplayModeNativeFlag;
+    }
+    if (mode.interlaced || (mode.hasKapiMode && mode.kapiMode.timings.flags.interlaced)) {
+        flags |= kDisplayModeInterlacedFlag;
+    }
+    info->flags = flags;
+    if (mode.hasKapiMode) {
+        info->imageWidth = static_cast<UInt16>(mode.kapiMode.timings.widthMM);
+        info->imageHeight = static_cast<UInt16>(mode.kapiMode.timings.heightMM);
+    }
 }
 
 IOReturn NVDADisplayFramebuffer::getInformationForDisplayMode(IODisplayModeID displayMode,
@@ -2468,6 +3179,15 @@ IOReturn NVDADisplayFramebuffer::setDisplayMode(IODisplayModeID displayMode, IOI
     }
     bool modeMatches = false;
     if (_adapter != nullptr && _headIndex < NVKMS_KAPI_MAX_HEADS) {
+        const bool wantHdr = _hdrSupported && (_hdrEnabled || isDynamicRangeHdr(m->dynamicRange));
+        const bool wantVrr = _vrrSupported && (_vrrAttrEnabled || m->verticalBlankingExtension > 0U);
+        const enum NvKmsRotation wantRot =
+            ((m->scalerFlags & kIOScaleRotateFlags) == kIOScaleRotate180) ? NVKMS_ROTATION_180 : NVKMS_ROTATION_0;
+        enum NvKmsOutputColorimetry reqCol = NVKMS_OUTPUT_COLORIMETRY_DEFAULT;
+        uint32_t reqFmt = NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_UNKNOWN;
+        uint32_t reqBpc = NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_UNKNOWN;
+        resolveLinkColorConfig(_adapter, _signalFormat, m, wantHdr, &reqCol, &reqFmt, &reqBpc);
+
         NVScopedLock flipGuard(_adapter->displayFlipLock);
         const auto &head = _adapter->heads[_headIndex];
         modeMatches = head.modeActive &&
@@ -2475,19 +3195,51 @@ IOReturn NVDADisplayFramebuffer::setDisplayMode(IODisplayModeID displayMode, IOI
                       head.activeDisplay == _displayHandle &&
                       head.activeScanoutWidth == m->width &&
                       head.activeScanoutHeight == m->height &&
+                      head.hdrEnabled == wantHdr &&
+                      head.vrrEnabled == wantVrr &&
+                      head.colorimetry == reqCol &&
+                      head.layerRotation == wantRot &&
+                      (reqBpc == NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_UNKNOWN || head.colorBpc == reqBpc) &&
+                      (reqFmt == NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_UNKNOWN || head.colorFormat == reqFmt) &&
                       !memcmp(&head.activeMode.timings, &m->kapiMode.timings, sizeof(head.activeMode.timings));
     }
     if (displayMode == _currentModeId && depth == _currentDepth && !_dpmsOff && modeMatches) {
         return kIOReturnSuccess;
     }
+    const bool prevHdr = _hdrEnabled || _modeHdrActive;
     NVHeadTeardownHandles td {};
     const IOReturn rc = applyNvkmsMode(*m, depth, td);
     if (rc == kIOReturnSuccess) {
         _currentModeId = displayMode;
         _currentDepth = depth;
     }
+    const bool nowHdr = _hdrEnabled || _modeHdrActive;
+    if (depth != 0 || prevHdr || nowHdr || rc != kIOReturnSuccess) {
+        NVRM_DBG("head[%u]: setDisplayMode id=%d depth=%d %ux%u dyn=0x%x col=0x%x bpcMask=0x%x vbe=%u hdr=%d->%d rc=0x%x",
+                 _headIndex,
+                 static_cast<int>(displayMode),
+                 static_cast<int>(depth),
+                 m->width,
+                 m->height,
+                 m->dynamicRange,
+                 m->colorimetry,
+                 m->bitsPerColorComponent,
+                 m->verticalBlankingExtension,
+                 prevHdr ? 1 : 0,
+                 nowHdr ? 1 : 0,
+                 rc);
+    }
+    NVDisplayParameterHandler *paramHandler = nullptr;
+    if (rc == kIOReturnSuccess && _paramHandler != nullptr) {
+        paramHandler = _paramHandler;
+        paramHandler->retain();
+    }
     fbGuard.unlock();
     releaseHeadTeardownHandles(td);
+    if (paramHandler != nullptr) {
+        paramHandler->refreshBrightness();
+        paramHandler->release();
+    }
     return rc;
 }
 
@@ -2527,7 +3279,7 @@ IOReturn NVDADisplayFramebuffer::getTimingInfoForDisplayMode(IODisplayModeID dis
             d.pixelClock = t.pixelClockHz;
             d.minPixelClock = t.pixelClockHz;
             d.maxPixelClock = t.pixelClockHz;
-            d.signalConfig = kIODigitalSignal;
+            d.signalConfig = kIODigitalSignal | (t.flags.interlaced ? kIOInterlacedCEATiming : 0U);
             d.horizontalActive = t.hVisible;
             d.horizontalBlanking = (t.hTotal > t.hVisible) ? (t.hTotal - t.hVisible) : 0U;
             d.horizontalSyncOffset = (t.hSyncStart > t.hVisible) ? (t.hSyncStart - t.hVisible) : 0U;
@@ -2538,9 +3290,12 @@ IOReturn NVDADisplayFramebuffer::getTimingInfoForDisplayMode(IODisplayModeID dis
             d.verticalSyncOffset = (t.vSyncStart > t.vVisible) ? (t.vSyncStart - t.vVisible) : 0U;
             d.verticalSyncPulseWidth = (t.vSyncEnd > t.vSyncStart) ? (t.vSyncEnd - t.vSyncStart) : 0U;
             d.verticalSyncConfig = t.flags.vSyncPos ? kIOSyncPositivePolarity : 0U;
+            // Static base modes represent fixed-refresh SDR timings; CoreDisplay synthesizes
+            // Fixed+Variable VRR and HDR/BT.2100 pairs via detailed timings from EDID + IOFBTimingRange.
+            d.verticalBlankingExtension = 0U;
             d.pixelEncoding = _pixelEncoding;
             d.bitsPerColorComponent = colorBpcToMask(_colorBpc);
-            d.colorimetry = _hdrEnabled ? kIOColorimetryBT2100 : kIOColorimetryNativeRGB;
+            d.colorimetry = kIOColorimetryNativeRGB;
             d.dynamicRange = kIODynamicRangeSDR;
         }
     }
@@ -2561,6 +3316,13 @@ static bool decodeDetailedMode(const IODetailedTimingInformationV2 &dt, NVDispla
         dt.verticalSyncPulseWidth > dt.verticalBlanking - dt.verticalSyncOffset) {
         return false;
     }
+    // EVO3/EVO4 NVKMS does not support 90/270 hardware scanout rotation or single-axis reflection;
+    // reject swapped-axis and reflection modes so macOS uses GPU-composited IOFBTransform.
+    const bool invertX = (dt.scalerFlags & kIOScaleInvertX) != 0U;
+    const bool invertY = (dt.scalerFlags & kIOScaleInvertY) != 0U;
+    if ((dt.scalerFlags & kIOScaleSwapAxes) != 0U || (invertX != invertY)) {
+        return false;
+    }
     const uint32_t logicalW = (dt.horizontalScaled > 0U) ? dt.horizontalScaled : dt.horizontalActive;
     const uint32_t logicalH = (dt.verticalScaled > 0U) ? dt.verticalScaled : dt.verticalActive;
     if (logicalW > UINT16_MAX || logicalH > UINT16_MAX) {
@@ -2571,6 +3333,16 @@ static bool decodeDetailedMode(const IODetailedTimingInformationV2 &dt, NVDispla
     mode.strideBytes = alignPitch256(logicalW, 4U);
     mode.preferred = false;
     mode.hasKapiMode = true;
+    mode.isDetailedMode = true;
+    mode.interlaced = (dt.signalConfig & kIOInterlacedCEATiming) != 0U;
+    mode.pixelEncoding = dt.pixelEncoding;
+    mode.bitsPerColorComponent = dt.bitsPerColorComponent;
+    mode.colorimetry = dt.colorimetry;
+    mode.dynamicRange = dt.dynamicRange;
+    mode.verticalBlankingExtension = dt.verticalBlankingExtension;
+    mode.vrrMaxStretch = dt.__reservedB[0];
+    mode.vrrMaxShrink = dt.__reservedB[1];
+    mode.scalerFlags = dt.scalerFlags;
 
     struct NvKmsKapiDisplayModeTimings &t = mode.kapiMode.timings;
     t.pixelClockHz = static_cast<NvU32>(dt.pixelClock);
@@ -2582,6 +3354,7 @@ static bool decodeDetailedMode(const IODetailedTimingInformationV2 &dt, NVDispla
     t.vSyncStart = dt.verticalActive + dt.verticalSyncOffset;
     t.vSyncEnd = t.vSyncStart + dt.verticalSyncPulseWidth;
     t.vTotal = dt.verticalActive + dt.verticalBlanking;
+    t.flags.interlaced = mode.interlaced ? 1 : 0;
     const uint64_t totalPx = static_cast<uint64_t>(t.hTotal) * static_cast<uint64_t>(t.vTotal);
     const uint64_t refresh = (dt.pixelClock << 16) / totalPx;
     if (refresh > UINT32_MAX) {
@@ -2623,12 +3396,27 @@ IOReturn NVDADisplayFramebuffer::validateDetailedTiming(void *description, IOByt
     }
 
     NvKmsKapiDisplay dpy = 0;
+    bool vrrSupported = false;
+    bool hdrSupported = false;
+    uint32_t maxVbeAllowed = 0U;
     {
         NVScopedLock fbGuard(_fbLock);
         if (!_connected || _displayHandle == 0) {
             return kIOReturnUnsupportedMode;
         }
         dpy = _displayHandle;
+        vrrSupported = _vrrSupported;
+        hdrSupported = _hdrSupported;
+        if (dt.verticalBlankingExtension > 0U && vrrSupported) {
+            maxVbeAllowed = computeModeVbeLocked(mode.kapiMode.timings);
+        }
+    }
+    if (dt.verticalBlankingExtension > 0U &&
+        (!vrrSupported || maxVbeAllowed == 0U || dt.verticalBlankingExtension > maxVbeAllowed)) {
+        return kIOReturnUnsupportedMode;
+    }
+    if (isDynamicRangeHdr(dt.dynamicRange) && !hdrSupported) {
+        return kIOReturnUnsupportedMode;
     }
 
     if (_adapter == nullptr || _adapter->nvkmsKapiTable.validateDisplayMode == nullptr) {
@@ -2652,7 +3440,7 @@ IOReturn NVDADisplayFramebuffer::validateDetailedTiming(void *description, IOByt
 }
 
 IOReturn NVDADisplayFramebuffer::setDetailedTimings(OSArray *array) {
-    if (_fbLock == nullptr || _detailedModes == nullptr) {
+    if (_fbLock == nullptr) {
         return kIOReturnNotReady;
     }
     if (array != nullptr) {
@@ -2661,34 +3449,66 @@ IOReturn NVDADisplayFramebuffer::setDetailedTimings(OSArray *array) {
         removeProperty(kIOFBDetailedTimingsKey);
     }
 
-    NVScopedLock fbGuard(_fbLock);
-    _detailedModeCount = 0;
-    if (array == nullptr) {
-        return kIOReturnSuccess;
+    const unsigned int count = (array != nullptr) ? array->getCount() : 0U;
+    const uint32_t needed = (count > kMaxDetailedModes) ? kMaxDetailedModes : static_cast<uint32_t>(count);
+
+    NVDetailedModeEntry *grownBuf = nullptr;
+    uint32_t grownCap = 0U;
+    NVDetailedModeEntry *oldBuf = nullptr;
+    uint32_t oldCap = 0U;
+    {
+        NVScopedLock fbGuard(_fbLock);
+        if (needed > _detailedModeCapacity) {
+            grownCap = needed;
+        }
+    }
+    if (grownCap > 0U) {
+        grownBuf = static_cast<NVDetailedModeEntry *>(IOMallocZero(sizeof(NVDetailedModeEntry) * grownCap));
+        if (grownBuf == nullptr) {
+            return kIOReturnNoMemory;
+        }
     }
 
-    const unsigned int count = array->getCount();
-    for (unsigned int i = 0; i < count && _detailedModeCount < kMaxDetailedModes; ++i) {
-        OSData *data = OSDynamicCast(OSData, array->getObject(i));
-        if (data == nullptr || data->getLength() < sizeof(IODetailedTimingInformationV2)) {
-            continue;
+    {
+        NVScopedLock fbGuard(_fbLock);
+        if (grownBuf != nullptr && grownCap > _detailedModeCapacity) {
+            oldBuf = _detailedModes;
+            oldCap = _detailedModeCapacity;
+            _detailedModes = grownBuf;
+            _detailedModeCapacity = grownCap;
+            grownBuf = nullptr;
         }
-        const void *bytes = data->getBytesNoCopy();
-        if (bytes == nullptr) {
-            continue;
-        }
-        NVDetailedModeEntry &dst = _detailedModes[_detailedModeCount];
-        memset(&dst, 0, sizeof(dst));
-        memcpy(&dst.timing, bytes, sizeof(IODetailedTimingInformationV2));
+        _detailedModeCount = 0;
+        if (array != nullptr && _detailedModes != nullptr) {
+            for (unsigned int i = 0; i < count && _detailedModeCount < _detailedModeCapacity; ++i) {
+                OSData *data = OSDynamicCast(OSData, array->getObject(i));
+                if (data == nullptr || data->getLength() < sizeof(IODetailedTimingInformationV2)) {
+                    continue;
+                }
+                const void *bytes = data->getBytesNoCopy();
+                if (bytes == nullptr) {
+                    continue;
+                }
+                NVDetailedModeEntry &dst = _detailedModes[_detailedModeCount];
+                memset(&dst, 0, sizeof(dst));
+                memcpy(&dst.timing, bytes, sizeof(IODetailedTimingInformationV2));
 
-        const IODetailedTimingInformationV2 &dt = dst.timing;
-        // Public headers name offset 0 __reservedA[0]; IOGraphicsFamily stores detailedTimingModeID there.
-        const auto modeId = static_cast<IODisplayModeID>(dt.__reservedA[0]);
-        if (modeId == 0 || modeId == -1 || modeId == kOfflineModeId || !decodeDetailedMode(dt, dst.mode)) {
-            continue;
+                const IODetailedTimingInformationV2 &dt = dst.timing;
+                // Public headers name offset 0 __reservedA[0]; IOGraphicsFamily stores detailedTimingModeID there.
+                const auto modeId = static_cast<IODisplayModeID>(dt.__reservedA[0]);
+                if (modeId == 0 || modeId == -1 || modeId == kOfflineModeId || !decodeDetailedMode(dt, dst.mode)) {
+                    continue;
+                }
+                dst.mode.modeId = modeId;
+                ++_detailedModeCount;
+            }
         }
-        dst.mode.modeId = modeId;
-        ++_detailedModeCount;
+    }
+    if (grownBuf != nullptr) {
+        IOFree(grownBuf, sizeof(NVDetailedModeEntry) * grownCap);
+    }
+    if (oldBuf != nullptr && oldCap > 0U) {
+        IOFree(oldBuf, sizeof(NVDetailedModeEntry) * oldCap);
     }
     return kIOReturnSuccess;
 }
@@ -2746,17 +3566,34 @@ IOReturn NVDADisplayFramebuffer::setAttribute(IOSelect attribute, uintptr_t valu
 
     case kIOFBVariableRefreshRate: {
         NVScopedLock fbGuard(_fbLock);
-        _vrrEnabled = _vrrSupported && (value != 0U);
+        const bool prevAttr = _vrrAttrEnabled;
+        _vrrAttrEnabled = _vrrSupported && (value != 0U);
+        const bool wantVrr = _vrrSupported && (_vrrAttrEnabled || _modeVrrActive);
+        IOReturn rc = kIOReturnSuccess;
         if (_adapter != nullptr && _headIndex < NVKMS_KAPI_MAX_HEADS) {
+            NVNvkmsDeviceRef devRef(_adapter);
             NVScopedLock flipGuard(_adapter->displayFlipLock);
-            _adapter->heads[_headIndex].vrrEnabled = _vrrEnabled;
+            NVRMHeadDisplayState &head = _adapter->heads[_headIndex];
+            const bool prevHeadVrr = head.vrrEnabled;
+            const bool changed = (prevHeadVrr != wantVrr);
+            head.vrrEnabled = wantVrr;
+            if (changed && devRef.get() != nullptr && head.modeActive && !head.dpmsOff && head.activeDisplay != 0) {
+                rc = NVRMOpenRegistry::nvkmsCommitVrrStateLocked(_adapter, _headIndex, devRef.get());
+                if (rc != kIOReturnSuccess) {
+                    head.vrrEnabled = prevHeadVrr;
+                    _vrrAttrEnabled = prevAttr;
+                }
+            }
         }
-        return kIOReturnSuccess;
+        return rc;
     }
 
     case kIOFBHDRMetaDataAttribute: {
         NVScopedLock fbGuard(_fbLock);
         const auto *hdr = reinterpret_cast<const IOFBHDRMetaData *>(value);
+        if (hdr != nullptr && !_hdrSupported) {
+            return kIOReturnUnsupported;
+        }
         NvKmsHDRStaticMetadata metadata {};
         const auto eotf = hdr ? NVKMS_INFOFRAME_EOTF_ST2084 : NVKMS_INFOFRAME_EOTF_SDR_GAMMA;
         if (hdr) {
@@ -2772,13 +3609,46 @@ IOReturn NVDADisplayFramebuffer::setAttribute(IOSelect attribute, uintptr_t valu
             metadata.minDisplayMasteringLuminance = hdr->v1.desiredLuminance_Min;
             metadata.maxCLL = hdr->v1.desiredLightLevel_Max;
             metadata.maxFALL = hdr->v1.desiredLightLevel_Avg;
+            // Fall back to EDID CTA-861 defaults if macOS sends zeroed mastering/luminance metadata.
+            if (_hasEdidHdrMeta) {
+                if (metadata.displayPrimaries[0].x == 0U && metadata.displayPrimaries[0].y == 0U) {
+                    memcpy(metadata.displayPrimaries, _defaultHdrMeta.displayPrimaries, sizeof(metadata.displayPrimaries));
+                    metadata.whitePoint = _defaultHdrMeta.whitePoint;
+                }
+                if (metadata.maxDisplayMasteringLuminance == 0U) {
+                    metadata.maxDisplayMasteringLuminance = _defaultHdrMeta.maxDisplayMasteringLuminance;
+                }
+                if (metadata.minDisplayMasteringLuminance == 0U) {
+                    metadata.minDisplayMasteringLuminance = _defaultHdrMeta.minDisplayMasteringLuminance;
+                }
+                if (metadata.maxCLL == 0U) {
+                    metadata.maxCLL = _defaultHdrMeta.maxCLL;
+                }
+                if (metadata.maxFALL == 0U) {
+                    metadata.maxFALL = _defaultHdrMeta.maxFALL;
+                }
+            }
         }
-        const IOReturn rc = commitHdrUpdate(hdr != nullptr, eotf, metadata);
+        NVHeadTeardownHandles td {};
+        const IOReturn rc = commitHdrUpdate(hdr != nullptr, eotf, metadata, td);
         if (rc == kIOReturnSuccess) {
-            _hdrEnabled = hdr != nullptr;
+            _hdrEnabled = (hdr != nullptr);
+            if (hdr == nullptr) {
+                _modeHdrActive = false;
+            }
             _hdrEotf = eotf;
             _hdrMeta = metadata;
         }
+        NVRM_DBG("head[%u]: kIOFBHDRMetaDataAttribute en=%d maxLum=%u minLum=%u maxCLL=%u maxFALL=%u rc=0x%x",
+                 _headIndex,
+                 hdr ? 1 : 0,
+                 metadata.maxDisplayMasteringLuminance,
+                 metadata.minDisplayMasteringLuminance,
+                 metadata.maxCLL,
+                 metadata.maxFALL,
+                 rc);
+        fbGuard.unlock();
+        releaseHeadTeardownHandles(td);
         return rc;
     }
 
@@ -3695,9 +4565,26 @@ IOReturn NVDC::handleLinkConfig(void *outBuf, unsigned long *outSize) {
     uint32_t colorBpc = 8U;
     uint16_t encoding = kIOPixelEncodingRGB444;
     bool hdrEnabled = false;
+    uint32_t vbe = 0U;
+    uint16_t vrrMaxStretch = 0U;
+    uint16_t vrrMaxShrink = 0U;
+    uint16_t colorimetry = kIOColorimetryNativeRGB;
+    uint16_t dynamicRange = kIODynamicRangeSDR;
     struct NvKmsKapiDisplayModeTimings t {};
-    const bool online = _adapter->heads[fbIndex].framebuffer->copyAgdcLinkInfo(
-        &modeId, &portId, &active, &isDp, &t, nullptr, &colorBpc, &hdrEnabled, &encoding);
+    const bool online = _adapter->heads[fbIndex].framebuffer->copyAgdcLinkInfo(&modeId,
+                                                                               &portId,
+                                                                               &active,
+                                                                               &isDp,
+                                                                               &t,
+                                                                               nullptr,
+                                                                               &colorBpc,
+                                                                               &hdrEnabled,
+                                                                               &encoding,
+                                                                               &vbe,
+                                                                               &vrrMaxStretch,
+                                                                               &vrrMaxShrink,
+                                                                               &colorimetry,
+                                                                               &dynamicRange);
 
     memset(lc, 0, sizeof(*lc));
     lc->fbIndex = fbIndex;
@@ -3721,10 +4608,14 @@ IOReturn NVDC::handleLinkConfig(void *outBuf, unsigned long *outSize) {
         lc->vBlank = (t.vTotal > t.vVisible) ? (t.vTotal - t.vVisible) : 0U;
         lc->vSyncOffset = (t.vSyncStart > t.vVisible) ? (t.vSyncStart - t.vVisible) : 0U;
         lc->vSyncWidth = (t.vSyncEnd > t.vSyncStart) ? (t.vSyncEnd - t.vSyncStart) : 0U;
+        lc->verticalBlankingExtension = vbe;
         lc->pixelEncoding = encoding;
         lc->bitsPerColorComponent = colorBpcToMask(colorBpc);
-        lc->colorimetry = hdrEnabled ? kIOColorimetryBT2100 : kIOColorimetryNativeRGB;
-        lc->dynamicRange = hdrEnabled ? kIODynamicRangeHDR10 : kIODynamicRangeSDR;
+        lc->colorimetry = (colorimetry != 0U) ? colorimetry : (hdrEnabled ? kIOColorimetryBT2100 : kIOColorimetryNativeRGB);
+        lc->dynamicRange = (dynamicRange != 0U) ? dynamicRange : (hdrEnabled ? kIODynamicRangeHDR10 : kIODynamicRangeSDR);
+        const uint16_t defaultVrrDelta = (vbe > 0xFFFFU) ? 0xFFFFU : static_cast<uint16_t>(vbe);
+        lc->verticalBlankingMaxStretchPerFrame = (vrrMaxStretch > 0U) ? vrrMaxStretch : defaultVrrDelta;
+        lc->verticalBlankingMaxShrinkPerFrame = (vrrMaxShrink > 0U) ? vrrMaxShrink : defaultVrrDelta;
         lc->streamAddr.port = portId;
         lc->streamAddr.stream = 0U;
         lc->streamState = active ? 1U : 0x80000000U;
@@ -3764,11 +4655,17 @@ IOReturn NVDC::handleExtendedCapability(void *outBuf, unsigned long *outSize) {
          _adapter->nvkmsResInfo->lutCaps.layer[NVKMS_KAPI_LAYER_PRIMARY_IDX].ilut.lutEntries > 0U)
             ? _adapter->nvkmsResInfo->lutCaps.layer[NVKMS_KAPI_LAYER_PRIMARY_IDX].ilut.lutEntries
             : 1025U;
+    const uint32_t olutEntries = (_adapter->nvkmsResInfo != nullptr &&
+                                  _adapter->nvkmsResInfo->lutCaps.olut.supported &&
+                                  _adapter->nvkmsResInfo->lutCaps.olut.lutEntries > 0U)
+                                     ? _adapter->nvkmsResInfo->lutCaps.olut.lutEntries
+                                     : 256U;
 
     // IEEE-754 bit patterns avoid floating-point instructions in kernel mode.
     static constexpr uint32_t kF32Zero = 0x00000000U;
     static constexpr uint32_t kF32One = 0x3F800000U;
-    static constexpr uint32_t kF32NegOne = 0xBF800000U;
+    static constexpr uint32_t kF32NegEight = 0xC1000000U; // -8.0f (S3.16 hardware CSC min)
+    static constexpr uint32_t kF32PosMaxCsc = 0x40FFF000U; // +7.998046875f (within S3.16 hardware CSC max)
     static constexpr uint32_t kFmtMaskAll = 0x01070007U; // 8b + 10b + 16F
 
     switch (capType) {
@@ -3806,8 +4703,8 @@ IOReturn NVDC::handleExtendedCapability(void *outBuf, unsigned long *outSize) {
         writeU64(e, 0x04, 1ULL);
         writeU64(e, 0x0C, 0x800000000ULL);
         writeU32(e, 0x20, kFmtMaskAll);
-        writeU32(e, 0x24, kF32NegOne);
-        writeU32(e, 0x28, kF32One);
+        writeU32(e, 0x24, kF32NegEight);
+        writeU32(e, 0x28, kF32PosMaxCsc);
         break;
     }
 
@@ -3816,10 +4713,11 @@ IOReturn NVDC::handleExtendedCapability(void *outBuf, unsigned long *outSize) {
         uint8_t *e0 = ext->entries[0];
         writeU32(e0, 0x00, 0x88005U);
         writeU64(e0, 0x04, 1ULL);
-        writeU64(e0, 0x0C, 0x1000000000ULL);
+        // Bit 9 (0x200) at +0x10 advertises 16-bit uniform OLUT precision matching EVO3/EVO4 UNORM16 OLUT.
+        writeU64(e0, 0x0C, 0x20000000000ULL);
         writeU32(e0, 0x20, kF32Zero);
         writeU32(e0, 0x24, kF32One);
-        writeU64(e0, 0x28, 256ULL);
+        writeU64(e0, 0x28, olutEntries);
         break;
     }
 
@@ -3932,10 +4830,11 @@ IOReturn NVDC::handlePortCapability(void *outBuf, unsigned long *outSize) {
     {
         NVScopedLock topoGuard(_adapter->displayTopologyLock);
         for (uint32_t i = 0; i < _adapter->physicalPortCount; ++i) {
-            if (_adapter->physicalPorts[i].portId == addr.port) {
+            const NVRMPhysicalPortEntry &pe = _adapter->physicalPorts[i];
+            if (pe.portId == addr.port) {
                 found = true;
-                hasDp = _adapter->physicalPorts[i].hasDp;
-                internal = _adapter->physicalPorts[i].internal;
+                hasDp = pe.connected ? (pe.activeSignalFormat == NVKMS_CONNECTOR_SIGNAL_FORMAT_DP) : pe.hasDp;
+                internal = pe.internal;
                 break;
             }
         }
@@ -4284,4 +5183,632 @@ IOReturn NVDC::vendor_doDeviceAttribute(uint32_t attribute,
     default:
         return kIOReturnUnsupported;
     }
+}
+
+static void throttleDdcGapLocked(uint64_t *lastOpNs, uint64_t minGapNs) {
+    uint64_t nowAbs = 0ULL;
+    uint64_t nowNs = 0ULL;
+    clock_get_uptime(&nowAbs);
+    absolutetime_to_nanoseconds(nowAbs, &nowNs);
+    if (*lastOpNs != 0ULL && nowNs > *lastOpNs) {
+        const uint64_t elapsedNs = nowNs - *lastOpNs;
+        if (elapsedNs < minGapNs) {
+            IOSleep(static_cast<unsigned int>((minGapNs - elapsedNs + 999999ULL) / 1000000ULL));
+        }
+    }
+}
+
+static void recordDdcOpLocked(uint64_t *lastOpNs) {
+    uint64_t nowAbs = 0ULL;
+    clock_get_uptime(&nowAbs);
+    absolutetime_to_nanoseconds(nowAbs, lastOpNs);
+}
+
+bool NVDADisplayFramebuffer::ddcGetVcpFeature(uint8_t vcpCode, uint16_t *outCurrent, uint16_t *outMax) {
+    if (outCurrent == nullptr || outMax == nullptr || _ddcLock == nullptr) {
+        return false;
+    }
+    *outCurrent = 0U;
+    *outMax = 0U;
+    if (!isDisplayConnected()) {
+        return false;
+    }
+
+    NVScopedLock ddcGuard(_ddcLock);
+    static constexpr uint64_t kMinDdcOpGapNs = 50ULL * 1000000ULL;
+    for (uint32_t attempt = 0U; attempt < 3U; ++attempt) {
+        throttleDdcGapLocked(&_lastDdcOpNs, kMinDdcOpGapNs);
+
+        uint8_t cmd[5] {
+            0x51U,
+            0x82U,
+            0x01U,
+            vcpCode,
+            static_cast<uint8_t>(0x6EU ^ 0x51U ^ 0x82U ^ 0x01U ^ vcpCode),
+        };
+        uint8_t rep[16] {};
+        IOI2CRequest req {};
+        req.sendTransactionType = kIOI2CSimpleTransactionType;
+        req.sendAddress = 0x6EU;
+        req.sendBuffer = reinterpret_cast<vm_address_t>(cmd);
+        req.sendBytes = sizeof(cmd);
+        req.replyTransactionType = kIOI2CDDCciReplyTransactionType;
+        req.replyAddress = 0x6FU;
+        req.replyBuffer = reinterpret_cast<vm_address_t>(rep);
+        req.replyBytes = 12U;
+        nanoseconds_to_absolutetime(50ULL * 1000000ULL, &req.minReplyDelay);
+
+        const IOReturn rc = doI2CRequest(0U, nullptr, &req);
+        recordDdcOpLocked(&_lastDdcOpNs);
+        if (rc == kIOReturnSuccess && req.replyBytes >= 11U && rep[0] == 0x6EU && (rep[1] & 0x80U) != 0U) {
+            const uint32_t payloadLen = static_cast<uint32_t>(rep[1] & 0x7FU);
+            if (payloadLen >= 8U && payloadLen + 3U <= req.replyBytes && payloadLen + 3U <= sizeof(rep) &&
+                rep[2] == 0x02U && rep[3] == 0x00U && rep[4] == vcpCode) {
+                uint8_t chk = 0x50U;
+                for (uint32_t i = 0U; i < payloadLen + 2U; ++i) {
+                    chk ^= rep[i];
+                }
+                if (chk == rep[payloadLen + 2U]) {
+                    const uint16_t maxVal = static_cast<uint16_t>((static_cast<uint16_t>(rep[6]) << 8) | rep[7]);
+                    const uint16_t curVal = static_cast<uint16_t>((static_cast<uint16_t>(rep[8]) << 8) | rep[9]);
+                    if (maxVal > 0U) {
+                        *outMax = maxVal;
+                        *outCurrent = (curVal <= maxVal) ? curVal : maxVal;
+                        return true;
+                    }
+                }
+            }
+        }
+        if (attempt == 2U) {
+            NVRM_DBG("head[%u]: ddcGetVcp(0x%02x) failed rc=0x%x replyBytes=%u rep=%02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x",
+                     _headIndex,
+                     vcpCode,
+                     rc,
+                     req.replyBytes,
+                     rep[0], rep[1], rep[2], rep[3], rep[4], rep[5], rep[6], rep[7], rep[8], rep[9], rep[10]);
+        } else {
+            IOSleep(60);
+        }
+    }
+    return false;
+}
+
+bool NVDADisplayFramebuffer::ddcSetVcpFeature(uint8_t vcpCode, uint16_t value) {
+    if (_ddcLock == nullptr || !isDisplayConnected()) {
+        return false;
+    }
+
+    NVScopedLock ddcGuard(_ddcLock);
+    // VESA DDC/CI requires >= 50ms between consecutive DDC/CI commands.
+    static constexpr uint64_t kMinDdcOpGapNs = 50ULL * 1000000ULL;
+    throttleDdcGapLocked(&_lastDdcOpNs, kMinDdcOpGapNs);
+
+    const uint8_t hi = static_cast<uint8_t>((value >> 8) & 0xFFU);
+    const uint8_t lo = static_cast<uint8_t>(value & 0xFFU);
+    uint8_t cmd[7] {
+        0x51U,
+        0x84U,
+        0x03U,
+        vcpCode,
+        hi,
+        lo,
+        static_cast<uint8_t>(0x6EU ^ 0x51U ^ 0x84U ^ 0x03U ^ vcpCode ^ hi ^ lo),
+    };
+
+    for (uint32_t attempt = 0U; attempt < 2U; ++attempt) {
+        IOI2CRequest req {};
+        req.sendTransactionType = kIOI2CSimpleTransactionType;
+        req.sendAddress = 0x6EU;
+        req.sendBuffer = reinterpret_cast<vm_address_t>(cmd);
+        req.sendBytes = sizeof(cmd);
+        req.replyTransactionType = kIOI2CNoTransactionType;
+
+        const IOReturn rc = doI2CRequest(0U, nullptr, &req);
+        recordDdcOpLocked(&_lastDdcOpNs);
+        if (rc == kIOReturnSuccess) {
+            return true;
+        }
+        if (attempt == 0U) {
+            IOSleep(50);
+        }
+    }
+    return false;
+}
+
+OSDefineMetaClassAndStructors(NVDisplayParameterHandler, IODisplayParameterHandler);
+
+NVDisplayParameterHandler *NVDisplayParameterHandler::withFramebuffer(NVDADisplayFramebuffer *fb) {
+    if (fb == nullptr) {
+        return nullptr;
+    }
+    auto *handler = OSTypeAlloc(NVDisplayParameterHandler);
+    if (handler == nullptr) {
+        return nullptr;
+    }
+    if (!handler->init()) {
+        handler->release();
+        return nullptr;
+    }
+    handler->_lock = IOLockAlloc();
+    handler->_paramsKey = OSSymbol::withCStringNoCopy(kIODisplayParametersKey);
+    handler->_brightnessKey = OSSymbol::withCStringNoCopy(kIODisplayBrightnessKey);
+    handler->_linearBrightnessKey = OSSymbol::withCStringNoCopy(kIODisplayLinearBrightnessKey);
+    handler->_commitKey = OSSymbol::withCStringNoCopy(kIODisplayParametersCommitKey);
+    handler->_capStringKey = OSSymbol::withCStringNoCopy(kIODisplayCapabilityStringKey);
+    if (handler->_lock == nullptr || handler->_paramsKey == nullptr || handler->_brightnessKey == nullptr ||
+        handler->_linearBrightnessKey == nullptr || handler->_commitKey == nullptr ||
+        handler->_capStringKey == nullptr) {
+        handler->release();
+        return nullptr;
+    }
+    handler->_fb = fb;
+    return handler;
+}
+
+void NVDisplayParameterHandler::detachFramebuffer() {
+    IODisplay *oldDisplay = nullptr;
+    if (_lock != nullptr) {
+        NVScopedLock guard(_lock);
+        ++_generation;
+        _fb = nullptr;
+        oldDisplay = _display;
+        _display = nullptr;
+        _brightnessSupported = false;
+        _probeAttempts = 0U;
+    }
+    OSSafeReleaseNULL(oldDisplay);
+}
+
+void NVDisplayParameterHandler::resetForDisplayChange() {
+    IODisplay *oldDisplay = nullptr;
+    if (_lock != nullptr) {
+        NVScopedLock guard(_lock);
+        ++_generation;
+        oldDisplay = _display;
+        _display = nullptr;
+        _brightnessSupported = false;
+        _probeAttempts = 0U;
+        _maxBrightness = 100U;
+        _currentBrightness = 0U;
+    }
+    OSSafeReleaseNULL(oldDisplay);
+}
+
+void NVDisplayParameterHandler::stop(IOService *provider) {
+    detachFramebuffer();
+    super::stop(provider);
+}
+
+void NVDisplayParameterHandler::free() {
+    detachFramebuffer();
+    if (_lock != nullptr) {
+        IOLockFree(_lock);
+        _lock = nullptr;
+    }
+    OSSafeReleaseNULL(_paramsKey);
+    OSSafeReleaseNULL(_brightnessKey);
+    OSSafeReleaseNULL(_linearBrightnessKey);
+    OSSafeReleaseNULL(_commitKey);
+    OSSafeReleaseNULL(_capStringKey);
+    _fb = nullptr;
+    _display = nullptr;
+    super::free();
+}
+
+static bool dataContainsAscii(const OSData *data, const char *needle) {
+    if (data == nullptr || needle == nullptr) {
+        return false;
+    }
+    const size_t nlen = strlen(needle);
+    const size_t dlen = data->getLength();
+    if (nlen == 0 || dlen < nlen) {
+        return false;
+    }
+    const auto *bytes = static_cast<const char *>(data->getBytesNoCopy());
+    if (bytes == nullptr) {
+        return false;
+    }
+    for (size_t i = 0; i + nlen <= dlen; ++i) {
+        if (memcmp(bytes + i, needle, nlen) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool publishDisplayBrightness(IODisplay *display,
+                                     const OSSymbol *paramsKey,
+                                     const OSSymbol *brightnessKey,
+                                     const OSSymbol *linearBrightnessKey,
+                                     const OSSymbol *commitKey,
+                                     const OSSymbol *capStringKey,
+                                     uint16_t curVal,
+                                     uint16_t maxVal) {
+    if (display == nullptr || paramsKey == nullptr || brightnessKey == nullptr || linearBrightnessKey == nullptr ||
+        commitKey == nullptr || capStringKey == nullptr || maxVal == 0U) {
+        return false;
+    }
+
+    // CoreBrightness (DSIICDevice::setEDMStatus) requires "model(EDM)" in IODisplayCapabilityString
+    // so the System Settings / Control Center brightness slider routes writes through
+    // IODisplaySetIntegerParameter -> NVDisplayParameterHandler::doIntegerSet (DDC/CI VCP 0x10).
+    OSObject *capObj = display->copyProperty(capStringKey);
+    const auto *existingCap = OSDynamicCast(OSData, capObj);
+    const bool hasEdmCap = dataContainsAscii(existingCap, "model(EDM)");
+    if (!hasEdmCap) {
+        static constexpr char kEdmCapString[] = "(prot(monitor)type(lcd)model(EDM)cmds(01 02 03)vcp(10))";
+        static constexpr char kModelEdm[] = "model(EDM)";
+        OSData *capData = nullptr;
+        if (existingCap != nullptr && existingCap->getLength() >= 2U && existingCap->getLength() <= 2048U) {
+            const auto *raw = static_cast<const char *>(existingCap->getBytesNoCopy());
+            unsigned int len = existingCap->getLength();
+            while (len > 0U && raw[len - 1U] == '\0') {
+                --len;
+            }
+            if (len >= 2U && raw[0] == '(' && raw[len - 1U] == ')') {
+                capData = OSData::withCapacity(len + static_cast<unsigned int>(sizeof(kModelEdm)));
+                if (capData != nullptr) {
+                    capData->appendBytes(raw, len - 1U);
+                    capData->appendBytes(kModelEdm, static_cast<unsigned int>(sizeof(kModelEdm) - 1U));
+                    const char closeParen = ')';
+                    capData->appendBytes(&closeParen, 1U);
+                }
+            }
+        }
+        if (capData == nullptr) {
+            capData = OSData::withBytes(kEdmCapString, static_cast<unsigned int>(sizeof(kEdmCapString) - 1U));
+        }
+        if (capData != nullptr) {
+            (void)display->setProperty(capStringKey, capData);
+            capData->release();
+        }
+    }
+    OSSafeReleaseNULL(capObj);
+
+    OSObject *existingObj = display->copyProperty(paramsKey);
+    auto *existing = OSDynamicCast(OSDictionary, existingObj);
+    // Always construct a fresh mutable OSDictionary before calling setProperty;
+    // dictionaries already stored in the IORegistry are marked kImmutable on macOS 13+.
+    OSDictionary *nextParams = existing ? OSDictionary::withDictionary(existing, existing->getCount() + 4U)
+                                        : OSDictionary::withCapacity(6U);
+    OSSafeReleaseNULL(existingObj);
+    if (nextParams == nullptr) {
+        return false;
+    }
+    nextParams->removeObject(brightnessKey);
+    IODisplay::addParameter(nextParams, brightnessKey, 0, static_cast<SInt32>(maxVal));
+    IODisplay::setParameter(nextParams, brightnessKey, static_cast<SInt32>(curVal));
+
+    nextParams->removeObject(linearBrightnessKey);
+    IODisplay::addParameter(nextParams, linearBrightnessKey, 0, static_cast<SInt32>(maxVal));
+    IODisplay::setParameter(nextParams, linearBrightnessKey, static_cast<SInt32>(curVal));
+
+    if (nextParams->getObject(commitKey) == nullptr) {
+        IODisplay::addParameter(nextParams, commitKey, 0, 1);
+    }
+
+    const bool ok = display->setProperty(paramsKey, nextParams);
+    nextParams->release();
+    return ok;
+}
+
+bool NVDisplayParameterHandler::setDisplay(IODisplay *display) {
+    NVDADisplayFramebuffer *fb = nullptr;
+    IODisplay *oldDisplay = nullptr;
+    uint32_t gen = 0U;
+    {
+        if (_lock == nullptr) {
+            return false;
+        }
+        NVScopedLock guard(_lock);
+        ++_generation;
+        gen = _generation;
+        oldDisplay = _display;
+        _display = nullptr;
+        _brightnessSupported = false;
+        _probeAttempts = 0U;
+        if (display == nullptr) {
+            guard.unlock();
+            OSSafeReleaseNULL(oldDisplay);
+            return true;
+        }
+        fb = _fb;
+        if (fb == nullptr) {
+            guard.unlock();
+            OSSafeReleaseNULL(oldDisplay);
+            return false;
+        }
+        fb->retain();
+        display->retain();
+    }
+    OSSafeReleaseNULL(oldDisplay);
+
+    IODisplayConnect *conn = display->getConnection();
+    if (conn == nullptr || conn->getFramebuffer() != fb || fb->isInternalDisplay()) {
+        display->release();
+        fb->release();
+        return false;
+    }
+
+    uint16_t curVal = 0U;
+    uint16_t maxVal = 0U;
+    const bool ok = fb->ddcGetVcpFeature(0x10U, &curVal, &maxVal);
+    if (!ok || maxVal == 0U) {
+        // Store retained display so refreshBrightness() can retry once DP link training / first modeset completes.
+        bool committed = false;
+        {
+            NVScopedLock guard(_lock);
+            if (_fb == fb && _generation == gen) {
+                _display = display; // transfer retain
+                _brightnessSupported = false;
+                _probeAttempts = 1U;
+                committed = true;
+            }
+        }
+        if (!committed) {
+            display->release();
+        }
+        fb->release();
+        return committed;
+    }
+
+    {
+        NVScopedLock guard(_lock);
+        if (_fb != fb || _generation != gen) {
+            guard.unlock();
+            display->release();
+            fb->release();
+            return false;
+        }
+    }
+
+    if (!publishDisplayBrightness(
+            display, _paramsKey, _brightnessKey, _linearBrightnessKey, _commitKey, _capStringKey, curVal, maxVal)) {
+        display->release();
+        fb->release();
+        return false;
+    }
+
+    bool committed = false;
+    {
+        NVScopedLock guard(_lock);
+        if (_fb == fb && _generation == gen) {
+            _display = display; // transfer retain
+            _brightnessSupported = true;
+            _probeAttempts = 1U;
+            _maxBrightness = maxVal;
+            _currentBrightness = curVal;
+            committed = true;
+        }
+    }
+    if (!committed) {
+        display->release();
+        fb->release();
+        return false;
+    }
+
+    NVRM_LOG("head[%u]: DDC/CI brightness enabled (%u/%u)", fb->getHeadIndex(), curVal, maxVal);
+    fb->release();
+    return true;
+}
+
+void NVDisplayParameterHandler::refreshBrightness() {
+    if (_lock == nullptr) {
+        return;
+    }
+    NVDADisplayFramebuffer *fb = nullptr;
+    IODisplay *display = nullptr;
+    bool alreadySupported = false;
+    uint32_t gen = 0U;
+    uint16_t cachedCur = 0U;
+    uint16_t cachedMax = 0U;
+    {
+        NVScopedLock guard(_lock);
+        if (_fb == nullptr || _display == nullptr) {
+            return;
+        }
+        alreadySupported = _brightnessSupported;
+        if (!alreadySupported) {
+            if (_probeAttempts >= 2U) {
+                return;
+            }
+            ++_probeAttempts;
+        }
+        gen = _generation;
+        cachedCur = _currentBrightness;
+        cachedMax = _maxBrightness;
+        fb = _fb;
+        display = _display;
+        fb->retain();
+        display->retain();
+    }
+    if (fb->isInternalDisplay()) {
+        display->release();
+        fb->release();
+        return;
+    }
+    if (alreadySupported) {
+        // Ensure IODisplay::start() did not overwrite IODisplayParameters or capability string after setDisplay().
+        OSObject *paramsObj = display->copyProperty(_paramsKey);
+        auto *params = OSDynamicCast(OSDictionary, paramsObj);
+        OSObject *capObj = display->copyProperty(_capStringKey);
+        const auto *capData = OSDynamicCast(OSData, capObj);
+        const bool missing = (params == nullptr || params->getObject(_brightnessKey) == nullptr ||
+                              params->getObject(_linearBrightnessKey) == nullptr ||
+                              !dataContainsAscii(capData, "model(EDM)"));
+        OSSafeReleaseNULL(capObj);
+        OSSafeReleaseNULL(paramsObj);
+        if (missing && cachedMax > 0U) {
+            bool stillCurrent = false;
+            {
+                NVScopedLock guard(_lock);
+                stillCurrent = (_fb == fb && _display == display && _generation == gen && _brightnessSupported);
+            }
+            if (stillCurrent && publishDisplayBrightness(display,
+                                                         _paramsKey,
+                                                         _brightnessKey,
+                                                         _linearBrightnessKey,
+                                                         _commitKey,
+                                                         _capStringKey,
+                                                         cachedCur,
+                                                         cachedMax)) {
+                NVRM_DBG("head[%u]: DDC/CI brightness re-published after modeset (%u/%u)",
+                         fb->getHeadIndex(),
+                         cachedCur,
+                         cachedMax);
+            }
+        }
+        display->release();
+        fb->release();
+        return;
+    }
+    uint16_t curVal = 0U;
+    uint16_t maxVal = 0U;
+    if (fb->ddcGetVcpFeature(0x10U, &curVal, &maxVal) && maxVal > 0U) {
+        bool stillCurrent = false;
+        {
+            NVScopedLock guard(_lock);
+            stillCurrent = (_fb == fb && _display == display && _generation == gen);
+        }
+        if (stillCurrent &&
+            publishDisplayBrightness(
+                display, _paramsKey, _brightnessKey, _linearBrightnessKey, _commitKey, _capStringKey, curVal, maxVal)) {
+            bool committed = false;
+            {
+                NVScopedLock guard(_lock);
+                if (_fb == fb && _display == display && _generation == gen) {
+                    _brightnessSupported = true;
+                    _maxBrightness = maxVal;
+                    _currentBrightness = curVal;
+                    committed = true;
+                }
+            }
+            if (committed) {
+                NVRM_LOG("head[%u]: DDC/CI brightness enabled after modeset (%u/%u)",
+                         fb->getHeadIndex(),
+                         curVal,
+                         maxVal);
+            }
+        }
+    }
+    display->release();
+    fb->release();
+}
+
+bool NVDisplayParameterHandler::doIntegerSet(OSDictionary *params, const OSSymbol *paramName, UInt32 value) {
+    (void)params;
+    if (paramName == nullptr || _lock == nullptr) {
+        return false;
+    }
+    if (paramName == _commitKey || paramName->isEqualTo(kIODisplayParametersCommitKey)) {
+        NVScopedLock guard(_lock);
+        return _brightnessSupported;
+    }
+    const bool isBrightness = (paramName == _brightnessKey || paramName == _linearBrightnessKey ||
+                               paramName->isEqualTo(kIODisplayBrightnessKey) ||
+                               paramName->isEqualTo(kIODisplayLinearBrightnessKey));
+    if (!isBrightness) {
+        return false;
+    }
+
+    NVDADisplayFramebuffer *fb = nullptr;
+    IODisplay *display = nullptr;
+    uint32_t gen = 0U;
+    uint16_t maxVal = 100U;
+    {
+        NVScopedLock guard(_lock);
+        if (!_brightnessSupported || _fb == nullptr) {
+            return false;
+        }
+        gen = _generation;
+        fb = _fb;
+        display = _display;
+        maxVal = _maxBrightness;
+        fb->retain();
+        if (display != nullptr) {
+            display->retain();
+        }
+    }
+
+    const uint16_t clamped = (value > maxVal) ? maxVal : static_cast<uint16_t>(value);
+    const bool ok = fb->ddcSetVcpFeature(0x10U, clamped);
+    if (ok) {
+        bool stillCurrent = false;
+        {
+            NVScopedLock guard(_lock);
+            if (_fb == fb && _display == display && _generation == gen && _brightnessSupported) {
+                _currentBrightness = clamped;
+                stillCurrent = true;
+            }
+        }
+        if (stillCurrent && display != nullptr) {
+            (void)publishDisplayBrightness(display,
+                                           _paramsKey,
+                                           _brightnessKey,
+                                           _linearBrightnessKey,
+                                           _commitKey,
+                                           _capStringKey,
+                                           clamped,
+                                           maxVal);
+        }
+    }
+    if (display != nullptr) {
+        display->release();
+    }
+    fb->release();
+    return ok;
+}
+
+bool NVDisplayParameterHandler::doDataSet(const OSSymbol *paramName, OSData *value) {
+    (void)paramName;
+    (void)value;
+    return false;
+}
+
+bool NVDisplayParameterHandler::doUpdate(void) {
+    if (_lock == nullptr) {
+        return false;
+    }
+    NVDADisplayFramebuffer *fb = nullptr;
+    IODisplay *display = nullptr;
+    uint32_t gen = 0U;
+    {
+        NVScopedLock guard(_lock);
+        if (!_brightnessSupported || _fb == nullptr || _display == nullptr) {
+            return false;
+        }
+        gen = _generation;
+        fb = _fb;
+        display = _display;
+        fb->retain();
+        display->retain();
+    }
+
+    uint16_t curVal = 0U;
+    uint16_t maxVal = 0U;
+    const bool ok = fb->ddcGetVcpFeature(0x10U, &curVal, &maxVal);
+    if (ok && maxVal > 0U) {
+        bool stillCurrent = false;
+        {
+            NVScopedLock guard(_lock);
+            if (_fb == fb && _display == display && _generation == gen && _brightnessSupported) {
+                _maxBrightness = maxVal;
+                _currentBrightness = curVal;
+                stillCurrent = true;
+            }
+        }
+        if (stillCurrent) {
+            (void)publishDisplayBrightness(display,
+                                           _paramsKey,
+                                           _brightnessKey,
+                                           _linearBrightnessKey,
+                                           _commitKey,
+                                           _capStringKey,
+                                           curVal,
+                                           maxVal);
+        }
+    }
+    display->release();
+    fb->release();
+    return ok;
 }

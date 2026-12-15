@@ -8,6 +8,7 @@
 #ifndef nvrmopen_agdc_hpp
 #define nvrmopen_agdc_hpp
 
+#include <stddef.h>
 #include <stdint.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
@@ -131,16 +132,27 @@ struct __attribute__((packed)) AGDCLinkConfig_t {
     uint32_t vBlank;
     uint32_t vSyncOffset;
     uint32_t vSyncWidth;
-    uint8_t reserved1[0x28];
+    uint8_t reserved1[0x24];
+    uint32_t verticalBlankingExtension;
     uint16_t pixelEncoding;
     uint16_t bitsPerColorComponent;
     uint16_t colorimetry;
     uint16_t dynamicRange;
-    uint8_t reserved2[0x10];
+    uint8_t reserved2a[0x06];
+    uint16_t verticalBlankingMaxStretchPerFrame;
+    uint16_t verticalBlankingMaxShrinkPerFrame;
+    uint8_t reserved2b[0x06];
     AGDCStreamAddress_t streamAddr;
     uint32_t streamState;
 };
 static_assert(sizeof(AGDCLinkConfig_t) == 0xb0, "AGDCLinkConfig_t size mismatch");
+static_assert(offsetof(AGDCLinkConfig_t, verticalBlankingExtension) == 0x88, "AGDCLinkConfig_t vbe offset mismatch");
+static_assert(offsetof(AGDCLinkConfig_t, pixelEncoding) == 0x8c, "AGDCLinkConfig_t encoding offset mismatch");
+static_assert(offsetof(AGDCLinkConfig_t, verticalBlankingMaxStretchPerFrame) == 0x9a,
+              "AGDCLinkConfig_t vrr stretch offset mismatch");
+static_assert(offsetof(AGDCLinkConfig_t, verticalBlankingMaxShrinkPerFrame) == 0x9c,
+              "AGDCLinkConfig_t vrr shrink offset mismatch");
+static_assert(offsetof(AGDCLinkConfig_t, streamAddr) == 0xa4, "AGDCLinkConfig_t streamAddr offset mismatch");
 
 struct __attribute__((packed)) AGDCFBGetExtendedCapability_t {
     uint32_t fbIndex;

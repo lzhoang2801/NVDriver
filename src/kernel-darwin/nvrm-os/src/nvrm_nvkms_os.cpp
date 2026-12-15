@@ -1016,6 +1016,51 @@ bool nvkmsSetBacklight(NVRMOpenAdapter *adapter, NvKmsKapiDisplay display, uint3
     return ok;
 }
 
+bool nvkmsQueryDpyDynamicData(NVRMOpenAdapter *adapter,
+                              NvKmsKapiDisplay displayHandle,
+                              enum NvKmsDpyVRRType *outVrrType,
+                              bool *outSupportsHdr,
+                              uint32_t *outMaxPixelClockKHz,
+                              NvKmsDpyOutputColorFormatInfo *outColorFormats) {
+    if (adapter == nullptr || displayHandle == 0) {
+        return false;
+    }
+    IOLock *kmsLock = getNvkmsLock();
+    if (kmsLock == nullptr) {
+        return false;
+    }
+    auto *params = static_cast<struct NvKmsQueryDpyDynamicDataParams *>(
+        IOMallocZero(sizeof(struct NvKmsQueryDpyDynamicDataParams)));
+    if (params == nullptr) {
+        return false;
+    }
+    params->request.dpyId = nvNvU32ToDpyId(displayHandle);
+
+    bool ok = false;
+    {
+        NVScopedLock guard(kmsLock);
+        ok = displayIoctlLocked(adapter, NVKMS_IOCTL_QUERY_DPY_DYNAMIC_DATA, *params);
+    }
+
+    const bool valid = ok && (params->reply.connected != NV_FALSE);
+    if (valid) {
+        if (outVrrType != nullptr) {
+            *outVrrType = params->reply.vrrType;
+        }
+        if (outSupportsHdr != nullptr) {
+            *outSupportsHdr = (params->reply.supportsHDR != NV_FALSE);
+        }
+        if (outMaxPixelClockKHz != nullptr) {
+            *outMaxPixelClockKHz = params->reply.maxPixelClockKHz;
+        }
+        if (outColorFormats != nullptr) {
+            *outColorFormats = params->reply.supportedOutputColorFormats;
+        }
+    }
+    IOFree(params, sizeof(*params));
+    return valid;
+}
+
 }
 
 extern "C" {

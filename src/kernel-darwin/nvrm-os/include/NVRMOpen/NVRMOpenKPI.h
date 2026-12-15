@@ -282,7 +282,8 @@ typedef struct NVRMDisplayLutUpdate {
     uint32_t entryCount;
     uint32_t bitWidth;
     uint8_t enabled;
-    uint8_t reserved[3];
+    uint8_t isFp16;
+    uint8_t reserved[2];
 } NVRMDisplayLutUpdate;
 
 typedef struct NVRMDisplayLayerFlip {

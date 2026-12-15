@@ -570,6 +570,7 @@ void nvkmsNotifyHeadEvent(NVRMOpenAdapter *adapter, uint32_t headIndex, uint32_t
         if (head.flip.submitted <= data) {
             owner = head.readerOwner;
             head.readerOwner = nullptr;
+            head.olutOwnedByPipe = false;
         }
     }
     IOInterruptState state = IOSimpleLockLockDisableInterrupt(adapter->eventLock);
