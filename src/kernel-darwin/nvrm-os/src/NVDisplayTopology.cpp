@@ -289,6 +289,60 @@ void NVDisplayTopologyController::setAssignmentLocked(NVRMOpenAdapter *adapter,
     }
 }
 
+// IODisplay keys preferences by seed-zero XXH64 over whole EDID blocks, including extensions.
+static uint64_t edidHash(const uint8_t *edid, uint32_t length) {
+    constexpr uint64_t prime1 = 11400714785074694791ULL;
+    constexpr uint64_t prime2 = 14029467366897019727ULL;
+    constexpr uint64_t prime3 = 1609587929392839161ULL;
+    constexpr uint64_t prime4 = 9650029242287828579ULL;
+    const auto round = [](uint64_t lane, uint64_t word) {
+        return __builtin_rotateleft64(lane + word * prime2, 31) * prime1;
+    };
+    uint64_t lanes[4] {prime1 + prime2, prime2, 0, 0 - prime1};
+    for (uint32_t offset = 0; offset < length; offset += sizeof(lanes)) {
+        for (unsigned i = 0; i < 4; ++i) {
+            uint64_t word;
+            memcpy(&word, edid + offset + i * sizeof(word), sizeof(word));
+            lanes[i] = round(lanes[i], word);
+        }
+    }
+    uint64_t hash = __builtin_rotateleft64(lanes[0], 1) +
+                    __builtin_rotateleft64(lanes[1], 7) +
+                    __builtin_rotateleft64(lanes[2], 12) +
+                    __builtin_rotateleft64(lanes[3], 18);
+    for (auto lane : lanes) {
+        hash = (hash ^ round(0, lane)) * prime1 + prime4;
+    }
+    hash += length;
+    hash = (hash ^ (hash >> 33)) * prime2;
+    hash = (hash ^ (hash >> 29)) * prime3;
+    return hash ^ (hash >> 32);
+}
+
+const OSSymbol *NVDisplayTopologyController::copyPreferenceKey(IOPCIDevice *pci) const {
+    if (!_connected || !pci || _edidLength < 128 || _edidLength != 128U * (1U + _edidData[126])) {
+        return nullptr;
+    }
+    constexpr int capacity = 1024;
+    char *path = static_cast<char *>(IOMalloc(capacity));
+    if (!path) {
+        return nullptr;
+    }
+    const OSSymbol *key = nullptr;
+    int length = capacity;
+    if (pci->getPath(path, &length, gIOServicePlane) && length > 0 && length < capacity) {
+        const unsigned vendor = (_edidData[8] << 8) | _edidData[9];
+        const unsigned product = (_edidData[11] << 8) | _edidData[10];
+        const int used = snprintf(
+            path + length, capacity - length, "-%x-%x-%llx", vendor, product, edidHash(_edidData, _edidLength));
+        if (used > 0 && used < capacity - length) {
+            key = OSSymbol::withCString(path);
+        }
+    }
+    IOFree(path, capacity);
+    return key;
+}
+
 bool NVDisplayTopologyController::copyEdidBlock(uint32_t blockIndex, uint8_t outBlock[128]) const {
     if (!_connected || !outBlock || blockIndex >= _edidLength / 128U) {
         return false;

@@ -84,6 +84,56 @@ const NVDisplayModeEntry *NVDisplayModeCatalog::preferredMode() const {
     return _count ? _standard : nullptr;
 }
 
+bool NVDisplayModeCatalog::sameSignalTimings(const NvKmsKapiDisplayModeTimings &a,
+                                             const NvKmsKapiDisplayModeTimings &b) {
+    // Mode IDs, panel dimensions and rounded refresh rates can differ for the same signal.
+    return a.pixelClockHz == b.pixelClockHz &&
+           a.hVisible == b.hVisible &&
+           a.hSyncStart == b.hSyncStart &&
+           a.hSyncEnd == b.hSyncEnd &&
+           a.hTotal == b.hTotal &&
+           a.hSkew == b.hSkew &&
+           a.vVisible == b.vVisible &&
+           a.vSyncStart == b.vSyncStart &&
+           a.vSyncEnd == b.vSyncEnd &&
+           a.vTotal == b.vTotal &&
+           a.flags.hSyncPos == b.flags.hSyncPos &&
+           a.flags.hSyncNeg == b.flags.hSyncNeg &&
+           a.flags.vSyncPos == b.flags.vSyncPos &&
+           a.flags.vSyncNeg == b.flags.vSyncNeg &&
+           a.flags.interlaced == b.flags.interlaced &&
+           a.flags.doubleScan == b.flags.doubleScan;
+}
+
+const NVDisplayModeEntry *NVDisplayModeCatalog::startupMode(const IOTimingInformation &timing,
+                                                            const NVDisplayModeEntry *initial) const {
+    if (!initial || !initial->hasKapiMode || !(timing.flags & kIODetailedTimingValid)) {
+        return nullptr;
+    }
+    // Keep the boot aperture intact. A saved mode ID is local to the previous enumeration.
+    const auto &dt = timing.detailedInfo.v2;
+    if (dt.horizontalActive != initial->width ||
+        dt.verticalActive != initial->height ||
+        dt.horizontalScaled ||
+        dt.verticalScaled ||
+        dt.horizontalScaledInset ||
+        dt.verticalScaledInset ||
+        dt.scalerFlags) {
+        return nullptr;
+    }
+    NVDisplayModeEntry saved {};
+    if (!decodeTiming(dt, saved, nullptr) || sameSignalTimings(initial->kapiMode.timings, saved.kapiMode.timings)) {
+        return nullptr;
+    }
+    for (uint32_t i = 0; i < _count; ++i) {
+        const auto &mode = _standard[i];
+        if (mode.hasKapiMode && sameSignalTimings(mode.kapiMode.timings, saved.kapiMode.timings)) {
+            return &mode;
+        }
+    }
+    return nullptr;
+}
+
 NVDisplayModeRef NVDisplayModeCatalog::find(IODisplayModeID id) const {
     if (id > 0 && static_cast<uint32_t>(id) <= _count) {
         return {&_standard[id - 1], nullptr};

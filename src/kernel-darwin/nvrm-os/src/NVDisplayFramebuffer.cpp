@@ -12,6 +12,8 @@
 #include <IOKit/ndrvsupport/IOMacOSVideo.h>
 #include <IOKit/pwr_mgt/IOPM.h>
 #include <libkern/c++/OSArray.h>
+#include <libkern/c++/OSData.h>
+#include <libkern/c++/OSDictionary.h>
 
 #include "NVRMOpen/NVDisplayFramebuffer.hpp"
 
@@ -253,6 +255,36 @@ bool NVDADisplayFramebuffer::copyEdidBlock(uint32_t blockIndex, uint8_t outBlock
     return _topology.copyEdidBlock(blockIndex, outBlock);
 }
 
+// IOGraphics attaches the framebuffer property only after enableController returns.
+extern "C" OSDictionary *copyPreferenceDict(IOFramebuffer *, const OSSymbol *) asm(
+    "__ZN13IOFramebuffer18copyPreferenceDictEPK8OSSymbol");
+
+static bool readStartupTiming(IOFramebuffer *fb,
+                              const NVDisplayTopologyController &topology,
+                              IOPCIDevice *pci,
+                              IOTimingInformation &timing) {
+    if (auto *alias = fb->copyProperty("AAPL,display-alias", gIOServicePlane)) {
+        alias->release();
+        return false;
+    }
+    const OSSymbol *key = topology.copyPreferenceKey(pci);
+    if (!key) {
+        return false;
+    }
+    auto *prefs = copyPreferenceDict(fb, key);
+    key->release();
+    if (!prefs) {
+        return false;
+    }
+    auto *data = OSDynamicCast(OSData, prefs->getObject("startup-timing"));
+    const bool valid = data && data->getLength() == sizeof(timing) && !prefs->getObject("edid-not-unique");
+    if (valid) {
+        memcpy(&timing, data->getBytesNoCopy(), sizeof(timing));
+    }
+    prefs->release();
+    return valid;
+}
+
 IOReturn NVDADisplayFramebuffer::enableController() {
     setProperty("IOFBGammaHeaderSize", 0ULL, 32);
     setProperty(kIOFBGammaWidthKey, 12ULL, 32);
@@ -264,17 +296,32 @@ IOReturn NVDADisplayFramebuffer::enableController() {
     const auto signal = _topology.signalFormat();
     guard.unlock();
     NVDisplayTopologyController::publishBus(this, signal);
-    if (!_pmRegistered) {
-        _pmRegistered = true;
-        registerPowerDriver(this, kNVFBPowerStates, 3);
-        temporaryPowerClampOn();
-        changePowerStateTo(1);
-        if (IOService *prov = getProvider()) {
-            prov->setProperty("IOPMIsPowerManaged", kOSBooleanTrue);
-        }
+    if (_pmRegistered) {
+        return replayHead();
+    }
+    _pmRegistered = true;
+    registerPowerDriver(this, kNVFBPowerStates, 3);
+    temporaryPowerClampOn();
+    changePowerStateTo(1);
+    if (IOService *prov = getProvider()) {
+        prov->setProperty("IOPMIsPowerManaged", kOSBooleanTrue);
     }
 
-    return replayHead();
+    auto refresh = _topology.serializeRefresh();
+    IOTimingInformation timing;
+    const bool saved = _topology.connected() && readStartupTiming(this, _topology, _adapter->pciDevice, timing);
+    bool restoring = false;
+    const auto rc = transition([&](NVHeadTeardownHandles &td) {
+        refresh.unlock();
+        const auto *mode = saved ? _catalog.startupMode(timing, _head.current()) : nullptr;
+        if (!mode) {
+            return _head.replay(sink(), td);
+        }
+        restoring = true;
+        return _head.selectMode(sink(), _catalog, mode->modeId, _head.depth(), td);
+    });
+    // A valid per-sink timing can still exceed the shared link budget. Retire the rejected attempt first.
+    return restoring && rc == kIOReturnIOError ? replayHead() : rc;
 }
 
 bool NVDADisplayFramebuffer::isConsoleDevice() {

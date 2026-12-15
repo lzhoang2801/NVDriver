@@ -79,6 +79,8 @@ public:
     uint32_t count() const { return _count; }
     IOReturn copyModeIds(IODisplayModeID *ids) const;
     const NVDisplayModeEntry *preferredMode() const;
+    const NVDisplayModeEntry *startupMode(const IOTimingInformation &timing, const NVDisplayModeEntry *initial) const;
+    static bool sameSignalTimings(const NvKmsKapiDisplayModeTimings &a, const NvKmsKapiDisplayModeTimings &b);
     NVDisplayModeRef find(IODisplayModeID id) const;
     static bool decodeTiming(const IODetailedTimingInformationV2 &dt,
                              NVDisplayModeEntry &mode,
@@ -199,6 +201,7 @@ public:
                NVDisplayTopologySnapshot *outSnap);
     Delta applySnapshot(const NVDisplayTopologySnapshot &snapshot);
     static void clearAssignment(NVRMOpenAdapter *adapter, uint32_t headIndex);
+    const OSSymbol *copyPreferenceKey(IOPCIDevice *pci) const;
     bool copyEdidBlock(uint32_t blockIndex, uint8_t outBlock[128]) const;
     void registerConnectInterrupt(IOFBInterruptProc proc, OSObject *target, void *ref, void **interruptRef);
     bool unregisterConnectInterrupt(void *interruptRef);

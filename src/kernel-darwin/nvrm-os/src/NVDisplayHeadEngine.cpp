@@ -431,26 +431,6 @@ void NVDisplayHeadController::releaseTeardown(const NVHeadTeardownHandles &td) {
     NVRMOpenRegistry::releaseNvkmsDevice(_adapter);
 }
 
-static bool sameSignalTimings(const NvKmsKapiDisplayModeTimings &a, const NvKmsKapiDisplayModeTimings &b) {
-    // Mode IDs, panel dimensions and rounded refresh rates can differ for the same signal.
-    return a.pixelClockHz == b.pixelClockHz &&
-           a.hVisible == b.hVisible &&
-           a.hSyncStart == b.hSyncStart &&
-           a.hSyncEnd == b.hSyncEnd &&
-           a.hTotal == b.hTotal &&
-           a.hSkew == b.hSkew &&
-           a.vVisible == b.vVisible &&
-           a.vSyncStart == b.vSyncStart &&
-           a.vSyncEnd == b.vSyncEnd &&
-           a.vTotal == b.vTotal &&
-           a.flags.hSyncPos == b.flags.hSyncPos &&
-           a.flags.hSyncNeg == b.flags.hSyncNeg &&
-           a.flags.vSyncPos == b.flags.vSyncPos &&
-           a.flags.vSyncNeg == b.flags.vSyncNeg &&
-           a.flags.interlaced == b.flags.interlaced &&
-           a.flags.doubleScan == b.flags.doubleScan;
-}
-
 NVDisplayHeadController::Transition NVDisplayHeadController::planTransition(const NVRMHeadDisplayState &head,
                                                                             NvKmsKapiDisplay display,
                                                                             const NVDisplayModeEntry &entry,
@@ -478,7 +458,7 @@ NVDisplayHeadController::Transition NVDisplayHeadController::planTransition(cons
         head.layer(NVKMS_KAPI_LAYER_PRIMARY_IDX).fp16 != (depth == 2)) {
         return Transition::FullModeset;
     }
-    if (sameSignalTimings(head.committed().activeMode.timings, wire)) {
+    if (NVDisplayModeCatalog::sameSignalTimings(head.committed().activeMode.timings, wire)) {
         return Transition::NoOp;
     }
     // Only a latched primary can be replayed without changing the pipe's reader pins.
