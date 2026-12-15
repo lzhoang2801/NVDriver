@@ -7,7 +7,6 @@
 
 #include <stdint.h>
 #include <string.h>
-#include <libkern/c++/OSNumber.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IORangeAllocator.h>
@@ -54,6 +53,7 @@ static constexpr size_t kAccelResDirtyEndOff = 0x140;
 static constexpr size_t kAccelSharedTaskOff = 0x80;
 static constexpr size_t kAccelSysMemDescOff = 0xD0;
 static constexpr size_t kAccelSysMemOptionsOff = 0xD8;
+static constexpr size_t kAccelSysMemDmaOff = 0x148;
 static constexpr size_t kAccelVidMemOwnerResOff = 0x38;
 static constexpr size_t kAccelDevCacheSurfaceOff = 0x10;
 static constexpr size_t kAccelNewResVendorOff = 0x68;
@@ -307,6 +307,50 @@ static void computeBlockLinear2DLayout(bool isBlackwellB,
     *outAlignedVramBytes = alignVramAllocSizeKernel(rawBytes);
 }
 
+static bool nvCollectPages(IOAccelMemory *mem, IODMACommand *dma, uint64_t offset, uint64_t *pages, uint32_t count) {
+    constexpr UInt32 capacity = 16;
+    IODMACommand::Segment64 segments[capacity];
+    while (count) {
+        UInt32 n = 1;
+        if (dma) {
+            UInt64 next = offset;
+            const UInt32 limit = count < capacity ? count : capacity;
+            n = limit;
+            if (dma->gen64IOVMSegments(&next, segments, &n) != kIOReturnSuccess || !n || n > limit || next <= offset) {
+                return false;
+            }
+        } else {
+            segments[0].fLength = 0;
+            segments[0].fIOVMAddr = mem->getPhysicalSegment(offset, &segments[0].fLength);
+        }
+        for (UInt32 i = 0; i < n && count; ++i) {
+            const auto &seg = segments[i];
+            if (!seg.fIOVMAddr || seg.fLength < 4096) {
+                return false;
+            }
+            const uint64_t available = seg.fLength >> 12;
+            const uint32_t take = available < count ? static_cast<uint32_t>(available) : count;
+            const uint64_t base = seg.fIOVMAddr & ~4095ULL;
+            for (uint32_t j = 0; j < take; ++j) {
+                *pages++ = base + (static_cast<uint64_t>(j) << 12);
+            }
+            offset += static_cast<uint64_t>(take) << 12;
+            count -= take;
+            if (seg.fLength & 4095ULL) {
+                // Resume at the next whole page, as the single-segment accessor does.
+                break;
+            }
+        }
+    }
+    return true;
+}
+
+bool NVSysMemory::collectPages(uint64_t offset, uint64_t *pages, uint32_t count) {
+    // The backing wire owns the mapped command. Its segment cursor is shared by task and paging walks.
+    NVScopedLock guard(_dmaLock);
+    return nvCollectPages(this, accelField<IODMACommand *>(this, kAccelSysMemDmaOff), offset, pages, count);
+}
+
 bool nvExtractPageRangeFromAccelMemory(const IOAccelMemory *memObj,
                                        uint64_t startByteOff,
                                        uint64_t byteLen,
@@ -324,7 +368,7 @@ bool nvExtractPageRangeFromAccelMemory(const IOAccelMemory *memObj,
     *outPageCount = 0;
     *outBaseByteOff = 0;
 
-    if (startByteOff > UINT64_MAX - byteLen) {
+    if (startByteOff > UINT64_MAX - byteLen || startByteOff + byteLen > UINT64_MAX - 4095ULL) {
         return false;
     }
     const uint64_t baseOff = startByteOff & ~4095ULL;
@@ -338,29 +382,17 @@ bool nvExtractPageRangeFromAccelMemory(const IOAccelMemory *memObj,
     }
     const uint32_t pageCount = static_cast<uint32_t>(pageCount64);
 
-    auto *pages = static_cast<uint64_t *>(IOMallocZero(sizeof(uint64_t) * pageCount));
-    if (pages == nullptr) {
+    auto *pages = static_cast<uint64_t *>(IOMalloc(sizeof(uint64_t) * pageCount));
+    if (!pages) {
         return false;
     }
 
-    auto *mutableMem = const_cast<IOAccelMemory *>(memObj);
-    uint64_t offset = baseOff;
-    uint32_t idx = 0;
-    while (idx < pageCount) {
-        unsigned long long segLen = 0;
-        const uint64_t segPhys = mutableMem->getPhysicalSegment(offset, &segLen);
-        if (segPhys == 0 || segLen < 4096ULL) {
-            IOFree(pages, sizeof(uint64_t) * pageCount);
-            return false;
-        }
-        uint64_t segPages = segLen >> 12;
-        if (segPages == 0) {
-            segPages = 1;
-        }
-        for (uint64_t p = 0; p < segPages && idx < pageCount; ++p) {
-            pages[idx++] = (segPhys & ~4095ULL) + (p << 12);
-            offset += 4096ULL;
-        }
+    auto *memory = const_cast<IOAccelMemory *>(memObj);
+    auto *sys = OSDynamicCast(NVSysMemory, memory);
+    if (!(sys ? sys->collectPages(baseOff, pages, pageCount)
+              : nvCollectPages(memory, nullptr, baseOff, pages, pageCount))) {
+        IOFree(pages, sizeof(uint64_t) * pageCount);
+        return false;
     }
 
     *outPages = pages;
@@ -822,10 +854,13 @@ bool NVDisplayPipe::init(IOGraphicsAccelerator2 *accel,
                          IOAccelDisplayMachine *dm,
                          IOFramebuffer *fb,
                          unsigned int pipeIndex) {
-    _accel = OSDynamicCast(NVAccelerator, accel);
-    if (_accel == nullptr) {
+    auto *owner = OSDynamicCast(NVAccelerator, accel);
+    NVRMOpenAdapter *adapter = owner ? owner->getRmAdapter() : nullptr;
+    // Dependent indices are local to a controller and can coincide on different GPUs.
+    if (!adapter || !fb || nvrm_kpi_display_get_head_for_framebuffer(adapter, fb, &_headIndex) != kIOReturnSuccess) {
         return false;
     }
+    _accel = owner;
     _flipLock = IOLockAlloc();
     if (_flipLock == nullptr) {
         _accel = nullptr;
@@ -833,7 +868,6 @@ bool NVDisplayPipe::init(IOGraphicsAccelerator2 *accel,
     }
     _fb = fb;
     _pipeIndex = pipeIndex;
-    _headIndex = pipeIndex;
     _displayStampIndex = _accel->allocStampIndex(true);
     if (!super::init(accel, dm, fb, pipeIndex)) {
         if (_displayStampIndex >= 0) {
@@ -847,27 +881,10 @@ bool NVDisplayPipe::init(IOGraphicsAccelerator2 *accel,
         return false;
     }
 
-    NVRMOpenAdapter *adapter = _accel->getRmAdapter();
-    uint32_t resolvedHead = pipeIndex;
-    bool headFound = false;
-    if (adapter != nullptr && fb != nullptr) {
-        if (nvrm_kpi_display_get_head_for_framebuffer(adapter, fb, &resolvedHead) == kIOReturnSuccess) {
-            headFound = true;
-        }
-    }
-    if (!headFound && fb != nullptr) {
-        if (OSNumber *idxNum = OSDynamicCast(OSNumber, fb->getProperty("IOFBDependentIndex"))) {
-            resolvedHead = idxNum->unsigned32BitValue();
-        }
-    }
-    _headIndex = resolvedHead;
-
-    if (adapter != nullptr) {
-        if (nvrm_kpi_display_register_head_cb(adapter, _headIndex, &NVDisplayPipe::headEventCallback, this) ==
-            kIOReturnSuccess) {
-            _callbackAdapter = adapter;
-            __atomic_store_n(&_callbackRegistered, true, __ATOMIC_RELEASE);
-        }
+    if (nvrm_kpi_display_register_head_cb(adapter, _headIndex, &NVDisplayPipe::headEventCallback, this) ==
+        kIOReturnSuccess) {
+        _callbackAdapter = adapter;
+        __atomic_store_n(&_callbackRegistered, true, __ATOMIC_RELEASE);
     }
     return true;
 }
@@ -3516,6 +3533,11 @@ NVSysMemory *NVSysMemory::withAccelerator(NVAccelerator *accel) {
     if (m == nullptr) {
         return nullptr;
     }
+    m->_dmaLock = IOLockAlloc();
+    if (!m->_dmaLock) {
+        m->release();
+        return nullptr;
+    }
     m->_accel = accel;
     return m;
 }
@@ -3568,6 +3590,10 @@ void NVSysMemory::free() {
     _freeing = true;
     releasePagingMapping(true);
     _accel = nullptr;
+    if (_dmaLock) {
+        IOLockFree(_dmaLock);
+        _dmaLock = nullptr;
+    }
     super::free();
 }
 

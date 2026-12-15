@@ -662,6 +662,15 @@ bool nvmtl_texture_pack_tic(const NVMTLDeviceInfo *dev,
     nv.swizzle[1] = to_pipe_swizzle(view->swizzle[1], PIPE_SWIZZLE_Y);
     nv.swizzle[2] = to_pipe_swizzle(view->swizzle[2], PIPE_SWIZZLE_Z);
     nv.swizzle[3] = to_pipe_swizzle(view->swizzle[3], PIPE_SWIZZLE_W);
+    // ARGB bytes share RGBA storage. A reinterpreted RGBA view carries its own swizzle.
+    if (view_mtl_fmt == NVMTL_PIXEL_FORMAT_ARGB8_UNORM) {
+        static const enum pipe_swizzle argb[] = {PIPE_SWIZZLE_Y, PIPE_SWIZZLE_Z, PIPE_SWIZZLE_W, PIPE_SWIZZLE_X};
+        for (unsigned i = 0; i < 4; ++i) {
+            if (nv.swizzle[i] <= PIPE_SWIZZLE_W) {
+                nv.swizzle[i] = argb[nv.swizzle[i]];
+            }
+        }
+    }
     nv.min_lod_clamp = view->min_lod_clamp;
 
     if (!nvmtl_validate_nil_view(nvdev, img, &nv, eff_va)) {
@@ -680,7 +689,8 @@ bool nvmtl_buffer_pack_tic(
     }
 
     NVMTLFormatInfo fi;
-    if (!nvmtl_format_lookup_for_device(dev, mtl_pixel_format, &fi)) {
+    if (mtl_pixel_format == NVMTL_PIXEL_FORMAT_ARGB8_UNORM ||
+        !nvmtl_format_lookup_for_device(dev, mtl_pixel_format, &fi)) {
         return false;
     }
 

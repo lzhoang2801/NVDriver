@@ -9,6 +9,7 @@
 #import <objc/message.h>
 
 #include <cstring>
+#include <dlfcn.h>
 #include <memory>
 #include <unordered_set>
 
@@ -330,17 +331,20 @@ static constexpr uint64_t kNVMTLComputeUsageTgBarrier = (1ull << 1);
 @interface NVMTLReflectionTextureReferenceType : MTLTextureReferenceType
 - (instancetype)initWithAccess:(MTLArgumentAccess)access
                textureDataType:(MTLDataType)textureDataType
+                   textureType:(MTLTextureType)textureType
                 isDepthTexture:(BOOL)isDepthTexture;
 @end
 
 @implementation NVMTLReflectionTextureReferenceType {
     MTLArgumentAccess _access;
     MTLDataType _textureDataType;
+    MTLTextureType _textureType;
     BOOL _isDepthTexture;
 }
 
 - (instancetype)initWithAccess:(MTLArgumentAccess)access
                textureDataType:(MTLDataType)textureDataType
+                   textureType:(MTLTextureType)textureType
                 isDepthTexture:(BOOL)isDepthTexture {
     self = [super init];
     if (!self) {
@@ -348,6 +352,7 @@ static constexpr uint64_t kNVMTLComputeUsageTgBarrier = (1ull << 1);
     }
     _access = access;
     _textureDataType = textureDataType;
+    _textureType = textureType;
     _isDepthTexture = isDepthTexture;
     return self;
 }
@@ -359,7 +364,7 @@ static constexpr uint64_t kNVMTLComputeUsageTgBarrier = (1ull << 1);
     return _textureDataType;
 }
 - (MTLTextureType)textureType {
-    return MTLTextureType2D;
+    return _textureType;
 }
 - (MTLArgumentAccess)access {
     return _access;
@@ -371,6 +376,7 @@ static constexpr uint64_t kNVMTLComputeUsageTgBarrier = (1ull << 1);
 
 @interface NVMTLReflectionArgument : MTLArgument <MTLBinding>
 - (instancetype)initWithAirBinding:(const NVAirBinding *)binding;
+- (instancetype)initInactiveBuffer:(NSUInteger)index;
 @end
 
 @implementation NVMTLReflectionArgument {
@@ -380,6 +386,9 @@ static constexpr uint64_t kNVMTLComputeUsageTgBarrier = (1ull << 1);
     NSUInteger _index;
     NSUInteger _arrayLength;
     NSUInteger _bufferDataSize;
+    NSUInteger _alignment;
+    BOOL _inactive;
+    MTLTextureType _textureType;
     BOOL _isDepthTexture;
     BOOL _isConstantBuffer;
     MTLDataType _textureDataType;
@@ -393,6 +402,10 @@ static constexpr uint64_t kNVMTLComputeUsageTgBarrier = (1ull << 1);
         return nil;
     }
     _name = (binding && binding->name[0] != '\0') ? [NSString stringWithUTF8String:binding->name] : @"";
+    _alignment = binding && binding->alignment ? binding->alignment : 16u;
+    _textureType = binding && binding->texture_dimension == 3   ? MTLTextureType3D
+                   : binding && binding->texture_dimension == 1 ? MTLTextureType1D
+                                                                : MTLTextureType2D;
     _index = binding ? static_cast<NSUInteger>(binding->slot) : 0u;
     _arrayLength = (binding && binding->array_size > 1u) ? static_cast<NSUInteger>(binding->array_size) : 0u;
     _bufferDataSize = binding ? static_cast<NSUInteger>(binding->elem_size) : 0u;
@@ -409,7 +422,7 @@ static constexpr uint64_t kNVMTLComputeUsageTgBarrier = (1ull << 1);
         _type = MTLBindingTypeBuffer;
         _access = MTLArgumentAccessReadOnly;
         _pointerType = [[NVMTLReflectionPointerType alloc] initWithAccess:_access
-                                                                alignment:16u
+                                                                alignment:_alignment
                                                                  dataSize:_bufferDataSize
                                                          isConstantBuffer:_isConstantBuffer];
         return self;
@@ -445,13 +458,23 @@ static constexpr uint64_t kNVMTLComputeUsageTgBarrier = (1ull << 1);
     }
     if (_type == MTLBindingTypeBuffer) {
         _pointerType = [[NVMTLReflectionPointerType alloc] initWithAccess:_access
-                                                                alignment:16u
+                                                                alignment:_alignment
                                                                  dataSize:_bufferDataSize
                                                          isConstantBuffer:_isConstantBuffer];
     } else if (_type == MTLBindingTypeTexture) {
         _textureRefType = [[NVMTLReflectionTextureReferenceType alloc] initWithAccess:_access
                                                                       textureDataType:_textureDataType
+                                                                          textureType:_textureType
                                                                        isDepthTexture:_isDepthTexture];
+    }
+    return self;
+}
+
+- (instancetype)initInactiveBuffer:(NSUInteger)index {
+    self = [self initWithAirBinding:nullptr];
+    if (self) {
+        _index = index;
+        _inactive = YES;
     }
     return self;
 }
@@ -469,10 +492,10 @@ static constexpr uint64_t kNVMTLComputeUsageTgBarrier = (1ull << 1);
     return _index;
 }
 - (BOOL)isActive {
-    return YES;
+    return !_inactive;
 }
 - (BOOL)isUsed {
-    return YES;
+    return !_inactive;
 }
 - (BOOL)isArgument {
     return YES;
@@ -481,7 +504,7 @@ static constexpr uint64_t kNVMTLComputeUsageTgBarrier = (1ull << 1);
     return _arrayLength;
 }
 - (NSUInteger)bufferAlignment {
-    return 16u;
+    return _alignment;
 }
 - (NSUInteger)bufferDataSize {
     return _bufferDataSize;
@@ -502,13 +525,13 @@ static constexpr uint64_t kNVMTLComputeUsageTgBarrier = (1ull << 1);
     return _textureRefType;
 }
 - (NSUInteger)threadgroupMemoryAlignment {
-    return 16u;
+    return _alignment;
 }
 - (NSUInteger)threadgroupMemoryDataSize {
     return 0u;
 }
 - (MTLTextureType)textureType {
-    return MTLTextureType2D;
+    return _textureType;
 }
 - (MTLDataType)textureDataType {
     return _textureDataType;
@@ -523,19 +546,30 @@ static constexpr uint64_t kNVMTLComputeUsageTgBarrier = (1ull << 1);
 
 @interface NVMTLComputePipelineReflectionImpl : MTLComputePipelineReflection
 - (instancetype)initWithArguments:(NSArray<MTLArgument *> *)arguments usageFlags:(uint64_t)usageFlags;
+- (instancetype)initWithArguments:(NSArray<MTLArgument *> *)arguments
+                       usageFlags:(uint64_t)usageFlags
+                 pluginReturnData:(nullable NSData *)pluginReturnData;
 @end
 
 @implementation NVMTLComputePipelineReflectionImpl {
     NSArray<MTLArgument *> *_arguments;
+    NSData *_pluginReturnData;
     uint64_t _usageFlags;
 }
 
 - (instancetype)initWithArguments:(NSArray<MTLArgument *> *)arguments usageFlags:(uint64_t)usageFlags {
+    return [self initWithArguments:arguments usageFlags:usageFlags pluginReturnData:nil];
+}
+
+- (instancetype)initWithArguments:(NSArray<MTLArgument *> *)arguments
+                       usageFlags:(uint64_t)usageFlags
+                 pluginReturnData:(nullable NSData *)pluginReturnData {
     self = [super init];
     if (!self) {
         return nil;
     }
     _arguments = arguments ? [arguments copy] : @[];
+    _pluginReturnData = [pluginReturnData copy];
     _usageFlags = usageFlags;
     return self;
 }
@@ -550,7 +584,7 @@ static constexpr uint64_t kNVMTLComputeUsageTgBarrier = (1ull << 1);
     return nil;
 }
 - (nullable NSData *)pluginReturnData {
-    return nil;
+    return _pluginReturnData;
 }
 - (uint64_t)usageFlags {
     return _usageFlags;
@@ -620,12 +654,12 @@ static constexpr uint64_t kNVMTLComputeUsageTgBarrier = (1ull << 1);
 }
 @end
 
-static NSArray<MTLArgument *> *buildArgumentsFromAirReflection(const NVAirReflection *refl) {
+static NSArray<MTLArgument *> *buildArgumentsFromAirReflection(const NVAirReflection *refl) NS_RETURNS_RETAINED {
     if (!refl || refl->num_bindings == 0u) {
         return @[];
     }
     const uint32_t n = (refl->num_bindings <= NVAIR_MAX_BINDINGS) ? refl->num_bindings : NVAIR_MAX_BINDINGS;
-    NSMutableArray<MTLArgument *> *args = [NSMutableArray arrayWithCapacity:n];
+    NSMutableArray<MTLArgument *> *args = [[NSMutableArray alloc] initWithCapacity:n];
     for (uint32_t i = 0u; i < n; ++i) {
         NVMTLReflectionArgument *arg = [[NVMTLReflectionArgument alloc] initWithAirBinding:&refl->bindings[i]];
         if (arg) {
@@ -644,6 +678,35 @@ static MTLComputePipelineReflection *computeReflectionFromAir(const NVAirShaderR
     return [[NVMTLComputePipelineReflectionImpl alloc]
         initWithArguments:buildArgumentsFromAirReflection(&result.reflection)
                usageFlags:computeUsageFlags(result)];
+}
+
+static NSData *openCLMetadata(id<MTLFunction> function,
+                              const NVAirReflection &refl,
+                              NSUInteger count) NS_RETURNS_RETAINED;
+
+static MTLComputePipelineReflection *openCLReflection(id<MTLFunction> function, const NVAirShaderResult &result) {
+    const auto &refl = result.reflection;
+    if (!refl.num_bindings || refl.num_bindings > NVAIR_MAX_BINDINGS) {
+        return nil;
+    }
+    // The queue indexes these entries even when printf or image metadata are inactive.
+    NSMutableArray<MTLArgument *> *args = [[NSMutableArray alloc] initWithCapacity:refl.num_bindings + 2];
+    for (NSUInteger slot = 0; slot < NVAIR_CL_USER_BUFFER_BASE; ++slot) {
+        [args addObject:[[NVMTLReflectionArgument alloc] initInactiveBuffer:slot]];
+    }
+    for (uint32_t i = 0; i < refl.num_bindings; ++i) {
+        const auto &binding = refl.bindings[i];
+        NVMTLReflectionArgument *arg = [[NVMTLReflectionArgument alloc] initWithAirBinding:&binding];
+        if (binding.kind == NVAIR_BINDING_BUFFER && binding.slot < NVAIR_CL_USER_BUFFER_BASE) {
+            args[binding.slot] = arg;
+        } else {
+            [args addObject:arg];
+        }
+    }
+    NSData *metadata = openCLMetadata(function, refl, args.count - NVAIR_CL_USER_BUFFER_BASE);
+    return [[NVMTLComputePipelineReflectionImpl alloc] initWithArguments:args
+                                                              usageFlags:computeUsageFlags(result)
+                                                        pluginReturnData:metadata];
 }
 
 #pragma clang diagnostic pop
@@ -1012,6 +1075,14 @@ static uint64_t computeFunctionHandleId(id<MTLFunction> fn) {
                                      static_cast<uint32_t>(fconsts.size()));
 }
 
+@interface MTLComputePipelineDescriptor (NVMTLOpenCL)
+@property(nonatomic, readonly) BOOL openCLModeEnabled;
+@end
+
+static BOOL usesOpenCL(MTLComputePipelineDescriptor *descriptor) {
+    return [descriptor respondsToSelector:@selector(openCLModeEnabled)] && descriptor.openCLModeEnabled;
+}
+
 static NVAirShaderResult *compileFunctionToAirEx(NVMTLDevice *device,
                                                  id<MTLFunction> fn,
                                                  MTLLinkedFunctions *_Nullable linkedFunctions,
@@ -1028,8 +1099,8 @@ static NVAirShaderResult *compileFunctionToAirEx(NVMTLDevice *device,
                                                  uint8_t *_Nullable outCacheKey,
                                                  NSError *_Nullable *_Nullable error,
                                                  BOOL disableHwCbufs = NO,
-                                                 BOOL disableSmemScratch = NO,
-                                                 BOOL nonuniform = NO) {
+                                                 BOOL nonuniform = NO,
+                                                 BOOL openCL = NO) {
     if (!device || !fn) {
         return nullptr;
     }
@@ -1038,8 +1109,8 @@ static NVAirShaderResult *compileFunctionToAirEx(NVMTLDevice *device,
     opts.cache_dir = device.shaderCacheDir;
     opts.max_total_threads_per_threadgroup = maxThreadsPerGroup;
     opts.disable_hw_cbufs = disableHwCbufs ? true : false;
-    opts.disable_smem_scratch = disableSmemScratch ? true : false;
     opts.nonuniform_dispatch = nonuniform;
+    opts.opencl_mode = openCL;
     opts.has_object_shader = hasObjectShader ? true : false;
     opts.prev_stage_outputs = prevStageOutputs;
     opts.num_prev_stage_outputs = numPrevStageOutputs;
@@ -1218,24 +1289,9 @@ static NVAirShaderResult *compileFunctionToAirEx(NVMTLDevice *device,
     }
 
     if (hasKey && binaryArchives.count > 0u) {
-        auto findArchivedResult = [&](const uint8_t key[32]) -> NVAirShaderResult * {
-            for (id<MTLBinaryArchive> arch in binaryArchives) {
-                if ([arch isKindOfClass:[NVMTLBinaryArchive class]]) {
-                    if (auto *hit = [static_cast<NVMTLBinaryArchive *>(arch) copyResultForKey:key]) {
-                        return hit;
-                    }
-                }
-            }
-            return nullptr;
-        };
-        if (auto *hit = findArchivedResult(cacheKey)) {
-            return hit;
-        }
-        // Only accept older code when the original AIR proves its bindings and dispatch semantics compatible.
-        uint8_t legacyKey[32] {};
-        for (auto makeKey : {nvair_compute_v2_archive_key, nvair_compute_compatible_archive_key}) {
-            if (makeKey(device.airCompiler, payload.bytes, payload.length, isMetallib, &opts, legacyKey) == NVAIR_OK) {
-                if (auto *hit = findArchivedResult(legacyKey)) {
+        for (id<MTLBinaryArchive> arch in binaryArchives) {
+            if ([arch isKindOfClass:[NVMTLBinaryArchive class]]) {
+                if (auto *hit = [static_cast<NVMTLBinaryArchive *>(arch) copyResultForKey:cacheKey]) {
                     return hit;
                 }
             }
@@ -1289,8 +1345,9 @@ static NVAirShaderResult *compileFunctionToAir(NVMTLDevice *device,
                                                uint8_t *_Nullable outCacheKey,
                                                NSError *_Nullable *_Nullable error,
                                                BOOL disableHwCbufs = NO,
-                                               BOOL disableSmemScratch = NO,
-                                               BOOL nonuniform = NO) {
+                                               BOOL nonuniform = NO,
+                                               BOOL openCL = NO,
+                                               const uint16_t *_Nullable requiredSize = nullptr) {
     return compileFunctionToAirEx(device,
                                   fn,
                                   linkedFunctions,
@@ -1298,7 +1355,7 @@ static NVAirShaderResult *compileFunctionToAir(NVMTLDevice *device,
                                   binaryArchives,
                                   pipelineOptions,
                                   maxThreadsPerGroup,
-                                  nullptr,
+                                  requiredSize,
                                   NO,
                                   nullptr,
                                   0u,
@@ -1307,8 +1364,8 @@ static NVAirShaderResult *compileFunctionToAir(NVMTLDevice *device,
                                   outCacheKey,
                                   error,
                                   disableHwCbufs,
-                                  disableSmemScratch,
-                                  nonuniform);
+                                  nonuniform,
+                                  openCL);
 }
 
 static void copyReflectionHwCbufs(const NVAirReflection &refl, NVMTLStageHwCbufs *dst) {
@@ -2691,6 +2748,8 @@ static NSUInteger computeMaxThreadsForResult(const NVAirShaderResult *res, NSUIn
     if (maxThreads < 32u) {
         maxThreads = 32u;
     }
+    if (res && res->reflection.max_threads_per_threadgroup)
+        maxThreads = std::min<uint32_t>(maxThreads, res->reflection.max_threads_per_threadgroup);
     return maxThreads;
 }
 
@@ -2742,12 +2801,32 @@ static void buildComputeBindingSummary(const NVAirShaderResult *res, NVMTLComput
     }
 }
 
-static void applyThreadgroupRequirements(NVAirShaderResult *result, MTLComputePipelineDescriptor *desc) {
+static bool computeThreadgroupRequirements(MTLComputePipelineDescriptor *desc,
+                                           uint16_t &limit,
+                                           uint16_t (&shape)[3],
+                                           NSError **error) {
+    MTLSize required {};
     if (@available(macOS 26.0, *)) {
-        if (desc.requiredThreadsPerThreadgroup.width != 0u) {
-            result->reflection.can_pair_threadgroups = 0;
-        }
+        required = desc.requiredThreadsPerThreadgroup;
     }
+    const NSUInteger maximum = desc.maxTotalThreadsPerThreadgroup;
+    const uint32_t count = nvair_workgroup_threads(required.width, required.height, required.depth);
+    if (maximum > 1024u ||
+        (maximum && count > maximum) ||
+        (!count && (required.width || required.height || required.depth))) {
+        if (error) {
+            *error = [NSError
+                errorWithDomain:@"NVMTLDriver"
+                           code:NVAIR_ERR_INVALID_ARG
+                       userInfo:@ {NSLocalizedDescriptionKey : @"Invalid compute threadgroup dimensions or limit"}];
+        }
+        return false;
+    }
+    limit = static_cast<uint16_t>(maximum);
+    shape[0] = static_cast<uint16_t>(required.width);
+    shape[1] = static_cast<uint16_t>(required.height);
+    shape[2] = static_cast<uint16_t>(required.depth);
+    return true;
 }
 
 // A name-only pipeline has no AIR from which to rebuild its edge shader.
@@ -2779,8 +2858,6 @@ struct NVMTLComputeVariant {
     NVMTLComputeBindingSummary bindings {};
     NVMTLShaderCodeSlice slice {};
     NVMTLBuffer *__strong buffer = nil;
-    bool attempted = false;
-
     ~NVMTLComputeVariant() {
         if (result) {
             nvair_result_destroy(result);
@@ -2800,21 +2877,27 @@ struct NVMTLComputeVariant {
     NVMTLBuffer *_shaderBuffer;
     uint32_t _inlineSamplers[NV_ROOT_CBUF_MAX_INLINE_SAMPLERS];
     NSUInteger _maxTotalThreadsPerThreadgroup;
-    std::mutex _fallbackLock;
-    NVMTLComputeVariant _fallback1024;
+    std::once_flag _nonuniformOnce;
     NVMTLComputeVariant _singleWarp;
     NVMTLComputeVariant _nonuniform;
     BOOL _disableHwCbufs;
+    BOOL _openCL;
     uint64_t _icbTemplateGpuVa;
-    NVAirShaderResult *_icbNoHwCbufResult;
-    NVMTLBuffer *_icbNoHwCbufBuffer;
-    uint64_t _icbNoHwCbufTemplateGpuVa;
-    BOOL _icbNoHwCbufAttempted;
 }
 
 - (NVMTLDevice *)nvDevice {
     return _nvDevice;
 }
+- (MTLComputePipelineReflection *)reflectionWithOptions:(MTLPipelineOption)options {
+    if (!(options & (MTLPipelineOptionBindingInfo | MTLPipelineOptionBufferTypeInfo))) {
+        return nil;
+    }
+    if (_openCL) {
+        return _airResult ? openCLReflection(_computeFunction, *_airResult) : nil;
+    }
+    return NVMTLBuildComputePipelineReflection(_nvDevice, _computeFunction, options, self);
+}
+
 - (const NVAirShaderResult *)airResult {
     return _airResult;
 }
@@ -2830,6 +2913,12 @@ struct NVMTLComputeVariant {
 - (NSUInteger)maxTotalThreadsPerThreadgroup {
     return _maxTotalThreadsPerThreadgroup;
 }
+- (MTLSize)requiredThreadsPerThreadgroup {
+    if (!_airResult || !_airResult->reflection.has_fixed_workgroup_size)
+        return MTLSizeMake(0, 0, 0);
+    const auto &shape = _airResult->reflection.workgroup_size;
+    return MTLSizeMake(shape[0], shape[1], shape[2]);
+}
 - (NSUInteger)threadExecutionWidth {
     return 32u;
 }
@@ -2842,76 +2931,8 @@ struct NVMTLComputeVariant {
 - (uint64_t)icbTemplateGpuVa {
     return _icbTemplateGpuVa;
 }
-- (uint64_t)icbNoHwCbufTemplateGpuVa {
-    if (_disableHwCbufs || !_airResult || _airResult->reflection.num_hw_cbufs == 0u || !_computeFunction) {
-        return _icbTemplateGpuVa;
-    }
-    std::lock_guard<std::mutex> lock(_fallbackLock);
-    if (!_icbNoHwCbufAttempted) {
-        _icbNoHwCbufAttempted = YES;
-        NVAirShaderResult *noCb = compileFunctionToAir(_nvDevice,
-                                                       _computeFunction,
-                                                       _linkedFunctions,
-                                                       _preloadedLibraries,
-                                                       nil,
-                                                       MTLPipelineOptionNone,
-                                                       static_cast<uint16_t>(_maxTotalThreadsPerThreadgroup),
-                                                       nullptr,
-                                                       nullptr,
-                                                       nil,
-                                                       YES,
-                                                       NO);
-        if (noCb) {
-            NVMTLShaderCodeSlice slice = [_nvDevice uploadShaderResult:noCb includeSph:NO];
-            NVMTLGpuSlabAlloc tmpl = slice.valid
-                                         ? [_nvDevice allocPersistentGpuBytes:NV_ICB_COMPUTE_TMPL_BYTES align:256u]
-                                         : NVMTLGpuSlabAlloc {};
-            uint32_t qmdBytes = _nvDevice.qmdSizeBytes;
-            if (slice.valid &&
-                tmpl.valid &&
-                tmpl.cpuPtr &&
-                tmpl.gpuVa != 0u &&
-                qmdBytes > 0u &&
-                qmdBytes <= NV_ICB_COMPUTE_TMPL_SMEM_OFF) {
-                memset(tmpl.cpuPtr, 0, NV_ICB_COMPUTE_TMPL_BYTES);
-                bool hasDynTgMem = false;
-                for (uint32_t bi = 0u; bi < noCb->reflection.num_bindings; ++bi) {
-                    if (noCb->reflection.bindings[bi].kind == NVAIR_BINDING_THREADGROUP) {
-                        hasDynTgMem = true;
-                        break;
-                    }
-                }
-                NVAirQmdDesc qd {};
-                qd.program_addr = slice.gpuVa;
-                qd.smem_size =
-                    hasDynTgMem ? static_cast<uint32_t>([_nvDevice maxThreadgroupMemoryLength]) : noCb->smem_size;
-                qd.grid_size[0] = 1u;
-                qd.grid_size[1] = 1u;
-                qd.grid_size[2] = 1u;
-                qd.local_size[0] = noCb->local_size[0] ? noCb->local_size[0] : 1u;
-                qd.local_size[1] = noCb->local_size[1] ? noCb->local_size[1] : 1u;
-                qd.local_size[2] = noCb->local_size[2] ? noCb->local_size[2] : 1u;
-                qd.num_cbufs = 1u;
-                qd.cbufs[0].index = NV_ROOT_CBUF_INDEX;
-                qd.cbufs[0].size = NV_ROOT_CBUF_TOTAL_SIZE;
-                qd.cbufs[0].addr = 0ull;
-                if (nvair_fill_qmd(_nvDevice.airCompiler, noCb, &qd, tmpl.cpuPtr, qmdBytes) == NVAIR_OK) {
-                    uint32_t baseSmem = noCb->smem_size;
-                    memcpy(static_cast<uint8_t *>(tmpl.cpuPtr) + NV_ICB_COMPUTE_TMPL_SMEM_OFF,
-                           &baseSmem,
-                           sizeof(baseSmem));
-                    _icbNoHwCbufResult = noCb;
-                    _icbNoHwCbufBuffer = slice.backingBuffer;
-                    _icbNoHwCbufTemplateGpuVa = tmpl.gpuVa;
-                    noCb = nullptr;
-                }
-            }
-            if (noCb) {
-                nvair_result_destroy(noCb);
-            }
-        }
-    }
-    return _icbNoHwCbufTemplateGpuVa ? _icbNoHwCbufTemplateGpuVa : _icbTemplateGpuVa;
+- (BOOL)supportIndirectCommandBuffers {
+    return _icbTemplateGpuVa != 0u;
 }
 - (MTLResourceID)gpuResourceID {
     MTLResourceID rid {_icbTemplateGpuVa};
@@ -2921,126 +2942,151 @@ struct NVMTLComputeVariant {
     return _icbTemplateGpuVa;
 }
 
-- (const NVAirShaderResult *_Nullable)
-    airResultForThreadsPerGroup:(NSUInteger)totalThreads
-                     nonuniform:(BOOL)nonuniform
-                   outCodeSlice:(NVMTLShaderCodeSlice *)outSlice
-                outShaderBuffer:(NVMTLBuffer *__autoreleasing _Nullable *_Nullable)outBuffer
-              outBindingSummary:(const NVMTLComputeBindingSummary *_Nullable *_Nullable)outSummary {
-    if (!nonuniform && totalThreads <= _maxTotalThreadsPerThreadgroup) {
-        const bool singleWarp = totalThreads <= 32u && _singleWarp.slice.valid;
-        if (outSlice)
-            *outSlice = singleWarp ? _singleWarp.slice : _codeSlice;
-        if (outBuffer)
-            *outBuffer = singleWarp ? _singleWarp.buffer : _shaderBuffer;
-        if (outSummary)
-            *outSummary = singleWarp ? &_singleWarp.bindings : &_bindingSummary;
-        return singleWarp ? _singleWarp.result : _airResult;
-    }
-
-    std::lock_guard<std::mutex> lock(_fallbackLock);
-    NVMTLComputeVariant &variant = nonuniform ? _nonuniform : _fallback1024;
-    if (!variant.attempted) {
-        variant.attempted = true;
-        const uint16_t limit = nonuniform ? static_cast<uint16_t>(_maxTotalThreadsPerThreadgroup) : 1024u;
-        if (!variant.result && _computeFunction) {
-            variant.result = compileFunctionToAir(_nvDevice,
-                                                  _computeFunction,
-                                                  _linkedFunctions,
-                                                  _preloadedLibraries,
+- (BOOL)prepareNonuniformVariant {
+    std::call_once(_nonuniformOnce, [self] {
+        NVMTLComputeVariant &variant = self->_nonuniform;
+        if (!variant.result && self->_computeFunction) {
+            variant.result = compileFunctionToAir(self->_nvDevice,
+                                                  self->_computeFunction,
+                                                  self->_linkedFunctions,
+                                                  self->_preloadedLibraries,
                                                   nil,
                                                   MTLPipelineOptionNone,
-                                                  limit,
+                                                  static_cast<uint16_t>(self->_maxTotalThreadsPerThreadgroup),
                                                   nullptr,
                                                   nullptr,
                                                   nil,
-                                                  _disableHwCbufs,
-                                                  !nonuniform,
-                                                  nonuniform);
+                                                  self->_disableHwCbufs,
+                                                  YES,
+                                                  self->_openCL);
         }
         if (variant.result) {
-            variant.slice = [_nvDevice uploadShaderResult:variant.result includeSph:NO];
+            variant.slice = [self->_nvDevice uploadShaderResult:variant.result includeSph:NO];
             if (variant.slice.valid) {
                 buildComputeBindingSummary(variant.result, &variant.bindings);
                 variant.buffer = variant.slice.backingBuffer;
             }
         }
-    }
-    if (variant.result &&
-        variant.slice.valid &&
-        totalThreads <= computeMaxThreadsForResult(variant.result, [_nvDevice maxThreadgroupMemoryLength])) {
-        if (outSlice)
-            *outSlice = variant.slice;
-        if (outBuffer)
-            *outBuffer = variant.buffer;
-        if (outSummary)
-            *outSummary = &variant.bindings;
-        return variant.result;
-    }
-    if (outSlice)
-        *outSlice = NVMTLShaderCodeSlice {};
-    if (outBuffer)
-        *outBuffer = nil;
-    if (outSummary)
-        *outSummary = nullptr;
-    return nullptr;
+    });
+    return _nonuniform.slice.valid;
 }
 
-- (BOOL)finalizeComputeResultWithDevice:(NVMTLDevice *)device reqMaxThreads:(uint16_t)reqMaxThreads {
-    _codeSlice = [device uploadShaderResult:_airResult includeSph:NO];
-    if (!_codeSlice.valid) {
-        nvair_result_destroy(_airResult);
-        _airResult = nullptr;
-        return NO;
+- (const NVAirShaderResult *_Nullable)
+    airResultForThreadsPerGroup:(MTLSize)threads
+                     nonuniform:(BOOL)nonuniform
+                   outCodeSlice:(NVMTLShaderCodeSlice *)outSlice
+                outShaderBuffer:(NVMTLBuffer *__autoreleasing _Nullable *_Nullable)outBuffer
+              outBindingSummary:(const NVMTLComputeBindingSummary *_Nullable *_Nullable)outSummary {
+    if (!_airResult || !nvair_workgroup_fits(&_airResult->reflection, threads.width, threads.height, threads.depth)) {
+        return nullptr;
     }
+    const NSUInteger totalThreads = threads.width * threads.height * threads.depth;
+    if (totalThreads > _maxTotalThreadsPerThreadgroup) {
+        return nullptr;
+    }
+    const NVMTLComputeVariant *variant = nullptr;
+    if (nonuniform) {
+        if (![self prepareNonuniformVariant] ||
+            totalThreads > computeMaxThreadsForResult(_nonuniform.result, [_nvDevice maxThreadgroupMemoryLength])) {
+            return nullptr;
+        }
+        variant = &_nonuniform;
+    } else if (totalThreads <= 32u && _singleWarp.slice.valid) {
+        variant = &_singleWarp;
+    }
+    if (outSlice)
+        *outSlice = variant ? variant->slice : _codeSlice;
+    if (outBuffer)
+        *outBuffer = variant ? variant->buffer : _shaderBuffer;
+    if (outSummary)
+        *outSummary = variant ? &variant->bindings : &_bindingSummary;
+    return variant ? variant->result : _airResult;
+}
+
+- (BOOL)finalizeComputeResultWithDevice:(NVMTLDevice *)device
+                          reqMaxThreads:(uint16_t)reqMaxThreads
+                                  error:(NSError **)error {
+    auto fail = [&](NVAirStatus status, NSString *reason) {
+        if (error)
+            *error = [NSError errorWithDomain:@"NVMTLDriver"
+                                         code:status
+                                     userInfo:@{NSLocalizedDescriptionKey : reason}];
+        return NO;
+    };
+    _maxTotalThreadsPerThreadgroup = computeMaxThreadsForResult(_airResult, [device maxThreadgroupMemoryLength]);
+    if (reqMaxThreads)
+        _maxTotalThreadsPerThreadgroup = MIN(_maxTotalThreadsPerThreadgroup, reqMaxThreads);
+    const auto &reflection = _airResult->reflection;
+    if (reflection.has_fixed_workgroup_size) {
+        const auto &size = reflection.workgroup_size;
+        const uint32_t count = nvair_workgroup_threads(size[0], size[1], size[2]);
+        if (!count || count > _maxTotalThreadsPerThreadgroup)
+            return fail(NVAIR_ERR_INVALID_ARG, @"Required compute threadgroup exceeds the pipeline limit");
+    }
+    if (reflection.num_inline_samplers > NV_ROOT_CBUF_MAX_INLINE_SAMPLERS)
+        return fail(NVAIR_ERR_UNSUPPORTED_IR, @"Too many inline compute samplers");
+    for (uint32_t i = 0; i < reflection.num_inline_samplers; ++i) {
+        _inlineSamplers[i] = [device allocateInlineSamplerHandle:&reflection.inline_samplers[i]];
+        if (!_inlineSamplers[i])
+            return fail(NVAIR_ERR_OUT_OF_MEMORY, @"Cannot allocate an inline compute sampler");
+    }
+    _codeSlice = [device uploadShaderResult:_airResult includeSph:NO];
+    if (!_codeSlice.valid)
+        return fail(NVAIR_ERR_OUT_OF_MEMORY, @"Cannot upload compute shader code");
     buildComputeBindingSummary(_airResult, &_bindingSummary);
     _shaderBuffer = _codeSlice.backingBuffer;
-    _maxTotalThreadsPerThreadgroup = computeMaxThreadsForResult(_airResult, [device maxThreadgroupMemoryLength]);
-    if (reqMaxThreads > 0u && _maxTotalThreadsPerThreadgroup > reqMaxThreads) {
-        _maxTotalThreadsPerThreadgroup = reqMaxThreads;
-    }
-    memset(_inlineSamplers, 0, sizeof(_inlineSamplers));
-    uint32_t inlineCount = _airResult->reflection.num_inline_samplers;
-    if (inlineCount > NV_ROOT_CBUF_MAX_INLINE_SAMPLERS) {
-        inlineCount = NV_ROOT_CBUF_MAX_INLINE_SAMPLERS;
-    }
-    for (uint32_t i = 0u; i < inlineCount; ++i) {
-        _inlineSamplers[i] = [device allocateInlineSamplerHandle:&_airResult->reflection.inline_samplers[i]];
-    }
-
-    NVMTLGpuSlabAlloc tmpl = [device allocPersistentGpuBytes:NV_ICB_COMPUTE_TMPL_BYTES align:256u];
-    uint32_t qmdBytes = device.qmdSizeBytes;
-    if (tmpl.valid && tmpl.cpuPtr && tmpl.gpuVa != 0u && qmdBytes > 0u && qmdBytes <= NV_ICB_COMPUTE_TMPL_SMEM_OFF) {
-        memset(tmpl.cpuPtr, 0, NV_ICB_COMPUTE_TMPL_BYTES);
-        bool hasDynTgMem = false;
-        for (uint32_t bi = 0u; bi < _airResult->reflection.num_bindings; ++bi) {
-            if (_airResult->reflection.bindings[bi].kind == NVAIR_BINDING_THREADGROUP) {
-                hasDynTgMem = true;
-                break;
-            }
-        }
-        uint32_t tmplSmem =
-            hasDynTgMem ? static_cast<uint32_t>([device maxThreadgroupMemoryLength]) : _airResult->smem_size;
-        NVAirQmdDesc qd {};
-        qd.program_addr = _codeSlice.gpuVa;
-        qd.smem_size = tmplSmem;
-        qd.grid_size[0] = 1u;
-        qd.grid_size[1] = 1u;
-        qd.grid_size[2] = 1u;
-        qd.local_size[0] = _airResult->local_size[0] ? _airResult->local_size[0] : 1u;
-        qd.local_size[1] = _airResult->local_size[1] ? _airResult->local_size[1] : 1u;
-        qd.local_size[2] = _airResult->local_size[2] ? _airResult->local_size[2] : 1u;
-        qd.num_cbufs = 1u;
-        qd.cbufs[0].index = NV_ROOT_CBUF_INDEX;
-        qd.cbufs[0].size = NV_ROOT_CBUF_TOTAL_SIZE;
-        qd.cbufs[0].addr = 0ull;
-        if (nvair_fill_qmd(device.airCompiler, _airResult, &qd, tmpl.cpuPtr, qmdBytes) == NVAIR_OK) {
-            uint32_t baseSmem = _airResult->smem_size;
-            memcpy(static_cast<uint8_t *>(tmpl.cpuPtr) + NV_ICB_COMPUTE_TMPL_SMEM_OFF, &baseSmem, sizeof(baseSmem));
-            _icbTemplateGpuVa = tmpl.gpuVa;
-        }
-    }
     return YES;
+}
+
+- (BOOL)buildComputeTemplate {
+    // A GPU-written command can select either a full grid or any of its edge boxes.
+    const bool fixed = _airResult->reflection.has_fixed_workgroup_size;
+    if (!fixed && ![self prepareNonuniformVariant]) {
+        return NO;
+    }
+    const auto &slice = fixed ? _codeSlice : _nonuniform.slice;
+    const auto *res = fixed ? _airResult : _nonuniform.result;
+    const auto &summary = fixed ? _bindingSummary : _nonuniform.bindings;
+    NVAirIcbComputeTemplate data {};
+    const uint32_t bytes = _nvDevice.qmdSizeBytes;
+    if (!res ||
+        !slice.valid ||
+        res->reflection.num_hw_cbufs ||
+        res->smem_scratch_per_thread ||
+        res->reflection.num_inline_samplers > NV_ROOT_CBUF_MAX_INLINE_SAMPLERS ||
+        !bytes ||
+        bytes > sizeof(data.qmd)) {
+        return NO;
+    }
+    data.rodata = slice.rodataGpuVa;
+    data.smem = res->smem_size;
+    data.tg_mask = summary.tgBindMask;
+    data.smem_limit = data.tg_mask ? static_cast<uint32_t>([_nvDevice maxThreadgroupMemoryLength]) : data.smem;
+    _maxTotalThreadsPerThreadgroup =
+        MIN(_maxTotalThreadsPerThreadgroup, computeMaxThreadsForResult(res, data.smem_limit));
+    data.max_threads = static_cast<uint32_t>(_maxTotalThreadsPerThreadgroup);
+    for (uint32_t i = 0; i < res->reflection.num_inline_samplers; ++i) {
+        data.inline_samplers[i] = [_nvDevice allocateInlineSamplerHandle:&res->reflection.inline_samplers[i]];
+        if (!data.inline_samplers[i]) {
+            return NO;
+        }
+    }
+    NVAirQmdDesc qd {};
+    qd.program_addr = slice.gpuVa;
+    qd.smem_size = data.smem_limit;
+    for (unsigned i = 0; i < 3; ++i) {
+        qd.grid_size[i] = 1u;
+        qd.local_size[i] = fixed ? res->reflection.workgroup_size[i] : 1u;
+        data.fixed_size[i] = fixed ? res->reflection.workgroup_size[i] : 0u;
+    }
+    qd.num_cbufs = 1u;
+    qd.cbufs[0].index = NV_ROOT_CBUF_INDEX;
+    qd.cbufs[0].size = NV_ROOT_CBUF_TOTAL_SIZE;
+    if (nvair_fill_qmd(_nvDevice.airCompiler, res, &qd, data.qmd, bytes) != NVAIR_OK) {
+        return NO;
+    }
+    _icbTemplateGpuVa = [_nvDevice publishComputeTemplate:&data shader:res];
+    return _icbTemplateGpuVa != 0u;
 }
 
 - (nullable instancetype)initWithDevice:(NVMTLDevice *)device
@@ -3088,12 +3134,12 @@ struct NVMTLComputeVariant {
     }
 #pragma clang diagnostic pop
     _preloadedLibraries = preloaded.count > 0u ? [preloaded copy] : nil;
-    uint16_t reqMaxThreads = 0u;
-    if (desc.maxTotalThreadsPerThreadgroup > 0u) {
-        NSUInteger clamped = desc.maxTotalThreadsPerThreadgroup > 1024u ? 1024u : desc.maxTotalThreadsPerThreadgroup;
-        reqMaxThreads = static_cast<uint16_t>(clamped);
+    uint16_t reqMaxThreads, requiredSize[3];
+    if (!computeThreadgroupRequirements(desc, reqMaxThreads, requiredSize, error)) {
+        return nil;
     }
-    _disableHwCbufs = desc.supportIndirectCommandBuffers ? YES : NO;
+    _openCL = usesOpenCL(desc);
+    _disableHwCbufs = desc.supportIndirectCommandBuffers;
     _airResult = compileFunctionToAir(device,
                                       function,
                                       desc.linkedFunctions,
@@ -3104,22 +3150,37 @@ struct NVMTLComputeVariant {
                                       &_linkedNameToId,
                                       nullptr,
                                       error,
-                                      _disableHwCbufs);
+                                      _disableHwCbufs,
+                                      NO,
+                                      _openCL,
+                                      requiredSize);
     if (!_airResult) {
         return nil;
     }
-    applyThreadgroupRequirements(_airResult, desc);
-    if (![self finalizeComputeResultWithDevice:device reqMaxThreads:reqMaxThreads]) {
+    if (![self finalizeComputeResultWithDevice:device reqMaxThreads:reqMaxThreads error:error]) {
         return nil;
     }
-    if (_airResult->reflection.prefer_unsplit_single_warp &&
+    if (_airResult->prefer_unsplit_single_warp &&
+        !_airResult->reflection.has_fixed_workgroup_size &&
         !_bindingSummary.tgBindMask &&
         _linkedNameToId.empty() &&
         !_preloadedLibraries &&
         !desc.binaryArchives.count &&
         !(options & MTLPipelineOptionFailOnBinaryArchiveMiss)) {
-        NVAirShaderResult *candidate = compileFunctionToAir(
-            device, function, nil, nil, nil, MTLPipelineOptionNone, 32u, nullptr, nullptr, nil, _disableHwCbufs);
+        NVAirShaderResult *candidate = compileFunctionToAir(device,
+                                                            function,
+                                                            nil,
+                                                            nil,
+                                                            nil,
+                                                            MTLPipelineOptionNone,
+                                                            32u,
+                                                            nullptr,
+                                                            nullptr,
+                                                            nil,
+                                                            _disableHwCbufs,
+                                                            NO,
+                                                            _openCL,
+                                                            requiredSize);
         if (compatibleSingleWarpResult(_airResult, candidate)) {
             _singleWarp.slice = [device uploadShaderResult:candidate includeSph:NO];
             if (_singleWarp.slice.valid) {
@@ -3137,6 +3198,26 @@ struct NVMTLComputeVariant {
             [self loadNonuniformVariantFromArchive:static_cast<NVMTLBinaryArchive *>(archive)]) {
             break;
         }
+    }
+    if (desc.supportIndirectCommandBuffers &&
+        !_airResult->reflection.has_fixed_workgroup_size &&
+        (options & MTLPipelineOptionFailOnBinaryArchiveMiss) &&
+        !_nonuniform.result) {
+        if (error) {
+            *error = [NSError errorWithDomain:MTLBinaryArchiveDomain
+                                         code:MTLBinaryArchiveErrorUnexpectedElement
+                                     userInfo:@{NSLocalizedDescriptionKey : @"Missing indirect compute grid variant"}];
+        }
+        return nil;
+    }
+    if (desc.supportIndirectCommandBuffers && ![self buildComputeTemplate]) {
+        if (error) {
+            *error = [NSError
+                errorWithDomain:@"NVMTLDriver"
+                           code:NVAIR_ERR_UNSUPPORTED_IR
+                       userInfo:@{NSLocalizedDescriptionKey : @"Cannot prepare the indirect compute pipeline"}];
+        }
+        return nil;
     }
     return self;
 }
@@ -3177,16 +3258,11 @@ struct NVMTLComputeVariant {
     }
     _nvDevice = device;
     _airResult = result;
-    if (![self finalizeComputeResultWithDevice:device reqMaxThreads:maxThreads]) {
-        if (error) {
-            *error =
-                [NSError errorWithDomain:@"NVMTLDriver"
-                                    code:NVAIR_ERR_OUT_OF_MEMORY
-                                userInfo:@{NSLocalizedDescriptionKey : @"Failed to upload precompiled shader code"}];
-        }
+    if (![self finalizeComputeResultWithDevice:device reqMaxThreads:maxThreads error:error]) {
         return nil;
     }
-    if (!result->reflection.has_fixed_workgroup_size && ![self loadNonuniformVariantFromArchive:archive]) {
+    // Older fixed-size archives have no origin-aware variant and can still serve unsplit grids.
+    if (![self loadNonuniformVariantFromArchive:archive] && !result->reflection.has_fixed_workgroup_size) {
         if (error) {
             *error = [NSError errorWithDomain:MTLBinaryArchiveDomain
                                          code:MTLBinaryArchiveErrorUnexpectedElement
@@ -3239,6 +3315,11 @@ struct NVMTLComputeVariant {
                                                    error:(NSError *_Nullable *_Nullable)error {
     MTLComputePipelineDescriptor *desc = [[MTLComputePipelineDescriptor alloc] init];
     desc.computeFunction = _computeFunction;
+    desc.supportIndirectCommandBuffers = self.supportIndirectCommandBuffers;
+    desc.maxTotalThreadsPerThreadgroup = _maxTotalThreadsPerThreadgroup;
+    if (@available(macOS 26.0, *)) {
+        desc.requiredThreadsPerThreadgroup = self.requiredThreadsPerThreadgroup;
+    }
     if (_preloadedLibraries.count > 0u) {
         desc.preloadedLibraries = _preloadedLibraries;
     }
@@ -3256,10 +3337,6 @@ struct NVMTLComputeVariant {
 }
 
 - (void)dealloc {
-    if (_icbNoHwCbufResult) {
-        nvair_result_destroy(_icbNoHwCbufResult);
-        _icbNoHwCbufResult = nullptr;
-    }
     if (_airResult) {
         nvair_result_destroy(_airResult);
         _airResult = nullptr;
@@ -3530,11 +3607,9 @@ static std::string keyToHexString(const uint8_t key[32]) {
         [preloaded addObjectsFromArray:descriptor.insertLibraries];
     }
 #pragma clang diagnostic pop
-    uint16_t reqMaxThreads = 0u;
-    if (descriptor.maxTotalThreadsPerThreadgroup > 0u) {
-        NSUInteger clamped =
-            descriptor.maxTotalThreadsPerThreadgroup > 1024u ? 1024u : descriptor.maxTotalThreadsPerThreadgroup;
-        reqMaxThreads = static_cast<uint16_t>(clamped);
+    uint16_t reqMaxThreads, requiredSize[3];
+    if (!computeThreadgroupRequirements(descriptor, reqMaxThreads, requiredSize, error)) {
+        return NO;
     }
     auto compile = [&](bool nonuniform, uint8_t *key) {
         return compileFunctionToAir(_nvDevice,
@@ -3548,23 +3623,20 @@ static std::string keyToHexString(const uint8_t key[32]) {
                                     key,
                                     error,
                                     descriptor.supportIndirectCommandBuffers,
-                                    NO,
-                                    nonuniform);
+                                    nonuniform,
+                                    usesOpenCL(descriptor),
+                                    nonuniform ? nullptr : requiredSize);
     };
     uint8_t key[32] {};
     NVAirShaderResult *res = compile(false, key);
     if (!res) {
         return NO;
     }
-    applyThreadgroupRequirements(res, descriptor);
-    BOOL ok = YES;
-    if (!res->reflection.has_fixed_workgroup_size) {
-        uint8_t edgeKey[32] {};
-        nonuniformArchiveKey(key, edgeKey);
-        NVAirShaderResult *edge = compile(true, nullptr);
-        ok = edge && [self storeCompiledResult:edge key:edgeKey name:nil error:error];
-        nvair_result_destroy(edge);
-    }
+    uint8_t edgeKey[32] {};
+    nonuniformArchiveKey(key, edgeKey);
+    NVAirShaderResult *edge = compile(true, nullptr);
+    BOOL ok = edge && [self storeCompiledResult:edge key:edgeKey name:nil error:error];
+    nvair_result_destroy(edge);
     if (ok) {
         ok = [self storeCompiledResult:res
                                    key:key
@@ -4284,6 +4356,29 @@ struct NVMTLAirReflectionWriter {
     const char *(*bufferStart)(void *) = resolve<decltype(bufferStart)>("LLVMGetBufferStart");
     size_t (*bufferSize)(void *) = resolve<decltype(bufferSize)>("LLVMGetBufferSize");
 
+    void *(*findFunction)(void *, const char *) = resolve<decltype(findFunction)>("LLVMGetNamedFunction");
+    void *(*copyMetadata)(void *, size_t *) = resolve<decltype(copyMetadata)>("LLVMGlobalCopyAllMetadata");
+    void (*disposeMetadata)(void *) = resolve<decltype(disposeMetadata)>("LLVMDisposeValueMetadataEntries");
+    unsigned (*kindID)(void *, const char *, unsigned) = resolve<decltype(kindID)>("LLVMGetMDKindIDInContext");
+    unsigned (*kind)(void *, unsigned) = resolve<decltype(kind)>("LLVMValueMetadataEntriesGetKind");
+    void *(*metadata)(void *, unsigned) = resolve<decltype(metadata)>("LLVMValueMetadataEntriesGetMetadata");
+    void *(*asValue)(void *, void *) = resolve<decltype(asValue)>("LLVMMetadataAsValue");
+    unsigned (*operandCount)(void *) = resolve<decltype(operandCount)>("LLVMGetMDNodeNumOperands");
+    void (*operands)(void *, void **) = resolve<decltype(operands)>("LLVMGetMDNodeOperands");
+    void *(*isString)(void *) = resolve<decltype(isString)>("LLVMIsAMDString");
+    const char *(*string)(void *, unsigned *) = resolve<decltype(string)>("LLVMGetMDString");
+
+    bool hasMetadata = findFunction &&
+                       copyMetadata &&
+                       disposeMetadata &&
+                       kindID &&
+                       kind &&
+                       metadata &&
+                       asValue &&
+                       operandCount &&
+                       operands &&
+                       isString &&
+                       string;
     bool ready = createContext &&
                  disposeContext &&
                  createBuffer &&
@@ -4296,39 +4391,145 @@ struct NVMTLAirReflectionWriter {
                  bufferSize;
 };
 
-static dispatch_data_t reflectionFromBitcode(id bitcode, MTLFunctionType stage) {
+static const NVMTLAirReflectionWriter &airReflectionWriter() {
+    static const NVMTLAirReflectionWriter writer {};
+    return writer;
+}
+
+template <typename F> static void withAirModule(id bitcode, F consume) {
     if (![bitcode isKindOfClass:[NSData class]]) {
-        return nil;
+        return;
     }
     NSData *data = static_cast<NSData *>(bitcode);
-    if (data.length < 4) {
-        return nil;
+    if (data.length < 4 || (memcmp(data.bytes, "BC\xc0\xde", 4) && memcmp(data.bytes, "\xde\xc0\x17\x0b", 4))) {
+        return;
     }
-    static const NVMTLAirReflectionWriter writer {};
+    const auto &writer = airReflectionWriter();
     if (!writer.ready) {
-        return nil;
+        return;
     }
     using Handle = std::unique_ptr<void, void (*)(void *)>;
     Handle context(writer.createContext(), writer.disposeContext);
     Handle input(writer.createBuffer(static_cast<const char *>(data.bytes), data.length, "AIR"), writer.disposeBuffer);
     void *module = nullptr;
     if (!context || !input || writer.parse(context.get(), input.get(), &module, nullptr) != 0 || !module) {
-        return nil;
+        return;
     }
     Handle parsed(module, writer.disposeModule);
     if (!writer.verify(parsed.get())) {
-        return nil;
+        return;
     }
-    Handle output(writer.write(parsed.get()), writer.disposeBuffer);
-    if (!output) {
-        return nil;
+    consume(writer, context.get(), parsed.get());
+}
+
+static dispatch_data_t reflectionFromBitcode(id bitcode, MTLFunctionType stage) {
+    dispatch_data_t result = nil;
+    withAirModule(bitcode, [&](const NVMTLAirReflectionWriter &writer, void *, void *module) {
+        std::unique_ptr<void, void (*)(void *)> output(writer.write(module), writer.disposeBuffer);
+        if (!output) {
+            return;
+        }
+        const char *bytes = writer.bufferStart(output.get());
+        size_t size = writer.bufferSize(output.get());
+        if (bytes && size) {
+            result = validatedReflectionData(
+                dispatch_data_create(bytes, size, nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT), stage);
+        }
+    });
+    return result;
+}
+
+static NSData *openCLMetadata(id<MTLFunction> function, const NVAirReflection &refl, NSUInteger count) {
+    NSMutableDictionary *info = [[NSMutableDictionary alloc] init];
+    if (refl.has_fixed_workgroup_size) {
+        const auto &size = refl.workgroup_size;
+        info[@"air.work_group_size"] = @[ @(size[0]), @(size[1]), @(size[2]) ];
     }
-    const char *bytes = writer.bufferStart(output.get());
-    size_t size = writer.bufferSize(output.get());
-    if (!bytes || !size) {
-        return nil;
+    id bitcode = [function respondsToSelector:@selector(bitcodeData)]
+                     ? [static_cast<id<NVMTLFunctionBitcodeSPI>>(function) bitcodeData]
+                     : nil;
+    NSString *name = [function.name copy];
+    NSData *source = count && name && [bitcode isKindOfClass:[NSData class]] ? [bitcode copy] : nil;
+    static NSCache<NSArray *, NSData *> *cache;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        cache = [[NSCache alloc] init];
+        cache.countLimit = 64;
+        cache.totalCostLimit = 4u << 20;
+    });
+    NSArray *key = source && source.length <= cache.totalCostLimit
+                       ? @[ source, name, @(count), info[@"air.work_group_size"] ?: @[] ]
+                       : nil;
+    NSData *cached = key ? [cache objectForKey:key] : nil;
+    if (cached) {
+        return cached.length ? cached : nil;
     }
-    return validatedReflectionData(dispatch_data_create(bytes, size, nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT), stage);
+    bool found = false;
+    withAirModule(source, [&](const NVMTLAirReflectionWriter &api, void *ctx, void *module) {
+        if (!api.hasMetadata || !name.UTF8String) {
+            return;
+        }
+        void *fn = api.findFunction(module, name.UTF8String);
+        if (!fn) {
+            return;
+        }
+        size_t n = 0;
+        std::unique_ptr<void, void (*)(void *)> entries(api.copyMetadata(fn, &n), api.disposeMetadata);
+        found = n <= UINT_MAX && (entries || !n);
+        if (!found || !entries) {
+            return;
+        }
+        // Only complete source-order arrays may be passed to the OpenCL argument reader.
+        for (NSString *key in @[ @"kernel_arg_name", @"kernel_arg_type", @"kernel_arg_type_qual" ]) {
+            const unsigned kind = api.kindID(ctx, key.UTF8String, static_cast<unsigned>(key.length));
+            for (unsigned i = 0; i < n; ++i) {
+                if (api.kind(entries.get(), i) != kind) {
+                    continue;
+                }
+                void *node = api.asValue(ctx, api.metadata(entries.get(), i));
+                if (!node || api.operandCount(node) != count) {
+                    break;
+                }
+                std::vector<void *> values(count);
+                api.operands(node, values.data());
+                NSMutableArray *items = [[NSMutableArray alloc] initWithCapacity:count];
+                for (auto value : values) {
+                    if (!value || !api.isString(value)) {
+                        break;
+                    }
+                    unsigned size = 0;
+                    const char *bytes = api.string(value, &size);
+                    NSString *item = [[NSString alloc] initWithBytes:bytes length:size encoding:NSUTF8StringEncoding];
+                    if (!item) {
+                        break;
+                    }
+                    if ([key isEqualToString:@"kernel_arg_type_qual"]) {
+                        NSArray *words = [item componentsSeparatedByString:@" "];
+                        unsigned flags = ([words containsObject:@"const"] ? 1u : 0u) |
+                                         ([words containsObject:@"restrict"] ? 2u : 0u) |
+                                         ([words containsObject:@"volatile"] ? 4u : 0u);
+                        [items addObject:@(flags << 17)];
+                    } else {
+                        [items addObject:item];
+                    }
+                }
+                if (items.count == count) {
+                    info[[@"air." stringByAppendingString:key]] = items;
+                }
+                break;
+            }
+        }
+    });
+    NSData *result = info.count ? [NSPropertyListSerialization dataWithPropertyList:info
+                                                                             format:NSPropertyListBinaryFormat_v1_0
+                                                                            options:0
+                                                                              error:nil]
+                                : nil;
+    // A verified kernel without argument info is a valid cache hit.
+    if (key && found && (result || !info.count)) {
+        [cache setObject:result ?: [[NSData alloc] init] forKey:key cost:source.length + result.length];
+    }
+    return result;
 }
 
 @implementation NVMTLCompiler {

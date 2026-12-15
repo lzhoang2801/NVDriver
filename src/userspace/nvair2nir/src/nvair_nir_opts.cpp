@@ -22,59 +22,6 @@
 
 namespace nvair {
 
-// nak_preprocess_nir runs nir_opt_barrier_modes, which strips explicit-IO memory modes
-// when no memory derefs exist; shadow those bits in read-only mode flags across the call.
-bool preserve_explicit_barrier_modes_intrin(nir_builder *, nir_intrinsic_instr *intrin, void *data) {
-    if (intrin->intrinsic != nir_intrinsic_barrier) {
-        return false;
-    }
-    const bool save = *static_cast<const bool *>(data);
-    unsigned modes = static_cast<unsigned>(nir_intrinsic_memory_modes(intrin));
-    if (save) {
-        unsigned tagged = modes;
-        if (modes & nir_var_mem_shared)
-            tagged |= nir_var_mem_constant;
-        if (modes & nir_var_mem_global)
-            tagged |= nir_var_mem_ubo;
-        if (modes & nir_var_mem_ssbo)
-            tagged |= nir_var_uniform;
-        if (modes & nir_var_image)
-            tagged |= nir_var_system_value;
-        if (modes & nir_var_mem_task_payload)
-            tagged |= nir_var_shader_in;
-        if (tagged != modes) {
-            nir_intrinsic_set_memory_modes(intrin, static_cast<nir_variable_mode>(tagged));
-            return true;
-        }
-        return false;
-    }
-    unsigned restored =
-        modes & ~(nir_var_mem_constant | nir_var_mem_ubo | nir_var_uniform | nir_var_system_value | nir_var_shader_in);
-    if (modes & nir_var_mem_constant)
-        restored |= nir_var_mem_shared;
-    if (modes & nir_var_mem_ubo)
-        restored |= nir_var_mem_global;
-    if (modes & nir_var_uniform)
-        restored |= nir_var_mem_ssbo;
-    if (modes & nir_var_system_value)
-        restored |= nir_var_image;
-    if (modes & nir_var_shader_in)
-        restored |= nir_var_mem_task_payload;
-    if (restored != modes) {
-        nir_intrinsic_set_memory_modes(intrin, static_cast<nir_variable_mode>(restored));
-        return true;
-    }
-    return false;
-}
-
-void run_nak_preprocess_preserving_barriers(nir_shader *nir, const struct nak_compiler *nak) {
-    bool save = true;
-    nir_shader_intrinsics_pass(nir, preserve_explicit_barrier_modes_intrin, nir_metadata_all, &save);
-    nak_preprocess_nir(nir, nak);
-    save = false;
-    nir_shader_intrinsics_pass(nir, preserve_explicit_barrier_modes_intrin, nir_metadata_all, &save);
-}
-
 bool trace_scratch_addr_rec(nir_def *d,
                             const nvair::ScratchLayoutInfo &layout,
                             std::vector<bool> &out,
@@ -894,6 +841,39 @@ static bool usesPrivateWordStack(const std::vector<nir_intrinsic_instr *> &ops) 
     return pushed && popped && nir_get_loop_from_first_loop_block(nir_def_instr(depth)->block);
 }
 
+static bool mergeScratchStores(nir_intrinsic_instr *left, nir_intrinsic_instr *right) {
+    if (left->intrinsic != nir_intrinsic_store_scratch ||
+        right->intrinsic != nir_intrinsic_store_scratch ||
+        left->src[1].ssa != right->src[1].ssa ||
+        left->src[0].ssa->num_components != right->src[0].ssa->num_components ||
+        left->src[0].ssa->bit_size != right->src[0].ssa->bit_size ||
+        nir_intrinsic_write_mask(left) != nir_intrinsic_write_mask(right) ||
+        nir_intrinsic_align_mul(left) != nir_intrinsic_align_mul(right) ||
+        nir_intrinsic_align_offset(left) != nir_intrinsic_align_offset(right)) {
+        return false;
+    }
+    auto *parent = left->instr.block->cf_node.parent;
+    if (!parent || parent->type != nir_cf_node_if) {
+        return false;
+    }
+    auto *branch = nir_cf_node_as_if(parent);
+    if (!exec_list_is_singular(&branch->then_list) ||
+        !exec_list_is_singular(&branch->else_list) ||
+        left->instr.block != nir_if_first_then_block(branch) ||
+        right->instr.block != nir_if_first_else_block(branch) ||
+        !exec_list_is_singular(&left->instr.block->instr_list) ||
+        !exec_list_is_singular(&right->instr.block->instr_list)) {
+        return false;
+    }
+
+    // One store at the join avoids duplicating the dynamic register and shared-memory selection.
+    nir_builder b = nir_builder_at(nir_after_cf_node_and_phis(parent));
+    nir_src_rewrite(&left->src[0], nir_if_phi(&b, left->src[0].ssa, right->src[0].ssa));
+    nir_instr_move(b.cursor, &left->instr);
+    nir_instr_remove(&right->instr);
+    return true;
+}
+
 // Lower bounded dynamic per-thread scratch in compute shaders with zero shared memory usage
 // into bank-conflict-free stride-32 warp-interleaved SMEM; fail-closed to SLM otherwise.
 bool nvair_opt_lower_scratch_to_smem(nir_shader *nir,
@@ -983,6 +963,17 @@ bool nvair_opt_lower_scratch_to_smem(nir_shader *nir,
     }
     if (ops.empty()) {
         return false;
+    }
+
+    if (impl->structured) {
+        size_t kept = 0;
+        for (auto *op : ops) {
+            if (!kept || !mergeScratchStores(ops[kept - 1], op)) {
+                ops[kept++] = op;
+            }
+        }
+        nir_progress(kept != ops.size(), impl, nir_metadata_control_flow);
+        ops.resize(kept);
     }
 
     const uint32_t private_bytes = frame_bytes;
@@ -1190,37 +1181,47 @@ static nir_if *read_loop_exit(nir_loop *loop) {
     return test;
 }
 
-static unsigned read_loop_width(nir_loop *loop) {
+static unsigned strip_mine_width(nir_loop *loop, bool &arithmetic) {
     if (loop->control != nir_loop_control_none || !read_loop_exit(loop))
         return 0;
     nir_block *head = nir_loop_first_block(loop);
     unsigned cost = 0;
+    unsigned phis = 0;
     unsigned reads = 0;
-    bool scalar = true;
+    unsigned read_bits = 0;
     nir_def *value = nullptr;
     nir_foreach_instr(instr, head) {
         ++cost;
         if (instr->type == nir_instr_type_intrinsic) {
             auto *intrin = nir_instr_as_intrinsic(instr);
-            if (intrin->intrinsic != nir_intrinsic_load_global_constant ||
+            if ((intrin->intrinsic != nir_intrinsic_load_global_constant &&
+                 intrin->intrinsic != nir_intrinsic_load_global_nv) ||
                 !(nir_intrinsic_access(intrin) & ACCESS_CAN_REORDER) ||
                 (nir_intrinsic_access(intrin) & (ACCESS_VOLATILE | ACCESS_COHERENT))) {
                 return 0;
             }
             ++reads;
             value = &intrin->def;
-            scalar &= value->num_components == 1 && value->bit_size == 32;
-        } else if (instr->type != nir_instr_type_phi &&
-                   instr->type != nir_instr_type_alu &&
-                   instr->type != nir_instr_type_load_const) {
+            read_bits += value->num_components * value->bit_size;
+        } else if (instr->type == nir_instr_type_phi) {
+            ++phis;
+        } else if (instr->type != nir_instr_type_alu && instr->type != nir_instr_type_load_const) {
             return 0;
         }
     }
-    if (!value || cost > 26) {
+    arithmetic = !reads;
+    if (arithmetic) {
+        // Amortize the backedge of a short recurrence, keeping the cloned body within the two-way read budget.
+        return phis >= 2u && cost <= 13u ? 4u : 0u;
+    }
+    // Packed inputs may expand to several scalar conversions after NIR scalarization.
+    const bool pair = reads == 2 && read_bits <= 64;
+    const bool predicated = reads == 1 && nir_def_as_intrinsic(value)->intrinsic == nir_intrinsic_load_global_nv;
+    if (cost > (pair ? 40u : predicated ? 32u : 26u)) {
         return 0;
     }
     // Overlap independent reads in scalar scans with multiple comparison chains.
-    if (reads == 1 && scalar) {
+    if (reads == 1 && value->num_components == 1 && value->bit_size == 32) {
         unsigned comparisons = 0;
         nir_foreach_use(use, value) {
             if (nir_src_is_if(use)) {
@@ -1237,8 +1238,7 @@ static unsigned read_loop_width(nir_loop *loop) {
             return 8;
         }
     }
-    // Two scalar streams can issue four pairs within the same eight-value budget.
-    return reads == 2 && scalar ? 4 : 2;
+    return pair ? 4 : 2;
 }
 
 static nir_def *read_loop_distance(nir_builder *b, nir_def *first, nir_def *bound) {
@@ -1283,7 +1283,7 @@ static bool entry_orders_bounds(nir_loop *loop, nir_op op, nir_def *first, nir_d
            cmp->src[1].src.ssa == first;
 }
 
-static nir_def *read_loop_backedges(nir_builder *b, nir_loop *loop) {
+static nir_def *loop_backedges(nir_builder *b, nir_loop *loop, bool arithmetic, nir_def **stride) {
     nir_block *head = nir_loop_first_block(loop);
     nir_block *tail = nir_loop_last_block(loop);
     nir_if *test = nir_block_get_following_if(head);
@@ -1305,6 +1305,28 @@ static nir_def *read_loop_backedges(nir_builder *b, nir_loop *loop) {
     nir_foreach_phi(p, head) {
         nir_def *step = nir_phi_get_src_from_block(p, tail)->src.ssa;
         auto *inc = nir_def_as_alu_or_null(step);
+        if (!arithmetic &&
+            idx == step &&
+            inc &&
+            inc->op == nir_op_iadd &&
+            inc->src[0].src.ssa == &p->def &&
+            nir_alu_src_is_trivial_ssa(&inc->src[0], 1) &&
+            cmp->op != nir_op_ieq) {
+            auto lane = nir_scalar_resolved(nir_phi_get_src_from_block(p, pre)->src.ssa, 0);
+            auto size = nir_scalar_resolved(inc->src[1].src.ssa, inc->src[1].swizzle[0]);
+            if (nir_def_is_intrinsic(lane.def) &&
+                nir_scalar_intrinsic_op(lane) == nir_intrinsic_load_local_invocation_id &&
+                nir_def_is_intrinsic(size.def) &&
+                nir_scalar_intrinsic_op(size) == nir_intrinsic_load_workgroup_size &&
+                lane.comp == size.comp &&
+                nir_def_instr(size.def)->block != head) {
+                // Reserve a full group for the original loop. Even the last lane's next index
+                // then stays below the bound without signed or unsigned wrap.
+                *stride = nir_channel(b, size.def, size.comp);
+                auto *end = cmp->op == nir_op_ige ? nir_imax(b, bound, *stride) : nir_umax(b, bound, *stride);
+                return nir_isub(b, end, *stride);
+            }
+        }
         if ((idx == &p->def || idx == step) &&
             inc &&
             inc->op == nir_op_iadd &&
@@ -1317,19 +1339,21 @@ static nir_def *read_loop_backedges(nir_builder *b, nir_loop *loop) {
             if (post && (!nir_src_is_const(seed) || nir_src_as_uint(seed) != 0)) {
                 return nullptr;
             }
-            // Leave simple forward scans alone when the induction value only feeds additions.
-            bool additive = true;
-            nir_foreach_use(use, &p->def) {
-                if (!nir_src_is_if(use) && nir_src_use_instr(use)->block == head) {
-                    nir_instr *consumer = nir_src_use_instr(use);
-                    if (consumer->type != nir_instr_type_alu || nir_instr_as_alu(consumer)->op != nir_op_iadd) {
-                        additive = false;
-                        break;
+            if (!arithmetic) {
+                // Leave simple forward scans alone when the induction value only feeds additions.
+                bool additive = true;
+                nir_foreach_use(use, &p->def) {
+                    if (!nir_src_is_if(use) && nir_src_use_instr(use)->block == head) {
+                        nir_instr *consumer = nir_src_use_instr(use);
+                        if (consumer->type != nir_instr_type_alu || nir_instr_as_alu(consumer)->op != nir_op_iadd) {
+                            additive = false;
+                            break;
+                        }
                     }
                 }
-            }
-            if (additive) {
-                return nullptr;
+                if (additive) {
+                    return nullptr;
+                }
             }
             initial = seed.ssa;
             break;
@@ -1349,13 +1373,17 @@ static nir_def *read_loop_backedges(nir_builder *b, nir_loop *loop) {
     return distance;
 }
 
-static bool strip_mine_reads(nir_shader *nir, nir_loop *loop) {
-    const unsigned width = read_loop_width(loop);
+static bool strip_mine_loop(nir_shader *nir, nir_loop *loop) {
+    bool arithmetic = false;
+    unsigned width = strip_mine_width(loop, arithmetic);
     if (!width) {
         return false;
     }
     nir_builder b = nir_builder_at(nir_before_cf_node(&loop->cf_node));
-    nir_def *distance = read_loop_backedges(&b, loop);
+    nir_def *stride = nullptr;
+    nir_def *distance = loop_backedges(&b, loop, arithmetic, &stride);
+    if (stride)
+        width = 4;
     if (!distance) {
         return false;
     }
@@ -1374,6 +1402,7 @@ static bool strip_mine_reads(nir_shader *nir, nir_loop *loop) {
         nir_def *seed = nir_phi_get_src_from_block(p, pre)->src.ssa;
         carries.push_back({p, nullptr, seed});
     }
+    nir_def *span = stride ? nir_imul_imm(&b, stride, width) : nir_imm_int(&b, width);
     auto *main_loop = nir_push_loop(&b);
     auto make_phi = [&](nir_def *seed) {
         auto *p = nir_phi_instr_create(nir);
@@ -1387,7 +1416,7 @@ static bool strip_mine_reads(nir_shader *nir, nir_loop *loop) {
         c.next = &c.copy->def;
     }
     auto *map = _mesa_pointer_hash_table_create(nullptr);
-    nir_break_if(&b, nir_ult_imm(&b, &remaining->def, width));
+    nir_break_if(&b, nir_ult(&b, &remaining->def, span));
     auto advance = [&] {
         // Update all phi inputs together, including cross-coupled recurrences.
         for (auto &c : carries) {
@@ -1408,7 +1437,7 @@ static bool strip_mine_reads(nir_shader *nir, nir_loop *loop) {
         advance();
     }
     nir_block *back = nir_loop_last_block(main_loop);
-    nir_phi_instr_add_src(remaining, back, nir_iadd_imm(&b, &remaining->def, -static_cast<int>(width)));
+    nir_phi_instr_add_src(remaining, back, nir_isub(&b, &remaining->def, span));
     for (auto &c : carries) {
         nir_phi_instr_add_src(c.copy, back, c.next);
     }
@@ -1421,12 +1450,11 @@ static bool strip_mine_reads(nir_shader *nir, nir_loop *loop) {
     }
     if (width == 4) {
         b.cursor = nir_before_cf_node(&loop->cf_node);
-        // The original body consumes the final iteration, even when the trip count wraps.
-        for (unsigned step = width / 2; step; step /= 2) {
+        auto emit_tail = [&](unsigned step, nir_def *active) {
             for (auto &c : carries) {
                 c.previous = c.next;
             }
-            auto *part = nir_push_if(&b, nir_ine_imm(&b, nir_iand_imm(&b, distance, step), 0));
+            auto *part = nir_push_if(&b, active);
             for (unsigned i = 0; i < step; ++i) {
                 advance();
             }
@@ -1434,9 +1462,18 @@ static bool strip_mine_reads(nir_shader *nir, nir_loop *loop) {
             for (auto &c : carries) {
                 c.next = nir_if_phi(&b, c.next, c.previous);
             }
+        };
+        if (stride) {
+            // The distance excludes one full group. Leave the lane-dependent exit in the original loop.
+            emit_tail(2, nir_uge(&b, &remaining->def, nir_imul_imm(&b, stride, 2)));
+        } else {
+            // The original body consumes the final iteration, even when the trip count wraps.
+            for (unsigned step = width / 2; step; step /= 2) {
+                emit_tail(step, nir_ine_imm(&b, nir_iand_imm(&b, distance, step), 0));
+            }
+            auto *test = nir_block_get_following_if(head);
+            nir_src_rewrite(&test->condition, nir_imm_true(&b));
         }
-        auto *test = nir_block_get_following_if(head);
-        nir_src_rewrite(&test->condition, nir_imm_true(&b));
     }
     _mesa_hash_table_destroy(map, nullptr);
     nir_block *epilog = nir_cf_node_as_block(nir_cf_node_prev(&loop->cf_node));
@@ -1599,11 +1636,144 @@ static bool pipeline_shared_reads(nir_shader *shader, nir_loop *loop) {
     return true;
 }
 
+static bool is_masked_block(nir_if *branch) {
+    return branch &&
+           branch->control == nir_selection_control_none &&
+           nir_cf_list_is_empty_block(&branch->else_list) &&
+           exec_list_is_singular(&branch->then_list);
+}
+
+static bool is_conditional_accumulation(nir_if *branch) {
+    if (!is_masked_block(branch))
+        return false;
+
+    auto *body = nir_if_first_then_block(branch);
+    unsigned cost = 0;
+    nir_foreach_instr(instr, body) {
+        if (instr->type != nir_instr_type_alu)
+            return false;
+        auto *op = nir_instr_as_alu(instr);
+        if (op->def.bit_size != 32 ||
+            (cost += op->def.num_components) > 8 ||
+            (op->op != nir_op_fadd &&
+             op->op != nir_op_ffma &&
+             op->op != nir_op_fmul &&
+             op->op != nir_op_frsq &&
+             op->op != nir_op_fsqrt &&
+             op->op != nir_op_frcp))
+            return false;
+    }
+    auto *join = nir_cf_node_as_block(nir_cf_node_next(&branch->cf_node));
+    if (!nir_first_phi_in_block(join))
+        return false;
+    nir_foreach_phi(phi, join) {
+        auto *carry = nir_phi_get_src_from_block(phi, nir_if_first_else_block(branch))->src.ssa;
+        auto *sum = nir_def_as_alu_or_null(nir_phi_get_src_from_block(phi, body)->src.ssa);
+        if (!nir_def_is_phi(carry) ||
+            !nir_get_loop_from_first_loop_block(nir_def_instr(carry)->block) ||
+            !sum ||
+            sum->instr.block != body)
+            return false;
+        if (sum->op == nir_op_ffma && sum->src[2].src.ssa == carry)
+            continue;
+        if (sum->op != nir_op_fadd || (sum->src[0].src.ssa != carry && sum->src[1].src.ssa != carry))
+            return false;
+    }
+    return true;
+}
+
+static bool predicate_guarded_read(nir_builder &b, nir_if *branch) {
+    if (!is_masked_block(branch))
+        return false;
+    auto *test = nir_def_as_alu_or_null(branch->condition.ssa);
+    if (!test ||
+        test->op != nir_op_ine ||
+        (!nir_def_is_phi(test->src[0].src.ssa) && !nir_def_is_phi(test->src[1].src.ssa)))
+        return false;
+    auto *body = nir_if_first_then_block(branch);
+    auto *skip = nir_if_first_else_block(branch);
+    auto *join = nir_cf_node_as_block(nir_cf_node_next(&branch->cf_node));
+    if (!nir_first_phi_in_block(join))
+        return false;
+    nir_foreach_phi(phi, join) {
+        auto *carry = nir_phi_get_src_from_block(phi, skip)->src.ssa;
+        if (carry->bit_size != 32 || !nir_def_is_phi(carry) || nir_def_instr(carry)->block != test->instr.block)
+            return false;
+    }
+    nir_intrinsic_instr *load = nullptr;
+    unsigned cost = 0;
+    nir_foreach_instr(instr, body) {
+        if (++cost > 24)
+            return false;
+        if (instr->type == nir_instr_type_alu || instr->type == nir_instr_type_load_const)
+            continue;
+        if (load || instr->type != nir_instr_type_intrinsic)
+            return false;
+        load = nir_instr_as_intrinsic(instr);
+        if (load->intrinsic != nir_intrinsic_load_global_constant ||
+            nir_intrinsic_access(load) != (ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER) ||
+            load->def.bit_size != 32 ||
+            load->def.num_components > 2 ||
+            nir_intrinsic_align(load) < load->def.num_components * 4u ||
+            load->src[0].ssa->bit_size != 64)
+            return false;
+    }
+    if (!load)
+        return false;
+
+    // Predicate the read itself. The address need not be mapped for an excluded lane.
+    b.cursor = nir_before_cf_node(&branch->cf_node);
+    nir_foreach_instr_safe(instr, body) {
+        if (instr->type == nir_instr_type_intrinsic) {
+            _nir_load_global_nv_indices idx {};
+            idx.access = nir_intrinsic_access(load);
+            idx.align_mul = nir_intrinsic_align_mul(load);
+            idx.align_offset = nir_intrinsic_align_offset(load);
+            auto *value = _nir_build_load_global_nv(
+                &b, load->def.num_components, 32, load->src[0].ssa, nir_imm_int64(&b, 0), branch->condition.ssa, idx);
+            nir_def_replace(&load->def, value);
+        } else {
+            nir_instr_move(b.cursor, instr);
+            b.cursor = nir_after_instr(instr);
+        }
+    }
+    nir_foreach_phi_safe(phi, join) {
+        auto *value = nir_phi_get_src_from_block(phi, body)->src.ssa;
+        auto *carry = nir_phi_get_src_from_block(phi, skip)->src.ssa;
+        nir_def_replace(&phi->def, nir_bcsel(&b, branch->condition.ssa, value, carry));
+    }
+    nir_cf_node_remove(&branch->cf_node);
+    return true;
+}
+
+void nvair_opt_conditional_accumulations(nir_shader *shader) {
+    auto *impl = nir_shader_get_entrypoint(shader);
+    bool flatten = false;
+    nir_foreach_block(block, impl) {
+        auto *branch = nir_block_get_following_if(block);
+        if (!is_conditional_accumulation(branch))
+            continue;
+        nir_metadata_require(impl, nir_metadata_divergence);
+        if (nir_src_is_divergent(&branch->condition)) {
+            branch->control = nir_selection_control_flatten;
+            flatten = true;
+        }
+    }
+    if (flatten) {
+        // Select the previous accumulator on inactive lanes, including when the speculative result is NaN.
+        nir_opt_peephole_select_options options {};
+        nir_opt_peephole_select(shader, &options);
+    }
+    bool progress = false;
+    auto b = nir_builder_create(impl);
+    nir_foreach_loop(loop, impl) {
+        progress |= predicate_guarded_read(b, nir_block_get_following_if(nir_loop_first_block(loop)));
+    }
+    nir_progress(progress, impl, nir_metadata_none);
+}
+
 static bool is_tile_mask(nir_if *branch) {
-    if (!branch ||
-        branch->control != nir_selection_control_none ||
-        !nir_cf_list_is_empty_block(&branch->else_list) ||
-        !exec_list_is_singular(&branch->then_list))
+    if (!is_masked_block(branch))
         return false;
     auto *join = nir_cf_node_as_block(nir_cf_node_next(&branch->cf_node));
     if (!nir_block_get_following_if(join))
@@ -1730,10 +1900,10 @@ void nvair_opt_predicate_zero_loads(nir_shader *shader, const NVAirReflection &r
     nir_progress(progress, impl, nir_metadata_none);
 }
 
-void nvair_opt_strip_mine_reads(nir_shader *nir) {
+void nvair_opt_strip_mine_loops(nir_shader *nir) {
     nir_function_impl *impl = nir_shader_get_entrypoint(nir);
     bool progress = false;
-    nir_foreach_loop(loop, impl) { progress |= strip_mine_reads(nir, loop); }
+    nir_foreach_loop(loop, impl) { progress |= strip_mine_loop(nir, loop); }
     if (nir_progress(progress, impl, nir_metadata_none)) {
         nir_opt_constant_folding(nir);
         nir_opt_algebraic(nir);

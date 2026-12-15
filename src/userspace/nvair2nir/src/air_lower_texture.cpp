@@ -90,16 +90,6 @@ bool parse_air_texture_call(const std::string &cname, AirTexCallInfo &out) {
     return true;
 }
 
-bool uses_air_texture_operations(const AirModule &module) {
-    AirTexCallInfo info;
-    for (const auto &fn : module.functions) {
-        if (parse_air_texture_call(fn.name, info)) {
-            return true;
-        }
-    }
-    return false;
-}
-
 void AirToNirConverter::lower_texture_call(const AirInst &inst, const std::string &cname, const AirTexCallInfo &tc) {
     const bool is_sample_cmp = (tc.op == AirTexCallOp::SampleCompare);
     const bool is_gather_cmp = (tc.op == AirTexCallOp::GatherCompare || tc.op == AirTexCallOp::GatherCompareOffsets);
@@ -159,6 +149,31 @@ void AirToNirConverter::lower_texture_call(const AirInst &inst, const std::strin
             lod = coerce_bits(&b, get_val(inst.operands[lod_op]), 32, false);
         }
         nir_def *val4 = resize_vec(&b, val, 4);
+        if (opts && opts->opencl_mode) {
+            constexpr uint32_t clRA = 0x10b3, clUNorm8 = 0x10d2, clUNorm16 = 0x10d3, clHalf = 0x10dd;
+            nir_def *order = opencl_channel(inst.operands[1], true);
+            // The formatted store applies the view permutation, except for RA backed by RG.
+            constexpr unsigned raChannels[] {0, 3, 2, 1};
+            nir_def *ra = nir_swizzle(&b, val4, raChannels, 4);
+            val4 = nir_bcsel(&b, nir_ieq_imm(&b, order, clRA), ra, val4);
+            if (val_fp) {
+                nir_def *type = opencl_channel(inst.operands[1], false);
+                const uint32_t saved_fp = b.fp_math_ctrl;
+                b.fp_math_ctrl = nir_fp_no_fast_math;
+                nir_def *u8 = nir_ieq_imm(&b, type, clUNorm8);
+                nir_def *u16 = nir_ieq_imm(&b, type, clUNorm16);
+                nir_def *scale = nir_bcsel(&b, u8, nir_imm_float(&b, 255.0f), nir_imm_float(&b, 65535.0f));
+                nir_def *inverse =
+                    nir_bcsel(&b, u8, nir_imm_float(&b, 1.0f / 255.0f), nir_imm_float(&b, 1.0f / 65535.0f));
+                nir_def *code = nir_fround_even(&b, nir_fmul(&b, nir_fsat(&b, val4), scale));
+                // A quarter step stays inside the same code for both truncating and nearest UNORM stores.
+                nir_def *unorm = nir_fsat(&b, nir_fmul(&b, nir_fadd_imm(&b, code, 0.25f), inverse));
+                nir_def *half = nir_f2f32(&b, nir_f2f16_rtne(&b, val4));
+                val4 = nir_bcsel(&b, nir_ieq_imm(&b, type, clHalf), half, val4);
+                val4 = nir_bcsel(&b, nir_ior(&b, u8, u16), unorm, val4);
+                b.fp_math_ctrl = saved_fp;
+            }
+        }
         if (val_fp) {
             // Packed BGR uses the RGB storage conversion; its sampled TIC swizzle applies only to fetches.
             nir_def *swap_rb = nir_ine_imm(&b, nir_iand_imm(&b, texture_handle, NV_TEXTURE_HANDLE_SWAP_STORE_RB), 0);

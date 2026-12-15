@@ -118,6 +118,32 @@ struct NVRMKernelMapping {
     NVRMKernelMapping *next;
 };
 
+class IOACPIPlatformDevice;
+class OSArray;
+
+enum NVRMBacklightBackend : uint8_t {
+    kNVRMBacklightNone = 0,
+    kNVRMBacklightNvkms = 1,
+    kNVRMBacklightEdpAux = 2,
+    kNVRMBacklightAcpiLcd = 3,
+};
+
+struct NVRMBacklightState {
+    NVRMBacklightBackend backend;
+    NvKmsKapiDisplay display;
+    uint32_t head;
+    bool edpAuxEnCap;
+    uint8_t edpAuxBytes;
+    uint8_t edpAuxShift;
+    uint8_t edpAuxMode;
+    uint32_t edpAuxMaxVal;
+    uint32_t lastPercent;
+    IOACPIPlatformDevice *acpiLcdDev;
+    OSArray *acpiLevels;
+    uint32_t acpiMin;
+    uint32_t acpiMax;
+};
+
 struct NVRMEventSlot {
     NVRMEventCallbackFn callback;
     void *context;
@@ -146,6 +172,7 @@ struct NVRMPhysicalPortEntry {
     NvKmsConnectorType connectorType;
     bool hasDp;
     bool hasNonDp;
+    bool internal;
     bool connected;
     NvKmsConnectorSignalFormat activeSignalFormat;
     NvKmsKapiDisplay connectedDisplay;
@@ -421,6 +448,9 @@ struct NVRMOpenAdapter {
     void *rmRusdMap;
     IOLock *rmTelemetryLock;
     NVRMGpuTelemetry rmLiveTelemetryCache;
+    IOLock *backlightLock;
+    bool backlightBusy;
+    NVRMBacklightState backlight;
     uint64_t rmLiveTelemetryNs;
     void *rmUsermodeMap;
     uint32_t rmNextHandle;
@@ -446,6 +476,7 @@ struct NVRMOpenAdapter {
     uint32_t tpcCount;
     volatile uint32_t fifoNotifySeq;
     volatile uint64_t bar1WcAllocatedBytes;
+    NVRMMemoryHandle *bar1Readback;
     uint64_t bar1StaticOffset;
     uint64_t bar1StaticBytes;
     uint64_t bar1DynamicBytes;
@@ -521,6 +552,12 @@ void clearKernelKapiCopyinRange();
 
 bool nvkmsAllocQueryClient(NVRMOpenAdapter *adapter);
 void nvkmsFreeQueryClient(NVRMOpenAdapter *adapter);
+bool nvkmsOwnsPanel(NVRMOpenAdapter *adapter, NvKmsKapiDisplay display);
+void nvkmsResetBacklight(NVRMOpenAdapter *adapter, uint32_t head = NVKMS_KAPI_MAX_HEADS);
+bool nvkmsProbeBacklight(
+    NVRMOpenAdapter *adapter, NvKmsKapiDisplay display, uint32_t head, bool isDp, uint32_t *percent);
+bool nvkmsSetBacklight(NVRMOpenAdapter *adapter, NvKmsKapiDisplay display, uint32_t percent, bool restore);
+IOACPIPlatformDevice *findPciAcpiDevice(IOPCIDevice *pci);
 bool nvkmsQueryDpyAttribute(NVRMOpenAdapter *adapter,
                             NvKmsKapiDisplay displayHandle,
                             enum NvKmsDpyAttribute attribute,

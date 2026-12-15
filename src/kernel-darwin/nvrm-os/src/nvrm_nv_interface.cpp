@@ -18,6 +18,11 @@
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOTimerEventSource.h>
+#include <IOKit/acpi/IOACPIPlatformDevice.h>
+#include <libkern/c++/OSArray.h>
+#include <libkern/c++/OSData.h>
+#include <libkern/c++/OSNumber.h>
+#include <libkern/c++/OSString.h>
 #include <kern/clock.h>
 #include <kern/thread_call.h>
 #include <machine/machine_routines.h>
@@ -29,6 +34,8 @@ extern "C" {
 #include <os-interface.h>
 #include <nv-reg.h>
 #include <nvlink_os.h>
+#include <nbci.h>
+#include <../interface/acpidsmguids.h>
 }
 
 struct nv_nano_timer {
@@ -660,9 +667,7 @@ NV_STATUS NV_API_CALL nv_register_sgt(nv_state_t *nv,
         page_cnt > imp->pageCount) {
         return NV_ERR_INVALID_ARGUMENT;
     }
-    for (NvU64 i = 0; i < page_cnt; ++i) {
-        phys[i] = imp->physPages[i];
-    }
+    memcpy(phys, imp->physPages, sizeof(*phys) * page_cnt);
     *priv = imp;
     return NV_OK;
 }
@@ -799,20 +804,181 @@ NV_STATUS NV_API_CALL nv_acpi_d3cold_dsm_for_upstream_port(nv_state_t *nv, NvU8 
     (void)d;
     return NV_ERR_NOT_SUPPORTED;
 }
-NV_STATUS NV_API_CALL
-nv_acpi_dsm_method(nv_state_t *nv, NvU8 *a, NvU32 b, NvBool c, NvU32 d, void *e, NvU16 f, NvU32 *g, void *h, NvU16 *i) {
-    (void)nv;
-    (void)a;
-    (void)b;
-    (void)c;
-    (void)d;
-    (void)e;
-    (void)f;
-    (void)g;
-    (void)h;
-    (void)i;
-    return NV_ERR_NOT_SUPPORTED;
+static NV_STATUS nvrmExtractAcpiObject(
+    const OSObject *obj, uint8_t *out, uint32_t capacity, uint32_t &size, unsigned depth = 0) {
+    if (const auto *arr = OSDynamicCast(OSArray, obj)) {
+        if (depth >= 4U) {
+            return NV_ERR_NOT_SUPPORTED;
+        }
+        for (unsigned i = 0; i < arr->getCount(); ++i) {
+            const auto status = nvrmExtractAcpiObject(arr->getObject(i), out, capacity, size, depth + 1U);
+            if (status != NV_OK) {
+                return status;
+            }
+        }
+        return NV_OK;
+    }
+
+    uint64_t value = 0;
+    const void *bytes = nullptr;
+    uint32_t length = 0;
+    if (const auto *num = OSDynamicCast(OSNumber, obj)) {
+        value = num->unsigned64BitValue();
+        bytes = &value;
+        length = value > UINT32_MAX ? 8U : 4U;
+    } else if (const auto *data = OSDynamicCast(OSData, obj)) {
+        bytes = data->getBytesNoCopy();
+        length = data->getLength();
+    } else {
+        return NV_ERR_NOT_SUPPORTED;
+    }
+    if (length > capacity - size) {
+        return NV_ERR_BUFFER_TOO_SMALL;
+    }
+    if (out && length) {
+        memcpy(out + size, bytes, length);
+    }
+    size += length;
+    return NV_OK;
 }
+}
+
+namespace NVRMOpenRegistry {
+IOACPIPlatformDevice *findPciAcpiDevice(IOPCIDevice *pci) {
+    if (!pci) {
+        return nullptr;
+    }
+    const IORegistryPlane *acpiPlane = IORegistryEntry::getPlane("IOACPIPlane");
+    if (acpiPlane) {
+        if (OSObject *prop = pci->copyProperty("acpi-path")) {
+            IOACPIPlatformDevice *found = nullptr;
+            if (auto *str = OSDynamicCast(OSString, prop)) {
+                const char *path = str->getCStringNoCopy();
+                if (path && *path) {
+                    if (IORegistryEntry *entry = IORegistryEntry::fromPath(path, acpiPlane)) {
+                        if (entry->metaCast("IOACPIPlatformDevice")) {
+                            found = static_cast<IOACPIPlatformDevice *>(entry);
+                        } else {
+                            entry->release();
+                        }
+                    }
+                }
+            }
+            prop->release();
+            if (found) {
+                return found;
+            }
+        }
+    }
+    if (OSObject *prop = pci->copyProperty("acpi-device")) {
+        if (prop->metaCast("IOACPIPlatformDevice")) {
+            return static_cast<IOACPIPlatformDevice *>(prop);
+        }
+        prop->release();
+    }
+    return nullptr;
+}
+}
+
+extern "C" {
+
+NV_STATUS NV_API_CALL nv_acpi_dsm_method(nv_state_t *nv,
+                                         NvU8 *pAcpiDsmGuid,
+                                         NvU32 acpiDsmRev,
+                                         NvBool acpiNvpcfDsmFunction,
+                                         NvU32 acpiDsmSubFunction,
+                                         void *pInParams,
+                                         NvU16 inParamSize,
+                                         NvU32 *outStatus,
+                                         void *pOutData,
+                                         NvU16 *pSize) {
+    if (outStatus) {
+        *outStatus = 0;
+    }
+    if (!os_semaphore_may_sleep() || acpiNvpcfDsmFunction) {
+        return NV_ERR_NOT_SUPPORTED;
+    }
+    if (!nv || !pAcpiDsmGuid || !pInParams || inParamSize > 1024U || !pOutData || !pSize) {
+        return NV_ERR_INVALID_ARGUMENT;
+    }
+    if (memcmp(pAcpiDsmGuid, &NBCI_DSM_GUID, sizeof(GUID)) != 0 &&
+        memcmp(pAcpiDsmGuid, &NVHG_DSM_GUID, sizeof(GUID)) != 0) {
+        return NV_ERR_NOT_SUPPORTED;
+    }
+    // NBCI and NVHG share these query IDs. Keep power and policy controls out of the display path.
+    switch (acpiDsmSubFunction) {
+    case NV_NBCI_FUNC_SUPPORT:
+    case NV_NBCI_FUNC_PLATCAPS:
+    case NV_NBCI_FUNC_DISPLAYSTATUS:
+    case NV_NBCI_FUNC_MDTL:
+    case NV_NBCI_FUNC_GETOBJBYTYPE:
+    case NV_NBCI_FUNC_GETALLOBJS:
+    case NV_NBCI_FUNC_GETBACKLIGHT:
+        break;
+    default:
+        return NV_ERR_NOT_SUPPORTED;
+    }
+    auto *adapter = static_cast<NVRMOpenAdapter *>(nv->os_state);
+    if (!adapter || !adapter->pciDevice) {
+        return NV_ERR_NOT_SUPPORTED;
+    }
+    IOACPIPlatformDevice *acpiDev = NVRMOpenRegistry::findPciAcpiDevice(adapter->pciDevice);
+    if (!acpiDev) {
+        return NV_ERR_NOT_SUPPORTED;
+    }
+    OSData *arg0 = OSData::withBytes(pAcpiDsmGuid, sizeof(GUID));
+    OSNumber *arg1 = OSNumber::withNumber(static_cast<uint64_t>(acpiDsmRev), 32);
+    OSNumber *arg2 = OSNumber::withNumber(static_cast<uint64_t>(acpiDsmSubFunction), 32);
+    OSData *arg3 = OSData::withBytes(pInParams, inParamSize);
+    if (!arg0 || !arg1 || !arg2 || !arg3) {
+        OSSafeReleaseNULL(arg0);
+        OSSafeReleaseNULL(arg1);
+        OSSafeReleaseNULL(arg2);
+        OSSafeReleaseNULL(arg3);
+        acpiDev->release();
+        return NV_ERR_NO_MEMORY;
+    }
+    OSObject *params[4] {arg0, arg1, arg2, arg3};
+    OSObject *result = nullptr;
+    const IOReturn rc = acpiDev->evaluateObject("_DSM", &result, params, 4);
+    arg0->release();
+    arg1->release();
+    arg2->release();
+    arg3->release();
+    acpiDev->release();
+    if (rc != kIOReturnSuccess || !result) {
+        OSSafeReleaseNULL(result);
+        return NV_ERR_NOT_SUPPORTED;
+    }
+    if (outStatus) {
+        if (auto *data = OSDynamicCast(OSData, result); data && data->getLength() >= 4U) {
+            const auto *b = static_cast<const uint8_t *>(data->getBytesNoCopy());
+            *outStatus = static_cast<uint32_t>(b[0]) |
+                         (static_cast<uint32_t>(b[1]) << 8) |
+                         (static_cast<uint32_t>(b[2]) << 16) |
+                         (static_cast<uint32_t>(b[3]) << 24);
+        } else if (auto *num = OSDynamicCast(OSNumber, result)) {
+            *outStatus = num->unsigned32BitValue();
+        }
+    }
+    // Measure first to return the required size and avoid partial writes on error.
+    const uint32_t capacity = *pSize;
+    uint32_t extracted = 0;
+    NV_STATUS status = nvrmExtractAcpiObject(result, nullptr, UINT16_MAX, extracted);
+    *pSize = 0;
+    if (status == NV_OK && extracted <= UINT16_MAX) {
+        *pSize = static_cast<NvU16>(extracted);
+        if (extracted > capacity) {
+            status = NV_ERR_BUFFER_TOO_SMALL;
+        } else {
+            uint32_t written = 0;
+            status = nvrmExtractAcpiObject(result, static_cast<uint8_t *>(pOutData), extracted, written);
+        }
+    }
+    result->release();
+    return status;
+}
+
 NV_STATUS NV_API_CALL nv_acpi_ddc_method(nv_state_t *nv, void *pEdid, NvU32 *pLen, NvBool bRead) {
     (void)nv;
     (void)pEdid;
@@ -821,11 +987,52 @@ NV_STATUS NV_API_CALL nv_acpi_ddc_method(nv_state_t *nv, void *pEdid, NvU32 *pLe
     return NV_ERR_NOT_SUPPORTED;
 }
 NV_STATUS NV_API_CALL nv_acpi_dod_method(nv_state_t *nv, NvU32 *pOut, NvU32 *pLen) {
-    (void)nv;
-    (void)pOut;
-    (void)pLen;
-    return NV_ERR_NOT_SUPPORTED;
+    if (!pLen) {
+        return NV_ERR_INVALID_ARGUMENT;
+    }
+    const NvU32 capacity = *pLen / sizeof(NvU32);
+    *pLen = 0;
+    if (!os_semaphore_may_sleep()) {
+        return NV_ERR_NOT_SUPPORTED;
+    }
+    if (!nv || !pOut) {
+        return NV_ERR_INVALID_ARGUMENT;
+    }
+    auto *adapter = static_cast<NVRMOpenAdapter *>(nv->os_state);
+    if (!adapter || !adapter->pciDevice) {
+        return NV_ERR_NOT_SUPPORTED;
+    }
+    IOACPIPlatformDevice *acpiDev = NVRMOpenRegistry::findPciAcpiDevice(adapter->pciDevice);
+    if (!acpiDev) {
+        return NV_ERR_NOT_SUPPORTED;
+    }
+    OSObject *result = nullptr;
+    const IOReturn rc = acpiDev->evaluateObject("_DOD", &result);
+    acpiDev->release();
+    if (rc != kIOReturnSuccess || !result) {
+        OSSafeReleaseNULL(result);
+        return NV_ERR_NOT_SUPPORTED;
+    }
+    const auto *entries = OSDynamicCast(OSArray, result);
+    if (!entries || entries->getCount() > capacity) {
+        result->release();
+        return NV_ERR_GENERIC;
+    }
+    const unsigned count = entries->getCount();
+    for (unsigned i = 0; i < count; ++i) {
+        if (!OSDynamicCast(OSNumber, entries->getObject(i))) {
+            result->release();
+            return NV_ERR_GENERIC;
+        }
+    }
+    for (unsigned i = 0; i < count; ++i) {
+        pOut[i] = static_cast<OSNumber *>(entries->getObject(i))->unsigned32BitValue();
+    }
+    *pLen = count * sizeof(NvU32);
+    result->release();
+    return NV_OK;
 }
+
 NV_STATUS NV_API_CALL nv_acpi_rom_method(nv_state_t *nv, NvU32 *pOut, NvU32 *pLen) {
     (void)nv;
     (void)pOut;

@@ -222,6 +222,7 @@ private:
     NVVramSlab *_vramSlabs = nullptr;
 
     void applyAcceleratorProperties();
+    void syncDisplayConnectedMask(bool updateProperty);
     void updateDisplayProperties();
     void publishPropertyMirror();
     void setPtimerActive(bool active);

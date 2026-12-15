@@ -498,6 +498,8 @@ struct NVMTLComputeUpload {
     uint64_t _descriptorGpu;
 
     std::mutex _poolLock;
+    uint32_t _icbSlmBytesPerLane;
+    uint32_t _icbCrsBytesPerWarp;
     std::vector<uint32_t> _freeTicSlots;
     uint32_t _nextTicSlot;
     std::vector<uint32_t> _freeTscSlots;
@@ -1186,14 +1188,16 @@ static NVMTLBorderColor mapAirInlineBorderColor(uint8_t bc) {
     nvmtl_sampler_pack_tsc(&_hwInfo, &sd, &tsc);
     uint32_t slot = [self allocTscSlotLocked:&tsc];
     uint32_t handle = (slot & 0xfffu) << 20u;
-    _inlineSamplerHandles[desc->raw_bits] = handle;
+    if (handle)
+        _inlineSamplerHandles[desc->raw_bits] = handle;
     return handle;
 }
 
 - (uint32_t)resolveClampedSamplerHandle:(nullable id<MTLSamplerState>)sampler
                             lodMinClamp:(float)lodMin
                             lodMaxClamp:(float)lodMax
-                                 cmdBuf:(nullable NVMTLCommandBuffer *)cmdBuf {
+                          transientSlot:(uint32_t *)transientSlot {
+    *transientSlot = 0;
     if (!sampler || ![sampler isKindOfClass:[NVMTLSamplerState class]]) {
         return 0u;
     }
@@ -1212,7 +1216,7 @@ static NVMTLBorderColor mapAirInlineBorderColor(uint8_t bc) {
 
     std::lock_guard<std::mutex> lock(_poolLock);
     if (![self ensureDescriptorPoolLocked] || !_descriptorCpu) {
-        return (nvSamp.tscSlot & 0xfffu) << 20u;
+        return 0u;
     }
     auto it = _clampedTscHandles.find(key);
     if (it != _clampedTscHandles.end()) {
@@ -1220,16 +1224,13 @@ static NVMTLBorderColor mapAirInlineBorderColor(uint8_t bc) {
     }
     uint32_t slot = [self allocTscSlotLocked:&tsc];
     if (slot == 0u) {
-        return (nvSamp.tscSlot & 0xfffu) << 20u;
+        return 0u;
     }
     uint32_t handle = (slot & 0xfffu) << 20u;
     if (_clampedTscHandles.size() < kClampedTscCacheMax) {
         _clampedTscHandles[key] = handle;
-    } else if (cmdBuf) {
-        [cmdBuf deferFreeTscSlot:slot];
     } else {
-        // Without a owning CB and cache full, recycle immediately next alloc rather than leaking permanently.
-        _freeTscSlots.push_back(slot);
+        *transientSlot = slot;
     }
     return handle;
 }
@@ -1764,6 +1765,39 @@ static bool copySurfaceRows(IOSurfaceRef surface,
     out.size = size;
     out.valid = true;
     return out;
+}
+
+- (uint64_t)publishComputeTemplate:(const NVAirIcbComputeTemplate *)data shader:(const NVAirShaderResult *)shader {
+    NVMTLGpuSlabAlloc slot = [self allocPersistentGpuBytes:sizeof(*data) align:256u];
+    if (!slot.valid) {
+        return 0u;
+    }
+    memcpy(slot.cpuPtr, data, sizeof(*data));
+    // GPU-written pipeline IDs can reference any template in these device-lifetime slabs.
+    std::lock_guard<std::mutex> lock(_poolLock);
+    _icbSlmBytesPerLane = MAX(_icbSlmBytesPerLane, shader->slm_size);
+    _icbCrsBytesPerWarp = MAX(_icbCrsBytesPerWarp, shader->crs_size);
+    return slot.gpuVa;
+}
+
+- (void)trackComputeTemplates:(NVMTLCommandBuffer *)commandBuffer {
+    NSArray<NVMTLBuffer *> *templates;
+    NSArray<NVMTLBuffer *> *shaders;
+    uint32_t slm, crs;
+    {
+        std::lock_guard<std::mutex> lock(_poolLock);
+        templates = [_persistentSlabs copy];
+        shaders = [_shaderSlabs copy];
+        slm = _icbSlmBytesPerLane;
+        crs = _icbCrsBytesPerWarp;
+    }
+    [commandBuffer recordSlmForBytesPerLane:slm crsBytesPerWarp:crs];
+    for (NVMTLBuffer *buffer in templates) {
+        [commandBuffer trackResource:buffer access:kNVMTLResAccessRead];
+    }
+    for (NVMTLBuffer *buffer in shaders) {
+        [commandBuffer trackResource:buffer access:kNVMTLResAccessRead];
+    }
 }
 
 - (NSArray<NVMTLBuffer *> *)persistentTemplateSlabs NS_RETURNS_RETAINED {
@@ -3226,7 +3260,7 @@ static NVAirStage airStageFromMtlFunctionType(MTLFunctionType fnType) {
                                                                                options:options
                                                                                  error:error];
     if (reflection) {
-        *reflection = pso ? NVMTLBuildComputePipelineReflection(self, descriptor.computeFunction, options, pso) : nil;
+        *reflection = [pso reflectionWithOptions:options];
     }
     return static_cast<id<MTLComputePipelineState>>(pso);
 }

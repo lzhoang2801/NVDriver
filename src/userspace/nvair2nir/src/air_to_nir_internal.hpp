@@ -442,6 +442,7 @@ struct AirToNirConverter {
     }
 
     nir_def *ensure_const_global_backing(uint32_t gid, bool &out_is_temp_var);
+    nir_def *const_global_address(uint32_t vid, const ConstGlobalPtr &ptr, nir_variable *&lut);
     nir_def *load_from_const_temp_var(
         nir_variable *var, nir_def *byte_off, unsigned comps, unsigned bits, uint32_t align);
     bool decode_const_gep(const AirValue &v, uint32_t &out_base_vid, uint64_t &out_byte_off) const;
@@ -658,6 +659,12 @@ struct AirToNirConverter {
     bool try_lower_indirect_call(const AirInst &inst);
     bool try_inline_module_call(const AirInst &inst, const std::string &cname);
     void lower_simdgroup_matrix_call(const AirInst &inst, const std::string &cname);
+    void lower_memory_call(const AirInst &inst, bool fill, bool move);
+    nir_def *dispatch_size();
+    nir_def *group_position();
+    nir_def *global_position();
+    nir_def *opencl_channel(uint32_t handle, bool order);
+    bool lower_opencl_call(const AirInst &inst, const std::string &name);
     void lower_call(const AirInst &inst);
     void lower_instruction(const AirInst &inst);
     void emit_phi_edge_copies(uint32_t from_bb, uint32_t to_bb);

@@ -2123,7 +2123,7 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
     _samplerDesc = sd;
     nvmtl_sampler_pack_tsc(device.hwInfo, &sd, &_tscDesc);
     _tscSlot = [device allocTscSlotWithDescriptor:&_tscDesc];
-    return self;
+    return _tscSlot ? self : nil;
 }
 
 - (void)dealloc {
@@ -3838,35 +3838,20 @@ static MTLDataType airSlotKindToMtlDataType(NVAirArgSlotKind kind) {
 
 static constexpr NSUInteger kNVMTLAttributeStrideStatic = ~static_cast<NSUInteger>(0u);
 
-static inline const uint8_t *icbSlotCpuPtr(NVMTLBuffer *buf, NSUInteger index) {
-    if (!buf) {
+static inline uint8_t *icbSlotCpuPtr(NVMTLBuffer *buf, NSUInteger index) {
+    auto *base = static_cast<uint8_t *>([buf contents]);
+    const NSUInteger length = buf.length;
+    if (!base || length < NV_ICB_HEADER_BYTES || index >= (length - NV_ICB_HEADER_BYTES) / NV_ICB_SLOT_BYTES) {
         return nullptr;
     }
-    const uint8_t *base = static_cast<const uint8_t *>([buf contents]);
-    if (!base) {
-        return nullptr;
-    }
-    const size_t off = NV_ICB_HEADER_BYTES + static_cast<size_t>(index) * NV_ICB_SLOT_BYTES;
-    if (off + NV_ICB_SLOT_BYTES > [buf length]) {
-        return nullptr;
-    }
-    return base + off;
+    return base + NV_ICB_HEADER_BYTES + index * NV_ICB_SLOT_BYTES;
 }
 
 static inline uint8_t *icbSlotCpuPtrMut(NVMTLBuffer *buf, NSUInteger index) {
-    if (!buf) {
-        return nullptr;
-    }
-    uint8_t *base = static_cast<uint8_t *>([buf contents]);
-    if (!base) {
-        return nullptr;
-    }
-    const size_t off = NV_ICB_HEADER_BYTES + static_cast<size_t>(index) * NV_ICB_SLOT_BYTES;
-    if (off + NV_ICB_SLOT_BYTES > [buf length]) {
-        return nullptr;
-    }
-    [buf markDirtyRange:NSMakeRange(off, NV_ICB_SLOT_BYTES)];
-    return base + off;
+    uint8_t *slot = icbSlotCpuPtr(buf, index);
+    if (slot)
+        [buf markDirtyRange:NSMakeRange(NV_ICB_HEADER_BYTES + index * NV_ICB_SLOT_BYTES, NV_ICB_SLOT_BYTES)];
+    return slot;
 }
 
 static inline void icbWriteU32(uint8_t *slot, uint32_t off, uint32_t val) { memcpy(slot + off, &val, sizeof(val)); }
@@ -3895,7 +3880,6 @@ static uint64_t resolveIcbBufferVa(id<MTLBuffer> _Nullable buffer, NSUInteger of
 
 @implementation NVMTLIndirectComputeCommand {
     NVMTLBuffer *_backing;
-    __weak NVMTLIndirectCommandBuffer *_icb;
     NSUInteger _index;
 }
 
@@ -3904,14 +3888,6 @@ static uint64_t resolveIcbBufferVa(id<MTLBuffer> _Nullable buffer, NSUInteger of
     if (self) {
         _backing = backingBuffer;
         _index = index;
-    }
-    return self;
-}
-
-- (instancetype)initWithIndirectCommandBuffer:(NVMTLIndirectCommandBuffer *)icb commandIndex:(NSUInteger)index {
-    self = [self initWithBuffer:icb.backingBuffer commandIndex:index];
-    if (self) {
-        _icb = icb;
     }
     return self;
 }
@@ -3928,16 +3904,9 @@ static uint64_t resolveIcbBufferVa(id<MTLBuffer> _Nullable buffer, NSUInteger of
     if (!slot) {
         return;
     }
-    uint64_t pid = 0ull;
-    if (pipelineState && [pipelineState isKindOfClass:[NVMTLComputePipelineState class]]) {
-        NVMTLComputePipelineState *pso = static_cast<NVMTLComputePipelineState *>(pipelineState);
-        pid = pso.icbTemplateGpuVa;
-        if (pso.airResult && _icb) {
-            [_icb recordRequiredSlmBytesPerLane:pso.airResult->slm_size crsBytesPerWarp:pso.airResult->crs_size];
-        }
-    } else if (pipelineState && [pipelineState respondsToSelector:@selector(gpuResourceID)]) {
-        pid = [static_cast<id<NVMTLResourceHandleSPI>>(pipelineState) gpuResourceID]._impl;
-    }
+    uint64_t pid = [pipelineState isKindOfClass:[NVMTLComputePipelineState class]]
+                       ? static_cast<NVMTLComputePipelineState *>(pipelineState).icbTemplateGpuVa
+                       : 0ull;
     icbWriteU64(slot, NV_ICB_OFF_PIPELINE_ID, pid);
     icbWriteU32(slot, NV_ICB_OFF_FLAGS, icbReadU32(slot, NV_ICB_OFF_FLAGS) | NV_ICB_FLAG_HAS_PIPELINE);
 }
@@ -3970,7 +3939,9 @@ static uint64_t resolveIcbBufferVa(id<MTLBuffer> _Nullable buffer, NSUInteger of
     if (!slot || index >= NV_ROOT_CBUF_MAX_TG_BUFFERS) {
         return;
     }
-    icbWriteU32(slot, NV_ICB_OFF_TG_MEM_LENS + static_cast<uint32_t>(index) * 4u, static_cast<uint32_t>(length));
+    icbWriteU32(slot,
+                NV_ICB_OFF_TG_MEM_LENS + static_cast<uint32_t>(index) * 4u,
+                length <= UINT32_MAX ? static_cast<uint32_t>(length) : 0u);
     icbWriteU32(slot, NV_ICB_OFF_TG_MEM_MASK, icbReadU32(slot, NV_ICB_OFF_TG_MEM_MASK) | (1u << index));
 }
 
@@ -4002,33 +3973,28 @@ static uint64_t resolveIcbBufferVa(id<MTLBuffer> _Nullable buffer, NSUInteger of
     }
 }
 
-- (void)concurrentDispatchThreadgroups:(MTLSize)threadgroupsPerGrid
-                 threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup {
+- (void)encodeDispatch:(uint32_t)kind grid:(MTLSize)grid group:(MTLSize)group {
     uint8_t *slot = icbSlotCpuPtrMut(_backing, _index);
     if (!slot) {
         return;
     }
-    icbWriteU32(slot, NV_ICB_OFF_P0, static_cast<uint32_t>(threadgroupsPerGrid.width));
-    icbWriteU32(slot, NV_ICB_OFF_P1, static_cast<uint32_t>(threadgroupsPerGrid.height));
-    icbWriteU32(slot, NV_ICB_OFF_P2, static_cast<uint32_t>(threadgroupsPerGrid.depth));
-    icbWriteU32(slot, NV_ICB_OFF_P3, static_cast<uint32_t>(threadsPerThreadgroup.width));
-    icbWriteU32(slot, NV_ICB_OFF_P4, static_cast<uint32_t>(threadsPerThreadgroup.height));
-    icbWriteU32(slot, NV_ICB_OFF_P5, static_cast<uint32_t>(threadsPerThreadgroup.depth));
-    icbWriteU32(slot, NV_ICB_OFF_CMD_TYPE, NV_ICB_CMD_DISPATCH_GROUPS);
+    const NSUInteger dims[] {grid.width, grid.height, grid.depth, group.width, group.height, group.depth};
+    for (unsigned i = 0; i < 6; ++i) {
+        if (dims[i] > UINT32_MAX) {
+            icbWriteU32(slot, NV_ICB_OFF_CMD_TYPE, 0u);
+            return;
+        }
+        icbWriteU32(slot, NV_ICB_OFF_P0 + i * 4u, static_cast<uint32_t>(dims[i]));
+    }
+    icbWriteU32(slot, NV_ICB_OFF_CMD_TYPE, kind);
 }
 
-- (void)concurrentDispatchThreads:(MTLSize)threadsPerGrid threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup {
-    uint8_t *slot = icbSlotCpuPtrMut(_backing, _index);
-    if (!slot) {
-        return;
-    }
-    icbWriteU32(slot, NV_ICB_OFF_P0, static_cast<uint32_t>(threadsPerGrid.width));
-    icbWriteU32(slot, NV_ICB_OFF_P1, static_cast<uint32_t>(threadsPerGrid.height));
-    icbWriteU32(slot, NV_ICB_OFF_P2, static_cast<uint32_t>(threadsPerGrid.depth));
-    icbWriteU32(slot, NV_ICB_OFF_P3, static_cast<uint32_t>(threadsPerThreadgroup.width));
-    icbWriteU32(slot, NV_ICB_OFF_P4, static_cast<uint32_t>(threadsPerThreadgroup.height));
-    icbWriteU32(slot, NV_ICB_OFF_P5, static_cast<uint32_t>(threadsPerThreadgroup.depth));
-    icbWriteU32(slot, NV_ICB_OFF_CMD_TYPE, NV_ICB_CMD_DISPATCH_THREADS);
+- (void)concurrentDispatchThreadgroups:(MTLSize)groups threadsPerThreadgroup:(MTLSize)threads {
+    [self encodeDispatch:NV_ICB_CMD_DISPATCH_GROUPS grid:groups group:threads];
+}
+
+- (void)concurrentDispatchThreads:(MTLSize)grid threadsPerThreadgroup:(MTLSize)threads {
+    [self encodeDispatch:NV_ICB_CMD_DISPATCH_THREADS grid:grid group:threads];
 }
 
 - (void)setImageblockWidth:(NSUInteger)width height:(NSUInteger)height {
@@ -4192,7 +4158,9 @@ static uint64_t resolveIcbBufferVa(id<MTLBuffer> _Nullable buffer, NSUInteger of
     if (!slot || index >= NV_ROOT_CBUF_MAX_TG_BUFFERS) {
         return;
     }
-    icbWriteU32(slot, NV_ICB_OFF_TG_MEM_LENS + static_cast<uint32_t>(index) * 4u, static_cast<uint32_t>(length));
+    icbWriteU32(slot,
+                NV_ICB_OFF_TG_MEM_LENS + static_cast<uint32_t>(index) * 4u,
+                length <= UINT32_MAX ? static_cast<uint32_t>(length) : 0u);
     icbWriteU32(slot, NV_ICB_OFF_TG_MEM_MASK, icbReadU32(slot, NV_ICB_OFF_TG_MEM_MASK) | (1u << index));
 }
 
@@ -4385,7 +4353,7 @@ static uint64_t resolveIcbBufferVa(id<MTLBuffer> _Nullable buffer, NSUInteger of
                              descriptor:(MTLIndirectCommandBufferDescriptor *)descriptor
                         maxCommandCount:(NSUInteger)maxCount
                                 options:(MTLResourceOptions)options {
-    if (!device || !descriptor || maxCount == 0u) {
+    if (!device || !descriptor || maxCount == 0u || maxCount > UINT32_MAX) {
         return nil;
     }
 
@@ -4429,10 +4397,7 @@ static uint64_t resolveIcbBufferVa(id<MTLBuffer> _Nullable buffer, NSUInteger of
     if (!_backingBuffer || ![_backingBuffer contents] || range.location >= _maxCommandCount) {
         return;
     }
-    NSUInteger count = range.length;
-    if (range.location + count > _maxCommandCount) {
-        count = _maxCommandCount - range.location;
-    }
+    const NSUInteger count = MIN(range.length, _maxCommandCount - range.location);
     if (count == 0u) {
         return;
     }
@@ -4450,7 +4415,7 @@ static uint64_t resolveIcbBufferVa(id<MTLBuffer> _Nullable buffer, NSUInteger of
 
 - (id<MTLIndirectComputeCommand>)indirectComputeCommandAtIndex:(NSUInteger)commandIndex {
     return static_cast<id<MTLIndirectComputeCommand>>(
-        [[NVMTLIndirectComputeCommand alloc] initWithIndirectCommandBuffer:self commandIndex:commandIndex]);
+        [[NVMTLIndirectComputeCommand alloc] initWithBuffer:_backingBuffer commandIndex:commandIndex]);
 }
 
 @end

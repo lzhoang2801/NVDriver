@@ -222,6 +222,9 @@ static void parse_arg_tuple(const AirModule &mod, const AirMetadata &tup, AirArg
 
         if (tag == "air.buffer" || tag == "air.visible_function_table") {
             desc.semantic = ArgSemantic::Buffer;
+        } else if (tag == "air.constant") {
+            desc.semantic = ArgSemantic::Buffer;
+            desc.address_space = 2u;
         } else if (tag == "air.default_uniform") {
             desc.semantic = ArgSemantic::Buffer;
             desc.is_gl_default_uniform = true;
@@ -405,6 +408,12 @@ static void parse_arg_tuple(const AirModule &mod, const AirMetadata &tup, AirArg
             desc.interp = NVAIR_INTERP_NOPERSPECTIVE;
         } else if (tag == "air.perspective") {
             desc.interp = NVAIR_INTERP_SMOOTH;
+        } else if (tag == "air.arg_type_align_size") {
+            uint64_t alignment = 0;
+            if (i < tup.operands.size() && md_as_u64(mod, tup.operands[i], alignment)) {
+                desc.alignment = alignment <= UINT8_MAX ? static_cast<uint32_t>(alignment) : 0u;
+                ++i;
+            }
         } else if (tag == "air.arg_type_size") {
             uint64_t sz = 0;
             if (i < tup.operands.size() && md_as_u64(mod, tup.operands[i], sz)) {
@@ -768,7 +777,19 @@ static NVAirStatus parse_stage_entries(const AirModule &mod,
             if (!md_as_string(mod, extra->operands[0], tag)) {
                 continue;
             }
-            if (tag == "air.max_total_threads_per_threadgroup" && extra->operands.size() >= 2) {
+            if (stage == NVAIR_STAGE_COMPUTE &&
+                (tag == "air.max_work_group_size" || tag == "air.max_total_threads_per_threadgroup")) {
+                uint64_t n = 0;
+                if (extra->operands.size() != 2 ||
+                    !md_as_u64(mod, extra->operands[1], n) ||
+                    !n ||
+                    n > 1024 ||
+                    (ep.max_threads_per_threadgroup && n != ep.max_threads_per_threadgroup)) {
+                    out_err = "Invalid compute threadgroup limit";
+                    return NVAIR_ERR_UNSUPPORTED_IR;
+                }
+                ep.max_threads_per_threadgroup = static_cast<uint16_t>(n);
+            } else if (tag == "air.max_total_threads_per_threadgroup" && extra->operands.size() >= 2) {
                 uint64_t n = 0;
                 if (md_as_u64(mod, extra->operands[1], n) && n > 0 && n <= 1024) {
                     ep.workgroup_size[0] = static_cast<uint16_t>(n);
@@ -776,12 +797,23 @@ static NVAirStatus parse_stage_entries(const AirModule &mod,
                     ep.workgroup_size[2] = 1;
                     ep.has_fixed_workgroup_size = true;
                 }
-            } else if ((tag == "air.threads_per_threadgroup" || tag == "reqd_work_group_size") &&
-                       extra->operands.size() >= 4) {
+            } else if (tag == "air.threads_per_threadgroup" ||
+                       tag == "reqd_work_group_size" ||
+                       tag == "air.work_group_size") {
                 uint64_t x = 1, y = 1, z = 1;
-                if (md_as_u64(mod, extra->operands[1], x) &&
-                    md_as_u64(mod, extra->operands[2], y) &&
-                    md_as_u64(mod, extra->operands[3], z)) {
+                const bool parsed = extra->operands.size() >= 4 &&
+                                    md_as_u64(mod, extra->operands[1], x) &&
+                                    md_as_u64(mod, extra->operands[2], y) &&
+                                    md_as_u64(mod, extra->operands[3], z);
+                if (stage == NVAIR_STAGE_COMPUTE &&
+                    (!parsed ||
+                     !nvair_workgroup_threads(x, y, z) ||
+                     (ep.has_fixed_workgroup_size &&
+                      (x != ep.workgroup_size[0] || y != ep.workgroup_size[1] || z != ep.workgroup_size[2])))) {
+                    out_err = "Invalid required compute threadgroup size";
+                    return NVAIR_ERR_UNSUPPORTED_IR;
+                }
+                if (parsed) {
                     ep.workgroup_size[0] = static_cast<uint16_t>(x > 0 ? x : 1);
                     ep.workgroup_size[1] = static_cast<uint16_t>(y > 0 ? y : 1);
                     ep.workgroup_size[2] = static_cast<uint16_t>(z > 0 ? z : 1);

@@ -11,6 +11,8 @@
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/graphics/IOGraphicsInterfaceTypes.h>
+#include <IOKit/graphics/IODisplay.h>
+#include <IOKit/ndrvsupport/IOMacOSVideo.h>
 #include <IOKit/pwr_mgt/IOPM.h>
 #include <libkern/c++/OSArray.h>
 #include <libkern/c++/OSData.h>
@@ -280,6 +282,267 @@ private:
     struct NvKmsKapiDevice *_dev;
 };
 
+static constexpr uint32_t kPanelMax = 1024U;
+static constexpr uint32_t kLinearMax = 65535U;
+static constexpr uint32_t kUsableMin = kLinearMax / 100U;
+static constexpr uint64_t kPanelMaxSquared = static_cast<uint64_t>(kPanelMax) * kPanelMax;
+
+// Only the optical scale uses gamma. NVKMS takes the calibrated perceptual percentage directly.
+static uint32_t panelToLinear(uint32_t level) {
+    if (!level) {
+        return 0;
+    }
+    if (level >= kPanelMax) {
+        return kLinearMax;
+    }
+    const uint64_t scaled = static_cast<uint64_t>(level) * level * kLinearMax;
+    const uint32_t linear = static_cast<uint32_t>((scaled + kPanelMaxSquared / 2U) / kPanelMaxSquared);
+    return linear ? linear : 1U;
+}
+
+static uint32_t linearToPanel(uint32_t linear) {
+    if (!linear) {
+        return 0;
+    }
+    if (linear >= kLinearMax) {
+        return kPanelMax;
+    }
+    const uint64_t squared = (linear * kPanelMaxSquared + kLinearMax / 2U) / kLinearMax;
+    uint32_t low = 1;
+    uint32_t high = kPanelMax;
+    // For integer n, sqrt(n) rounds above m exactly when n exceeds m * (m + 1).
+    while (low < high) {
+        const uint32_t mid = (low + high) / 2U;
+        if (squared > mid * (mid + 1U)) {
+            low = mid + 1U;
+        } else {
+            high = mid;
+        }
+    }
+    return low;
+}
+
+static bool setPanelParameters(OSDictionary *params, uint32_t level, uint32_t linear, bool probe) {
+    if (probe) {
+        return IODisplay::setParameter(params, gIODisplayBrightnessProbeKey, level) &&
+               IODisplay::setParameter(params, gIODisplayLinearBrightnessProbeKey, linear);
+    }
+    return IODisplay::setParameter(params, gIODisplayBrightnessKey, level) &&
+           IODisplay::setParameter(params, gIODisplayLinearBrightnessKey, linear) &&
+           IODisplay::setParameter(
+               params, gIODisplayUsableLinearBrightnessKey, linear < kUsableMin ? kUsableMin : linear);
+}
+
+class NVPanelParameters : public IODisplayParameterHandler {
+    OSDeclareDefaultStructors(NVPanelParameters);
+    OSDictionary *_parameters = nullptr;
+
+public:
+    void free() override {
+        OSSafeReleaseNULL(_parameters);
+        IODisplayParameterHandler::free();
+    }
+    bool setDisplay(IODisplay *display) override;
+    bool doIntegerSet(OSDictionary *, const OSSymbol *key, UInt32 value) override;
+    bool doDataSet(const OSSymbol *, OSData *) override { return false; }
+    bool doUpdate() override { return true; }
+};
+
+OSDefineMetaClassAndStructors(NVPanelParameters, IODisplayParameterHandler);
+
+bool NVPanelParameters::setDisplay(IODisplay *display) {
+    auto *connection = display ? display->getConnection() : nullptr;
+    auto *fb = connection ? OSDynamicCast(NVDADisplayFramebuffer, connection->getFramebuffer()) : nullptr;
+    if (!fb || fb != getProvider() || connection->getConnection() != 0) {
+        return false;
+    }
+    uint32_t level;
+    uint32_t power;
+    {
+        NVScopedLock guard(fb->_fbLock);
+        if (!fb->_hasBacklight || fb->_panelHandler != this) {
+            return false;
+        }
+        level = fb->_brightness;
+        power = fb->_panelPower;
+    }
+
+    OSObject *old = display->copyProperty(gIODisplayParametersKey);
+    auto *existing = OSDynamicCast(OSDictionary, old);
+    auto *merged = existing ? OSDictionary::withDictionary(existing) : OSDictionary::withCapacity(8);
+    OSSafeReleaseNULL(old);
+    auto *params = OSDictionary::withCapacity(7);
+    if (!merged || !params) {
+        OSSafeReleaseNULL(merged);
+        OSSafeReleaseNULL(params);
+        return false;
+    }
+    const uint32_t linear = panelToLinear(level);
+    const bool ok =
+        IODisplay::addParameter(params, gIODisplayBrightnessKey, 0, kPanelMax) &&
+        IODisplay::addParameter(params, gIODisplayLinearBrightnessKey, 0, kLinearMax) &&
+        IODisplay::addParameter(params, gIODisplayUsableLinearBrightnessKey, kUsableMin, kLinearMax) &&
+        IODisplay::addParameter(params, gIODisplayBrightnessProbeKey, 0, kPanelMax) &&
+        IODisplay::addParameter(params, gIODisplayLinearBrightnessProbeKey, 0, kLinearMax) &&
+        setPanelParameters(params, level, linear, false) &&
+        setPanelParameters(params, level, linear, true) &&
+        IODisplay::addParameter(params, gIODisplayPowerStateKey, kIODisplayPowerStateOff, kIODisplayPowerStateOn) &&
+        IODisplay::setParameter(params, gIODisplayPowerStateKey, power) &&
+        IODisplay::addParameter(params, gIODisplayParametersCommitKey, 0, 0) &&
+        merged->merge(params) &&
+        display->setProperty(gIODisplayParametersKey, merged);
+    merged->release();
+    if (ok) {
+        NVScopedLock guard(fb->_fbLock);
+        OSSafeReleaseNULL(_parameters);
+        _parameters = params;
+    } else {
+        params->release();
+    }
+    return ok;
+}
+
+bool NVPanelParameters::doIntegerSet(OSDictionary *params, const OSSymbol *key, UInt32 value) {
+    if (!key || !params) {
+        return false;
+    }
+    IORegistryEntry *parent = copyParentEntry(gIOServicePlane);
+    auto *fb = OSDynamicCast(NVDADisplayFramebuffer, parent);
+    bool ok = false;
+    if (fb) {
+        NVScopedLock guard(fb->_fbLock);
+        // A platform calibration handler can replace a parameter with a different range.
+        auto *entry = _parameters ? _parameters->getObject(key) : nullptr;
+        if (fb->_hasBacklight &&
+            fb->_panelHandler == this &&
+            entry &&
+            (entry == params || entry == params->getObject(key))) {
+            if (key == gIODisplayParametersCommitKey) {
+                ok = true;
+            } else if (key == gIODisplayPowerStateKey) {
+                ok = fb->setPanelLevelLocked(fb->_brightness, value) == kIOReturnSuccess &&
+                     IODisplay::setParameter(_parameters, key, value);
+            } else if (key == gIODisplayUsableLinearBrightnessKey) {
+                // Modeset replay includes this derived range even when the requested level is zero.
+                SInt32 current = 0;
+                ok = IODisplay::getIntegerRange(_parameters, key, &current, nullptr, nullptr) &&
+                     value == static_cast<uint32_t>(current);
+            } else {
+                const bool probe = key == gIODisplayBrightnessProbeKey || key == gIODisplayLinearBrightnessProbeKey;
+                const bool isLinear = key == gIODisplayLinearBrightnessKey || key == gIODisplayLinearBrightnessProbeKey;
+                const uint32_t max = isLinear ? kLinearMax : kPanelMax;
+                const uint32_t clamped = value > max ? max : value;
+                // Either scale can lose precision on a round trip. Preserve both values during modeset replay.
+                SInt32 current = 0;
+                const bool replay = !probe &&
+                                    IODisplay::getIntegerRange(_parameters, key, &current, nullptr, nullptr) &&
+                                    clamped == static_cast<uint32_t>(current);
+                if (replay) {
+                    ok = fb->setPanelLevelLocked(fb->_brightness, fb->_panelPower) == kIOReturnSuccess;
+                } else {
+                    const uint32_t level = isLinear ? linearToPanel(clamped) : clamped;
+                    const uint32_t linear = isLinear ? clamped : panelToLinear(clamped);
+                    ok = (probe || fb->setPanelLevelLocked(level, fb->_panelPower) == kIOReturnSuccess) &&
+                         setPanelParameters(_parameters, level, linear, probe);
+                }
+            }
+        }
+    }
+    OSSafeReleaseNULL(parent);
+    return ok;
+}
+
+void NVDADisplayFramebuffer::updatePanelHandler(NVPanelParameters *retired) {
+    if (retired) {
+        retired->terminate(kIOServiceRequired);
+        retired->release();
+    }
+    NVScopedLock guard(_fbLock);
+    if (_hasBacklight == (_panelHandler != nullptr)) {
+        return;
+    }
+    NVPanelParameters *old = _panelHandler;
+    _panelHandler = nullptr;
+    guard.unlock();
+    if (old) {
+        old->terminate(kIOServiceRequired);
+        old->release();
+        return;
+    }
+    auto *handler = OSTypeAlloc(NVPanelParameters);
+    if (!handler) {
+        return;
+    }
+    if (!handler->init() || !handler->attach(this)) {
+        handler->release();
+        return;
+    }
+    if (!handler->start(this)) {
+        handler->detach(this);
+        handler->release();
+        return;
+    }
+    // IOGraphics checks for a backlight service once on first open. Never displace an existing platform provider.
+    if (auto *match = nameMatching("backlight")) {
+        IOService *service = copyMatchingService(match);
+        match->release();
+        if (!service) {
+            handler->setName("backlight");
+        }
+        OSSafeReleaseNULL(service);
+    }
+    guard.lock();
+    if (!_hasBacklight || _panelHandler) {
+        guard.unlock();
+        handler->stop(this);
+        handler->detach(this);
+        handler->release();
+        return;
+    }
+    _panelHandler = handler;
+    handler->retain();
+    guard.unlock();
+    handler->registerService(kIOServiceSynchronous);
+    handler->release();
+}
+
+static uint32_t panelPercent(uint32_t level, uint32_t power) {
+    if (!level || power == kIODisplayPowerStateOff) {
+        return 0;
+    }
+    const uint32_t percent = (level * 100U + kPanelMax / 2U) / kPanelMax;
+    return power == kIODisplayPowerStateMinUsable || !percent ? 1U : percent;
+}
+
+IOReturn NVDADisplayFramebuffer::setPanelLevelLocked(uint32_t brightness, uint32_t power) {
+    if (!_hasBacklight) {
+        return kIOReturnUnsupported;
+    }
+    if (power > kIODisplayPowerStateOn) {
+        return kIOReturnBadArgument;
+    }
+    const uint32_t level = brightness > kPanelMax ? kPanelMax : brightness;
+    const uint32_t percent = panelPercent(level, power);
+    if (_restorePending || percent != panelPercent(_brightness, _panelPower)) {
+        if (_dpmsOff ||
+            _powerState < 2 ||
+            _currentModeId == kOfflineModeId ||
+            __atomic_load_n(&_adapter->suspended, __ATOMIC_ACQUIRE)) {
+            _restorePending = true;
+        } else {
+            NVNvkmsDeviceRef dev(_adapter);
+            if (!dev.get() ||
+                !NVRMOpenRegistry::nvkmsSetBacklight(_adapter, _displayHandle, percent, _restorePending)) {
+                return kIOReturnIOError;
+            }
+            _restorePending = false;
+        }
+    }
+    _brightness = level;
+    _panelPower = power;
+    return kIOReturnSuccess;
+}
+
 struct NVProbeTopologyScratch {
     struct NvKmsKapiDynamicDisplayParams dyn;
     struct NvKmsKapiStaticDisplayInfo prevSi;
@@ -306,6 +569,14 @@ static uint32_t findConnectorInfo(const NVRMOpenAdapter *adapter,
         }
     }
     return 0U;
+}
+
+static bool isInternalPanel(const NvKmsKapiStaticDisplayInfo &info, const NVRMConnectorEntry *connector) {
+    if (!info.internal || info.isDpMST || !connector) {
+        return false;
+    }
+    return connector->signalFormat == NVKMS_CONNECTOR_SIGNAL_FORMAT_DP ||
+           connector->signalFormat == NVKMS_CONNECTOR_SIGNAL_FORMAT_LVDS;
 }
 
 static bool connectorsIncompatible(const NVRMOpenAdapter *adapter, NvKmsKapiConnector a, NvKmsKapiConnector b) {
@@ -372,13 +643,15 @@ NVDADisplayFramebuffer *NVDADisplayFramebuffer::withAdapter(NVRMOpenAdapter *ada
         fb->release();
         return nullptr;
     }
+    fb->_refreshLock = IOLockAlloc();
     fb->_fbLock = IOLockAlloc();
     fb->_vblLock = IOSimpleLockAlloc();
     fb->_modes = static_cast<NVDisplayModeEntry *>(IOMallocZero(sizeof(NVDisplayModeEntry) * kMaxDisplayModes));
     fb->_detailedModes =
         static_cast<NVDetailedModeEntry *>(IOMallocZero(sizeof(NVDetailedModeEntry) * kMaxDetailedModes));
     fb->_gammaCache = static_cast<uint16_t *>(IOMallocZero(sizeof(uint16_t) * 3U * kMaxGammaEntries));
-    if (fb->_fbLock == nullptr ||
+    if (fb->_refreshLock == nullptr ||
+        fb->_fbLock == nullptr ||
         fb->_vblLock == nullptr ||
         fb->_modes == nullptr ||
         fb->_detailedModes == nullptr ||
@@ -392,6 +665,7 @@ NVDADisplayFramebuffer *NVDADisplayFramebuffer::withAdapter(NVRMOpenAdapter *ada
 }
 
 void NVDADisplayFramebuffer::free() {
+    OSSafeReleaseNULL(_panelHandler);
     OSSafeReleaseNULL(_bootRange);
     if (_offlineRange) {
         OSSafeReleaseNULL(_offlineRange);
@@ -413,6 +687,10 @@ void NVDADisplayFramebuffer::free() {
         IOSimpleLockFree(_vblLock);
         _vblLock = nullptr;
     }
+    if (_refreshLock != nullptr) {
+        IOLockFree(_refreshLock);
+        _refreshLock = nullptr;
+    }
     if (_fbLock != nullptr) {
         IOLockFree(_fbLock);
         _fbLock = nullptr;
@@ -429,12 +707,7 @@ unsigned long NVDADisplayFramebuffer::powerStateForDomainState(IOPMPowerFlags ca
     return (capabilities & kIOPMPowerOn) ? getPowerState() : 0UL;
 }
 
-bool NVDADisplayFramebuffer::start(IOService *provider) {
-    if (provider) {
-        // Publish dependent ID/index before IOFramebuffer::start() links the shared IOFBController.
-        setProperty(kIOFBDependentIDKey, provider->getRegistryEntryID(), 64);
-        setProperty(kIOFBDependentIndexKey, static_cast<uint64_t>(_headIndex), 32);
-    }
+void NVDADisplayFramebuffer::prepareDisplay() {
     // Detect UEFI boot console ownership independently of NVKMS mode count so head 0 reports isConsoleDevice().
     if (_headIndex == 0 && _adapter != nullptr) {
         PE_Video consoleInfo {};
@@ -457,16 +730,37 @@ bool NVDADisplayFramebuffer::start(IOService *provider) {
         }
     }
 
-    _offlineRange = allocOfflineRange(_adapter);
     refreshDisplayState(0, false);
+}
 
-    return super::start(provider);
+bool NVDADisplayFramebuffer::start(IOService *provider) {
+    if (provider) {
+        // Publish dependent ID/index before IOFramebuffer::start() links the shared IOFBController.
+        setProperty(kIOFBDependentIDKey, provider->getRegistryEntryID(), 64);
+        setProperty(kIOFBDependentIndexKey, static_cast<uint64_t>(_headIndex), 32);
+    }
+    _offlineRange = allocOfflineRange(_adapter);
+    updatePanelHandler();
+    if (super::start(provider)) {
+        return true;
+    }
+    {
+        NVScopedLock refreshGuard(_refreshLock);
+        NVScopedLock fbGuard(_fbLock);
+        _stopping = true;
+        _hasBacklight = false;
+    }
+    updatePanelHandler();
+    return false;
 }
 
 void NVDADisplayFramebuffer::stop(IOService *provider) {
     NVHeadTeardownHandles td {};
     {
+        NVScopedLock refreshGuard(_refreshLock);
         NVScopedLock fbGuard(_fbLock);
+        _stopping = true;
+        _hasBacklight = false;
         unregisterVblankLocked();
         for (auto &slot : _vblIntr) {
             clearVblankSlotLocked(slot);
@@ -479,6 +773,8 @@ void NVDADisplayFramebuffer::stop(IOService *provider) {
     }
     releaseHeadTeardownHandles(td);
 
+    NVRMOpenRegistry::nvkmsResetBacklight(_adapter, _headIndex);
+    updatePanelHandler();
     super::stop(provider);
     fFrameBuffer = nullptr;
     OSSafeReleaseNULL(fVramMap);
@@ -659,7 +955,7 @@ bool NVDADisplayFramebuffer::probeTopologyFromNvkms(NvKmsKapiDisplay filterDispl
     memset(outSnap, 0, sizeof(*outSnap));
 
     const struct NvKmsKapiFunctionsTable &kapi = _adapter->nvkmsKapiTable;
-    if (kapi.getDisplays == nullptr || kapi.getDynamicDisplayInfo == nullptr) {
+    if (!kapi.getDisplays || !kapi.getStaticDisplayInfo || !kapi.getDynamicDisplayInfo) {
         return false;
     }
 
@@ -680,8 +976,7 @@ bool NVDADisplayFramebuffer::probeTopologyFromNvkms(NvKmsKapiDisplay filterDispl
 
         // Skip untouched active heads when an unrelated display fires a hotplug event.
         if (filterDisplay != 0 && prevAssigned != 0 && prevAssigned != filterDisplay) {
-            if (kapi.getStaticDisplayInfo != nullptr &&
-                kapi.getStaticDisplayInfo(dev, prevAssigned, &scratch->prevSi) &&
+            if (kapi.getStaticDisplayInfo(dev, prevAssigned, &scratch->prevSi) &&
                 kapi.getStaticDisplayInfo(dev, filterDisplay, &scratch->filtSi) &&
                 !connectorsIncompatible(_adapter, scratch->prevSi.connectorHandle, scratch->filtSi.connectorHandle)) {
                 break;
@@ -700,7 +995,7 @@ bool NVDADisplayFramebuffer::probeTopologyFromNvkms(NvKmsKapiDisplay filterDispl
                 continue;
             }
             const NvKmsKapiDisplay otherDpy = _adapter->headAssignedDisplay[h];
-            if (otherDpy != 0 && kapi.getStaticDisplayInfo != nullptr) {
+            if (otherDpy != 0) {
                 memset(&scratch->si, 0, sizeof(scratch->si));
                 if (kapi.getStaticDisplayInfo(dev, otherDpy, &scratch->si)) {
                     scratch->otherConnectors[h] = scratch->si.connectorHandle;
@@ -711,13 +1006,11 @@ bool NVDADisplayFramebuffer::probeTopologyFromNvkms(NvKmsKapiDisplay filterDispl
         NvKmsKapiDisplay chosenDisplay = 0;
         bool chosenValid = false;
 
-        for (uint32_t pass = 0; pass < 2U && !chosenValid; ++pass) {
+        // Keep a live assignment, then prefer the panel on the first eligible head.
+        for (uint32_t pass = prevAssigned ? 0U : 1U; pass < 3U && !chosenValid; ++pass) {
             for (NvU32 i = 0; i < numDisplays; ++i) {
                 const NvKmsKapiDisplay dpy = scratch->displays[i];
-                if (pass == 0 && (prevAssigned == 0 || dpy != prevAssigned)) {
-                    continue;
-                }
-                if (pass == 1 && dpy == prevAssigned) {
+                if ((pass == 0) != (dpy == prevAssigned)) {
                     continue;
                 }
 
@@ -734,26 +1027,29 @@ bool NVDADisplayFramebuffer::probeTopologyFromNvkms(NvKmsKapiDisplay filterDispl
                 }
 
                 memset(&scratch->si, 0, sizeof(scratch->si));
-                if (kapi.getStaticDisplayInfo != nullptr) {
-                    if (!kapi.getStaticDisplayInfo(dev, dpy, &scratch->si)) {
-                        continue;
+                if (!kapi.getStaticDisplayInfo(dev, dpy, &scratch->si) ||
+                    !(scratch->si.headMask & (1U << _headIndex))) {
+                    continue;
+                }
+                const NVRMConnectorEntry *connector = nullptr;
+                findConnectorInfo(_adapter, scratch->si.connectorHandle, &connector);
+                const bool panel = isInternalPanel(scratch->si, connector);
+                if ((pass == 1 && !panel) || (pass == 2 && panel)) {
+                    continue;
+                }
+                if (scratch->si.internal && (!panel || !NVRMOpenRegistry::nvkmsOwnsPanel(_adapter, dpy))) {
+                    continue;
+                }
+                bool conflict = false;
+                for (uint32_t h = 0; h < _adapter->numHwHeads && h < NVKMS_KAPI_MAX_HEADS; ++h) {
+                    if (scratch->otherConnectors[h] &&
+                        connectorsIncompatible(_adapter, scratch->si.connectorHandle, scratch->otherConnectors[h])) {
+                        conflict = true;
+                        break;
                     }
-                    if (scratch->si.headMask != 0 && (scratch->si.headMask & (1U << _headIndex)) == 0) {
-                        continue;
-                    }
-                    bool conflict = false;
-                    for (uint32_t h = 0; h < _adapter->numHwHeads && h < NVKMS_KAPI_MAX_HEADS; ++h) {
-                        if (h != _headIndex &&
-                            scratch->otherConnectors[h] != 0 &&
-                            connectorsIncompatible(
-                                _adapter, scratch->si.connectorHandle, scratch->otherConnectors[h])) {
-                            conflict = true;
-                            break;
-                        }
-                    }
-                    if (conflict) {
-                        continue;
-                    }
+                }
+                if (conflict) {
+                    continue;
                 }
 
                 memset(&scratch->dyn, 0, sizeof(scratch->dyn));
@@ -762,6 +1058,7 @@ bool NVDADisplayFramebuffer::probeTopologyFromNvkms(NvKmsKapiDisplay filterDispl
                     continue;
                 }
 
+                outSnap->internal = panel;
                 chosenDisplay = dpy;
                 scratch->chosenStatic = scratch->si;
                 chosenValid = true;
@@ -790,6 +1087,14 @@ bool NVDADisplayFramebuffer::probeTopologyFromNvkms(NvKmsKapiDisplay filterDispl
                 outSnap->connectorType = ce->type;
             }
 
+            if (outSnap->internal) {
+                outSnap->hasBacklight =
+                    NVRMOpenRegistry::nvkmsProbeBacklight(_adapter,
+                                                          chosenDisplay,
+                                                          _headIndex,
+                                                          outSnap->signalFormat == NVKMS_CONNECTOR_SIGNAL_FORMAT_DP,
+                                                          &outSnap->brightnessPercent);
+            }
             for (uint32_t p = 0; p < _adapter->physicalPortCount; ++p) {
                 NVRMPhysicalPortEntry &pe = _adapter->physicalPorts[p];
                 if (pe.boundHead == static_cast<int32_t>(_headIndex) && pe.portId != outSnap->portId) {
@@ -800,6 +1105,7 @@ bool NVDADisplayFramebuffer::probeTopologyFromNvkms(NvKmsKapiDisplay filterDispl
                 }
                 if (pe.portId == outSnap->portId) {
                     pe.boundHead = static_cast<int32_t>(_headIndex);
+                    pe.internal = outSnap->internal;
                     pe.connected = true;
                     pe.connectedDisplay = chosenDisplay;
                     pe.activeSignalFormat = outSnap->signalFormat;
@@ -850,6 +1156,9 @@ bool NVDADisplayFramebuffer::probeTopologyFromNvkms(NvKmsKapiDisplay filterDispl
             }
         }
 
+        if (!outSnap->internal && _internalPanel) {
+            NVRMOpenRegistry::nvkmsResetBacklight(_adapter, _headIndex);
+        }
         probed = true;
     } while (false);
 
@@ -861,6 +1170,23 @@ void NVDADisplayFramebuffer::applyTopologySnapshot(const NVDisplayTopologySnapsh
     const bool prevConnected = _connected;
     const NvKmsKapiDisplay prevDisplay = _displayHandle;
 
+    const bool samePanel = _internalPanel &&
+                           snap.internal &&
+                           prevDisplay == snap.displayHandle &&
+                           _connectorHandle == snap.connectorHandle;
+    const bool panelChanged =
+        (_internalPanel && !samePanel) || _internalPanel != snap.internal || _hasBacklight != snap.hasBacklight;
+    if (!samePanel) {
+        _brightnessValid = false;
+        _restorePending = false;
+    }
+    if (snap.hasBacklight && !_brightnessValid) {
+        _brightnessValid = true;
+        _brightness = (snap.brightnessPercent * kPanelMax + 50U) / 100U;
+        _panelPower = kIODisplayPowerStateOn;
+    }
+    _internalPanel = snap.internal;
+    _hasBacklight = snap.hasBacklight;
     _connected = snap.connected;
     _vrrSupported = snap.vrrSupported;
     if (!_vrrSupported) {
@@ -942,13 +1268,18 @@ void NVDADisplayFramebuffer::applyTopologySnapshot(const NVDisplayTopologySnapsh
     }
 
     if (outChanged != nullptr) {
-        *outChanged = (prevConnected != _connected) || (prevDisplay != _displayHandle);
+        *outChanged = panelChanged || (prevConnected != _connected) || (prevDisplay != _displayHandle);
     }
 }
 
 void NVDADisplayFramebuffer::refreshDisplayState(NvKmsKapiDisplay filterDisplay,
                                                  bool notifyListeners,
                                                  bool forceNotify) {
+    // Serialize each head through registry publication without blocking framebuffer readers during discovery.
+    NVScopedLock refreshGuard(_refreshLock);
+    if (_stopping) {
+        return;
+    }
     auto *snap = static_cast<NVDisplayTopologySnapshot *>(IOMallocZero(sizeof(NVDisplayTopologySnapshot)));
     if (snap == nullptr) {
         return;
@@ -967,41 +1298,60 @@ void NVDADisplayFramebuffer::refreshDisplayState(NvKmsKapiDisplay filterDisplay,
     bool intrEnabled = false;
     bool changed = false;
     uint8_t connectedMask = 0;
-    bool updateAdapterMask = false;
 
-    {
-        NVScopedLock fbGuard(_fbLock);
-        applyTopologySnapshot(*snap, &changed);
-        if (!_connected && !_usingBootConsoleFallback) {
-            disableNvkmsHeadLocked(td);
-        }
-        proc = _connectIntr.proc;
-        target = _connectIntr.target;
-        ref = _connectIntr.ref;
-        intrEnabled = _connectIntr.enabled;
+    NVScopedLock fbGuard(_fbLock);
+    const bool identityChanged = _internalPanel != snap->internal;
+    NVPanelParameters *retired = nullptr;
+    if (_panelHandler &&
+        (!snap->hasBacklight || snap->displayHandle != _displayHandle || snap->connectorHandle != _connectorHandle)) {
+        retired = _panelHandler;
+        _panelHandler = nullptr;
+    }
+    applyTopologySnapshot(*snap, &changed);
+    if (notifyListeners && !_connected && !_usingBootConsoleFallback) {
+        disableNvkmsHeadLocked(td);
+    }
+    proc = _connectIntr.proc;
+    target = _connectIntr.target;
+    ref = _connectIntr.ref;
+    intrEnabled = _connectIntr.enabled;
+    const bool connected = _connected || _usingBootConsoleFallback;
+    fbGuard.unlock();
 
-        if (_adapter != nullptr) {
-            NVScopedLock adapterGuard(_adapter->adapterLock);
-            uint8_t nextMask = _adapter->info.displayConnectedMask;
-            if (_connected || _usingBootConsoleFallback) {
-                nextMask |= static_cast<uint8_t>(1U << _headIndex);
-            } else {
-                nextMask &= static_cast<uint8_t>(~(1U << _headIndex));
-            }
-            __atomic_store_n(&_adapter->info.displayConnectedMask, nextMask, __ATOMIC_RELEASE);
-            connectedMask = nextMask;
-            updateAdapterMask = true;
+    if (identityChanged) {
+        if (snap->internal) {
+            uint32_t type = 2;
+            setProperty("connector-type", &type, sizeof(type));
+            setProperty("built-in", this, 0);
+        } else {
+            removeProperty("built-in");
+            removeProperty("connector-type");
         }
     }
+    if (notifyListeners && _adapter) {
+        NVScopedLock adapterGuard(_adapter->adapterLock);
+        uint8_t nextMask = _adapter->info.displayConnectedMask;
+        if (connected) {
+            nextMask |= static_cast<uint8_t>(1U << _headIndex);
+        } else {
+            nextMask &= static_cast<uint8_t>(~(1U << _headIndex));
+        }
+        __atomic_store_n(&_adapter->info.displayConnectedMask, nextMask, __ATOMIC_RELEASE);
+        connectedMask = nextMask;
+    }
 
+    refreshGuard.unlock();
     IOFree(snap, sizeof(NVDisplayTopologySnapshot));
     releaseHeadTeardownHandles(td);
+    if (retired || (notifyListeners && changed)) {
+        updatePanelHandler(retired);
+    }
 
-    if (updateAdapterMask && _adapter != nullptr) {
+    if (notifyListeners && _adapter) {
         if (_adapter->pciDevice != nullptr) {
             _adapter->pciDevice->setProperty("NVDisplayConnectedMask", static_cast<uint64_t>(connectedMask), 32);
         }
-        if (notifyListeners && changed) {
+        if (changed) {
             NVRMOpenRegistry::notifyAdapterEvents(_adapter, NVRM_EVENT_MASK_DISPLAY_HOTPLUG);
             NVRMOpenRegistry::nvkmsNotifyHeadEvent(_adapter, _headIndex, NVRM_DISPLAY_EVENT_HOTPLUG, connectedMask);
         }
@@ -1043,7 +1393,7 @@ void NVDADisplayFramebuffer::handleSystemWake() {
     refreshDisplayState(0, true, true);
     NVHeadTeardownHandles td {};
     NVScopedLock fbGuard(_fbLock);
-    if (!_dpmsOff && _connected && _currentModeId != kOfflineModeId) {
+    if (!_stopping && !_dpmsOff && _connected && _currentModeId != kOfflineModeId) {
         const NVDisplayModeEntry *m = findModeLocked(_currentModeId);
         if (m != nullptr) {
             (void)applyNvkmsMode(*m, _currentDepth, td);
@@ -1292,6 +1642,9 @@ IOReturn NVDADisplayFramebuffer::applyNvkmsMode(const NVDisplayModeEntry &entry,
         return kIOReturnNotReady;
     }
 
+    if (_internalPanel && !NVRMOpenRegistry::nvkmsOwnsPanel(_adapter, _displayHandle)) {
+        return kIOReturnNotReady;
+    }
     const struct NvKmsKapiFunctionsTable &kapi = _adapter->nvkmsKapiTable;
     if (!kapi.allocateMemory ||
         !kapi.freeMemory ||
@@ -1480,7 +1833,19 @@ IOReturn NVDADisplayFramebuffer::applyNvkmsMode(const NVDisplayModeEntry &entry,
     _dpmsOff = false;
     (void)syncRmVblankRoutingLocked();
     refreshLinkColor();
+    restorePanelLevelLocked();
     return kIOReturnSuccess;
+}
+
+void NVDADisplayFramebuffer::restorePanelLevelLocked() {
+    if (!_hasBacklight) {
+        return;
+    }
+    _restorePending =
+        !NVRMOpenRegistry::nvkmsSetBacklight(_adapter, _displayHandle, panelPercent(_brightness, _panelPower), true);
+    if (_restorePending) {
+        NVRM_LOG("head[%u]: panel brightness restore failed", _headIndex);
+    }
 }
 
 void NVDADisplayFramebuffer::refreshLinkColor() {
@@ -1528,6 +1893,14 @@ IOReturn NVDADisplayFramebuffer::applyNvkmsDpms(bool dpmsOff, NVHeadTeardownHand
             alreadyActive = head.modeActive && !head.dpmsOff && head.activeDisplay == _displayHandle;
         }
         if (alreadyActive) {
+            if (_hasBacklight && (_dpmsOff || _restorePending)) {
+                NVNvkmsDeviceRef dev(_adapter);
+                if (dev.get()) {
+                    restorePanelLevelLocked();
+                } else {
+                    _restorePending = true;
+                }
+            }
             _dpmsOff = false;
             return kIOReturnSuccess;
         }
@@ -2466,11 +2839,17 @@ IOReturn NVDADisplayFramebuffer::getAttributeForConnection(IOIndex connectIndex,
     switch (attribute) {
     case kConnectionSupportsHLDDCSense:
         return kIOReturnSuccess;
-    case kConnectionFlags:
+    case kConnectionSupportsAppleSense: {
+        NVScopedLock guard(_fbLock);
+        return _internalPanel ? kIOReturnSuccess : kIOReturnUnsupported;
+    }
+    case kConnectionFlags: {
+        NVScopedLock guard(_fbLock);
         if (value) {
-            *value = 0U;
+            *value = _internalPanel ? kIOConnectionBuiltIn : 0U;
         }
         return kIOReturnSuccess;
+    }
     case kConnectionChanged:
         return kIOReturnSuccess;
     case kConnectionEnable:
@@ -2560,6 +2939,30 @@ IOReturn NVDADisplayFramebuffer::setAttributeForConnection(IOIndex connectIndex,
     default:
         return super::setAttributeForConnection(connectIndex, attribute, value);
     }
+}
+
+IOReturn NVDADisplayFramebuffer::getAppleSense(
+    IOIndex connectIndex, UInt32 *senseType, UInt32 *primary, UInt32 *extended, UInt32 *displayType) {
+    if (connectIndex != 0) {
+        return kIOReturnBadArgument;
+    }
+    NVScopedLock guard(_fbLock);
+    if (!_internalPanel) {
+        return kIOReturnUnsupported;
+    }
+    if (senseType) {
+        *senseType = 0x40C0U | kIOConnectionBuiltIn;
+    }
+    if (primary) {
+        *primary = 0x90U;
+    }
+    if (extended) {
+        *extended = 0xFFU;
+    }
+    if (displayType) {
+        *displayType = kPanelTFTConnect;
+    }
+    return kIOReturnSuccess;
 }
 
 IOReturn NVDADisplayFramebuffer::connectFlags(IOIndex connectIndex, IODisplayModeID displayMode, IOOptionBits *flags) {
@@ -3231,6 +3634,7 @@ IOReturn NVDC::handleGPUCapability(void *outBuf, unsigned long *outSize) {
 
     uint64_t portMap = 0ULL;
     uint64_t dpPortMap = 0ULL;
+    uint64_t mstPortMap = 0ULL;
     uint64_t nonDpPortMap = 0ULL;
     uint32_t dpCount = 0U;
     uint32_t nonDpCount = 0U;
@@ -3243,6 +3647,9 @@ IOReturn NVDC::handleGPUCapability(void *outBuf, unsigned long *outSize) {
             portMap |= bit;
             if (pe.hasDp) {
                 dpPortMap |= bit;
+                if (!pe.internal) {
+                    mstPortMap |= bit;
+                }
                 dpCount++;
             }
             if (pe.hasNonDp) {
@@ -3253,12 +3660,12 @@ IOReturn NVDC::handleGPUCapability(void *outBuf, unsigned long *outSize) {
     }
 
     cap->portMap = portMap;
-    cap->mstPortMap = dpPortMap;
+    cap->mstPortMap = mstPortMap;
     cap->nonDpPortMap = nonDpPortMap;
     cap->dpPortMap = dpPortMap;
     cap->maxNonDpStreams = (nonDpCount > 0U) ? _adapter->numHwHeads : 0U;
     cap->maxDpStreams = (dpCount > 0U) ? _adapter->numHwHeads : 0U;
-    cap->maxMstStreams = (dpCount > 0U) ? _adapter->numHwHeads : 0U;
+    cap->maxMstStreams = (mstPortMap != 0) ? _adapter->numHwHeads : 0U;
     cap->maxTotalStreams = _adapter->numHwHeads;
     cap->fbCount = (_adapter->numHeads <= 8U) ? _adapter->numHeads : 8U;
     cap->gpuProviderPtr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(_adapter->pciDevice));
@@ -3521,12 +3928,14 @@ IOReturn NVDC::handlePortCapability(void *outBuf, unsigned long *outSize) {
     pc->addr = addr;
     bool found = false;
     bool hasDp = false;
+    bool internal = false;
     {
         NVScopedLock topoGuard(_adapter->displayTopologyLock);
         for (uint32_t i = 0; i < _adapter->physicalPortCount; ++i) {
             if (_adapter->physicalPorts[i].portId == addr.port) {
                 found = true;
                 hasDp = _adapter->physicalPorts[i].hasDp;
+                internal = _adapter->physicalPorts[i].internal;
                 break;
             }
         }
@@ -3534,7 +3943,9 @@ IOReturn NVDC::handlePortCapability(void *outBuf, unsigned long *outSize) {
     if (!found) {
         return kIOReturnNotFound;
     }
-    if (hasDp) {
+    if (internal) {
+        pc->flags = hasDp ? 3U : 0U;
+    } else if (hasDp) {
         pc->flags = 0x0003141BU;
         pc->flags2 = 0U;
     } else {

@@ -461,6 +461,7 @@ class NVSysMemory : public IOAccelSysMemory {
 
 private:
     NVAccelerator *_accel = nullptr;
+    IOLock *_dmaLock = nullptr;
     NVRMMemoryHandle *_pagingRmMem = nullptr;
     uint64_t _pagingGpuVa = 0;
     uint64_t _pagingMappedBytes = 0;
@@ -477,6 +478,7 @@ private:
 
 public:
     static NVSysMemory *withAccelerator(NVAccelerator *accel);
+    bool collectPages(uint64_t offset, uint64_t *pages, uint32_t count);
     void releasePagingMapping(bool closeCache = false);
     uint32_t bumpPagingTouchCount();
 

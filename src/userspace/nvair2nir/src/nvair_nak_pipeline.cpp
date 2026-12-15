@@ -22,9 +22,46 @@
 #include "compiler/glsl_types.h"
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_builder.h"
+#include "nouveau/compiler/nak_private.h"
 #include "util/ralloc.h"
 
 namespace nvair {
+
+static void preprocess_air_nir(nir_shader *nir, const nak_compiler *nak) {
+    if (!nir->info.uses_memory_barrier) {
+        nak_preprocess_nir(nir, nak);
+        return;
+    }
+
+    // AIR already addresses memory explicitly. NAK's two deref-based barrier passes must precede explicit I/O.
+    nir_function_impl *entry = nir_shader_get_entrypoint(nir);
+    nir_validate_ssa_dominance(nir, "before AIR preprocessing");
+    nir_lower_io_vars_to_temporaries(nir, entry, nir_var_shader_out);
+    nir_lower_tex_options tex {};
+    tex.lower_txd_3d = true;
+    tex.lower_txd_cube_map = true;
+    tex.lower_txd_clamp = true;
+    tex.lower_txd_shadow = true;
+    tex.lower_txp = ~0u;
+    tex.lower_invalid_implicit_lod = true;
+    nir_lower_tex(nir, &tex);
+    nir_normalize_cubemap_coords(nir);
+    nir_lower_image_options image {};
+    image.lower_cube_size = true;
+    nir_lower_image(nir, &image);
+    nir_lower_global_vars_to_local(nir);
+    nak_nir_lower_cmat(nir, nak);
+    nir_split_struct_vars(nir, nir_var_function_temp);
+    nak_optimize_nir(nir, nak);
+    nir_lower_var_copies(nir);
+    nir_lower_system_values(nir);
+    nir_lower_compute_system_values(nir, nullptr);
+    if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+        nir_shader_gather_info(nir, entry);
+        nir_opt_move_discards_to_top(nir);
+        nir_lower_terminate_to_demote(nir);
+    }
+}
 
 std::mutex g_glsl_types_mutex;
 uint32_t g_glsl_types_refs = 0;
@@ -342,6 +379,127 @@ static bool can_pair_threadgroups(nir_shader *nir) {
     return global_id;
 }
 
+static void group_shared_copies(nir_function_impl *impl) {
+    bool progress = false;
+    nir_foreach_block(block, impl) {
+        nir_instr *stores[4];
+        unsigned count = 0;
+        // Global and shared addresses are disjoint. Keep both memory orders and stop at any other effect.
+        nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_alu || instr->type == nir_instr_type_load_const) {
+                continue;
+            }
+            if (instr->type != nir_instr_type_intrinsic) {
+                count = 0;
+                continue;
+            }
+            const auto *intr = nir_instr_as_intrinsic(instr);
+            if ((intr->intrinsic == nir_intrinsic_load_global ||
+                 intr->intrinsic == nir_intrinsic_load_global_constant) &&
+                !(nir_intrinsic_access(intr) & (ACCESS_VOLATILE | ACCESS_COHERENT))) {
+                continue;
+            }
+            if (intr->intrinsic != nir_intrinsic_store_shared ||
+                nir_intrinsic_access(intr) ||
+                !nir_def_is_intrinsic(intr->src[0].ssa)) {
+                count = 0;
+                continue;
+            }
+            const auto *load = nir_def_as_intrinsic(intr->src[0].ssa);
+            if ((load->intrinsic != nir_intrinsic_load_global &&
+                 load->intrinsic != nir_intrinsic_load_global_constant) ||
+                (nir_intrinsic_access(load) & (ACCESS_VOLATILE | ACCESS_COHERENT))) {
+                count = 0;
+                continue;
+            }
+            stores[count++] = instr;
+            if (count == std::size(stores)) {
+                for (unsigned i = 0; i + 1 < count; ++i) {
+                    progress |= nir_instr_move(nir_before_instr(instr), stores[i]);
+                }
+                count = 0;
+            }
+        }
+    }
+    nir_progress(progress, impl, nir_metadata_control_flow);
+}
+
+static bool prepare_opencl_bindings(const AirModule &mod, AirEntryPoint &entry) {
+    if (entry.stage != NVAIR_STAGE_COMPUTE ||
+        entry.args.size() > NVAIR_MAX_BINDINGS - 2u ||
+        entry.func_index >= mod.functions.size() ||
+        entry.args.size() != mod.functions[entry.func_index].arg_vals.size()) {
+        return false;
+    }
+    // The queue numbers each resource class independently. Only buffer indices include the reserved slots.
+    uint32_t buffers = 0, textures = 0, samplers = 0, local = 0;
+    for (size_t i = 0; i < entry.args.size(); ++i) {
+        auto &arg = entry.args[i];
+        if (arg.arg_index != i || arg.array_size != 1u || arg.location_global_val != kInvalidId) {
+            return false;
+        }
+        switch (arg.semantic) {
+        case ArgSemantic::Buffer:
+            if (arg.location_index != buffers++ ||
+                arg.location_index >= NV_ROOT_CBUF_MAX_BUFFERS - NVAIR_CL_USER_BUFFER_BASE) {
+                return false;
+            }
+            arg.location_index += NVAIR_CL_USER_BUFFER_BASE;
+            break;
+        case ArgSemantic::Texture:
+            if (arg.location_index != textures++ || arg.location_index >= NV_ROOT_CBUF_MAX_TEXTURES) {
+                return false;
+            }
+            break;
+        case ArgSemantic::Sampler:
+            if (arg.location_index != samplers++ || arg.location_index >= NV_ROOT_CBUF_MAX_SAMPLERS) {
+                return false;
+            }
+            break;
+        case ArgSemantic::Threadgroup:
+            if (arg.location_index != local++ || arg.location_index >= NV_ROOT_CBUF_MAX_TG_BUFFERS) {
+                return false;
+            }
+            break;
+        default:
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool resolve_compute_workgroup(AirEntryPoint &entry, const NVAirCompileOptions *opts) {
+    if (opts) {
+        const uint16_t limit = opts->max_total_threads_per_threadgroup;
+        if (limit > 1024u) {
+            return false;
+        }
+        if (limit && (!entry.max_threads_per_threadgroup || limit < entry.max_threads_per_threadgroup)) {
+            entry.max_threads_per_threadgroup = limit;
+        }
+        const auto &shape = opts->workgroup_size_override;
+        if (shape[0] || shape[1] || shape[2]) {
+            const uint16_t y = shape[1] ? shape[1] : 1u;
+            const uint16_t z = shape[2] ? shape[2] : 1u;
+            const auto &required = entry.workgroup_size;
+            if (!nvair_workgroup_threads(shape[0], y, z) ||
+                (entry.has_fixed_workgroup_size && (shape[0] != required[0] || y != required[1] || z != required[2]))) {
+                return false;
+            }
+            entry.workgroup_size[0] = shape[0];
+            entry.workgroup_size[1] = y;
+            entry.workgroup_size[2] = z;
+            entry.has_fixed_workgroup_size = true;
+        }
+    }
+    if (!entry.has_fixed_workgroup_size) {
+        return true;
+    }
+    const auto &size = entry.workgroup_size;
+    const uint32_t count = nvair_workgroup_threads(size[0], size[1], size[2]);
+    return count && (!entry.max_threads_per_threadgroup || count <= entry.max_threads_per_threadgroup);
+}
+
 NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
                                  const uint8_t *bc,
                                  size_t bc_size,
@@ -386,10 +544,10 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
         return st;
     }
 
-    const nvair::AirEntryPoint *chosen = &entries[0];
+    nvair::AirEntryPoint *chosen = &entries[0];
     if (opts && opts->entry_name && opts->entry_name[0]) {
         chosen = nullptr;
-        for (const auto &ep : entries) {
+        for (auto &ep : entries) {
             if (ep.name == opts->entry_name) {
                 chosen = &ep;
                 break;
@@ -400,6 +558,18 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
             *out_result = &alloc_error_result(NVAIR_ERR_ENTRY_NOT_FOUND, compiler->dev.sm, err)->pub;
             return NVAIR_ERR_ENTRY_NOT_FOUND;
         }
+    }
+
+    if (chosen->stage == NVAIR_STAGE_COMPUTE && !resolve_compute_workgroup(*chosen, opts)) {
+        *out_result = &alloc_error_result(
+                           NVAIR_ERR_UNSUPPORTED_IR, compiler->dev.sm, "Incompatible compute threadgroup constraints")
+                           ->pub;
+        return NVAIR_ERR_UNSUPPORTED_IR;
+    }
+    if (opts && opts->opencl_mode && !prepare_opencl_bindings(mod, *chosen)) {
+        *out_result =
+            &alloc_error_result(NVAIR_ERR_UNSUPPORTED_IR, compiler->dev.sm, "Invalid OpenCL kernel bindings")->pub;
+        return NVAIR_ERR_UNSUPPORTED_IR;
     }
 
     std::vector<nvair::LinkedAirUnit> linked_units;
@@ -480,8 +650,12 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
         return st != NVAIR_OK ? st : NVAIR_ERR_UNSUPPORTED_IR;
     }
 
+    refl.max_threads_per_threadgroup = chosen->max_threads_per_threadgroup;
+    if (opts && opts->opencl_mode) {
+        nir_lower_convert_alu_types(nir, nullptr);
+    }
     refl.can_pair_threadgroups = can_pair_threadgroups(nir);
-    refl.prefer_unsplit_single_warp = 0;
+    bool prefer_unsplit_single_warp = false;
 
     struct CompilePolicy {
         bool allow_partial_scratch_promote;
@@ -586,17 +760,18 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
                 return nullptr;
             }
         }
-        run_nak_preprocess_preserving_barriers(cand, compiler->nak);
+        preprocess_air_nir(cand, compiler->nak);
 
         if (cand->info.stage == MESA_SHADER_COMPUTE) {
+            nvair_opt_conditional_accumulations(cand);
             nvair_opt_predicate_zero_loads(cand, refl, reads);
         }
 
         if (cand->info.stage == MESA_SHADER_COMPUTE && !pol.max_unroll_override) {
-            nvair_opt_strip_mine_reads(cand);
+            nvair_opt_strip_mine_loops(cand);
         }
 
-        // Re-run scratch and local-var promotion after nak_preprocess_nir unrolls fixed-count loops.
+        // Re-run scratch and local-var promotion after preprocessing unrolls fixed-count loops.
         bool post_promote = false;
         if (cand->scratch_size > 0u &&
             nvair_opt_promote_scratch(cand, &cand_scratch_layout, pol.allow_partial_scratch_promote)) {
@@ -627,6 +802,9 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
                                                       nir_move_comparisons);
         }
         nir_opt_sink(cand, sink_opts);
+        if (opts && opts->opencl_mode && cimpl && !pol.sink_loads_and_copies) {
+            group_shared_copies(cimpl);
+        }
 
         if (pol.allow_smem_scratch &&
             cand->info.stage == MESA_SHADER_COMPUTE &&
@@ -840,7 +1018,7 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
                 std::swap(bin, alt);
                 reads = split_reads;
                 smem_scratch_per_thread = split_frame;
-                refl.prefer_unsplit_single_warp = block_limited;
+                prefer_unsplit_single_warp = block_limited;
 #ifdef DEBUG
                 if (opts && opts->dump_nir) {
                     nir_dump += "\nprivate_stack_split_accesses=" + std::to_string(split_accesses) + "\n";
@@ -868,6 +1046,7 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
     h->pub.status = NVAIR_OK;
     h->pub.sm = bin->info.sm;
     h->pub.stage = chosen->stage;
+    h->pub.prefer_unsplit_single_warp = prefer_unsplit_single_warp;
     h->pub.num_gprs = bin->info.num_gprs;
     h->pub.num_control_barriers = bin->info.num_control_barriers;
     h->pub.max_warps_per_sm = bin->info.max_warps_per_sm;
@@ -1090,13 +1269,12 @@ NVAirStatus nvair_compile_bitcode(NVAirCompiler *compiler,
         compiler, static_cast<const uint8_t *>(bitcode), bitcode_size, options, out_result);
 }
 
-static NVAirStatus compute_archive_key(NVAirCompiler *compiler,
-                                       const void *payload,
-                                       size_t payload_size,
-                                       bool is_metallib,
-                                       const NVAirCompileOptions *options,
-                                       uint8_t out_key[32],
-                                       uint32_t archive_version) {
+NVAirStatus nvair_compute_cache_key(NVAirCompiler *compiler,
+                                    const void *payload,
+                                    size_t payload_size,
+                                    bool is_metallib,
+                                    const NVAirCompileOptions *options,
+                                    uint8_t out_key[32]) {
     if (!compiler || !payload || payload_size < 4 || !out_key) {
         return NVAIR_ERR_INVALID_ARG;
     }
@@ -1128,52 +1306,10 @@ static NVAirStatus compute_archive_key(NVAirCompiler *compiler,
         bc = target->bitcode_ptr;
         bc_size = target->bitcode_size;
     }
-    if (archive_version) {
-        if (options && (options->num_linked_functions || options->nonuniform_dispatch)) {
-            return NVAIR_ERR_INVALID_ARG;
-        }
-        nvair::AirModule module;
-        std::string error;
-        if (nvair::parse_llvm_bitcode(bc, bc_size, module, error) != NVAIR_OK ||
-            (archive_version == 1u && nvair::uses_air_texture_operations(module)) ||
-            std::any_of(module.metadata.begin(), module.metadata.end(), [](const auto &md) {
-                return md.str == "air.dispatch_threads_per_threadgroup";
-            })) {
-            return NVAIR_ERR_INVALID_ARG;
-        }
-    }
     NVAirCompileOptions effective {};
     options = nvair::effective_options(compiler, options, effective);
-    nvair::compute_compile_cache_key(
-        compiler->dev.sm, compiler->dev.chipset, bc, bc_size, options, out_key, archive_version);
+    nvair::compute_compile_cache_key(compiler->dev.sm, compiler->dev.chipset, bc, bc_size, options, out_key);
     return NVAIR_OK;
-}
-
-NVAirStatus nvair_compute_cache_key(NVAirCompiler *compiler,
-                                    const void *payload,
-                                    size_t payload_size,
-                                    bool is_metallib,
-                                    const NVAirCompileOptions *options,
-                                    uint8_t out_key[32]) {
-    return compute_archive_key(compiler, payload, payload_size, is_metallib, options, out_key, 0u);
-}
-
-NVAirStatus nvair_compute_compatible_archive_key(NVAirCompiler *compiler,
-                                                 const void *payload,
-                                                 size_t payload_size,
-                                                 bool is_metallib,
-                                                 const NVAirCompileOptions *options,
-                                                 uint8_t out_key[32]) {
-    return compute_archive_key(compiler, payload, payload_size, is_metallib, options, out_key, 1u);
-}
-
-NVAirStatus nvair_compute_v2_archive_key(NVAirCompiler *compiler,
-                                         const void *payload,
-                                         size_t payload_size,
-                                         bool is_metallib,
-                                         const NVAirCompileOptions *options,
-                                         uint8_t out_key[32]) {
-    return compute_archive_key(compiler, payload, payload_size, is_metallib, options, out_key, 2u);
 }
 
 NVAirStatus nvair_result_serialize(const NVAirShaderResult *result,
@@ -1296,6 +1432,10 @@ NVAirStatus nvair_fill_qmd(const NVAirCompiler *compiler,
     info.cs.local_size[0] = desc->local_size[0] ? desc->local_size[0] : result->local_size[0];
     info.cs.local_size[1] = desc->local_size[1] ? desc->local_size[1] : result->local_size[1];
     info.cs.local_size[2] = desc->local_size[2] ? desc->local_size[2] : result->local_size[2];
+    if (!nvair_workgroup_fits(
+            &result->reflection, info.cs.local_size[0], info.cs.local_size[1], info.cs.local_size[2])) {
+        return NVAIR_ERR_UNSUPPORTED_IR;
+    }
     info.cs.smem_size = static_cast<uint16_t>(result->smem_size > UINT16_MAX ? UINT16_MAX : result->smem_size);
 
     struct nak_qmd_info qi {};

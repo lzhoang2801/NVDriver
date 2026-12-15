@@ -74,10 +74,6 @@ struct NVMTLChannelState {
     uint64_t shaderGen;
     uint64_t ticGen;
     uint64_t tscGen;
-    uint64_t slmVa;
-    uint64_t slmSize;
-    uint64_t slmPerTpc;
-    uint32_t slmPerWarp;
 };
 
 struct NVMTLPendingPacket {
@@ -312,12 +308,6 @@ static void publishPackets(uint8_t *start, const std::vector<NVMTLPendingPacket>
     const bool needIcache = needInit || state.shaderGen != devShaderGen;
     const bool needTic = needInit || state.ticGen != devTicGen;
     const bool needTsc = needInit || state.tscGen != devTscGen;
-    const bool needSlm = slm.buffer && (needInit ||
-                                        state.slmVa != slm.gpuVa ||
-                                        state.slmSize < slm.sizeBytes ||
-                                        state.slmPerTpc < slm.bytesPerTpc ||
-                                        state.slmPerWarp < slm.bytesPerWarp);
-
     if (needInit) {
         const bool initOk = isComputeOnly ? nvmtl_emit_compute_channel_init(_nvDevice.hwInfo,
                                                                             &prologue,
@@ -341,7 +331,8 @@ static void publishPackets(uint8_t *start, const std::vector<NVMTLPendingPacket>
             return NO;
         }
     }
-    if (needSlm) {
+    // A fallback channel can switch queues between segments, invalidating queue-local scratch state.
+    if (slm.buffer) {
         const bool slmOk =
             isComputeOnly
                 ? nvmtl_emit_slm_state_compute(_nvDevice.hwInfo, &prologue, slm.gpuVa, slm.sizeBytes, slm.bytesPerTpc)
@@ -372,13 +363,6 @@ static void publishPackets(uint8_t *start, const std::vector<NVMTLPendingPacket>
     state.shaderGen = devShaderGen;
     state.ticGen = devTicGen;
     state.tscGen = devTscGen;
-    if (needInit || needSlm) {
-        state.slmVa = slm.gpuVa;
-        state.slmSize = slm.sizeBytes;
-        state.slmPerTpc = slm.bytesPerTpc;
-        state.slmPerWarp = slm.bytesPerWarp;
-    }
-
     outEntry->gpu_va = slice.gpuVa;
     outEntry->dword_count = static_cast<uint32_t>(dw);
     outEntry->flags = needSysmemRead ? NVMTL_GPFIFO_FLAG_SYNC : 0u;
@@ -497,6 +481,10 @@ static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
 }
 - (void)markPushBufferError {
     _pbOverflowError = YES;
+}
+- (void)keepSampler:(id<MTLSamplerState>)sampler {
+    if (sampler && _retainedObjects.lastObject != sampler)
+        [_retainedObjects addObject:sampler];
 }
 - (void)deferFreeTscSlot:(uint32_t)slot {
     if (slot != 0u) {

@@ -516,8 +516,7 @@ NVAirStatus nvair_validate_nir_for_nak(const nir_shader *nir,
         const uint32_t wx = nir->info.workgroup_size[0];
         const uint32_t wy = nir->info.workgroup_size[1];
         const uint32_t wz = nir->info.workgroup_size[2];
-        const uint64_t total = static_cast<uint64_t>(wx) * wy * wz;
-        if (wx == 0u || wy == 0u || wz == 0u || wz > 64u || total > 1024ull) {
+        if (!nvair_workgroup_threads(wx, wy, wz)) {
             out_err = "NAK pre-flight: invalid fixed workgroup size";
             return NVAIR_ERR_UNSUPPORTED_IR;
         }
@@ -763,12 +762,12 @@ NVAirStatus nvair_validate_qmd_for_nak(const struct nv_device_info *dev,
     const uint32_t lx = info->cs.local_size[0];
     const uint32_t ly = info->cs.local_size[1];
     const uint32_t lz = info->cs.local_size[2];
-    const uint64_t total_threads = static_cast<uint64_t>(lx) * ly * lz;
-    if (lx == 0u || ly == 0u || lz == 0u || lz > 64u || total_threads > 1024ull) {
+    const uint32_t total_threads = nvair_workgroup_threads(lx, ly, lz);
+    if (!total_threads) {
         out_err = "NAK QMD pre-flight: invalid local workgroup size";
         return NVAIR_ERR_UNSUPPORTED_IR;
     }
-    const uint32_t warps = (static_cast<uint32_t>(total_threads) + 31u) / 32u;
+    const uint32_t warps = (total_threads + 31u) / 32u;
     if (info->max_warps_per_sm < warps) {
         out_err = "NAK QMD pre-flight: max_warps_per_sm smaller than CTA warp count";
         return NVAIR_ERR_UNSUPPORTED_IR;

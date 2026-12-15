@@ -22,8 +22,6 @@ struct NVAirCompiler {
 
 namespace nvair {
 
-bool uses_air_texture_operations(const AirModule &module);
-
 struct ResultHolder {
     NVAirShaderResult pub;
     std::vector<uint8_t> code;
@@ -77,7 +75,6 @@ NVAirStatus nvair_validate_qmd_for_nak(const struct nv_device_info *dev,
 
 NVAirStatus nvair_validate_sph_for_nak(const struct nv_device_info *dev, const nir_shader *nir, std::string &out_err);
 
-void run_nak_preprocess_preserving_barriers(nir_shader *nir, const struct nak_compiler *nak);
 bool nvair_opt_compact_scratch(nir_shader *nir, ScratchLayoutInfo *layout);
 bool nvair_opt_promote_scratch(nir_shader *nir, ScratchLayoutInfo *layout, bool allow_partial = true);
 bool nvair_opt_lower_scratch_to_smem(nir_shader *nir,
@@ -96,8 +93,9 @@ struct FixedCbufReads {
 };
 
 void nvair_opt_predicate_zero_loads(nir_shader *shader, const NVAirReflection &refl, const FixedCbufReads &reads);
+void nvair_opt_conditional_accumulations(nir_shader *shader);
 void nvair_opt_pipeline_tiles(nir_shader *shader);
-void nvair_opt_strip_mine_reads(nir_shader *nir);
+void nvair_opt_strip_mine_loops(nir_shader *nir);
 void nvair_mark_dont_unroll_barrier_loops(nir_shader *nir);
 bool nir_has_loops(const nir_shader *nir);
 void split_64bit_phis_to_u32(nir_shader *nir);
