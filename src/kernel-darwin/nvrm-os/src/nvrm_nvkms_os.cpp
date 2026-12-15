@@ -83,6 +83,7 @@ struct NVKMSFlipQueue {
 struct nvkms_per_open {
     nvkms_per_open *next;
     NVKMSFlipQueue flips;
+    uint32_t bootDisplays;
     uint32_t primaryHwHead[NVKMS_KAPI_MAX_HEADS];
     void *nvkmsData;
     struct NvKmsKapiDevice *kapiDevice;
@@ -339,6 +340,12 @@ static nvkms_per_open *findKapiOpenLocked(struct NvKmsKapiDevice *device) {
         }
     }
     return nullptr;
+}
+
+uint32_t getNvkmsBootDisplays(struct NvKmsKapiDevice *device) {
+    NVScopedLock guard(getNvkmsLock());
+    auto *open = findKapiOpenLocked(device);
+    return open && !open->closing ? open->bootDisplays : 0U;
 }
 
 uint32_t getNvkmsPrimaryHwHead(struct NvKmsKapiDevice *device, uint32_t apiHead) {
@@ -1366,6 +1373,10 @@ NvBool nvkms_ioctl_from_kapi(struct nvkms_per_open *popen, NvU32 cmd, void *para
     const NvBool ok = (popen->nvkmsData != nullptr)
                           ? nvKmsIoctl(popen->nvkmsData, cmd, reinterpret_cast<NvU64>(params_address), params_size)
                           : NV_FALSE;
+    if (ok && cmd == NVKMS_IOCTL_QUERY_DISP && params_size == sizeof(NvKmsQueryDispParams)) {
+        const auto &reply = static_cast<const NvKmsQueryDispParams *>(params_address)->reply;
+        popen->bootDisplays = nvDpyIdListToNvU32(reply.bootDpys);
+    }
     if (ok && cmd == NVKMS_IOCTL_SET_MODE && params_size == sizeof(NvKmsSetModeParams)) {
         recordNvkmsHeadRouting(popen, *static_cast<const NvKmsSetModeParams *>(params_address));
     }

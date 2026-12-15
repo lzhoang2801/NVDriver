@@ -434,7 +434,9 @@ bool adapterOwnsBootConsole(const NVRMOpenAdapter *adapter, PE_Video *outConsole
         return false;
     }
 
-    const uint64_t cBase = static_cast<uint64_t>(info.v_baseAddr);
+    // The low two bits describe the console mapping and are not part of its physical address.
+    info.v_baseAddr &= ~3UL;
+    const uint64_t cBase = info.v_baseAddr;
     const bool inBar1 = bar1 != 0 && bar1Len != 0 && cBase >= bar1 && cBase < (bar1 + bar1Len);
     const bool inBar2 = bar2 != 0 && bar2Len >= 0x1000000ULL && cBase == (bar2 + 0x1000000ULL);
     if (!inBar1 && !inBar2) {

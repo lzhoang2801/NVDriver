@@ -80,8 +80,10 @@ private:
     uint32_t _modeCount = 0;
     NVDetailedModeEntry *_detailedModes = nullptr;
     uint32_t _detailedModeCount = 0;
+    NVDetailedModeEntry _currentDetailed {};
     IODisplayModeID _currentModeId = kOfflineModeId;
     IOIndex _currentDepth = 0;
+    uint32_t _scanoutPitch = 0;
     NvKmsKapiDisplay _displayHandle = 0;
     NvKmsKapiConnector _connectorHandle = 0;
     uint32_t _portId = 0;
@@ -142,9 +144,13 @@ private:
     void restorePanelLevelLocked();
     void applyTopologySnapshot(const NVDisplayTopologySnapshot &snap, bool *outChanged);
     void refreshDisplayState(NvKmsKapiDisplay filterDisplay, bool notifyListeners, bool forceNotify = false);
+    const NVDisplayModeEntry *currentModeLocked() const;
     const NVDisplayModeEntry *findModeLocked(IODisplayModeID displayMode) const;
     const NVDetailedModeEntry *findDetailedModeLocked(IODisplayModeID displayMode) const;
-    IOReturn applyNvkmsMode(const NVDisplayModeEntry &entry, IOIndex depth, NVHeadTeardownHandles &td);
+    IOReturn applyNvkmsMode(const NVDisplayModeEntry &entry,
+                            IOIndex depth,
+                            NVHeadTeardownHandles &td,
+                            bool restore = false);
     IOReturn applyNvkmsDpms(bool dpmsOff, NVHeadTeardownHandles &td);
     IOReturn commitOlutUpdate();
     void refreshLinkColor();

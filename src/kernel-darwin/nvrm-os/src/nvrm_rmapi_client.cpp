@@ -32,6 +32,7 @@ extern NvBool NV_API_CALL os_is_administrator(void);
 #include <class/cl0070.h>
 #include <class/cl0071.h>
 #include <class/cl0073.h>
+#include <class/cl0076.h>
 #include <class/cl0080.h>
 #include <class/cl2080.h>
 #include <class/cl402c.h>
@@ -3509,6 +3510,58 @@ IOReturn nvkmsDisplayGetHeadInfo(NVRMOpenAdapter *adapter, uint32_t headIndex, N
     return kIOReturnSuccess;
 }
 
+static NvKmsKapiMemory *importRmMemory(NVRMOpenAdapter *adapter,
+                                       NvKmsKapiDevice *dev,
+                                       NvHandle handle,
+                                       uint64_t bytes,
+                                       const NvKmsKapiPrivSurfaceParams &layout) {
+    nv_file_private_t *file = nullptr;
+    const NvS32 fd = allocKernelExportFd(&file);
+    if (fd < 0 || !file) {
+        return nullptr;
+    }
+    NvKmsKapiMemory *memory = nullptr;
+    NV0000_CTRL_OS_UNIX_EXPORT_OBJECT_TO_FD_PARAMS expParams {};
+    expParams.fd = fd;
+    expParams.object.type = NV0000_CTRL_OS_UNIX_EXPORT_OBJECT_TYPE_RM;
+    auto &obj = expParams.object.data.rmObject;
+    obj.hDevice = adapter->rmDevice;
+    obj.hParent = adapter->rmDevice;
+    obj.hObject = handle;
+    if (rmControl(adapter->rmClient,
+                  adapter->rmClient,
+                  NV0000_CTRL_CMD_OS_UNIX_EXPORT_OBJECT_TO_FD,
+                  &expParams,
+                  sizeof(expParams)) == NV_OK) {
+        NvKmsKapiPrivImportMemoryParams args {};
+        args.memFd = fd;
+        args.surfaceParams = layout;
+        setKernelKapiCopyinRange(&args, sizeof(args));
+        memory = adapter->nvkmsKapiTable.importMemory(dev, bytes, reinterpret_cast<uintptr_t>(&args), sizeof(args));
+        clearKernelKapiCopyinRange();
+    }
+    rm_cleanup_file_private(nullptr, getControlState(), file);
+    releaseKernelExportFd(fd);
+    return memory;
+}
+
+NvKmsKapiMemory *nvkmsImportConsole(NVRMOpenAdapter *adapter, NvKmsKapiDevice *dev, uint64_t size) {
+    if (!__atomic_load_n(&adapter->rmClientReady, __ATOMIC_ACQUIRE) || !adapter->nvkmsKapiTable.importMemory) {
+        return nullptr;
+    }
+    const NvHandle handle = rmAllocHandle(adapter);
+    if (rmAllocObj(adapter->rmClient, adapter->rmDevice, handle, NV01_MEMORY_FRAMEBUFFER_CONSOLE, nullptr, 0) !=
+        NV_OK) {
+        return nullptr;
+    }
+    // Import duplicates the reserved console allocation into NVKMS before the temporary handle is released.
+    NvKmsKapiPrivSurfaceParams layout {};
+    layout.layout = NvKmsSurfaceMemoryLayoutPitch;
+    auto *memory = importRmMemory(adapter, dev, handle, size, layout);
+    rmFreeObj(adapter->rmClient, adapter->rmDevice, handle);
+    return memory;
+}
+
 IOReturn nvkmsDisplaySurfaceCreate(NVRMOpenAdapter *adapter,
                                    const NVRMDisplaySurfaceDesc *desc,
                                    NVRMDisplaySurfaceHandle **outSurface) {
@@ -3543,42 +3596,17 @@ IOReturn nvkmsDisplaySurfaceCreate(NVRMOpenAdapter *adapter,
     NVRMMemoryHandle *retainedRm = nullptr;
 
     if (desc->rmMemory != nullptr && desc->rmMemory->hMemory != 0 && kapi.importMemory != nullptr) {
-        nv_file_private_t *exportNvfp = nullptr;
-        const NvS32 exportFd = allocKernelExportFd(&exportNvfp);
-        if (exportFd >= 0 && exportNvfp != nullptr) {
-            NV0000_CTRL_OS_UNIX_EXPORT_OBJECT_TO_FD_PARAMS expParams {};
-            expParams.fd = exportFd;
-            expParams.object.type = NV0000_CTRL_OS_UNIX_EXPORT_OBJECT_TYPE_RM;
-            expParams.object.data.rmObject.hDevice = adapter->rmDevice;
-            expParams.object.data.rmObject.hParent = adapter->rmDevice;
-            expParams.object.data.rmObject.hObject = desc->rmMemory->hMemory;
-            if (rmControl(adapter->rmClient,
-                          adapter->rmClient,
-                          NV0000_CTRL_CMD_OS_UNIX_EXPORT_OBJECT_TO_FD,
-                          &expParams,
-                          sizeof(expParams)) == NV_OK) {
-                struct NvKmsKapiPrivImportMemoryParams impParams {};
-                impParams.memFd = exportFd;
-                impParams.surfaceParams.layout =
-                    desc->blockLinear ? NvKmsSurfaceMemoryLayoutBlockLinear : NvKmsSurfaceMemoryLayoutPitch;
-                if (desc->blockLinear) {
-                    impParams.surfaceParams.blockLinear.log2GobsPerBlock.y = desc->log2GobsPerBlockY;
-                    impParams.surfaceParams.blockLinear.pitchInBlocks = (desc->planePitches[0] >> 6);
-                    impParams.surfaceParams.blockLinear.genericMemory = desc->genericMemory ? NV_TRUE : NV_FALSE;
-                }
-                setKernelKapiCopyinRange(&impParams, sizeof(impParams));
-                kapiMem = kapi.importMemory(dev,
-                                            desc->rmMemory->sizeBytes,
-                                            static_cast<NvU64>(reinterpret_cast<uintptr_t>(&impParams)),
-                                            sizeof(impParams));
-                clearKernelKapiCopyinRange();
-                if (kapiMem != nullptr) {
-                    rmMemoryRetain(desc->rmMemory);
-                    retainedRm = desc->rmMemory;
-                }
-            }
-            rm_cleanup_file_private(nullptr, getControlState(), exportNvfp);
-            releaseKernelExportFd(exportFd);
+        NvKmsKapiPrivSurfaceParams layout {};
+        layout.layout = desc->blockLinear ? NvKmsSurfaceMemoryLayoutBlockLinear : NvKmsSurfaceMemoryLayoutPitch;
+        if (desc->blockLinear) {
+            layout.blockLinear.log2GobsPerBlock.y = desc->log2GobsPerBlockY;
+            layout.blockLinear.pitchInBlocks = desc->planePitches[0] >> 6;
+            layout.blockLinear.genericMemory = desc->genericMemory ? NV_TRUE : NV_FALSE;
+        }
+        kapiMem = importRmMemory(adapter, dev, rm->hMemory, bytes, layout);
+        if (kapiMem) {
+            rmMemoryRetain(desc->rmMemory);
+            retainedRm = desc->rmMemory;
         }
     }
 
@@ -4013,30 +4041,49 @@ void nvkmsDisplayUnregisterHeadCb(NVRMOpenAdapter *adapter,
     IOSimpleLockUnlockEnableInterrupt(adapter->eventLock, s);
 }
 
-static bool repeatPrimary(const NVRMHeadDisplayState &head, NvKmsKapiHeadRequestedConfig &hc) {
+bool nvkmsConfigurePrimary(const NVRMHeadDisplayState &head, NvKmsKapiHeadRequestedConfig &hc, bool modeset) {
     const auto idx = NVKMS_KAPI_LAYER_PRIMARY_IDX;
     const auto *cached = head.activeCachedSurf[idx];
-    auto &lc = hc.layerRequestedConfig[idx];
-    const auto &view = head.primaryViewport;
-    lc.config.surface = cached ? cached->surf : head.scanoutSurf;
-    if (!lc.config.surface) {
+    auto &primary = hc.layerRequestedConfig[idx];
+    auto &c = primary.config;
+    c.surface = cached ? cached->surf : head.scanoutSurf;
+    if (!c.surface) {
         return false;
     }
-    lc.config.compParams.compMode = NVKMS_COMPOSITION_BLENDING_MODE_OPAQUE;
-    lc.config.minPresentInterval = 1U;
-    lc.config.srcX = view.srcX;
-    lc.config.srcY = view.srcY;
-    lc.config.srcWidth = view.srcWidth;
-    lc.config.srcHeight = view.srcHeight;
-    lc.config.dstX = view.dstX;
-    lc.config.dstY = view.dstY;
-    lc.config.dstWidth = view.dstWidth;
-    lc.config.dstHeight = view.dstHeight;
-    lc.flags.surfaceChanged = NV_TRUE;
-    lc.flags.srcXYChanged = NV_TRUE;
-    lc.flags.srcWHChanged = NV_TRUE;
-    lc.flags.dstXYChanged = NV_TRUE;
-    lc.flags.dstWHChanged = NV_TRUE;
+    const auto &plane = head.primaryPlane;
+    c.compParams = plane.compParams;
+    c.minPresentInterval = 1U;
+    c.srcX = plane.srcX;
+    c.srcY = plane.srcY;
+    c.srcWidth = plane.srcWidth;
+    c.srcHeight = plane.srcHeight;
+    c.dstX = plane.dstX;
+    c.dstY = plane.dstY;
+    c.dstWidth = plane.dstWidth;
+    c.dstHeight = plane.dstHeight;
+    if (!modeset) {
+        primary.flags.surfaceChanged = NV_TRUE;
+        primary.flags.srcXYChanged = NV_TRUE;
+        primary.flags.srcWHChanged = NV_TRUE;
+        primary.flags.dstXYChanged = NV_TRUE;
+        primary.flags.dstWHChanged = NV_TRUE;
+        return true;
+    }
+    // A modeset reloads color state without replaying the old flip's synchronization.
+    c.inputTf = plane.inputTf;
+    c.inputColorSpace = plane.inputColorSpace;
+    c.inputColorRange = plane.inputColorRange;
+    if (head.layerFmtSwapActive[idx]) {
+        c.matrixOverrides.fmtCtm =
+            makeSwapRbCscMatrix(cached && cached->pixelFormat == NVRM_DISPLAY_FMT_X2B10G10R10_XR);
+        c.matrixOverrides.enabled.fmtCtm = NV_TRUE;
+    }
+    if (head.ilutEnabled) {
+        c.ilut.enabled = NV_TRUE;
+        c.ilut.lutSurface = head.ilutSurf[head.ilutSlot];
+        c.ilut.vssSegments = head.ilutVssSegments;
+        c.ilut.lutEntries = head.ilutEntries;
+    }
     return true;
 }
 
@@ -4065,7 +4112,8 @@ IOReturn nvkmsCommitAuxLocked(NVRMOpenAdapter *adapter, uint32_t headIndex, stru
         return kIOReturnSuccess;
     }
     IOReturn rc = kIOReturnSuccess;
-    if (needsFlip && (!adapter->flipEventsEnabled || !repeatPrimary(head, hc) || !armNvkmsFlip(dev, headIndex))) {
+    if (needsFlip &&
+        (!adapter->flipEventsEnabled || !nvkmsConfigurePrimary(head, hc, false) || !armNvkmsFlip(dev, headIndex))) {
         rc = kIOReturnNotReady;
     } else if (needsFlip || (cc.surface && cc.flags.dstXYChanged)) {
         if (needsFlip) {
@@ -4345,7 +4393,7 @@ IOReturn nvkmsDisplayFlipEx(NVRMOpenAdapter *adapter, const NVRMDisplayFlipReque
     bool primaryColorOnlyUpdated = false;
     if (!layerTouched[NVKMS_KAPI_LAYER_PRIMARY_IDX] && (req->hasCscMatrix || havePreLut || req->hasPostLut)) {
         const uint32_t pIdx = NVKMS_KAPI_LAYER_PRIMARY_IDX;
-        if (!repeatPrimary(head, hc)) {
+        if (!nvkmsConfigurePrimary(head, hc, false)) {
             IOLockUnlock(adapter->displayFlipLock);
             return kIOReturnNotReady;
         }

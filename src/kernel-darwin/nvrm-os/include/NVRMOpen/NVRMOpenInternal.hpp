@@ -282,7 +282,11 @@ struct NVRMHeadDisplayState {
         NvU16 srcX, srcY, srcWidth, srcHeight;
         NvS16 dstX, dstY;
         NvU16 dstWidth, dstHeight;
-    } primaryViewport;
+        decltype(NvKmsKapiLayerConfig::compParams) compParams;
+        NvKmsInputTf inputTf;
+        NvKmsInputColorSpace inputColorSpace;
+        NvKmsInputColorRange inputColorRange;
+    } primaryPlane;
 
     uint32_t nextOlutSlot() const { return (olutSlot + 1U) % kAuxSlots; }
     uint32_t nextCursorSlot() const { return (cursor.slot + 1U) % kAuxSlots; }
@@ -334,16 +338,26 @@ struct NVRMHeadDisplayState {
             olutVssSegments = lut.vssSegments;
         }
         const auto &primary = hc.layerRequestedConfig[NVKMS_KAPI_LAYER_PRIMARY_IDX];
-        if (primary.flags.surfaceChanged && primary.config.surface) {
-            const auto &c = primary.config;
-            primaryViewport.srcX = c.srcX;
-            primaryViewport.srcY = c.srcY;
-            primaryViewport.srcWidth = c.srcWidth;
-            primaryViewport.srcHeight = c.srcHeight;
-            primaryViewport.dstX = c.dstX;
-            primaryViewport.dstY = c.dstY;
-            primaryViewport.dstWidth = c.dstWidth;
-            primaryViewport.dstHeight = c.dstHeight;
+        const auto &c = primary.config;
+        if (hc.flags.modeChanged || primary.flags.inputTfChanged) {
+            primaryPlane.inputTf = c.inputTf;
+        }
+        if (hc.flags.modeChanged || primary.flags.inputColorSpaceChanged) {
+            primaryPlane.inputColorSpace = c.inputColorSpace;
+        }
+        if (hc.flags.modeChanged || primary.flags.inputColorRangeChanged) {
+            primaryPlane.inputColorRange = c.inputColorRange;
+        }
+        if (primary.flags.surfaceChanged && c.surface) {
+            primaryPlane.compParams = c.compParams;
+            primaryPlane.srcX = c.srcX;
+            primaryPlane.srcY = c.srcY;
+            primaryPlane.srcWidth = c.srcWidth;
+            primaryPlane.srcHeight = c.srcHeight;
+            primaryPlane.dstX = c.dstX;
+            primaryPlane.dstY = c.dstY;
+            primaryPlane.dstWidth = c.dstWidth;
+            primaryPlane.dstHeight = c.dstHeight;
         }
         if (hc.flags.modeChanged || primary.flags.ilutChanged) {
             const auto &lut = primary.config.ilut;
@@ -498,6 +512,7 @@ void releaseGlobalNvkms();
 
 IOLock *getKernelMapLock();
 IOLock *getNvkmsLock();
+uint32_t getNvkmsBootDisplays(struct NvKmsKapiDevice *device);
 uint32_t getNvkmsPrimaryHwHead(struct NvKmsKapiDevice *device, uint32_t apiHead);
 bool armNvkmsFlip(struct NvKmsKapiDevice *device, uint32_t head);
 bool currentNvkmsFlip(struct NvKmsKapiDevice *device, uint32_t head);
@@ -649,11 +664,13 @@ IOReturn nvkmsDisplayFlip(NVRMOpenAdapter *adapter, const NVRMDisplayFlipRequest
 bool nvkmsDisplayIsFlipPending(NVRMOpenAdapter *adapter, uint32_t headIndex);
 IOReturn nvkmsDisplayGetHeadForFramebuffer(NVRMOpenAdapter *adapter, const void *ioFramebuffer, uint32_t *outHeadIndex);
 IOReturn nvkmsDisplayGetHeadInfo(NVRMOpenAdapter *adapter, uint32_t headIndex, NVRMDisplayHeadInfo *outInfo);
+NvKmsKapiMemory *nvkmsImportConsole(NVRMOpenAdapter *adapter, NvKmsKapiDevice *dev, uint64_t size);
 IOReturn nvkmsDisplaySurfaceCreate(NVRMOpenAdapter *adapter,
                                    const NVRMDisplaySurfaceDesc *desc,
                                    NVRMDisplaySurfaceHandle **outSurface);
 void nvkmsDisplaySurfaceRetain(NVRMDisplaySurfaceHandle *surface);
 void nvkmsDisplaySurfaceDestroy(NVRMOpenAdapter *adapter, NVRMDisplaySurfaceHandle *surface);
+bool nvkmsConfigurePrimary(const NVRMHeadDisplayState &head, NvKmsKapiHeadRequestedConfig &hc, bool modeset);
 IOReturn nvkmsCommitAuxLocked(NVRMOpenAdapter *adapter, uint32_t headIndex, struct NvKmsKapiDevice *dev);
 IOReturn nvkmsDisplayFlipEx(NVRMOpenAdapter *adapter, const NVRMDisplayFlipRequestEx *req);
 uint64_t nvkmsDisplayGetCompletedFlipSeq(NVRMOpenAdapter *adapter, uint32_t headIndex);
