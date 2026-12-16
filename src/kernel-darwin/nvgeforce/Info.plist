@@ -23,6 +23,7 @@
 	<key>GPUCompanionBundles</key>
 	<array>
 		<string>NVMTLDriver.bundle</string>
+		<string>NVGLDriver.bundle</string>
 	</array>
 	<key>IOKitPersonalities</key>
 	<dict>
@@ -46,7 +47,7 @@
 				<true/>
 			</dict>
 			<key>IOGLBundleName</key>
-			<string>AppleMetalOpenGLRenderer</string>
+			<string>NVGLDriver</string>
 			<key>IOProviderClass</key>
 			<string>IOPCIDevice</string>
 			<key>MetalPluginClassName</key>

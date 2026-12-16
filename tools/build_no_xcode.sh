@@ -155,6 +155,10 @@ xcrun clang++ -arch x86_64 -mmacosx-version-min=$MINOS -isysroot "$SDKROOT" -bun
 install_name_tool -change "@rpath/libnvair2nak.dylib" "@rpath/libnvair2nak.dylib" "$BND/Contents/MacOS/NVMTLDriver"
 subst_plist "$M/Info.plist" "$BND/Contents/Info.plist" NVMTLDriver com.lzhoang2801.NVMTLDriver NVMTLDriver
 
+echo "=== NVGLDriver.bundle (Zero-Metal Native OpenGL Driver)"
+MINOS="$MINOS" VER="$VER" bash "$PROJ/tools/build_nvgl.sh"
+GLBND="$B/NVGLDriver/NVGLDriver.bundle"
+
 echo "=== strip + ad-hoc sign + package"
 mkdir -p "$B/dist"
 for k in NVRMOpen NVGeForce; do
@@ -166,4 +170,7 @@ strip -x "$BND/Contents/MacOS/NVMTLDriver"; strip -x "$BND/Contents/Frameworks/l
 codesign -f -s - --timestamp=none "$BND/Contents/Frameworks/libnvair2nak.dylib"
 codesign -f -s - --timestamp=none "$BND"
 rm -rf "$B/dist/NVMTLDriver.bundle"; ditto "$BND" "$B/dist/NVMTLDriver.bundle"
+strip -x "$GLBND/Contents/MacOS/NVGLDriver"
+codesign -f -s - --timestamp=none "$GLBND"
+rm -rf "$B/dist/NVGLDriver.bundle"; ditto "$GLBND" "$B/dist/NVGLDriver.bundle"
 echo "DONE -> $B/dist"; ls -la "$B/dist"

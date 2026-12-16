@@ -3196,12 +3196,14 @@ void NVAccelerator::applyAcceleratorProperties() {
 
     int disableMetal = (_pciDevice != nullptr && _pciDevice->getProperty("disable-metal") != nullptr) ? 1 : 0;
     PE_parse_boot_argn("-nvnomtl", &disableMetal, sizeof(disableMetal));
+    int useMetalGL = 0;
+    PE_parse_boot_argn("-nvglmetal", &useMetalGL, sizeof(useMetalGL));
     if (disableMetal) {
         removeProperty("IOGLBundleName");
         removeProperty("MetalPluginClassName");
         removeProperty("MetalPluginName");
     } else {
-        setProperty("IOGLBundleName", "AppleMetalOpenGLRenderer");
+        setProperty("IOGLBundleName", useMetalGL ? "AppleMetalOpenGLRenderer" : "NVGLDriver");
         setProperty("MetalPluginName", "NVMTLDriver");
         setProperty("MetalPluginClassName", "NVMTLDevice");
     }

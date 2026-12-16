@@ -1058,16 +1058,23 @@ bool nvmtl_emit_render_pass_begin(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, 
                    .use_viewport_clip0 = USE_VIEWPORT_CLIP0_FALSE,
                });
 
+        uint32_t clr_x0 = rp->use_clear_rect ? rp->clear_x : 0u;
+        uint32_t clr_y0 = rp->use_clear_rect ? rp->clear_y : 0u;
+        uint32_t clr_x1 = rp->use_clear_rect ? (rp->clear_x + rp->clear_width) : rp->render_width;
+        uint32_t clr_y1 = rp->use_clear_rect ? (rp->clear_y + rp->clear_height) : rp->render_height;
+        if (clr_x1 > rp->render_width) clr_x1 = rp->render_width;
+        if (clr_y1 > rp->render_height) clr_y1 = rp->render_height;
+
         P_MTHD(&p, NV9097, SET_CLEAR_RECT_HORIZONTAL);
         P_NV9097_SET_CLEAR_RECT_HORIZONTAL(&p,
                                            {
-                                               .xmin = 0u,
-                                               .xmax = rp->render_width,
+                                               .xmin = clr_x0,
+                                               .xmax = clr_x1,
                                            });
         P_NV9097_SET_CLEAR_RECT_VERTICAL(&p,
                                          {
-                                             .ymin = 0u,
-                                             .ymax = rp->render_height,
+                                             .ymin = clr_y0,
+                                             .ymax = clr_y1,
                                          });
 
         if (clear_z) {
@@ -1265,6 +1272,8 @@ typedef struct VertexAttribFmt {
 } VertexAttribFmt;
 
 static VertexAttribFmt decode_mtl_vertex_format(uint32_t fmt) {
+    bool scaled = (fmt & 0x100u) != 0u;
+    fmt &= ~0x100u;
     VertexAttribFmt out = {
         NV9097_SET_VERTEX_ATTRIBUTE_A_COMPONENT_BIT_WIDTHS_R32_G32_B32_A32,
         NV9097_SET_VERTEX_ATTRIBUTE_A_NUMERICAL_TYPE_NUM_FLOAT,
@@ -1479,6 +1488,13 @@ static VertexAttribFmt decode_mtl_vertex_format(uint32_t fmt) {
         break;
     default:
         break;
+    }
+    if (scaled) {
+        if (out.num_type == NV9097_SET_VERTEX_ATTRIBUTE_A_NUMERICAL_TYPE_NUM_UINT) {
+            out.num_type = NV9097_SET_VERTEX_ATTRIBUTE_A_NUMERICAL_TYPE_NUM_USCALED;
+        } else if (out.num_type == NV9097_SET_VERTEX_ATTRIBUTE_A_NUMERICAL_TYPE_NUM_SINT) {
+            out.num_type = NV9097_SET_VERTEX_ATTRIBUTE_A_NUMERICAL_TYPE_NUM_SSCALED;
+        }
     }
     return out;
 }

@@ -392,6 +392,11 @@ typedef struct NVMTLRenderPassDesc {
     uint8_t sample_pos_y[8];
     NVMTLColorAttachmentHW color[NVMTL_MAX_COLOR_TARGETS];
     NVMTLDepthStencilAttachmentHW depth_stencil;
+    bool use_clear_rect;
+    uint32_t clear_x;
+    uint32_t clear_y;
+    uint32_t clear_width;
+    uint32_t clear_height;
 } NVMTLRenderPassDesc;
 
 typedef struct NVMTLBlendAttachmentHW {

@@ -18,6 +18,18 @@
 			name = NVMesaNAK;
 			productName = NVMesaNAK;
 		};
+		DD10000130D0000100112201 /* NVGLDriver */ = {
+			isa = PBXAggregateTarget;
+			buildConfigurationList = DD10000230D0000100112202 /* Build configuration list for PBXAggregateTarget "NVGLDriver" */;
+			buildPhases = (
+				DD10000530D0000100112205 /* Build NVGLDriver */,
+			);
+			dependencies = (
+				DD10000730D0000100112207 /* PBXTargetDependency */,
+			);
+			name = NVGLDriver;
+			productName = NVGLDriver;
+		};
 		CCF435D230C6459900B7FB76 /* NVOGKMCore */ = {
 			isa = PBXAggregateTarget;
 			buildConfigurationList = CCF435D330C6459900B7FB76 /* Build configuration list for PBXAggregateTarget "NVOGKMCore" */;
@@ -71,6 +83,13 @@
 			proxyType = 1;
 			remoteGlobalIDString = CCF435D730C6459900B7FB76;
 			remoteInfo = NVRMOpen;
+		};
+		DD10000630D0000100112206 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = CCF435CE30C6459900B7FB76 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = CC6641D930C67DF00031E87D;
+			remoteInfo = NVMesaNAK;
 		};
 /* End PBXContainerItemProxy section */
 
@@ -415,6 +434,9 @@
 					CCF435E130C6459900B7FB76 = {
 						CreatedOnToolsVersion = 15.0;
 					};
+					DD10000130D0000100112201 = {
+						CreatedOnToolsVersion = 15.0;
+					};
 				};
 			};
 			buildConfigurationList = CCF435CF30C6459900B7FB76 /* Build configuration list for PBXProject "NVDriver" */;
@@ -436,6 +458,7 @@
 				CC6641D930C67DF00031E87D /* NVMesaNAK */,
 				CC6641DE30C67DF00031E87D /* NVAir2Nak */,
 				CC83080930C690A3002A95C0 /* NVMTLDriver */,
+				DD10000130D0000100112201 /* NVGLDriver */,
 				9B89C74130CE07CB00249415 /* NVVADriver */,
 			);
 		};
@@ -612,6 +635,21 @@
 			shellPath = /bin/bash;
 			shellScript = "set -euo pipefail\ncd \"${TARGET_BUILD_DIR}\"\n\ndist=(\"$FULL_PRODUCT_NAME\")\nif [ -d \"$DWARF_DSYM_FILE_NAME\" ]; then dist+=(\"$DWARF_DSYM_FILE_NAME\"); fi\n\narchive=\"${TARGET_NAME}-${MODULE_VERSION}-$(echo $CONFIGURATION | tr /a-z/ /A-Z/).zip\"\nout_dir=\"${PROJECT_DIR}/build/${CONFIGURATION}\"\nmkdir -p \"${out_dir}\"\nrm -f \"${out_dir}/${archive}\"\nif [ \"$CONFIGURATION\" == \"Release\" ]; then\n  strip -x -T \"${EXECUTABLE_PATH}\" &>/dev/null || strip -x \"${EXECUTABLE_PATH}\"\nfi\nif [ -n \"${SIGNING_IDENTITY:-}\" ]; then\n  /usr/bin/codesign -f -s \"${SIGNING_IDENTITY}\" --timestamp=none \"${FULL_PRODUCT_NAME}\"\n  /usr/bin/codesign --verify --deep --strict --verbose=1 \"${FULL_PRODUCT_NAME}\"\nfi\nzip -qry -FS \"${out_dir}/${archive}\" \"${dist[@]}\"\n";
 		};
+		DD10000530D0000100112205 /* Build NVGLDriver */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputPaths = (
+			);
+			name = "Build NVGLDriver";
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/bash;
+			shellScript = "set -euo pipefail\narchive=\"NVGLDriver-${MODULE_VERSION}-$(echo $CONFIGURATION | tr /a-z/ /A-Z/).zip\"\nout_dir=\"${PROJECT_DIR}/build/${CONFIGURATION}\"\nCONFIGURATION=\"${CONFIGURATION}\" \\\nMINOS=\"${MACOSX_DEPLOYMENT_TARGET}\" \\\nMESA_NAK_LIB_DIR=\"${MESA_NAK_LIB_DIR}\" \\\nOUT_DIR=\"${BUILD_DIR}/${CONFIGURATION}/NVGLDriver\" \\\nSIGNING_IDENTITY=\"${SIGNING_IDENTITY:-}\" \\\nARCHIVE_ZIP=\"${out_dir}/${archive}\" \\\n/bin/bash \"${PROJECT_DIR}/tools/build_nvgl.sh\"\n";
+		};
 /* End PBXShellScriptBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
@@ -677,6 +715,11 @@
 			isa = PBXTargetDependency;
 			target = CCF435D730C6459900B7FB76 /* NVRMOpen */;
 			targetProxy = CCF435EC30C6459900B7FB76 /* PBXContainerItemProxy */;
+		};
+		DD10000730D0000100112207 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = CC6641D930C67DF00031E87D /* NVMesaNAK */;
+			targetProxy = DD10000630D0000100112206 /* PBXContainerItemProxy */;
 		};
 /* End PBXTargetDependency section */
 
@@ -1696,6 +1739,24 @@
 			};
 			name = Release;
 		};
+		DD10000330D0000100112203 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				MACOSX_DEPLOYMENT_TARGET = 13.0;
+				MODULE_VERSION = 1.0.0;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+			};
+			name = Debug;
+		};
+		DD10000430D0000100112204 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				MACOSX_DEPLOYMENT_TARGET = 13.0;
+				MODULE_VERSION = 1.0.0;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+			};
+			name = Release;
+		};
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
@@ -1767,6 +1828,15 @@
 			buildConfigurations = (
 				CCF435E330C6459900B7FB76 /* Debug */,
 				CCF435E430C6459900B7FB76 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		DD10000230D0000100112202 /* Build configuration list for PBXAggregateTarget "NVGLDriver" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				DD10000330D0000100112203 /* Debug */,
+				DD10000430D0000100112204 /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;
