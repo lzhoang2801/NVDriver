@@ -1,4 +1,0 @@
-frame 0 showex=0 profile=0 key=1 show=1 er=0 intra=0 refresh=255 w=1024 h=136 depth=8 ref=0,0,0 bias=0,0,0 hp=0 interp=0 rctx=1 par=1 ctx=0 reset=0 lf=3 sharp=0 q=46 dq=0,0,0 seg=0 segmap=0 segtemp=0 segdata=0 tcols=2 trows=0 comp=192 unc=18
-frame 1 showex=0 profile=0 key=0 show=1 er=0 intra=0 refresh=1 w=1024 h=136 depth=8 ref=0,1,2 bias=0,0,0 hp=1 interp=4 rctx=1 par=1 ctx=0 reset=0 lf=3 sharp=0 q=92 dq=0,0,0 seg=0 segmap=0 segtemp=0 segdata=0 tcols=2 trows=0 comp=92 unc=10
-frame 2 showex=0 profile=0 key=0 show=1 er=0 intra=0 refresh=1 w=1024 h=136 depth=8 ref=0,1,2 bias=0,0,0 hp=1 interp=4 rctx=1 par=1 ctx=0 reset=0 lf=3 sharp=0 q=177 dq=0,0,0 seg=0 segmap=0 segtemp=0 segdata=0 tcols=2 trows=0 comp=18 unc=10
-frame 3 showex=0 profile=0 key=0 show=1 er=0 intra=0 refresh=1 w=1024 h=136 depth=8 ref=0,1,2 bias=0,0,0 hp=1 interp=4 rctx=1 par=1 ctx=0 reset=0 lf=8 sharp=0 q=192 dq=0,0,0 seg=0 segmap=0 segtemp=0 segdata=0 tcols=2 trows=0 comp=14 unc=10
