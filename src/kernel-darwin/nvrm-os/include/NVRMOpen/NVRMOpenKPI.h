@@ -20,7 +20,7 @@ extern "C" {
 #define NVRM_EXPORT __attribute__((visibility("default")))
 #endif
 
-#define NVRM_OPEN_KPI_VERSION 11U
+#define NVRM_OPEN_KPI_VERSION 12U
 
 #define NVRM_EVENT_MASK_FIFO_COMPLETE (1U << 0)
 #define NVRM_EVENT_MASK_RC_ERROR (1U << 31)
@@ -381,6 +381,8 @@ typedef struct NVRMGpuTelemetry {
     uint32_t memUtilPct;
     uint64_t totalVramBytes;
     uint64_t freeVramBytes;
+    uint32_t nvdecUtilPct;
+    uint32_t nvencUtilPct;
 } NVRMGpuTelemetry;
 
 NVRM_EXPORT void nvrm_kpi_get_power_source(NVRMOpenAdapter *adapter, bool *outAcPlugged, bool *outBatteryPresent);

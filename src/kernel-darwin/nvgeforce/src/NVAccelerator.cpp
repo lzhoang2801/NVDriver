@@ -899,6 +899,7 @@ void NVAccelerator::writeTelemetryStats(OSDictionary *dict) {
     if (dict == nullptr || _rmAdapter == nullptr) {
         return;
     }
+    static_assert(sizeof(NVRMGpuTelemetry) == 64);
     NVRMGpuTelemetry tel {};
     if (nvrm_kpi_get_live_telemetry(_rmAdapter, &tel) != kIOReturnSuccess) {
         return;
@@ -907,6 +908,8 @@ void NVAccelerator::writeTelemetryStats(OSDictionary *dict) {
     if ((tel.validMask & NVRM_TELEMETRY_VALID_UTIL) != 0) {
         setDictNumber32(dict, "Device Utilization %", tel.gpuUtilPct);
         setDictNumber32(dict, "Memory Utilization %", tel.memUtilPct);
+        setDictNumber32(dict, "NVDEC Utilization %", tel.nvdecUtilPct);
+        setDictNumber32(dict, "NVENC Utilization %", tel.nvencUtilPct);
     }
     if ((tel.validMask & NVRM_TELEMETRY_VALID_CLOCKS) != 0) {
         if (tel.gpcClkKHz != 0) {
