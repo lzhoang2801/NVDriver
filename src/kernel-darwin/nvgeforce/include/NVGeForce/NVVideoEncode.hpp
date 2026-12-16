@@ -12,9 +12,21 @@ enum NVEncodeRate : uint32_t { kNVEncodeCQP, kNVEncodeVBR, kNVEncodeCBR };
 struct NVEncodePicture {
     uint32_t codec, width, height, depth, profile, level, cabac;
     uint32_t idr, qp, reference, capacity;
-    uint32_t rate, fps, gop, bitrate, peak, vbv, reserved;
+    uint32_t rate, fps, gop, bitrate, peak, vbv, nonReference;
 };
 static_assert(sizeof(NVEncodePicture) == 72);
+
+struct NVEncodeHistory {
+    uint32_t skipped;
+    uint32_t gap;
+
+    void advance(const NVEncodePicture &p) {
+        if (p.idr)
+            skipped = 0;
+        skipped += p.nonReference;
+        gap = p.nonReference ? gap + 1 : 0;
+    }
+};
 
 struct NVEncodeResult {
     uint32_t bytes, cost, qp;
@@ -159,7 +171,8 @@ static inline bool nvEncodeFields(const NVEncodePicture &p, uint32_t codec, uint
     if (p.codec != codec ||
         !nvEncodeDimensions(codec, p.width, p.height) ||
         !nvEncodeLevel(codec, p.level) ||
-        p.reserved ||
+        p.nonReference > 1 ||
+        (p.nonReference && (codec != kNVVideoCodecHEVC || p.idr)) ||
         p.cabac > 1 ||
         p.idr > 1 ||
         (tu ? !nvTu10xSupported(p) : p.qp > 51) ||

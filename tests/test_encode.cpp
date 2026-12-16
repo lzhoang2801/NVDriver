@@ -218,6 +218,54 @@ static void packing() {
     assert(tiled[16 + 128 + 256 + 512] == src[13 * 69 + 32]);
 }
 
+static void hevcReferences() {
+    for (auto cls : {0xc4b7U, 0xc9b7U}) {
+        for (auto profile : {1, 2}) {
+            auto p = configuration(profile);
+            NVEncodeLayout layout {};
+            const bool tu = cls == 0xc4b7;
+            if (tu) {
+                p.level = nvTu10xLevel(p);
+                assert(layout.initTu10x(p));
+            } else
+                layout.init(p);
+            NVEncodeHistory history {};
+            NVEncodeSetup upload {};
+            uint32_t last = 0;
+            for (uint32_t frame = 0; frame < 270; ++frame) {
+                p.idr = frame == 0 || frame == 263;
+                p.reference = p.idr ? kNVEncodeNoRef : (frame - 1) & 1;
+                p.nonReference = !p.idr && frame % 2;
+                const auto number = frame < 263 ? frame : frame - 263;
+                if (frame == 1)
+                    assert(!upload.pack(p, layout, cls, 0x130000000ULL, frame, number, 0, 0x180000000ULL, {1, 1}));
+                const auto n = upload.pack(p, layout, cls, 0x130000000ULL, frame, number, 0, 0x180000000ULL, history);
+                assert(n);
+                auto &pc = upload.at<nvenc_h265_drv_pic_setup_s>(0).pic_control;
+                assert(pc.nal_unit_type == (p.idr ? 19 : p.nonReference ? 0 : 1));
+                assert(pc.pic_order_cnt_lsb == (number & 255));
+                auto addr = [&](uint32_t method) {
+                    for (unsigned j = 0; j + 1 < n; j += 2)
+                        if ((upload.commands[j] & 0x1fff) == method / 4)
+                            return upload.commands[j + 1];
+                    assert(false);
+                    return 0U;
+                };
+                const auto out = addr(tu ? 0x730 : NVC9B7_SET_OUT_REF_PIC_LUMA);
+                if (!p.idr) {
+                    assert(pc.ref_pic_flag == !p.nonReference);
+                    assert(pc.short_term_rps.delta_poc_s0_minus1[0] == int(history.gap));
+                    assert(pc.temp_dist_l0[0] == int(history.gap + 1));
+                    assert(addr(tu ? 0x400 : NVC9B7_SET_IN_REF_PIC0_LUMA) == last && out != last);
+                }
+                if (!p.nonReference)
+                    last = out;
+                history.advance(p);
+            }
+        }
+    }
+}
+
 static void catalog() {
     Catalog before(11, nvVideoImplementedEncodeMask(NVRM_ARCH_TURING, 0xc5b7));
     Catalog after(11, nvVideoImplementedEncodeMask(NVRM_ARCH_ADA, 0xc9b7));
@@ -297,6 +345,7 @@ int main(int argc, char **argv) {
     assert(argc == 2);
     validation();
     packing();
+    hevcReferences();
     catalog();
     headers(argv[1]);
 }

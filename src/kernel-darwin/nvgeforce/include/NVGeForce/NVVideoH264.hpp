@@ -173,7 +173,7 @@ struct NVH264Slice {
     uint32_t id;
     uint32_t poc;
     int32_t delta;
-    uint32_t remove;
+    uint32_t remove, missing;
     bool adaptive;
     bool idr;
     bool reference;
@@ -222,10 +222,19 @@ static inline void nvH264ParseWeights(NVH264Bits &b, unsigned count) {
     }
 }
 
-static inline bool nvH264ParseSlice(const uint8_t *data, size_t size, const NVH264Picture &p, NVH264Slice &s) {
-    NVH264Bits b(data + 1, size - 1);
-    s.idr = (data[0] & 31U) == 5;
-    s.reference = (data[0] & 0x60U) != 0;
+static inline uint8_t nvH264NextRecovery(const NVH264Picture &p, uint8_t recovery) {
+    if (p.idr || p.maxRefs == 1)
+        return 0;
+    if (!p.refCount && p.reference)
+        return 1;
+    if (!recovery || !p.reference)
+        return recovery;
+    return recovery + 1 < p.maxRefs ? recovery + 1 : 0;
+}
+
+static inline bool nvH264SliceHeader(NVH264Bits &b, uint8_t nal, const NVH264Picture &p, NVH264Slice &s) {
+    s.idr = (nal & 31U) == 5;
+    s.reference = (nal & 0x60U) != 0;
     s.first = b.ue(p.widthMB * p.heightMB - 1);
     s.kind = b.ue(9) % 5;
     if (s.kind > 2 || (s.idr && (s.kind != 2 || !s.reference)))
@@ -239,6 +248,14 @@ static inline bool nvH264ParseSlice(const uint8_t *data, size_t size, const NVH2
         if (p.bottomPoc)
             s.delta = b.se(-65535, 65535);
     }
+    return b.ok();
+}
+
+static inline bool nvH264ParseSlice(
+    const uint8_t *data, size_t size, const NVH264Picture &p, NVH264Slice &s, unsigned recovery) {
+    NVH264Bits b(data + 1, size - 1);
+    if (!nvH264SliceHeader(b, data[0], p, s))
+        return false;
     const bool isB = s.kind == 1;
     if (isB)
         b.read(1);
@@ -265,15 +282,25 @@ static inline bool nvH264ParseSlice(const uint8_t *data, size_t size, const NVH2
             if (b.read(1))
                 return false;
         } else if ((s.adaptive = b.read(1))) {
-            for (unsigned i = 0; i <= p.refCount; i++) {
+            const bool restart = s.kind == 2 && !p.refCount;
+            for (unsigned i = 0; i <= p.maxRefs; i++) {
                 const unsigned op = b.ue(6);
                 if (!op)
                     break;
-                if (op != 1 || i == p.refCount)
+                if (op != 1 || i == p.maxRefs)
                     return false;
-                const int target = static_cast<int>(s.frame) - 1 - static_cast<int>(b.ue((1U << (p.logFrame + 4)) - 1));
+                const unsigned distance = 1 + b.ue((1U << (p.logFrame + 4)) - 1);
+                const int target = static_cast<int>(s.frame) - static_cast<int>(distance);
                 const int index = nvH264FindShort(p, s.frame, target);
-                if (index < 0 || (s.remove & (1U << index)))
+                if (index < 0) {
+                    if ((!restart && (!recovery || distance <= recovery)) ||
+                        distance > p.maxRefs ||
+                        (s.missing & (1U << distance)))
+                        return false;
+                    s.missing |= 1U << distance;
+                    continue;
+                }
+                if (s.remove & (1U << index))
                     return false;
                 s.remove |= 1U << index;
             }
@@ -333,7 +360,8 @@ static inline bool nvValidateH264Picture(const NVH264Picture &p) {
     return true;
 }
 
-static inline bool nvReadH264Slices(const NVH264Picture &p, const uint8_t *stream, uint32_t bytes, NVH264Slice &first) {
+static inline bool nvReadH264Slices(
+    const NVH264Picture &p, const uint8_t *stream, uint32_t bytes, NVH264Slice &first, unsigned recovery) {
     if (!stream || bytes > kNVVideoMaxStream || !p.sliceCount || p.offsets[0] || p.offsets[p.sliceCount] != bytes)
         return false;
     uint32_t lastMB = 0;
@@ -343,7 +371,7 @@ static inline bool nvReadH264Slices(const NVH264Picture &p, const uint8_t *strea
             return false;
         const unsigned type = stream[a + 3] & 0x9fU;
         NVH264Slice s {};
-        if ((type != 1 && type != 5) || !nvH264ParseSlice(stream + a + 3, b - a - 3, p, s))
+        if ((type != 1 && type != 5) || !nvH264ParseSlice(stream + a + 3, b - a - 3, p, s, recovery))
             return false;
         if (!i) {
             if (s.first)
@@ -359,6 +387,7 @@ static inline bool nvReadH264Slices(const NVH264Picture &p, const uint8_t *strea
                    s.idr != first.idr ||
                    s.id != first.id ||
                    s.remove != first.remove ||
+                   s.missing != first.missing ||
                    s.adaptive != first.adaptive)
             return false;
         lastMB = s.first;
@@ -366,12 +395,13 @@ static inline bool nvReadH264Slices(const NVH264Picture &p, const uint8_t *strea
     return true;
 }
 
-static inline bool nvValidateH264(const NVH264Picture &p, const uint8_t *stream, uint32_t bytes) {
+static inline bool nvValidateH264(const NVH264Picture &p, const uint8_t *stream, uint32_t bytes, unsigned recovery) {
     NVH264Slice first {};
-    if (!nvValidateH264Picture(p) || !nvReadH264Slices(p, stream, bytes, first))
+    if (!nvValidateH264Picture(p) || !nvReadH264Slices(p, stream, bytes, first, recovery))
         return false;
     const uint32_t pocMask = (1U << (p.logPoc + 4)) - 1;
-    return p.frameNum == first.frame &&
+    return (p.refCount || (first.kind == 2 && first.reference)) &&
+           p.frameNum == first.frame &&
            p.idr == first.idr &&
            p.reference == first.reference &&
            (p.pocType == 2 || (static_cast<uint32_t>(p.top) & pocMask) == first.poc) &&

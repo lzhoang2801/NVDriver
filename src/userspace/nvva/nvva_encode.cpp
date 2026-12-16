@@ -293,7 +293,8 @@ bool EncodeFrame::parse(const Command &c, uint32_t width, uint32_t height, uint3
             !a.slice ||
             a.slice[5] < 1 ||
             a.slice[5] > 2 ||
-            a.nal > 21)
+            a.nal > 21 ||
+            (a.nal >= 10 && a.nal < 16))
             return false;
         surface = a.surface;
         stats = a.stats;
@@ -301,6 +302,7 @@ bool EncodeFrame::parse(const Command &c, uint32_t width, uint32_t height, uint3
         pic.level = width * height > 8912896 ? 183 : 153;
         pic.cabac = 1;
         pic.idr = a.slice[5] == 2;
+        pic.nonReference = !pic.idr && a.nal < 10 && !(a.nal & 1U);
         pic.qp = a.controls[4];
         read = static_cast<uint32_t>(a.read);
         hevcWrite = &a.write;

@@ -282,6 +282,7 @@ struct NVVideoSession {
     NVH264Picture picture;
     NVH264Layout layout;
     NVH264Reference refs[17];
+    uint8_t h264Recovery;
     uint32_t codec;
     NVHEVCPicture hevc;
     NVHEVCLayout hevcLayout;
@@ -299,6 +300,7 @@ struct NVVideoSession {
 
     bool encoding;
     NVEncodePicture enc;
+    NVEncodeHistory history;
     NVEncodeLayout layoutEnc;
     uint32_t number, idrID, encodeStamp, baseOffset;
 
@@ -379,8 +381,7 @@ struct NVVideoSession {
         const uint64_t va = upload.va + baseOffset;
         const uint64_t vram = (dpb.va + 65535) & ~65535ULL;
         auto *setup = reinterpret_cast<NVEncodeSetup *>(base);
-        const uint32_t words =
-            setup->pack(enc, l, cls, va, static_cast<uint32_t>(frame), number, idrID, vram);
+        const uint32_t words = setup->pack(enc, l, cls, va, static_cast<uint32_t>(frame), number, idrID, vram, history);
         if (!words)
             return kIOReturnUnsupported;
         NVGpfifoWireEntry entry {va + offsetof(NVEncodeSetup, commands), words, 1};
@@ -396,6 +397,7 @@ struct NVVideoSession {
             decode->abortUnsentStamp(stamp.value);
             return rc;
         }
+        history.advance(enc);
         encodeStamp = stamp.value;
         ++frame;
         return kIOReturnSuccess;
@@ -534,10 +536,10 @@ struct NVVideoSession {
     }
 
     bool loadH264(const uint8_t *stream, uint32_t bytes) {
-        if (!nvValidateH264(picture, stream, bytes))
+        if (!nvValidateH264(picture, stream, bytes, h264Recovery))
             return false;
         if (!dpb.memory) {
-            if (!picture.idr || !layout.derive(picture))
+            if (picture.refCount || !layout.derive(picture))
                 return false;
             widthMB = picture.widthMB;
             heightMB = picture.heightMB;
@@ -725,6 +727,7 @@ struct NVVideoSession {
             valid = hevc.refMask | (1U << hevc.slot);
             slotPoc[hevc.slot] = hevc.poc;
         } else {
+            h264Recovery = nvH264NextRecovery(picture, h264Recovery);
             valid = 0;
             for (unsigned i = 0; i < picture.refCount; i++)
                 valid |= 1U << picture.refs[i].slot;

@@ -19,13 +19,15 @@ class NVVAH264 {
     int32_t prevPoc = 0;
     uint16_t prevFrame = 0;
     bool configured = false;
-    bool haveIDR = false;
+    bool started = false;
+    uint8_t recovery = 0;
     bool prevWasRef = false;
 
 public:
     bool configureAVD(const uint32_t *sps, const uint32_t *pps);
     const NVH264Picture &format() const { return defaults; }
-    bool parse(const uint8_t *input, size_t length, NVH264Picture &picture, uint8_t *stream, size_t capacity);
+    bool parse(
+        const uint8_t *input, size_t length, NVH264Picture &picture, uint8_t *stream, size_t capacity, int32_t top);
 };
 
 #endif

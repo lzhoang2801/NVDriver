@@ -594,7 +594,8 @@ struct NVEncodeSetup {
                   uint32_t frame,
                   uint32_t number,
                   uint32_t idrID = 0,
-                  uint64_t vram = 0) {
+                  uint64_t vram = 0,
+                  NVEncodeHistory history = {}) {
         const auto *entry = nvVideoEncodeClass(cls);
         if (!entry || l.layout != entry->layout || !nvVideoSingleCodec(p.codec) || !(entry->mask & p.codec))
             return 0;
@@ -622,17 +623,35 @@ struct NVEncodeSetup {
         default:
             return 0;
         }
+        if (p.idr || p.codec != kNVVideoCodecHEVC)
+            history = {};
+        if (p.codec == kNVVideoCodecHEVC && !p.idr) {
+            if (history.gap > 126 ||
+                history.gap > history.skipped ||
+                history.skipped >= (entry->layout == NVEncodeLayoutID::Tu10x ? number : frame))
+                return 0;
+            auto &pc = at<nvenc_h265_drv_pic_setup_s>(0).pic_control;
+            pc.nal_unit_type = p.nonReference ? 0 : 1;
+            pc.ref_pic_flag = !p.nonReference;
+            pc.short_term_rps.delta_poc_s0_minus1[0] = history.gap;
+            pc.temp_dist_l0[0] = history.gap + 1;
+        }
         switch (entry->methods) {
         case NVEncodeMethods::C4B7:
-            return methodsC4B7(p, l, base, vram, number, frame + 1);
+            return methodsC4B7(p, l, base, vram, number, frame + 1, number - history.skipped);
         case NVEncodeMethods::C9B7:
-            return methodsC9B7(p, l, base, frame);
+            return methodsC9B7(p, l, base, frame, frame - history.skipped);
         }
         return 0;
     }
 
-    uint32_t methodsC4B7(const NVEncodePicture &p, const NVEncodeLayout &l, uint64_t base, uint64_t vram,
-                         uint32_t number, uint32_t payload) {
+    uint32_t methodsC4B7(const NVEncodePicture &p,
+                         const NVEncodeLayout &l,
+                         uint64_t base,
+                         uint64_t vram,
+                         uint32_t number,
+                         uint32_t payload,
+                         uint32_t recon) {
         const bool h = p.codec == kNVVideoCodecHEVC;
         uint32_t n = 0;
         auto method = [&](uint32_t m, uint32_t value) {
@@ -658,11 +677,11 @@ struct NVEncodeSetup {
             address(0x72c, l.coloc);
         }
         if (!p.idr) {
-            address(0x738, l.me[(number - 1) & 1]);
-            address(0x73c, l.me[number & 1]);
+            address(0x738, l.me[(recon - 1) & 1]);
+            address(0x73c, l.me[recon & 1]);
         }
         address(0x724, l.state);
-        const auto rec = l.recon + (number % l.slots) * l.stride;
+        const auto rec = l.recon + (recon % l.slots) * l.stride;
         address(0x730, rec);
         address(0x74c, rec);
         address(0x718, l.status);
@@ -672,7 +691,7 @@ struct NVEncodeSetup {
         address(0x744, l.input);
         address(0x70c, l.rcData);
         for (unsigned i = 0; i < number && i < (h ? 1U : 3U); ++i) {
-            const auto slot = (number - i - 1) % l.slots;
+            const auto slot = (recon - i - 1) % l.slots;
             const auto index = h ? 0 : slot;
             const auto ref = l.recon + slot * l.stride;
             address(0x400 + index * 4, ref);
@@ -682,7 +701,8 @@ struct NVEncodeSetup {
         return finishMethods(n, base, payload);
     }
 
-    uint32_t methodsC9B7(const NVEncodePicture &p, const NVEncodeLayout &l, uint64_t base, uint32_t frame) {
+    uint32_t methodsC9B7(
+        const NVEncodePicture &p, const NVEncodeLayout &l, uint64_t base, uint32_t frame, uint32_t recon) {
         const bool h = p.codec == kNVVideoCodecHEVC;
         uint32_t n = 0;
         auto method = [&](uint32_t m, uint32_t value) {
@@ -694,7 +714,7 @@ struct NVEncodeSetup {
             commands[n++] = value;
         };
         auto address = [&](uint32_t m, uint32_t offset) { method(m, static_cast<uint32_t>((base + offset) >> 8)); };
-        const auto rec = l.recon + (frame & 1) * l.stride;
+        const auto rec = l.recon + (recon & 1) * l.stride;
         method(NVC9B7_SET_APPLICATION_ID,
                h ? NVC9B7_SET_APPLICATION_ID_ID_NVENC_H265 : NVC9B7_SET_APPLICATION_ID_ID_NVENC_H264);
         method(NVC9B7_SET_CONTROL_PARAMS, (h ? 4U : 3U) | (1U << 8) | (p.rate << 24));
@@ -715,10 +735,10 @@ struct NVEncodeSetup {
         if (!p.idr) {
             if (!h)
                 address(NVC9B7_SET_IN_COLOC_DATA, l.coloc);
-            address(NVC9B7_SET_IN_MEPRED_DATA, l.me[frame & 1]);
-            address(NVC9B7_SET_OUT_MEPRED_DATA, l.me[(frame + 1) & 1]);
+            address(NVC9B7_SET_IN_MEPRED_DATA, l.me[recon & 1]);
+            address(NVC9B7_SET_OUT_MEPRED_DATA, l.me[(recon + 1) & 1]);
             const auto index = h ? 0 : p.reference;
-            const auto ref = l.recon + p.reference * l.stride;
+            const auto ref = l.recon + (h ? ((recon - 1) & 1) : p.reference) * l.stride;
             address(NVC9B7_SET_IN_REF_PIC0_LUMA + 4 * index, ref);
             address(NVC9B7_SET_IN_REF_PIC0_CHROMA + 4 * index, ref + l.reconLuma);
         }

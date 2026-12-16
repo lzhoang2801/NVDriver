@@ -17,7 +17,8 @@ static size_t prefix(const uint8_t *p, size_t n) {
     return i >= 2 && i < n && p[i] == 1 ? i + 1 : 0;
 }
 
-bool NVVAH264::parse(const uint8_t *input, size_t length, NVH264Picture &p, uint8_t *stream, size_t capacity) {
+bool NVVAH264::parse(
+    const uint8_t *input, size_t length, NVH264Picture &p, uint8_t *stream, size_t capacity, int32_t expectedTop) {
     if (!configured || !input || !stream || !length || length > kNVVideoMaxStream)
         return false;
     p = defaults;
@@ -52,26 +53,13 @@ bool NVVAH264::parse(const uint8_t *input, size_t length, NVH264Picture &p, uint
         used += static_cast<uint32_t>(size);
     }
     p.offsets[p.sliceCount] = used;
-    if (!nvReadH264Slices(p, stream, used, first) ||
-        first.pps != ppsID ||
-        (!first.idr && !haveIDR) ||
-        (profile == 66 && first.kind == 1))
+    NVH264Bits header(stream + 4, p.offsets[1] - 4);
+    if (!nvH264SliceHeader(header, stream[3], p, first) || first.pps != ppsID || (profile == 66 && first.kind == 1))
         return false;
     p.idr = first.idr;
     p.reference = first.reference;
     p.frameNum = first.frame;
     const unsigned frameWrap = 1U << (p.logFrame + 4);
-    if (p.idr) {
-        p.refCount = 0;
-        memset(p.refs, 0, sizeof(p.refs));
-    } else if (p.frameNum != (prevFrame + 1U) % frameWrap || (p.pocType == 2 && !p.reference && !prevWasRef)) {
-        return false;
-    }
-    uint32_t slots = 0;
-    for (unsigned i = 0; i < p.refCount; i++)
-        slots |= 1U << p.refs[i].slot;
-    while (slots & (1U << p.slot))
-        ++p.slot;
     int64_t top = 0;
     uint32_t base = p.idr ? 0 : sequenceFrame;
     if (!p.pocType) {
@@ -88,6 +76,31 @@ bool NVVAH264::parse(const uint8_t *input, size_t length, NVH264Picture &p, uint
             base += frameWrap;
         top = 2LL * (base + p.frameNum) - (p.reference ? 0 : 1);
     }
+    const bool discontinuity = !started || p.frameNum != (prevFrame + 1U) % frameWrap || top != expectedTop;
+    if (p.idr || discontinuity) {
+        if (!p.idr) {
+            if (first.kind != 2 || !p.reference)
+                return false;
+            base = 0;
+            if (p.pocType) {
+                if (expectedTop < 0 || (expectedTop & 1) || (expectedTop / 2) % frameWrap != p.frameNum)
+                    return false;
+                base = expectedTop / 2 - p.frameNum;
+            } else if ((static_cast<uint32_t>(expectedTop) & ((1U << (4 + p.logPoc)) - 1)) != first.poc)
+                return false;
+            top = expectedTop;
+        }
+        p.refCount = 0;
+        memset(p.refs, 0, sizeof(p.refs));
+    } else if (p.pocType == 2 && !p.reference && !prevWasRef)
+        return false;
+    if (!nvReadH264Slices(p, stream, used, first, recovery))
+        return false;
+    uint32_t slots = 0;
+    for (unsigned i = 0; i < p.refCount; i++)
+        slots |= 1U << p.refs[i].slot;
+    while (slots & (1U << p.slot))
+        ++p.slot;
     const int64_t bottom = top + first.delta;
     if (top < INT32_MIN || top > INT32_MAX || bottom < INT32_MIN || bottom > INT32_MAX)
         return false;
@@ -126,7 +139,8 @@ bool NVVAH264::parse(const uint8_t *input, size_t length, NVH264Picture &p, uint
         sequenceFrame = base;
     }
     prevWasRef = p.reference;
-    haveIDR = true;
+    recovery = nvH264NextRecovery(p, recovery);
+    started = true;
     return true;
 }
 

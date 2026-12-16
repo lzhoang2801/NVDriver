@@ -198,9 +198,10 @@ static void replay(uint32_t pixel, uint32_t gpu, uint32_t block) {
     ctrl[4] = 31;
     stats[15] = 0;
     submit();
-    assert(calls == 2 && h.read == start && h.write == end);
+    assert(calls == 2 && h.read == start && h.write == end && !encoded.nonReference);
     h.read = end;
     h.poc = 2;
+    h.nal = 0;
     h.l0[0] = {1, 1, 1, 0, h.recon};
     h.recon = reinterpret_cast<IOSurfaceRef>(uintptr_t(4));
     h.reconPoc = 2;
@@ -209,7 +210,7 @@ static void replay(uint32_t pixel, uint32_t gpu, uint32_t block) {
     assert(t->schedule(d, &commands, &tokens) == Invalid && !token && calls == 2);
     slice[5] = 1;
     submit();
-    assert(calls == 3 && h.read == end && h.write == end + sizeof(inter));
+    assert(calls == 3 && h.read == end && h.write == end + sizeof(inter) && encoded.nonReference);
     assert(t->freeStream(d, 0) == Success);
     assert(t->freePixels(d, 27) == Success);
     List<void *> handles {1, &handle};

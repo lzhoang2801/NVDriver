@@ -260,7 +260,7 @@ bool NVVADevice::decodeSurface(NVVAH264 &parser,
     if (!bytes)
         return false;
     NVH264Picture pic {};
-    if (!parser.parse(data, length, pic, bytes + sizeof(pic), size - sizeof(pic)) ||
+    if (!parser.parse(data, length, pic, bytes + sizeof(pic), size - sizeof(pic), expected.top) ||
         pic.sliceCount != expected.slices ||
         pic.frameNum != expected.frameNum ||
         pic.top != expected.top ||

@@ -11,7 +11,7 @@ INC=(
   -I"$ROOT/tests"
 )
 FLAGS=(-std=c++17 -Wall -Wextra -Werror -UNDEBUG)
-clang++ "${FLAGS[@]}" "${INC[@]}" "$ROOT/tests/test_video_codecs.cpp" -o "$OUT/video_codecs"
+clang++ "${FLAGS[@]}" "${INC[@]}" "$ROOT/tests/test_video_codecs.cpp" "$ROOT/src/userspace/nvva/nvva_h264.cpp" -o "$OUT/video_codecs"
 "$OUT/video_codecs"
 clang++ "${FLAGS[@]}" "${INC[@]}" "$ROOT/tests/test_hevc.cpp" "$ROOT/src/userspace/nvva/nvva_hevc.cpp" -o "$OUT/hevc"
 "$OUT/hevc" "$ROOT/tests/data"
