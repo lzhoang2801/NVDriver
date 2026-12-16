@@ -1071,10 +1071,6 @@ static int nvgl_draw_core(NVGLContextRec *ctx,
         if (cm_g & (1u << i)) wmask |= 0x2u;
         if (cm_b & (1u << i)) wmask |= 0x4u;
         if (cm_a & (1u << i)) wmask |= 0x8u;
-        if (cm_r == 0 && cm_g == 0 && cm_b == 0 && cm_a == 0) {
-            // Safeguard if state hasn't set explicit bitmask yet
-            wmask = 0xfu;
-        }
         pipe.blend[i].write_mask = wmask;
         pipe.blend[i].blend_enable = (blend_en_mask & (1u << i)) != 0;
         size_t boff = 0x3b60u + i * 0x0cu;

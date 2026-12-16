@@ -329,8 +329,8 @@ static nir_def *splat4(nir_builder *b, nir_def *scalar) {
 }
 
 static nir_def *bool1_to_u32(nir_builder *b, nir_def *bval) {
-    // Store booleans in 32-bit registers as 0xffffffff (true) / 0x00000000 (false)
-    return nir_bcsel(b, bval, nir_imm_int(b, -1), nir_imm_int(b, 0));
+    // Apple PPStream encodes boolean true as 1u (matching GLSL bool constants in CONSTANT section)
+    return nir_bcsel(b, bval, nir_imm_int(b, 1), nir_imm_int(b, 0));
 }
 
 static nir_def *u32_to_bool1(nir_builder *b, nir_def *uval) {
@@ -1586,7 +1586,7 @@ NVPPShaderResult *nvpp_compile_ppstream(NVPPCompiler *compiler,
             break;
         }
 
-        // Comparisons (output bool 0xffffffff/0 if op_dt==Bool, else 1.0/0.0 float!)
+        // Comparisons (output bool 1/0 if op_dt==Bool, else 1.0/0.0 float!)
         case kPPOpSeq:
         case kPPOpSne:
         case kPPOpSlt:
@@ -1597,14 +1597,23 @@ NVPPShaderResult *nvpp_compile_ppstream(NVPPCompiler *compiler,
             nir_def *a = load_src(src0_tok, cdt);
             nir_def *c = load_src(src0_tok + 1u, cdt);
             nir_def *cmp = nullptr;
-            if (cdt == PPDataType::Int) {
+            if (cdt == PPDataType::Bool) {
+                nir_def *ba = u32_to_bool1(&b, a);
+                nir_def *bc = u32_to_bool1(&b, c);
+                if (opcode == kPPOpSeq) cmp = nir_ieq(&b, ba, bc);
+                else if (opcode == kPPOpSne) cmp = nir_ine(&b, ba, bc);
+                else if (opcode == kPPOpSlt) cmp = nir_ult(&b, a, c);
+                else if (opcode == kPPOpSle) cmp = nir_uge(&b, c, a);
+                else if (opcode == kPPOpSgt) cmp = nir_ult(&b, c, a);
+                else cmp = nir_uge(&b, a, c);
+            } else if (cdt == PPDataType::Int) {
                 if (opcode == kPPOpSeq) cmp = nir_ieq(&b, a, c);
                 else if (opcode == kPPOpSne) cmp = nir_ine(&b, a, c);
                 else if (opcode == kPPOpSlt) cmp = nir_ilt(&b, a, c);
                 else if (opcode == kPPOpSle) cmp = nir_ige(&b, c, a);
                 else if (opcode == kPPOpSgt) cmp = nir_ilt(&b, c, a);
                 else cmp = nir_ige(&b, a, c);
-            } else if (cdt == PPDataType::UInt || cdt == PPDataType::Bool) {
+            } else if (cdt == PPDataType::UInt) {
                 if (opcode == kPPOpSeq) cmp = nir_ieq(&b, a, c);
                 else if (opcode == kPPOpSne) cmp = nir_ine(&b, a, c);
                 else if (opcode == kPPOpSlt) cmp = nir_ult(&b, a, c);
@@ -1619,12 +1628,27 @@ NVPPShaderResult *nvpp_compile_ppstream(NVPPCompiler *compiler,
                 else if (opcode == kPPOpSgt) cmp = nir_flt(&b, c, a);
                 else cmp = nir_fge(&b, a, c);
             }
-            res = is_bool_op ? bool1_to_u32(&b, cmp)
-                             : nir_bcsel(&b, cmp, nir_imm_float(&b, 1.0f), nir_imm_float(&b, 0.0f));
+            // GLSL vector == / != produces a scalar bool (op_comps == 1) while src0 encodes vector length in bits [19..20]:
+            //   vecN == vecN -> AND across lanes 0..src_comps-1
+            //   vecN != vecN -> OR  across lanes 0..src_comps-1
+            uint32_t src_comps = ((tok_w0(src0_tok) >> 19) & 3u) + 1u;
+            if ((opcode == kPPOpSeq || opcode == kPPOpSne) && op_comps == 1u && src_comps > 1u) {
+                nir_def *acc = nir_channel(&b, cmp, 0);
+                for (uint32_t ch = 1u; ch < src_comps; ++ch) {
+                    acc = (opcode == kPPOpSeq) ? nir_iand(&b, acc, nir_channel(&b, cmp, ch))
+                                               : nir_ior(&b, acc, nir_channel(&b, cmp, ch));
+                }
+                nir_def *scalar_res = is_bool_op ? bool1_to_u32(&b, acc)
+                                                 : nir_bcsel(&b, acc, nir_imm_float(&b, 1.0f), nir_imm_float(&b, 0.0f));
+                res = splat4(&b, scalar_res);
+            } else {
+                res = is_bool_op ? bool1_to_u32(&b, cmp)
+                                 : nir_bcsel(&b, cmp, nir_imm_float(&b, 1.0f), nir_imm_float(&b, 0.0f));
+            }
             break;
         }
         case kPPOpStr:
-            res = is_bool_op ? nir_imm_ivec4(&b, -1, -1, -1, -1) : nir_imm_vec4(&b, 1.0f, 1.0f, 1.0f, 1.0f);
+            res = is_bool_op ? nir_imm_ivec4(&b, 1, 1, 1, 1) : nir_imm_vec4(&b, 1.0f, 1.0f, 1.0f, 1.0f);
             break;
         case kPPOpSfl:
             res = nir_imm_ivec4(&b, 0, 0, 0, 0);

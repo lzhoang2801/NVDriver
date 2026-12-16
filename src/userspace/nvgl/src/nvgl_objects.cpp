@@ -896,13 +896,16 @@ extern "C" NVGL_EXPORT int gldModifyTexSubImage(void *ctx_raw,
                                                 dst_row_bytes,
                                                 dst_img_bytes);
         } else {
+            bool is_array_tex = (tex->target_kind == 5u || tex->target_kind == 6u ||
+                                 tex->target_kind == 9u || tex->target_kind == 10u);
+            uint32_t uz = (uint32_t)(z > 0 ? z : 0);
             nvmtl_texture_cpu_upload(&tex->layout,
                                      tex->gpu_buf.cpu_ptr,
                                      level,
-                                     slice,
+                                     is_array_tex ? (slice + uz) : slice,
                                      (uint32_t)(x > 0 ? x : 0),
                                      (uint32_t)(y > 0 ? y : 0),
-                                     (uint32_t)(z > 0 ? z : 0),
+                                     is_array_tex ? 0u : uz,
                                      (uint32_t)w,
                                      (uint32_t)h,
                                      (uint32_t)d,
@@ -927,13 +930,16 @@ extern "C" NVGL_EXPORT int gldModifyTexSubImage(void *ctx_raw,
                                                 src_row_bytes,
                                                 src_img_bytes);
         } else {
+            bool is_array_tex = (tex->target_kind == 5u || tex->target_kind == 6u ||
+                                 tex->target_kind == 9u || tex->target_kind == 10u);
+            uint32_t uz = (uint32_t)(z > 0 ? z : 0);
             nvmtl_texture_cpu_upload(&tex->layout,
                                      tex->gpu_buf.cpu_ptr,
                                      level,
-                                     slice,
+                                     is_array_tex ? (slice + uz) : slice,
                                      (uint32_t)(x > 0 ? x : 0),
                                      (uint32_t)(y > 0 ? y : 0),
-                                     (uint32_t)(z > 0 ? z : 0),
+                                     is_array_tex ? 0u : uz,
                                      (uint32_t)w,
                                      (uint32_t)h,
                                      (uint32_t)d,
