@@ -53,8 +53,9 @@ bool NVVAH264::parse(
         used += static_cast<uint32_t>(size);
     }
     p.offsets[p.sliceCount] = used;
-    NVH264Bits header(stream + 4, p.offsets[1] - 4);
-    if (!nvH264SliceHeader(header, stream[3], p, first) || first.pps != ppsID || (profile == 66 && first.kind == 1))
+    if (!nvH264SliceHeader(stream + 3, p.offsets[1] - 3, p, first) ||
+        first.pps != ppsID ||
+        (profile == 66 && first.kind == 1))
         return false;
     p.idr = first.idr;
     p.reference = first.reference;
@@ -85,7 +86,7 @@ bool NVVAH264::parse(
             if (p.pocType) {
                 if (expectedTop < 0 || (expectedTop & 1) || (expectedTop / 2) % frameWrap != p.frameNum)
                     return false;
-                base = expectedTop / 2 - p.frameNum;
+                base = static_cast<uint32_t>(expectedTop / 2) - p.frameNum;
             } else if ((static_cast<uint32_t>(expectedTop) & ((1U << (4 + p.logPoc)) - 1)) != first.poc)
                 return false;
             top = expectedTop;

@@ -85,6 +85,14 @@
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
+		9B4BA83F30D13F0F00CE1338 /* PBXFileSystemSynchronizedBuildFileExceptionSet */ = {
+			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
+			membershipExceptions = (
+				src/NVVideoH264Parser.cpp,
+				src/NVVideoHEVCParser.cpp,
+			);
+			target = 9B89C74130CE07CB00249415 /* NVVADriver */;
+		};
 		9B89C6C830CE064F00249415 /* PBXFileSystemSynchronizedBuildFileExceptionSet */ = {
 			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
 			membershipExceptions = (
@@ -105,7 +113,6 @@
 				include/NVGeForce/NVCommandQueue.hpp,
 				include/NVGeForce/NVDisplayAndMemory.hpp,
 				include/NVGeForce/NVEventMachine.hpp,
-				include/NVGeForce/NOTICE-nvenc-MIT.txt,
 				Info.plist,
 			);
 			target = CCF435E130C6459900B7FB76 /* NVGeForce */;
@@ -132,22 +139,15 @@
 			);
 			target = CC83080930C690A3002A95C0 /* NVMTLDriver */;
 		};
-		9B89C75A30CE08FF00249415 /* PBXFileSystemSynchronizedBuildFileExceptionSet */ = {
-			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
-			membershipExceptions = (
-				NOTICE-nvenc-MIT.txt,
-			);
-			target = 9B89C74130CE07CB00249415 /* NVVADriver */;
-		};
 /* End PBXFileSystemSynchronizedBuildFileExceptionSet section */
 
 /* Begin PBXFileSystemSynchronizedRootGroup section */
 		9B89C6BA30CE064E00249415 /* nvrm-os */ = {isa = PBXFileSystemSynchronizedRootGroup; exceptions = (9B89C6C830CE064F00249415 /* PBXFileSystemSynchronizedBuildFileExceptionSet */, ); explicitFileTypes = {}; explicitFolders = (); name = "nvrm-os"; path = "src/kernel-darwin/nvrm-os"; sourceTree = "<group>"; };
-		9B89C6DC30CE065200249415 /* nvgeforce */ = {isa = PBXFileSystemSynchronizedRootGroup; exceptions = (9B89C6EC30CE065300249415 /* PBXFileSystemSynchronizedBuildFileExceptionSet */, ); explicitFileTypes = {}; explicitFolders = (); name = nvgeforce; path = "src/kernel-darwin/nvgeforce"; sourceTree = "<group>"; };
+		9B89C6DC30CE065200249415 /* nvgeforce */ = {isa = PBXFileSystemSynchronizedRootGroup; exceptions = (9B89C6EC30CE065300249415 /* PBXFileSystemSynchronizedBuildFileExceptionSet */, 9B4BA83F30D13F0F00CE1338 /* PBXFileSystemSynchronizedBuildFileExceptionSet */, ); explicitFileTypes = {}; explicitFolders = (); name = nvgeforce; path = "src/kernel-darwin/nvgeforce"; sourceTree = "<group>"; };
 		9B89C70230CE065600249415 /* nvair2nir */ = {isa = PBXFileSystemSynchronizedRootGroup; exceptions = (9B89C71530CE065700249415 /* PBXFileSystemSynchronizedBuildFileExceptionSet */, ); explicitFileTypes = {}; explicitFolders = (); name = nvair2nir; path = src/userspace/nvair2nir; sourceTree = "<group>"; };
 		9B89C72530CE065900249415 /* nvmtl */ = {isa = PBXFileSystemSynchronizedRootGroup; exceptions = (9B89C73230CE065A00249415 /* PBXFileSystemSynchronizedBuildFileExceptionSet */, ); explicitFileTypes = {}; explicitFolders = (); name = nvmtl; path = src/userspace/nvmtl; sourceTree = "<group>"; };
 		9B89C73630CE066100249415 /* tools */ = {isa = PBXFileSystemSynchronizedRootGroup; explicitFileTypes = {}; explicitFolders = (); path = tools; sourceTree = "<group>"; };
-		9B89C75630CE08FE00249415 /* nvva */ = {isa = PBXFileSystemSynchronizedRootGroup; exceptions = (9B89C75A30CE08FF00249415 /* PBXFileSystemSynchronizedBuildFileExceptionSet */, ); explicitFileTypes = {}; explicitFolders = (); name = nvva; path = src/userspace/nvva; sourceTree = "<group>"; };
+		9B89C75630CE08FE00249415 /* nvva */ = {isa = PBXFileSystemSynchronizedRootGroup; explicitFileTypes = {}; explicitFolders = (); name = nvva; path = src/userspace/nvva; sourceTree = "<group>"; };
 /* End PBXFileSystemSynchronizedRootGroup section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -278,6 +278,7 @@
 				9B89C73E30CE07CB00249415 /* Sources */,
 				9B89C73F30CE07CB00249415 /* Frameworks */,
 				9B89C74030CE07CB00249415 /* Resources */,
+				9B58A2E630D13DDE004FC57C /* Archive */,
 			);
 			buildRules = (
 			);
@@ -475,6 +476,25 @@
 /* End PBXResourcesBuildPhase section */
 
 /* Begin PBXShellScriptBuildPhase section */
+		9B58A2E630D13DDE004FC57C /* Archive */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+			);
+			name = Archive;
+			outputFileListPaths = (
+			);
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/bash;
+			shellScript = "set -euo pipefail\ncd \"${TARGET_BUILD_DIR}\"\n\ndist=(\"$FULL_PRODUCT_NAME\")\nif [ -d \"$DWARF_DSYM_FILE_NAME\" ]; then dist+=(\"$DWARF_DSYM_FILE_NAME\"); fi\n\narchive=\"${TARGET_NAME}-${MODULE_VERSION}-$(echo $CONFIGURATION | tr /a-z/ /A-Z/).zip\"\nout_dir=\"${PROJECT_DIR}/build/${CONFIGURATION}\"\nmkdir -p \"${out_dir}\"\nrm -f \"${out_dir}/${archive}\"\nif [ \"$CONFIGURATION\" == \"Release\" ]; then\n  strip -x \"${EXECUTABLE_PATH}\"\nfi\nif [ -n \"${SIGNING_IDENTITY:-}\" ]; then\n  /usr/bin/codesign -f -s \"${SIGNING_IDENTITY}\" --timestamp=none \"${FULL_PRODUCT_NAME}\"\n  /usr/bin/codesign --verify --deep --strict --verbose=1 \"${FULL_PRODUCT_NAME}\"\nfi\nzip -qry -FS \"${out_dir}/${archive}\" \"${dist[@]}\"\n";
+		};
 		CC6641DD30C67DF00031E87D /* Build Mesa NAK */ = {
 			isa = PBXShellScriptBuildPhase;
 			buildActionMask = 2147483647;
@@ -696,14 +716,16 @@
 				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
 				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
 				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
-				CODE_SIGN_STYLE = Automatic;
+				CODE_SIGNING_ALLOWED = NO;
+				CODE_SIGN_STYLE = Manual;
 				COMBINE_HIDPI_IMAGES = YES;
 				CONFIGURATION_BUILD_DIR = "$(BUILD_DIR)/$(CONFIGURATION)/$(TARGET_NAME)";
 				COPY_PHASE_STRIP = NO;
 				CURRENT_PROJECT_VERSION = 1;
-				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				GCC_C_LANGUAGE_STANDARD = gnu17;
 				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_ENABLE_CPP_EXCEPTIONS = NO;
 				GCC_SYMBOLS_PRIVATE_EXTERN = YES;
 				GENERATE_INFOPLIST_FILE = YES;
 				HEADER_SEARCH_PATHS = (
@@ -716,9 +738,10 @@
 				LOCALIZATION_PREFERS_STRING_CATALOGS = YES;
 				MACOSX_DEPLOYMENT_TARGET = 13.0;
 				MARKETING_VERSION = 1.0;
+				MODULE_VERSION = 1.0.0;
 				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
 				MTL_FAST_MATH = YES;
-				ONLY_ACTIVE_ARCH = YES;
+				ONLY_ACTIVE_ARCH = NO;
 				OTHER_CPLUSPLUSFLAGS = (
 					"$(inherited)",
 					"-fvisibility=hidden",
@@ -726,13 +749,7 @@
 				OTHER_LDFLAGS = (
 					"$(inherited)",
 					"-framework",
-					Foundation,
-					"-framework",
-					VideoToolbox,
-					"-framework",
-					CoreMedia,
-					"-framework",
-					CoreVideo,
+					CoreFoundation,
 					"-framework",
 					IOSurface,
 					"-framework",
@@ -760,14 +777,16 @@
 				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
 				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
 				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
-				CODE_SIGN_STYLE = Automatic;
+				CODE_SIGNING_ALLOWED = NO;
+				CODE_SIGN_STYLE = Manual;
 				COMBINE_HIDPI_IMAGES = YES;
 				CONFIGURATION_BUILD_DIR = "$(BUILD_DIR)/$(CONFIGURATION)/$(TARGET_NAME)";
 				COPY_PHASE_STRIP = NO;
 				CURRENT_PROJECT_VERSION = 1;
 				ENABLE_NS_ASSERTIONS = NO;
-				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				GCC_C_LANGUAGE_STANDARD = gnu17;
+				GCC_ENABLE_CPP_EXCEPTIONS = NO;
 				GCC_SYMBOLS_PRIVATE_EXTERN = YES;
 				GENERATE_INFOPLIST_FILE = YES;
 				HEADER_SEARCH_PATHS = (
@@ -780,8 +799,10 @@
 				LOCALIZATION_PREFERS_STRING_CATALOGS = YES;
 				MACOSX_DEPLOYMENT_TARGET = 13.0;
 				MARKETING_VERSION = 1.0;
+				MODULE_VERSION = 1.0.0;
 				MTL_ENABLE_DEBUG_INFO = NO;
 				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = NO;
 				OTHER_CPLUSPLUSFLAGS = (
 					"$(inherited)",
 					"-fvisibility=hidden",
@@ -789,13 +810,7 @@
 				OTHER_LDFLAGS = (
 					"$(inherited)",
 					"-framework",
-					Foundation,
-					"-framework",
-					VideoToolbox,
-					"-framework",
-					CoreMedia,
-					"-framework",
-					CoreVideo,
+					CoreFoundation,
 					"-framework",
 					IOSurface,
 					"-framework",

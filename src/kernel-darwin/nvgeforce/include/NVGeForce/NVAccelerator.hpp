@@ -20,6 +20,7 @@
 #include "NVRMOpen/NVRMOpenKPI.h"
 
 class NVEventMachine;
+class NVVideoSession;
 class NVDisplayMachine;
 class NVChannel;
 class NVBlockFence;
@@ -120,6 +121,11 @@ private:
     IOBufferMemoryDescriptor *_statusPageMem = nullptr;
     NVSharedStatusPage *_statusPage = nullptr;
     IOLock *_statusLock = nullptr;
+    friend class NVVideoSession;
+    NVVideoSession *_deferredVideo = nullptr;
+    void deferVideoSession(NVVideoSession *session);
+    bool drainVideoSessions();
+    IOLock *_propertyLock = nullptr;
     IOLock *_mappingLock = nullptr;
     thread_t _acceleratorLockOwner = THREAD_NULL;
     unsigned _externalMapOperations = 0;
@@ -222,6 +228,7 @@ private:
 
     void applyAcceleratorProperties();
     void updateDisplayProperties();
+    bool publishResetGenerationLocked();
     void publishPropertyMirror();
     void setPtimerActive(bool active);
     void calibratePtimerLocked();

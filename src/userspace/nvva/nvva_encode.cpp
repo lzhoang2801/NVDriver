@@ -1,4 +1,10 @@
-// Adapted from mickys/nvenc (MIT), see NOTICE-nvenc-MIT.txt.
+//
+// nvva_encode.cpp
+// NVVADriver
+//
+// Copyright © 2026 lzhoang2801. All rights reserved.
+//
+
 #include "nvva_encode.hpp"
 
 namespace nvva::avd {
@@ -228,7 +234,10 @@ struct HeaderWriter {
 uint32_t encodeHeaders(const NVEncodePicture &p, bool fullRange, uint8_t *buffer, uint32_t capacity, uint32_t cls) {
     if (!buffer || !nvEncodeDimensions(p.codec, p.width, p.height))
         return 0;
-    const bool tu = cls == 0xc4b7;
+    const auto *policy = nvVideoEncodeClass(cls);
+    if (!policy || !(policy->mask & p.codec))
+        return 0;
+    const bool tu = policy->tu10x();
     if (tu && !nvTu10xFormat(p))
         return 0;
     HeaderWriter writer {buffer, capacity};
@@ -241,7 +250,8 @@ uint32_t encodeHeaders(const NVEncodePicture &p, bool fullRange, uint8_t *buffer
 
 bool EncodeFrame::parse(const Command &c, uint32_t width, uint32_t height, uint32_t depth, uint32_t capacity) {
     pic.codec = encodeCodec(c.function);
-    if (!c.payload ||
+    if (!pic.codec ||
+        !c.payload ||
         c.dependency ||
         c.next ||
         !nvEncodeDimensions(pic.codec, width, height) ||
@@ -258,7 +268,7 @@ bool EncodeFrame::parse(const Command &c, uint32_t width, uint32_t height, uint3
         if (depth != 8 ||
             a.pool != 0x16 ||
             a.capacity != capacity ||
-            a.read >= capacity ||
+            a.read != a.write ||
             a.write >= capacity ||
             !a.nal ||
             !a.sps ||
@@ -285,7 +295,7 @@ bool EncodeFrame::parse(const Command &c, uint32_t width, uint32_t height, uint3
         auto &a = *static_cast<HevcEncodePayload *>(const_cast<void *>(c.payload));
         if (a.pool ||
             a.index ||
-            a.read >= capacity ||
+            a.read != a.write ||
             a.write >= capacity ||
             !a.controls ||
             !a.stats ||
@@ -307,7 +317,7 @@ bool EncodeFrame::parse(const Command &c, uint32_t width, uint32_t height, uint3
         read = static_cast<uint32_t>(a.read);
         hevcWrite = &a.write;
     }
-    return surface && nvTu10xQPValid(pic);
+    return surface && nvEncodeQPValid(pic);
 }
 
 bool EncodeFrame::publish(

@@ -28,8 +28,8 @@ struct NVVAToken {
 };
 
 struct NVVAStream {
-    NVVAToken start, decode;
-    NVVideoDecode request;
+    NVVAToken start, operation;
+    NVVideoRequest request;
     NVVAToken end;
 };
 static_assert(sizeof(NVVAStream) == 56);
@@ -77,19 +77,16 @@ struct NVVAAccel {
 static NVVAAccel api {};
 
 static CFTypeRef copyProperty(io_service_t svc, CFStringRef key) {
-    CFTypeRef obj = IORegistryEntryCreateCFProperty(svc, key, nullptr, 0);
-    if (obj)
-        return obj;
     CFTypeRef mirror = IORegistryEntryCreateCFProperty(svc, CFSTR("NVCLASS"), nullptr, 0);
-    if (!mirror)
-        return nullptr;
-    if (CFGetTypeID(mirror) == CFDictionaryGetTypeID()) {
+    CFTypeRef obj = nullptr;
+    if (mirror && CFGetTypeID(mirror) == CFDictionaryGetTypeID()) {
         obj = CFDictionaryGetValue(static_cast<CFDictionaryRef>(mirror), key);
         if (obj)
             CFRetain(obj);
     }
-    CFRelease(mirror);
-    return obj;
+    if (mirror)
+        CFRelease(mirror);
+    return obj ? obj : IORegistryEntryCreateCFProperty(svc, key, nullptr, 0);
 }
 
 static bool number(io_service_t svc, CFStringRef key, uint32_t &out) {
@@ -118,8 +115,8 @@ void NVVADevice::close() {
             IOConnectUnmapMemory64(conn, 0, mach_task_self(), side);
         api.releaseContext(context);
     }
-    for (auto &output : outputs)
-        output.release();
+    for (auto &surface : surfaces)
+        surface.release();
     if (input)
         api.releaseResource(input);
     if (shared)
@@ -140,20 +137,26 @@ bool NVVADevice::submit() const {
     return api.submit(context, 0, &flags, &error) == kIOReturnSuccess && !error && !(flags & 0xa0000000U);
 }
 
-bool NVVADevice::supportsDecode(io_service_t svc) {
-    return decodeMask(svc) != 0;
-}
+bool NVVADevice::supportsDecode(io_service_t svc) { return decodeMask(svc) != 0; }
 
-uint32_t NVVADevice::decodeMask(io_service_t svc) {
+uint32_t NVVADevice::decodeMask(io_service_t svc, uint32_t *decodeClass) {
     if (!svc || !IOObjectConformsTo(svc, "NVAccelerator"))
         return 0;
     uint32_t arch = 0, cls = 0;
-    uint32_t copy = 0, count = 0;
-    if (!number(svc, CFSTR("NVArch"), arch) || !number(svc, CFSTR("NVClassNvdec"), cls) ||
-        !number(svc, CFSTR("NVClassCopy"), copy) || !number(svc, CFSTR("NVNvdecEngineCount"), count) || !cls ||
-        !copy || !count || count > 8)
+    uint32_t copy = 0, count = 0, mask = 0;
+    if (!number(svc, CFSTR("NVArch"), arch) ||
+        !number(svc, CFSTR("NVClassNvdec"), cls) ||
+        !number(svc, CFSTR("NVClassCopy"), copy) ||
+        !number(svc, CFSTR("NVNvdecEngineCount"), count) ||
+        !number(svc, CFSTR("NVVideoDecodeMask"), mask) ||
+        !cls ||
+        !copy ||
+        !count ||
+        count > 8)
         return 0;
-    return nvVideoImplementedDecodeMask(arch, cls);
+    if (decodeClass)
+        *decodeClass = cls;
+    return mask & nvVideoImplementedDecodeMask(arch, cls);
 }
 
 bool NVVADevice::open(io_service_t selected) {
@@ -189,20 +192,26 @@ bool NVVADevice::openContext(io_service_t selected) {
            submit();
 }
 
-void NVVADevice::Output::release() {
-    for (auto *plane : planes) {
+NVVADevice::Surface::~Surface() { release(); }
+
+void NVVADevice::Surface::release() {
+    for (auto *&plane : planes) {
         if (plane)
             api.releaseResource(plane);
+        plane = nullptr;
     }
     if (surface)
         CFRelease(surface);
-    *this = Output {};
+    surface = nullptr;
+    lastUse = 0;
 }
 
-NVVADevice::Output *NVVADevice::bindOutput(IOSurfaceRef surface, uint32_t width, uint32_t height) {
-    Output *output = nullptr;
+NVVADevice::Surface *NVVADevice::bindSurface(IOSurfaceRef surface) {
+    const auto width = IOSurfaceGetWidth(surface);
+    const auto height = IOSurfaceGetHeight(surface);
+    Surface *output = nullptr;
     // A retained surface cannot recycle its ID. An outstanding copy still owns both plane resources.
-    for (auto &entry : outputs) {
+    for (auto &entry : surfaces) {
         if (entry.surface == surface)
             return entry.lastUse <= retired ? &entry : nullptr;
         if (entry.lastUse <= retired && (!output || entry.lastUse < output->lastUse))
@@ -248,7 +257,7 @@ bool NVVADevice::decodeSurface(NVVAH264 &parser,
         return false;
     const auto &format = parser.format();
     if (!surface ||
-        IOSurfaceGetPixelFormat(surface) != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
+        (IOSurfaceGetPixelFormat(surface) != '420v' && IOSurfaceGetPixelFormat(surface) != '420f') ||
         IOSurfaceGetPlaneCount(surface) != 2 ||
         IOSurfaceGetWidth(surface) != format.width ||
         IOSurfaceGetHeight(surface) != format.height)
@@ -269,10 +278,8 @@ bool NVVADevice::decodeSurface(NVVAH264 &parser,
     if (!ensureRoom())
         return false;
     memcpy(bytes, &pic, sizeof(pic));
-    NVVideoDecode request {};
-    request.codec = kNVVideoCodecH264;
-    request.inputBytes = static_cast<uint32_t>(sizeof(pic)) + pic.offsets[pic.sliceCount];
-    return launch(request, surface, format.width, format.height, ticket);
+    const auto sizeBytes = static_cast<uint32_t>(sizeof(pic)) + pic.offsets[pic.sliceCount];
+    return launch(kNVVideoDecode, kNVVideoCodecH264, sizeBytes, surface, ticket);
 }
 
 bool NVVADevice::stage(size_t size) {
@@ -289,28 +296,52 @@ bool NVVADevice::stage(size_t size) {
 }
 
 bool NVVADevice::ensureRoom() {
-    return submitted != UINT64_MAX &&
-           (submitted - retired != kNVVideoDepth || (wait(retired + 1) && retire(retired + 1)));
+    if (submitted == UINT64_MAX)
+        return false;
+    if (submitted - retired < kNVVideoDepth)
+        return true;
+    std::lock_guard fence(fenceLock);
+    return wait(retired + 1) && retire(retired + 1);
 }
 
-bool NVVADevice::launch(NVVideoDecode &request,
-                        IOSurfaceRef surface,
-                        uint32_t width,
-                        uint32_t height,
-                        uint64_t &ticket) {
-    NVVAStream stream {{0x100, 2, 0},
-                       {kNVVideoDecodeH264, static_cast<uint16_t>(2 + sizeof(NVVideoDecode) / 4), 0},
-                       request,
-                       {0x200, 0, 0}};
-    auto &req = stream.request;
-    req.fenceIndex = submitted % kNVVideoDepth;
-    auto *output = bindOutput(surface, width, height);
-    if (!output)
+class NVVAReadLock {
+    IOSurfaceRef surface = nullptr;
+
+public:
+    NVVAReadLock() = default;
+    NVVAReadLock(const NVVAReadLock &) = delete;
+    NVVAReadLock &operator=(const NVVAReadLock &) = delete;
+    ~NVVAReadLock() {
+        if (surface)
+            IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, nullptr);
+    }
+    bool acquire(IOSurfaceRef source) {
+        if (surface || IOSurfaceLock(source, kIOSurfaceLockReadOnly, nullptr) != kIOReturnSuccess)
+            return false;
+        surface = source;
+        return true;
+    }
+};
+
+bool NVVADevice::launch(uint16_t op, uint32_t codec, uint32_t bytes, IOSurfaceRef surface, uint64_t &ticket) {
+    auto *output = bindSurface(surface);
+    NVVAReadLock source;
+    if (!output || (op == kNVVideoEncode && !source.acquire(surface)))
         return false;
+    NVVAStream stream {{0x100, 2, 0}, {op, kNVVideoRequestDwords, 0}, {}, {0x200, 0, 0}};
+    auto &req = stream.request;
+    req.codec = codec;
+    req.inputBytes = bytes;
+    req.fenceIndex = submitted % kNVVideoDepth;
     api.addResource(context, input, 0x100, &req.inputResource);
     api.addResource(context, output->planes[0], 0x100, &req.lumaResource);
     api.addResource(context, output->planes[1], 0x100, &req.chromaResource);
-    if (!req.inputResource || !req.lumaResource || !req.chromaResource || req.lumaResource == req.chromaResource)
+    if (!req.inputResource ||
+        !req.lumaResource ||
+        !req.chromaResource ||
+        req.lumaResource == req.chromaResource ||
+        req.inputResource == req.lumaResource ||
+        req.inputResource == req.chromaResource)
         return false;
     memcpy(reinterpret_cast<void *>(side + 16), &stream, sizeof(stream));
     // An untouched event also satisfies finish. Require a new channel stamp from this submit.
@@ -326,42 +357,20 @@ bool NVVADevice::launch(NVVideoDecode &request,
     return true;
 }
 
-bool NVVADevice::decodeHevc(const NVHEVCPicture &picture,
-                            const uint8_t *data,
-                            size_t length,
-                            IOSurfaceRef surface,
-                            uint64_t &ticket) {
-    if (!context || !data || !length || length > kNVVideoMaxStream || !surface || IOSurfaceGetPlaneCount(surface) != 2)
-        return false;
-    const uint32_t format = IOSurfaceGetPixelFormat(surface);
-    const size_t width = IOSurfaceGetWidth(surface), height = IOSurfaceGetHeight(surface);
-    if ((picture.bitDepth > 8 ? (format != 'x420' && format != 'xf20') : (format != '420v' && format != '420f')) ||
-        width < 16 ||
-        height < 16 ||
-        width > kNVHEVCMaxDimension ||
-        height > kNVHEVCMaxDimension ||
-        ((width | height) & 1U))
-        return false;
-    const size_t size = (sizeof(NVHEVCPicture) + length + 4095U) & ~size_t(4095);
-    if (!stage(size))
-        return false;
-    auto *bytes = static_cast<uint8_t *>(api.getBytes(input));
-    if (!bytes || !ensureRoom())
-        return false;
-    memcpy(bytes, &picture, sizeof(picture));
-    memcpy(bytes + sizeof(picture), data, length);
-    NVVideoDecode request {};
-    request.codec = kNVVideoCodecHEVC;
-    request.inputBytes = static_cast<uint32_t>(sizeof(picture) + length);
-    return launch(request, surface, static_cast<uint32_t>(width), static_cast<uint32_t>(height), ticket);
-}
-
-bool NVVADevice::decodeVp9(const NVVP9Picture &picture,
-                           const uint8_t *frame,
-                           size_t length,
-                           IOSurfaceRef surface,
-                           uint64_t &ticket) {
-    if (!context || !frame || !length || length != picture.frameBytes || length > kNVVP9MaxStream || !surface ||
+template <typename Picture>
+bool NVVADevice::decodePicture(uint32_t codec,
+                               const Picture &picture,
+                               const uint8_t *data,
+                               size_t length,
+                               IOSurfaceRef surface,
+                               uint64_t &ticket) {
+    const bool vp9 = codec == kNVVideoCodecVP9;
+    const uint32_t maxDimension = vp9 ? kNVVP9MaxDimension : kNVHEVCMaxDimension;
+    if (!context ||
+        !data ||
+        !length ||
+        length > (vp9 ? kNVVP9MaxStream : kNVVideoMaxStream) ||
+        !surface ||
         IOSurfaceGetPlaneCount(surface) != 2)
         return false;
     const uint32_t format = IOSurfaceGetPixelFormat(surface);
@@ -369,24 +378,35 @@ bool NVVADevice::decodeVp9(const NVVP9Picture &picture,
     if ((picture.bitDepth > 8 ? (format != 'x420' && format != 'xf20') : (format != '420v' && format != '420f')) ||
         width < 16 ||
         height < 16 ||
-        width > kNVVP9MaxDimension ||
-        height > kNVVP9MaxDimension)
+        width > maxDimension ||
+        height > maxDimension ||
+        (!vp9 && ((width | height) & 1U)))
         return false;
-    const size_t size = (sizeof(NVVP9Picture) + length + 4095U) & ~size_t(4095);
-    if (!drain() || !stage(size))
+
+    // VP9 needs the preceding frame's entropy counts before staging another frame.
+    const size_t bytes = sizeof(picture) + length;
+    if ((vp9 && !drain()) || !stage((bytes + 4095U) & ~size_t(4095)))
         return false;
-    auto *bytes = static_cast<uint8_t *>(api.getBytes(input));
-    if (!bytes || !ensureRoom())
+    auto *dst = static_cast<uint8_t *>(api.getBytes(input));
+    if (!dst || !ensureRoom())
         return false;
-    memcpy(bytes, &picture, sizeof(picture));
-    memcpy(bytes + sizeof(picture), frame, length);
-    NVVideoDecode request {};
-    request.codec = kNVVideoCodecVP9;
-    request.inputBytes = static_cast<uint32_t>(sizeof(picture) + length);
-    return launch(request, surface, static_cast<uint32_t>(width), static_cast<uint32_t>(height), ticket);
+    memcpy(dst, &picture, sizeof(picture));
+    memcpy(dst + sizeof(picture), data, length);
+    return launch(kNVVideoDecode, codec, static_cast<uint32_t>(bytes), surface, ticket);
+}
+
+bool NVVADevice::decodeHevc(
+    const NVHEVCPicture &picture, const uint8_t *data, size_t length, IOSurfaceRef surface, uint64_t &ticket) {
+    return decodePicture(kNVVideoCodecHEVC, picture, data, length, surface, ticket);
+}
+
+bool NVVADevice::decodeVp9(
+    const NVVP9Picture &picture, const uint8_t *frame, size_t length, IOSurfaceRef surface, uint64_t &ticket) {
+    return length == picture.frameBytes && decodePicture(kNVVideoCodecVP9, picture, frame, length, surface, ticket);
 }
 
 bool NVVADevice::drain() {
+    std::lock_guard fence(fenceLock);
     return submitted == retired || (wait(submitted) && retire(submitted));
 }
 
@@ -398,7 +418,7 @@ bool NVVADevice::wait(uint64_t ticket) const {
     return ticket && context && api.finish(context, (ticket - 1) % kNVVideoDepth) == kIOReturnSuccess;
 }
 
-bool NVVADevice::retire(uint64_t ticket) {
+bool NVVADevice::retire(uint64_t ticket, bool *busy) {
     uint32_t current = 0;
     if (!ticket ||
         ticket > submitted ||
@@ -407,15 +427,17 @@ bool NVVADevice::retire(uint64_t ticket) {
         return false;
     if (ticket <= retired)
         return true;
-    NVVAStream stream {{0x100, 2, 0},
-                       {kNVVideoRetireH264, static_cast<uint16_t>(2 + sizeof(NVVideoDecode) / 4), 0},
-                       {},
-                       {0x200, 0, 0}};
+    NVVAStream stream {{0x100, 2, 0}, {kNVVideoDecodeRetire, kNVVideoRequestDwords, 0}, {}, {0x200, 0, 0}};
     stream.request.fenceIndex = (ticket - 1) % kNVVideoDepth;
     memcpy(reinterpret_cast<void *>(side + 16), &stream, sizeof(stream));
     // Only the kernel can clear this read-only slot after checking the decode reports.
-    if (!submit() || *event(stream.request.fenceIndex) != UINT32_MAX)
+    if (!submit())
         return false;
+    if (*event(stream.request.fenceIndex) != UINT32_MAX) {
+        if (busy)
+            *busy = true;
+        return false;
+    }
     retired = ticket;
     return true;
 }
@@ -441,7 +463,7 @@ bool NVVADevice::encode(
     if (!surface ||
         !context ||
         submitted != retired ||
-        submitted == UINT64_MAX ||
+        submitted >= UINT32_MAX ||
         !nvEncodeDimensions(picture.codec, picture.width, picture.height) ||
         !picture.capacity ||
         picture.capacity > (128U << 20) ||
@@ -454,41 +476,23 @@ bool NVVADevice::encode(
     if (!stage((required + 4095U) & ~size_t(4095)))
         return false;
     auto *storage = static_cast<uint8_t *>(api.getBytes(input));
-    auto *source = bindOutput(surface, picture.width, picture.height);
-    if (!source || !storage)
+    if (!storage)
         return false;
     picture.reference = picture.idr ? kNVEncodeNoRef : static_cast<uint32_t>((submitted - 1) & 1);
     memcpy(storage, &picture, sizeof(picture));
-    NVVAStream stream {
-        {0x100, 2, 0}, {kNVVideoEncode, static_cast<uint16_t>(2 + sizeof(NVVideoDecode) / 4), 0}, {}, {0x200, 0, 0}};
-    auto &r = stream.request;
-    r.codec = picture.codec;
-    r.inputBytes = sizeof(picture);
-    r.fenceIndex = submitted % kNVVideoDepth;
-    if (IOSurfaceLock(surface, kIOSurfaceLockReadOnly, nullptr) != kIOReturnSuccess)
+    if (!launch(kNVVideoEncode, picture.codec, sizeof(picture), surface, ticket))
         return false;
-    api.addResource(context, input, 0x100, &r.inputResource);
-    api.addResource(context, source->planes[0], 0x100, &r.lumaResource);
-    api.addResource(context, source->planes[1], 0x100, &r.chromaResource);
-    const auto *slot = event(r.fenceIndex);
-    const uint64_t before = *slot;
-    memcpy(reinterpret_cast<void *>(side + 16), &stream, sizeof(stream));
-    const bool launched = submit();
-    IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, nullptr);
-    const uint64_t after = *slot;
-    if (!launched || before == after || static_cast<uint32_t>(after) >= 128)
-        return false;
-    ticket = ++submitted;
-    source->lastUse = ticket;
     uint32_t generation = 0;
     if (!wait(ticket) || !number(service, CFSTR("NVChannelResetGen"), generation) || generation != resetGeneration)
         return false;
-    stream.decode.tag = kNVVideoEncodeRetire;
-    r.lumaResource = r.chromaResource = r.inputResource = 0;
+    NVVAStream stream {{0x100, 2, 0}, {kNVVideoEncodeRetire, kNVVideoRequestDwords, 0}, {}, {0x200, 0, 0}};
+    auto &r = stream.request;
+    r.codec = picture.codec;
+    r.fenceIndex = (ticket - 1) % kNVVideoDepth;
     r.inputBytes = static_cast<uint32_t>(bytes);
     api.addResource(context, input, 0x100, &r.inputResource);
     memcpy(reinterpret_cast<void *>(side + 16), &stream, sizeof(stream));
-    if (!submit() || *slot != UINT32_MAX)
+    if (!r.inputResource || !submit() || *event(r.fenceIndex) != UINT32_MAX)
         return false;
     retired = ticket;
     memcpy(&result, storage, sizeof(result));

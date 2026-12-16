@@ -1,3 +1,10 @@
+//
+// nvva_encode.hpp
+// NVVADriver
+//
+// Copyright © 2026 lzhoang2801. All rights reserved.
+//
+
 #pragma once
 
 #include "nvva_avd_abi.hpp"
@@ -31,5 +38,5 @@ struct EncodeFrame {
                  const NVEncodeResult &result) const;
 };
 
-uint32_t encodeHeaders(const NVEncodePicture &p, bool fullRange, uint8_t *buffer, uint32_t capacity, uint32_t cls = 0);
+uint32_t encodeHeaders(const NVEncodePicture &p, bool fullRange, uint8_t *buffer, uint32_t capacity, uint32_t cls);
 }

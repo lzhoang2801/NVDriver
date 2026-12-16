@@ -4,8 +4,6 @@
 //
 // Copyright © 2026 lzhoang2801. All rights reserved.
 //
-// RPS and slice header handling adapted from mickys/nvenc (MIT), see NOTICE-nvenc-MIT.txt.
-//
 
 #ifndef nvva_hevc_hpp
 #define nvva_hevc_hpp

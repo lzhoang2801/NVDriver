@@ -11,19 +11,26 @@
 #include "ioaccel_abi/ioaccel_family2.hpp"
 
 class NVAccelerator;
-struct NVVideoSession;
-struct NVVideoDecode;
+class NVChannel;
+class NVVideoDecoder;
+class NVVideoEncodeSession;
+struct NVVideoRequest;
 
 class NVVideoContext : public IOAccelVideoContext2 {
     OSDeclareDefaultStructors(NVVideoContext);
     typedef IOAccelVideoContext2 super;
 
     NVAccelerator *_accel = nullptr;
-    NVVideoSession *_session = nullptr;
+    NVVideoDecoder *_decoder = nullptr;
+    NVVideoEncodeSession *_encoder = nullptr;
 
-    void releaseSession();
-    IOReturn encode(const NVVideoDecode &request, bool retire);
-    IOReturn decode(const NVVideoDecode &request);
+    void releaseDecoder();
+    void releaseEncoder();
+    IOAccelEvent *eventSlots(uint32_t index);
+    void publish(NVChannel *channel, IOAccelEvent *slot);
+    IOReturn retireDecode(uint32_t index);
+    IOReturn encode(const NVVideoRequest &request, bool retire);
+    IOReturn decode(const NVVideoRequest &request);
 
 public:
     static NVVideoContext *withAccelerator(NVAccelerator *accel);

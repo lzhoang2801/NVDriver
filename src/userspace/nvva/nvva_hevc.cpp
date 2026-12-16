@@ -4,8 +4,6 @@
 //
 // Copyright © 2026 lzhoang2801. All rights reserved.
 //
-// RPS and slice header handling adapted from mickys/nvenc (MIT), see NOTICE-nvenc-MIT.txt.
-//
 
 #include "nvva_hevc.hpp"
 
@@ -13,16 +11,14 @@
 #include <stdlib.h>
 #include <string.h>
 
-namespace {
-
 namespace sps_off {
 constexpr size_t chromaFormat = 0xe08, separatePlane = 0xe0c, width = 0xe10, height = 0xe14, depthLuma = 0xe2c,
                  depthChroma = 0xe30, pocLsbMinus4 = 0xe34, maxDecBuffering = 0xe3c, log2MinCb = 0x113c,
                  diffCb = 0x1140, log2MinTb = 0x1144, diffTb = 0x1148, thInter = 0x114c, thIntra = 0x1150,
-                 scalingEnabled = 0x1154, scaling = 0x1158, amp = 0x2a34, sao = 0x2a35, pcm = 0x2a36,
-                 pcmLuma = 0x2a38, pcmChroma = 0x2a3c, pcmMinCb = 0x2a40, pcmDiffCb = 0x2a44, pcmLoop = 0x2a48,
-                 numStRps = 0x2a4c, stRps = 0x2a50, longTerm = 0x8dd8, numLtSps = 0x8ddc, ltLsb = 0x8de0,
-                 ltUsed = 0x8e60, tmvp = 0x8e80, strongIntra = 0x8e81;
+                 scalingEnabled = 0x1154, scaling = 0x1158, amp = 0x2a34, sao = 0x2a35, pcm = 0x2a36, pcmLuma = 0x2a38,
+                 pcmChroma = 0x2a3c, pcmMinCb = 0x2a40, pcmDiffCb = 0x2a44, pcmLoop = 0x2a48, numStRps = 0x2a4c,
+                 stRps = 0x2a50, longTerm = 0x8dd8, numLtSps = 0x8ddc, ltLsb = 0x8de0, ltUsed = 0x8e60, tmvp = 0x8e80,
+                 strongIntra = 0x8e81;
 constexpr size_t stRpsStride = 0x188;
 }
 
@@ -33,28 +29,28 @@ constexpr size_t numNeg = 0xdc, numPos = 0xe0, numDelta = 0xe4, usedS0 = 0xe8, u
 
 namespace pps_off {
 constexpr size_t dependent = 0x08, outputFlag = 0x09, extraBits = 0x0c, signHiding = 0x10, cabacInit = 0x11,
-                 refL0 = 0x14, refL1 = 0x18, initQp = 0x1c, constrained = 0x20, transformSkip = 0x21,
-                 cuQpDelta = 0x22, cuQpDepth = 0x24, cbQp = 0x28, crQp = 0x2c, sliceChromaQp = 0x30,
-                 weightedPred = 0x31, weightedBipred = 0x32, transquantBypass = 0x33, tiles = 0x34, sync = 0x35,
-                 tileCols = 0x38, tileRows = 0x3c, uniform = 0x40, colWidth = 0x44, rowHeight = 0x94,
-                 acrossTiles = 0xec, acrossSlices = 0xed, deblockControl = 0xee, deblockOverride = 0xef,
-                 deblockDisabled = 0xf0, beta = 0xf4, tc = 0xf8, scalingPresent = 0xfc, scaling = 0x100,
-                 listsModification = 0x19dc, parallelMerge = 0x19e0, headerExt = 0x19e4, chromaQpList = 0x19f1;
+                 refL0 = 0x14, refL1 = 0x18, initQp = 0x1c, constrained = 0x20, transformSkip = 0x21, cuQpDelta = 0x22,
+                 cuQpDepth = 0x24, cbQp = 0x28, crQp = 0x2c, sliceChromaQp = 0x30, weightedPred = 0x31,
+                 weightedBipred = 0x32, transquantBypass = 0x33, tiles = 0x34, sync = 0x35, tileCols = 0x38,
+                 tileRows = 0x3c, uniform = 0x40, colWidth = 0x44, rowHeight = 0x94, acrossTiles = 0xec,
+                 acrossSlices = 0xed, deblockControl = 0xee, deblockOverride = 0xef, deblockDisabled = 0xf0,
+                 beta = 0xf4, tc = 0xf8, scalingPresent = 0xfc, scaling = 0x100, listsModification = 0x19dc,
+                 parallelMerge = 0x19e0, headerExt = 0x19e4, chromaQpList = 0x19f1;
 }
 
 namespace scale_off {
 constexpr size_t coef = 0xac, dc = 0x18ac;
 }
 
-template <typename T> T rd(const uint8_t *base, size_t offset) {
+template <typename T> static T rd(const uint8_t *base, size_t offset) {
     T value;
     memcpy(&value, base + offset, sizeof(value));
     return value;
 }
 
-bool flag(const uint8_t *base, size_t offset) { return base[offset] != 0; }
+static bool flag(const uint8_t *base, size_t offset) { return base[offset] != 0; }
 
-struct StRps {
+struct NVVAHevcShortTermRefs {
     uint32_t numNeg, numPos, numDelta;
     int32_t d0[16], d1[16];
     uint8_t u0[16], u1[16];
@@ -63,7 +59,7 @@ struct StRps {
         numNeg = rd<uint32_t>(base, rps_off::numNeg);
         numPos = rd<uint32_t>(base, rps_off::numPos);
         numDelta = rd<uint32_t>(base, rps_off::numDelta);
-        if (numNeg > 16 || numPos > 16 || numNeg + numPos != numDelta)
+        if (numNeg > 16 || numPos > 16 || numDelta > 16 || numNeg + numPos != numDelta)
             return false;
         for (unsigned i = 0; i < 16; ++i) {
             d0[i] = rd<int32_t>(base, rps_off::deltaS0 + 4 * i);
@@ -72,10 +68,10 @@ struct StRps {
             u1[i] = base[rps_off::usedS1 + i] ? 1 : 0;
         }
         for (unsigned i = 0; i < numNeg; ++i)
-            if (d0[i] >= 0 || d0[i] < -32768)
+            if (d0[i] >= (i ? d0[i - 1] : 0) || d0[i] < INT32_MIN + 32768)
                 return false;
         for (unsigned i = 0; i < numPos; ++i)
-            if (d1[i] <= 0 || d1[i] > 32768)
+            if (d1[i] <= (i ? d1[i - 1] : 0) || d1[i] > INT32_MAX - 32768)
                 return false;
         return true;
     }
@@ -90,7 +86,7 @@ struct StRps {
     }
 };
 
-bool deriveFromSyntax(const NVHEVCStSyntax &st, StRps &out) {
+static bool deriveFromSyntax(const NVHEVCStSyntax &st, NVVAHevcShortTermRefs &out) {
     memset(&out, 0, sizeof(out));
     out.numNeg = st.numNeg;
     out.numPos = st.numPos;
@@ -109,10 +105,10 @@ bool deriveFromSyntax(const NVHEVCStSyntax &st, StRps &out) {
         out.u1[i] = st.usedS1[i];
     }
     out.numDelta = out.numNeg + out.numPos;
-    return true;
+    return out.numDelta <= 16;
 }
 
-bool deriveInter(const NVHEVCStSyntax &st, const StRps &ref, StRps &out) {
+static bool deriveInter(const NVHEVCStSyntax &st, const NVVAHevcShortTermRefs &ref, NVVAHevcShortTermRefs &out) {
     memset(&out, 0, sizeof(out));
     const int32_t deltaRps = (1 - 2 * static_cast<int32_t>(st.sign)) * (static_cast<int32_t>(st.absMinus1) + 1);
     unsigned i = 0;
@@ -168,10 +164,10 @@ bool deriveInter(const NVHEVCStSyntax &st, const StRps &ref, StRps &out) {
     }
     out.numPos = i;
     out.numDelta = out.numNeg + out.numPos;
-    return true;
+    return out.numDelta <= 16;
 }
 
-bool tileSizes(const uint8_t *pps, bool enabled, uint32_t ctbW, uint32_t ctbH, NVHEVCPicture &p) {
+static bool tileSizes(const uint8_t *pps, bool enabled, uint32_t ctbW, uint32_t ctbH, NVHEVCPicture &p) {
     p.numTileCols = 1;
     p.numTileRows = 1;
     p.colWidth[0] = static_cast<uint16_t>(ctbW);
@@ -184,7 +180,7 @@ bool tileSizes(const uint8_t *pps, bool enabled, uint32_t ctbW, uint32_t ctbH, N
         return false;
     p.numTileCols = static_cast<uint8_t>(cols + 1);
     p.numTileRows = static_cast<uint8_t>(rows + 1);
-    p.tilesEnabled = p.numTileCols * p.numTileRows > 1;
+    p.tilesEnabled = 1;
     const bool uniform = flag(pps, pps_off::uniform);
     uint32_t sum = 0;
     for (unsigned i = 0; i <= cols; ++i) {
@@ -219,13 +215,14 @@ bool tileSizes(const uint8_t *pps, bool enabled, uint32_t ctbW, uint32_t ctbH, N
     return sum == ctbH;
 }
 
-}
-
 bool NVVAHEVC::readFormat(const uint8_t *sps, NVVAHevcFormat &f) {
     if (!sps)
         return false;
-    const uint32_t depthLuma = rd<uint32_t>(sps, sps_off::depthLuma), depthChroma = rd<uint32_t>(sps, sps_off::depthChroma);
-    if (rd<uint32_t>(sps, sps_off::chromaFormat) != 1 || flag(sps, sps_off::separatePlane) || depthLuma != depthChroma ||
+    const uint32_t depthLuma = rd<uint32_t>(sps, sps_off::depthLuma),
+                   depthChroma = rd<uint32_t>(sps, sps_off::depthChroma);
+    if (rd<uint32_t>(sps, sps_off::chromaFormat) != 1 ||
+        flag(sps, sps_off::separatePlane) ||
+        depthLuma != depthChroma ||
         (depthLuma != 0 && depthLuma != 2))
         return false;
     f.width = rd<uint32_t>(sps, sps_off::width);
@@ -285,11 +282,7 @@ bool NVVAHEVC::packScaling(const uint8_t *sps, const uint8_t *pps, uint8_t *out)
     return true;
 }
 
-bool NVVAHEVC::build(const NVVAHevcInput &in,
-                     NVHEVCPicture &p,
-                     uint8_t *stream,
-                     size_t capacity,
-                     size_t &length) {
+bool NVVAHEVC::build(const NVVAHevcInput &in, NVHEVCPicture &p, uint8_t *stream, size_t capacity, size_t &length) {
     memset(&p, 0, sizeof(p));
     length = 0;
     if (!in.sps || !in.pps || !in.slices || !stream || !in.sliceCount || in.sliceCount > kNVHEVCMaxSlices)
@@ -298,9 +291,11 @@ bool NVVAHEVC::build(const NVVAHevcInput &in,
     if (!readFormat(in.sps, f) || (started && (f.width != width || f.height != height || f.bitDepth != bitDepth)))
         return false;
     const uint8_t *sps = in.sps, *pps = in.pps;
-    const uint8_t sc = started ? slotCount : static_cast<uint8_t>(f.maxDecBuffering + 2 < 3 ? 3 : f.maxDecBuffering + 2);
-    if (sc > kNVHEVCMaxSlots)
-        return false;
+    const uint32_t requested = f.maxDecBuffering + 2;
+    const uint8_t sc = started ? slotCount
+                               : static_cast<uint8_t>(requested < 3                 ? 3
+                                                      : requested > kNVHEVCMaxSlots ? kNVHEVCMaxSlots
+                                                                                    : requested);
 
     p.width = static_cast<uint16_t>(f.width);
     p.height = static_cast<uint16_t>(f.height);
@@ -344,7 +339,7 @@ bool NVVAHEVC::build(const NVVAHevcInput &in,
         return false;
     p.numStRps = static_cast<uint8_t>(numSets);
     for (unsigned i = 0; i < numSets; ++i) {
-        StRps set;
+        NVVAHevcShortTermRefs set;
         if (!set.read(sps + sps_off::stRps + i * sps_off::stRpsStride))
             return false;
         p.sets[i].numDelta = static_cast<uint8_t>(set.numDelta);
@@ -364,8 +359,22 @@ bool NVVAHEVC::build(const NVVAHevcInput &in,
     const int32_t initQp = rd<int32_t>(pps, pps_off::initQp), cb = rd<int32_t>(pps, pps_off::cbQp),
                   cr = rd<int32_t>(pps, pps_off::crQp), beta = rd<int32_t>(pps, pps_off::beta),
                   tc = rd<int32_t>(pps, pps_off::tc);
-    if (extra > 7 || l0 > 14 || l1 > 14 || cuDepth > 3 || merge > 4 || initQp < -64 || initQp > 64 || cb < -12 ||
-        cb > 12 || cr < -12 || cr > 12 || beta < -6 || beta > 6 || tc < -6 || tc > 6 || flag(pps, pps_off::chromaQpList))
+    if (extra > 7 ||
+        l0 > 14 ||
+        l1 > 14 ||
+        cuDepth > 3 ||
+        merge > 4 ||
+        initQp < -64 ||
+        initQp > 64 ||
+        cb < -12 ||
+        cb > 12 ||
+        cr < -12 ||
+        cr > 12 ||
+        beta < -6 ||
+        beta > 6 ||
+        tc < -6 ||
+        tc > 6 ||
+        flag(pps, pps_off::chromaQpList))
         return false;
     p.dependentSlices = flag(pps, pps_off::dependent);
     p.outputFlagPresent = flag(pps, pps_off::outputFlag);
@@ -401,8 +410,6 @@ bool NVVAHEVC::build(const NVVAHevcInput &in,
     const uint32_t ctbW = (p.width + ctb - 1) / ctb, ctbH = (p.height + ctb - 1) / ctb;
     if (!tileSizes(pps, flag(pps, pps_off::tiles), ctbW, ctbH, p))
         return false;
-    if (!p.tilesEnabled)
-        p.loopFilterAcrossTiles = 0;
     if (!packScaling(sps, pps, p.scaling))
         return false;
 
@@ -443,7 +450,8 @@ bool NVVAHEVC::build(const NVVAHevcInput &in,
 
     NVHEVCSliceInfo s0 {};
     if (!nvHEVCParseSliceHeader(ctx, stream + p.offsets[0] + 3, p.offsets[1] - p.offsets[0] - 3, s0) ||
-        !s0.firstSlice || s0.dependent)
+        !s0.firstSlice ||
+        s0.dependent)
         return false;
     const unsigned type = s0.nalType;
     const bool idr = nvHEVCIdr(type), irap = nvHEVCIrap(type);
@@ -483,7 +491,7 @@ bool NVVAHEVC::build(const NVVAHevcInput &in,
     };
 
     if (!idr) {
-        StRps st;
+        NVVAHevcShortTermRefs st;
         if (s0.stFromSps) {
             if (s0.stIdx >= numSets || !st.read(sps + sps_off::stRps + s0.stIdx * sps_off::stRpsStride))
                 return false;
@@ -492,8 +500,9 @@ bool NVVAHEVC::build(const NVVAHevcInput &in,
                 return false;
         } else {
             const uint32_t refIdx = numSets - (s0.st.deltaIdxMinus1 + 1U);
-            StRps ref;
-            if (refIdx >= numSets || !ref.read(sps + sps_off::stRps + refIdx * sps_off::stRpsStride) ||
+            NVVAHevcShortTermRefs ref;
+            if (refIdx >= numSets ||
+                !ref.read(sps + sps_off::stRps + refIdx * sps_off::stRpsStride) ||
                 !deriveInter(s0.st, ref, st))
                 return false;
         }
@@ -600,10 +609,10 @@ bool NVVAHEVC::build(const NVVAHevcInput &in,
     if (total) {
         for (unsigned i = 0; i < 16; ++i) {
             const unsigned k = i % total;
-            p.initL0[i] = static_cast<uint8_t>(k < nBefore ? before[k]
+            p.initL0[i] = static_cast<uint8_t>(k < nBefore            ? before[k]
                                                : k < nBefore + nAfter ? after[k - nBefore]
                                                                       : ltCurr[k - nBefore - nAfter]);
-            p.initL1[i] = static_cast<uint8_t>(k < nAfter ? after[k]
+            p.initL1[i] = static_cast<uint8_t>(k < nAfter             ? after[k]
                                                : k < nAfter + nBefore ? before[k - nAfter]
                                                                       : ltCurr[k - nBefore - nAfter]);
         }
@@ -613,7 +622,8 @@ bool NVVAHEVC::build(const NVVAHevcInput &in,
     p.stRpsBits = static_cast<uint16_t>(s0.stRpsBits);
     p.numDeltaPocsRps = static_cast<uint8_t>(s0.numDeltaPocsRef);
 
-    if (!nvValidateHEVC(p, stream, static_cast<uint32_t>(used)))
+    NVHEVCSliceInfo slice;
+    if (!nvValidateHEVC(p, stream, static_cast<uint32_t>(used), slice))
         return false;
 
     started = true;

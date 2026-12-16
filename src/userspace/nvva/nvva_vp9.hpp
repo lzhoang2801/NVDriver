@@ -40,9 +40,17 @@ static inline Build build(const avd::Vp9Picture &pic,
     memset(&out, 0, sizeof(out));
     frame = nullptr;
     const uint8_t *f = pic.frame;
-    if (!stream || !f || f < stream || static_cast<uint64_t>(f - stream) > streamBytes || !pic.frameSize ||
-        pic.frameSize > streamBytes - static_cast<uint64_t>(f - stream) || pic.frameSize > kNVVP9MaxStream ||
-        !sessionWidth || !sessionHeight || sessionWidth > kNVVP9MaxDimension || sessionHeight > kNVVP9MaxDimension)
+    if (!stream ||
+        !f ||
+        f < stream ||
+        static_cast<uint64_t>(f - stream) > streamBytes ||
+        !pic.frameSize ||
+        pic.frameSize > streamBytes - static_cast<uint64_t>(f - stream) ||
+        pic.frameSize > kNVVP9MaxStream ||
+        !sessionWidth ||
+        !sessionHeight ||
+        sessionWidth > kNVVP9MaxDimension ||
+        sessionHeight > kNVVP9MaxDimension)
         return Build::Invalid;
     const uint8_t *h = pic.hdr;
     if (h[hdrShowExisting])
