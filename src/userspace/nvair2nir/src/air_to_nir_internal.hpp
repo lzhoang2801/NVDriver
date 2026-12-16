@@ -43,6 +43,18 @@ static inline bool is_32bit_addrspace(uint32_t as) {
 mesa_shader_stage map_stage(NVAirStage st);
 unsigned normalize_nir_components(unsigned n);
 bool is_handle_pointer_type(const AirModule &mod, uint32_t ty_id);
+static inline ArgSemantic graphics_arg_semantic(const AirModule &mod, uint32_t type, const AirArgDesc *arg) {
+    if (arg && arg->semantic != ArgSemantic::Unknown)
+        return arg->semantic;
+    if (type >= mod.types.size())
+        return ArgSemantic::Unknown;
+    const AirType &t = mod.types[type];
+    if (t.kind != TypeKind::Pointer && t.kind != TypeKind::OpaquePointer)
+        return ArgSemantic::Unknown;
+    if (is_handle_pointer_type(mod, type))
+        return t.addrspace == kAddrSpaceConstant ? ArgSemantic::Sampler : ArgSemantic::Texture;
+    return t.addrspace == kAddrSpaceThreadgroup ? ArgSemantic::Threadgroup : ArgSemantic::Buffer;
+}
 unsigned scalar_bit_size(const AirModule &mod, uint32_t ty_id);
 unsigned value_num_components(const AirModule &mod, uint32_t ty_id);
 bool is_float_type(const AirModule &mod, uint32_t ty_id);
@@ -153,6 +165,17 @@ struct AggValue {
     std::vector<nir_def *> fields;
     std::vector<AggLeafMeta> meta;
 };
+
+inline uint32_t payload_arg_bytes(const AirArgDesc *arg) { return arg && arg->elem_size ? arg->elem_size : 256u; }
+
+#if defined(__GNUC__)
+__attribute__((visibility("hidden")))
+#endif
+void evaluate_air_globals(const AirModule &mod,
+                          const NVAirCompileOptions *opts,
+                          std::unordered_map<uint32_t, std::vector<uint8_t>> &const_global_bytes,
+                          std::unordered_set<uint32_t> &defined_func_const_globals,
+                          std::unordered_set<uint32_t> *unresolved);
 
 struct AirToNirConverter {
     const AirModule &mod;
@@ -764,6 +787,7 @@ struct AirToNirConverter {
 
     void store_alloca_agg(nir_deref_instr *d, uint32_t ty_id, const AggValue &av, size_t &cursor);
     void find_escaped_allocas();
+    void propagate_interpolant_spills();
     void propagate_pointer_provenance();
     void run_body();
     NVAirStatus run() {

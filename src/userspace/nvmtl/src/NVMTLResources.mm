@@ -95,6 +95,8 @@ static NVMTLSwizzle toHwSwizzle(MTLTextureSwizzle sw) {
 }
 
 static NVMTLAddressMode toHwAddressMode(MTLSamplerAddressMode mode) {
+    if (static_cast<NSUInteger>(mode) == 6u)
+        return NVMTL_ADDR_CLAMP_TO_HALF_BORDER;
     switch (mode) {
     case MTLSamplerAddressModeRepeat:
         return NVMTL_ADDR_REPEAT;
@@ -547,12 +549,12 @@ static bool supportsLockedSurfaceAccess(
            desc.height <= IOSurfaceGetAllocSize(surface) / rowPitch;
 }
 
-static bool validLockedSurfaceRegion(const NVMTLTextureLayout &layout,
-                                     MTLRegion region,
-                                     NSUInteger level,
-                                     NSUInteger slice,
-                                     NSUInteger bytesPerRow,
-                                     size_t elementBytes) {
+static bool validLinearRegion(const NVMTLTextureLayout &layout,
+                              MTLRegion region,
+                              NSUInteger level,
+                              NSUInteger slice,
+                              NSUInteger bytesPerRow,
+                              size_t elementBytes) {
     if (!elementBytes ||
         level != 0 ||
         slice != 0 ||
@@ -627,6 +629,9 @@ static bool validLockedSurfaceRegion(const NVMTLTextureLayout &layout,
 }
 - (uint32_t)ticBaseSlice {
     return _ticBaseSlice;
+}
+- (uint32_t)ticSliceCount {
+    return _ticSliceCount;
 }
 - (MTLTextureSwizzleChannels)ticSwizzle {
     return _ticSwizzle;
@@ -810,7 +815,35 @@ static MTLTextureSwizzleChannels composeSwizzleChannels(MTLTextureSwizzleChannel
     return out;
 }
 
-- (void)registerTicWithDevice:(NVMTLDevice *)device
+- (bool)packBufferTic:(NVMTLTicDesc *)tic device:(NVMTLDevice *)device address:(uint64_t)va {
+    const NVMTLDeviceInfo *hw = device.hwInfo;
+    NVMTLFormatInfo format {};
+    if (!nvmtl_format_lookup_for_device(hw, _ticPixelFormat, &format) ||
+        !nvmtl_buffer_pack_tic(hw, va, _ticPixelFormat, _layout.width, tic))
+        return false;
+
+    // NIL builds the buffer's identity view. Compose against its format-specific missing channels.
+    const bool v2 = hw->cls_eng3d >= 0xcb97u;
+    const unsigned shift = v2 ? 0u : 19u;
+    uint32_t &word = tic->bits[v2 ? 3 : 0];
+    const uint32_t sources = word >> shift;
+    auto source = [&](MTLTextureSwizzle channel) {
+        const auto sw = toHwSwizzle(channel);
+        if (sw == NVMTL_SWIZZLE_ZERO)
+            return 0u;
+        if (sw == NVMTL_SWIZZLE_ONE)
+            return format.is_integer ? 6u : 7u;
+        return (sources >> (3u * (sw - NVMTL_SWIZZLE_R))) & 7u;
+    };
+    const uint32_t mapped = source(_ticSwizzle.red) |
+                            source(_ticSwizzle.green) << 3u |
+                            source(_ticSwizzle.blue) << 6u |
+                            source(_ticSwizzle.alpha) << 9u;
+    word = (word & ~(0xfffu << shift)) | (mapped << shift);
+    return true;
+}
+
+- (bool)registerTicWithDevice:(NVMTLDevice *)device
                   pixelFormat:(MTLPixelFormat)fmt
                   textureType:(MTLTextureType)texType
                     baseLevel:(uint32_t)baseLevel
@@ -826,12 +859,18 @@ static MTLTextureSwizzleChannels composeSwizzleChannels(MTLTextureSwizzleChannel
     _ticSliceCount = sliceCount;
     _ticSwizzle = swizzle;
 
+    const MTLTextureUsage usage = self.usage;
+    bool writable = (usage & MTLTextureUsageShaderWrite) != 0;
+    if (@available(macOS 14.0, *))
+        writable |= (usage & MTLTextureUsageShaderAtomic) != 0;
+    const bool shaderAccess = usage == MTLTextureUsageUnknown || writable || (usage & MTLTextureUsageShaderRead);
+
     NVMTLTicDesc tic {};
     if (texType == MTLTextureTypeTextureBuffer || (_layout.is_linear && texType == MTLTextureType1D)) {
-        if (nvmtl_buffer_pack_tic(device.hwInfo, _baseGpuVa, static_cast<uint64_t>(fmt), _layout.width, &tic)) {
+        if ([self packBufferTic:&tic device:device address:_baseGpuVa]) {
             _ticSlot = [device allocTicSlotWithDescriptor:&tic];
         }
-        return;
+        return _ticSlot || !shaderAccess;
     }
 
     NVMTLTextureViewDesc view {};
@@ -855,16 +894,21 @@ static MTLTextureSwizzleChannels composeSwizzleChannels(MTLTextureSwizzleChannel
     if (nvmtl_texture_pack_tic(device.hwInfo, &_layout, &view, _baseGpuVa, &tic)) {
         _ticSlot = [device allocTicSlotWithDescriptor:&tic];
     }
-    if (_layout.sample_count > 1u && _layout.dim == NVMTL_TEX_DIM_2D) {
+    if (!_ticSlot)
+        return !shaderAccess;
+    if (_layout.sample_count > 1u && _layout.dim == NVMTL_TEX_DIM_2D && (writable || usage == MTLTextureUsageUnknown)) {
         NVMTLTextureViewDesc stView = view;
         stView.storage_access = true;
         stView.base_level = 0u;
         stView.num_levels = 1u;
         NVMTLTicDesc stTic {};
-        if (nvmtl_texture_pack_tic(device.hwInfo, &_layout, &stView, _baseGpuVa, &stTic)) {
-            _storageTicSlot = [device allocTicSlotWithDescriptor:&stTic];
-        }
+        // Unknown usage includes read-only formats that NIL cannot expose as storage.
+        if (!nvmtl_texture_pack_tic(device.hwInfo, &_layout, &stView, _baseGpuVa, &stTic))
+            return !writable;
+        _storageTicSlot = [device allocTicSlotWithDescriptor:&stTic];
+        return _storageTicSlot != 0u;
     }
+    return true;
 }
 
 - (void)refreshTicWithDevice:(NVMTLDevice *)device {
@@ -873,8 +917,7 @@ static MTLTextureSwizzleChannels composeSwizzleChannels(MTLTextureSwizzleChannel
     }
     NVMTLTicDesc tic {};
     if (_ticTextureType == MTLTextureTypeTextureBuffer || (_layout.is_linear && _ticTextureType == MTLTextureType1D)) {
-        if (nvmtl_buffer_pack_tic(
-                device.hwInfo, [self textureGpuVa], static_cast<uint64_t>(_ticPixelFormat), _layout.width, &tic)) {
+        if ([self packBufferTic:&tic device:device address:self.textureGpuVa]) {
             [device updateTicSlot:_ticSlot descriptor:&tic];
         }
         return;
@@ -1161,14 +1204,15 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
         _baseGpuVa = abi->resourceGetGpuVa(resRef);
     }
 
-    [self registerTicWithDevice:device
-                    pixelFormat:descriptor.pixelFormat
-                    textureType:descriptor.textureType
-                      baseLevel:0u
-                      numLevels:_layout.mip_levels
-                      baseSlice:0u
-                     sliceCount:_layout.array_len
-                        swizzle:descriptor.swizzle];
+    if (![self registerTicWithDevice:device
+                         pixelFormat:descriptor.pixelFormat
+                         textureType:descriptor.textureType
+                           baseLevel:0u
+                           numLevels:_layout.mip_levels
+                           baseSlice:0u
+                          sliceCount:_layout.array_len
+                             swizzle:descriptor.swizzle])
+        return nil;
     return self;
 }
 
@@ -1223,14 +1267,15 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
         }
     }
 
-    [self registerTicWithDevice:device
-                    pixelFormat:descriptor.pixelFormat
-                    textureType:descriptor.textureType
-                      baseLevel:0u
-                      numLevels:_layout.mip_levels
-                      baseSlice:0u
-                     sliceCount:_layout.array_len
-                        swizzle:descriptor.swizzle];
+    if (![self registerTicWithDevice:device
+                         pixelFormat:descriptor.pixelFormat
+                         textureType:descriptor.textureType
+                           baseLevel:0u
+                           numLevels:_layout.mip_levels
+                           baseSlice:0u
+                          sliceCount:_layout.array_len
+                             swizzle:descriptor.swizzle])
+        return nil;
     return self;
 }
 
@@ -1355,14 +1400,15 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
         _baseGpuVa = abi->resourceGetGpuVa(resRef);
     }
 
-    [self registerTicWithDevice:device
-                    pixelFormat:descriptor.pixelFormat
-                    textureType:descriptor.textureType
-                      baseLevel:0u
-                      numLevels:1u
-                      baseSlice:0u
-                     sliceCount:1u
-                        swizzle:descriptor.swizzle];
+    if (![self registerTicWithDevice:device
+                         pixelFormat:descriptor.pixelFormat
+                         textureType:descriptor.textureType
+                           baseLevel:0u
+                           numLevels:1u
+                           baseSlice:0u
+                          sliceCount:1u
+                             swizzle:descriptor.swizzle])
+        return nil;
     return self;
 }
 
@@ -1500,14 +1546,15 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
     }
     _cpuBase = contents + offset;
     (void)[device ensureDirtyRingReady];
-    [self registerTicWithDevice:device
-                    pixelFormat:descriptor.pixelFormat
-                    textureType:descriptor.textureType
-                      baseLevel:0u
-                      numLevels:_layout.mip_levels
-                      baseSlice:0u
-                     sliceCount:1u
-                        swizzle:descriptor.swizzle];
+    if (![self registerTicWithDevice:device
+                         pixelFormat:descriptor.pixelFormat
+                         textureType:descriptor.textureType
+                           baseLevel:0u
+                           numLevels:_layout.mip_levels
+                           baseSlice:0u
+                          sliceCount:1u
+                             swizzle:descriptor.swizzle])
+        return nil;
     [self didModifyData];
     return self;
 }
@@ -1597,14 +1644,15 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
     void *bufPtr = [buffer contents];
     _cpuBase = bufPtr ? (static_cast<uint8_t *>(bufPtr) + offset) : nullptr;
 
-    [self registerTicWithDevice:device
-                    pixelFormat:descriptor.pixelFormat
-                    textureType:descriptor.textureType
-                      baseLevel:0u
-                      numLevels:1u
-                      baseSlice:0u
-                     sliceCount:1u
-                        swizzle:descriptor.swizzle];
+    if (![self registerTicWithDevice:device
+                         pixelFormat:descriptor.pixelFormat
+                         textureType:descriptor.textureType
+                           baseLevel:0u
+                           numLevels:1u
+                           baseSlice:0u
+                          sliceCount:1u
+                             swizzle:descriptor.swizzle])
+        return nil;
     return self;
 }
 
@@ -1641,14 +1689,15 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
     const uint32_t absBaseSlice = parent.ticBaseSlice + static_cast<uint32_t>(sliceRange.location);
     const MTLTextureSwizzleChannels effSwizzle = composeSwizzleChannels(parent.ticSwizzle, swizzle);
 
-    [self registerTicWithDevice:device
-                    pixelFormat:pixelFormat
-                    textureType:textureType
-                      baseLevel:absBaseLevel
-                      numLevels:static_cast<uint32_t>(levelRange.length)
-                      baseSlice:absBaseSlice
-                     sliceCount:static_cast<uint32_t>(sliceRange.length)
-                        swizzle:effSwizzle];
+    if (![self registerTicWithDevice:device
+                         pixelFormat:pixelFormat
+                         textureType:textureType
+                           baseLevel:absBaseLevel
+                           numLevels:static_cast<uint32_t>(levelRange.length)
+                           baseSlice:absBaseSlice
+                          sliceCount:static_cast<uint32_t>(sliceRange.length)
+                             swizzle:effSwizzle])
+        return nil;
     return self;
 }
 
@@ -1684,9 +1733,19 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
     if (!pixelBytes) {
         return;
     }
+    NVMTLTexture *root = [self rootTexture];
+    if (root != self && root->_surfaceRef) {
+        if (!_ticBaseLevel && !_ticBaseSlice)
+            [root replaceRegion:region
+                    mipmapLevel:level
+                          slice:slice
+                      withBytes:pixelBytes
+                    bytesPerRow:bytesPerRow
+                  bytesPerImage:bytesPerImage];
+        return;
+    }
     if (_surfaceRef) {
-        if (_usesLockedSurfaceAccess &&
-            !validLockedSurfaceRegion(_layout, region, level, slice, bytesPerRow, _surfaceBpp)) {
+        if (_surfaceBpp && !validLinearRegion(_layout, region, level, slice, bytesPerRow, _surfaceBpp)) {
             return;
         }
         const bool needsStaging = !_usesLockedSurfaceAccess && _isVramBacked && _nvDevice;
@@ -1735,9 +1794,21 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
     }
 
     if (_cpuBase) {
-        const uint32_t absLevel = static_cast<uint32_t>(level + [self parentRelativeLevel]);
-        const uint32_t absSlice = static_cast<uint32_t>(slice + [self parentRelativeSlice]);
-        NVMTLTexture *root = [self rootTexture];
+        const uint32_t absLevel = static_cast<uint32_t>(level + _ticBaseLevel);
+        const uint32_t absSlice = static_cast<uint32_t>(slice + _ticBaseSlice);
+        if (root.buffer && !root.usesLinearShadow && _layout.is_linear && _layout.dim == NVMTL_TEX_DIM_1D) {
+            const size_t stride = _layout.width ? _layout.size_bytes / _layout.width : 0;
+            if (_ticBaseLevel ||
+                _ticBaseSlice ||
+                !validLinearRegion(_layout, region, level, slice, bytesPerRow, stride))
+                return;
+            const size_t start = region.origin.x * stride;
+            const size_t length = region.size.width * stride;
+            auto *mapped = static_cast<uint8_t *>(_cpuBase) + start;
+            memmove(mapped, pixelBytes, length);
+            [self markDirtyByteRangeStart:start length:length];
+            return;
+        }
         if (root.usesLinearShadow && root.mappedCpuBase) {
             const NVMTLLinearShadowLayout *ls = root.linearShadowLayout;
             if (absLevel < ls->mip_levels &&
@@ -1856,9 +1927,19 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
     if (!pixelBytes) {
         return;
     }
+    NVMTLTexture *root = [self rootTexture];
+    if (root != self && root->_surfaceRef) {
+        if (!_ticBaseLevel && !_ticBaseSlice)
+            [root getBytes:pixelBytes
+                  bytesPerRow:bytesPerRow
+                bytesPerImage:bytesPerImage
+                   fromRegion:region
+                  mipmapLevel:level
+                        slice:slice];
+        return;
+    }
     if (_surfaceRef) {
-        if (_usesLockedSurfaceAccess &&
-            !validLockedSurfaceRegion(_layout, region, level, slice, bytesPerRow, _surfaceBpp)) {
+        if (_surfaceBpp && !validLinearRegion(_layout, region, level, slice, bytesPerRow, _surfaceBpp)) {
             return;
         }
         const bool needsStaging = !_usesLockedSurfaceAccess && _isVramBacked && _nvDevice;
@@ -1905,9 +1986,20 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
     }
 
     if (_cpuBase) {
-        const uint32_t absLevel = static_cast<uint32_t>(level + [self parentRelativeLevel]);
-        const uint32_t absSlice = static_cast<uint32_t>(slice + [self parentRelativeSlice]);
-        NVMTLTexture *root = [self rootTexture];
+        const uint32_t absLevel = static_cast<uint32_t>(level + _ticBaseLevel);
+        const uint32_t absSlice = static_cast<uint32_t>(slice + _ticBaseSlice);
+        if (root.buffer && !root.usesLinearShadow && _layout.is_linear && _layout.dim == NVMTL_TEX_DIM_1D) {
+            const size_t stride = _layout.width ? _layout.size_bytes / _layout.width : 0;
+            if (_ticBaseLevel ||
+                _ticBaseSlice ||
+                !validLinearRegion(_layout, region, level, slice, bytesPerRow, stride))
+                return;
+            const size_t start = region.origin.x * stride;
+            const size_t length = region.size.width * stride;
+            auto *mapped = static_cast<uint8_t *>(_cpuBase) + start;
+            memmove(pixelBytes, mapped, length);
+            return;
+        }
         if (root.usesLinearShadow && root.mappedCpuBase) {
             const NVMTLLinearShadowLayout *ls = root.linearShadowLayout;
             if (absLevel < ls->mip_levels &&
@@ -1985,8 +2077,8 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
         MTLTextureSwizzleRed, MTLTextureSwizzleGreen, MTLTextureSwizzleBlue, MTLTextureSwizzleAlpha};
     return [self newTextureViewWithPixelFormat:pixelFormat
                                    textureType:[self textureType]
-                                        levels:NSMakeRange(0u, _layout.mip_levels)
-                                        slices:NSMakeRange(0u, _layout.array_len)
+                                        levels:NSMakeRange(0u, _ticNumLevels)
+                                        slices:NSMakeRange(0u, _ticSliceCount)
                                        swizzle:defSwizzle];
 }
 
@@ -2107,7 +2199,26 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
     sd.normalized_coords = descriptor.normalizedCoordinates ? true : false;
     sd.compare_enable = (descriptor.compareFunction != MTLCompareFunctionNever);
     sd.compare_func = toHwCompareFunc(descriptor.compareFunction);
-    if (descriptor.borderColor == MTLSamplerBorderColorOpaqueWhite) {
+    SEL border = sel_registerName("borderColorSPI");
+    if ([descriptor respondsToSelector:border] &&
+        reinterpret_cast<NSUInteger (*)(id, SEL)>(objc_msgSend)(descriptor, border) == 3u) {
+        SEL format = sel_registerName("pixelFormat");
+        if (![descriptor respondsToSelector:format])
+            return nil;
+        const NSUInteger pixelFormat = reinterpret_cast<NSUInteger (*)(id, SEL)>(objc_msgSend)(descriptor, format);
+        NVMTLFormatInfo info {};
+        sd.integer_border = nvmtl_format_lookup_for_device(device.hwInfo, pixelFormat, &info) && info.is_integer;
+        sd.border_color = NVMTL_BORDER_CUSTOM;
+        const SEL components[] {sel_registerName("customBorderColorValue_0"),
+                                sel_registerName("customBorderColorValue_1"),
+                                sel_registerName("customBorderColorValue_2"),
+                                sel_registerName("customBorderColorValue_3")};
+        for (unsigned i = 0; i < 4; ++i) {
+            if (![descriptor respondsToSelector:components[i]])
+                return nil;
+            sd.border_components[i] = reinterpret_cast<uint32_t (*)(id, SEL)>(objc_msgSend)(descriptor, components[i]);
+        }
+    } else if (descriptor.borderColor == MTLSamplerBorderColorOpaqueWhite) {
         sd.border_color = NVMTL_BORDER_OPAQUE_WHITE;
     } else if (descriptor.borderColor == MTLSamplerBorderColorOpaqueBlack) {
         sd.border_color = NVMTL_BORDER_OPAQUE_BLACK;

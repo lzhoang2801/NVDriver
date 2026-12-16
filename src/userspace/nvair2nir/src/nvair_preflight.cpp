@@ -232,6 +232,30 @@ static bool validate_intrinsic_instr(const nir_intrinsic_instr *intrin,
         }
     }
 
+    if (post_lower &&
+        (nir->info.stage == MESA_SHADER_TASK || nir->info.stage == MESA_SHADER_MESH) &&
+        (intrin->intrinsic == nir_intrinsic_store_shared || intrin->intrinsic == nir_intrinsic_store_task_payload)) {
+        // ISBE stores require complete, aligned words. Partial writes cannot use shared-memory atomics here.
+        const unsigned bytes = intrin->src[0].ssa->bit_size / 8u;
+        const unsigned mask = nir_intrinsic_write_mask(intrin);
+        const unsigned align = nir_intrinsic_align_mul(intrin);
+        const unsigned offset = nir_intrinsic_align_offset(intrin);
+        for (unsigned i = 0; i < intrin->num_components;) {
+            if (!(mask & (1u << i))) {
+                ++i;
+                continue;
+            }
+            const unsigned start = i;
+            do {
+                ++i;
+            } while (i < intrin->num_components && (mask & (1u << i)));
+            if (!bytes || align < 4u || (offset + start * bytes) % 4u || (i - start) * bytes % 4u) {
+                out_err = "NAK pre-flight: mesh shared stores require aligned 32-bit words";
+                return false;
+            }
+        }
+    }
+
     switch (intrin->intrinsic) {
     case nir_intrinsic_shared_atomic:
         return validate_atomic_intrinsic(intrin, nir, dev->sm, true, false, false, out_err);

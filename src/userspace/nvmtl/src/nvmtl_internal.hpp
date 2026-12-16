@@ -234,8 +234,8 @@ struct NVMTLGpuSlabAlloc {
 - (NVMTLGpuSlabAlloc)allocPersistentGpuBytes:(size_t)size align:(size_t)align;
 - (uint64_t)publishComputeTemplate:(const NVAirIcbComputeTemplate *)data shader:(const NVAirShaderResult *)shader;
 - (void)trackComputeTemplates:(NVMTLCommandBuffer *)commandBuffer;
-- (NSArray<NVMTLBuffer *> *)persistentTemplateSlabs NS_RETURNS_RETAINED;
-- (NSArray<NVMTLBuffer *> *)shaderSlabsSnapshot NS_RETURNS_RETAINED;
+- (void)publishRenderTemplateSlm:(uint32_t)slm crs:(uint32_t)crs;
+- (NSArray<NVMTLBuffer *> *)renderTemplateResourcesWithSlm:(uint32_t *)slm crs:(uint32_t *)crs NS_RETURNS_RETAINED;
 
 - (nullable NVMTLBuffer *)acquireTransientSlabMinBytes:(size_t)minBytes NS_RETURNS_RETAINED;
 - (void)recycleTransientSlab:(nullable NVMTLBuffer *)slab;
@@ -430,6 +430,7 @@ struct NVMTLLinearShadowLayout {
 @property(nonatomic, readonly) uint32_t storageTextureHandle;
 @property(nonatomic, readonly) uint32_t ticBaseLevel;
 @property(nonatomic, readonly) uint32_t ticBaseSlice;
+@property(nonatomic, readonly) uint32_t ticSliceCount;
 @property(nonatomic, readonly) MTLTextureSwizzleChannels ticSwizzle;
 @property(nonatomic, readonly, nullable) IOSurfaceRef surfaceRef;
 @property(nonatomic, readonly) uint64_t textureGpuVa;
@@ -786,6 +787,18 @@ struct NVMTLStageHwCbufs {
     uint32_t max_bytes[NV_MAX_HW_CBUFS];
 };
 
+struct NVMTLMeshStage {
+    NVMTLBuffer *buffer;
+    NVMTLStageHwCbufs cbufs;
+    uint32_t slm;
+    uint32_t crs;
+};
+
+struct NVMTLMeshBindings {
+    NVMTLMeshStage object;
+    NVMTLMeshStage mesh;
+};
+
 @interface NVMTLRenderPipelineState : _MTLRenderPipelineState
 @property(nonatomic, readonly) NVMTLDevice *nvDevice;
 @property(nonatomic, readonly) const NVMTLRenderPipelineHW *hwPipeline;
@@ -803,6 +816,7 @@ struct NVMTLStageHwCbufs {
 @property(nonatomic, readonly) const NVMTLStageHwCbufs *meshHwCbufs;
 @property(nonatomic, readonly) BOOL isMeshPipeline;
 @property(nonatomic, readonly) BOOL hasObjectShader;
+@property(nonatomic, readonly) uint32_t objectThreadgroupMask;
 @property(nonatomic, readonly) uint32_t maxSlmBytesPerLane;
 @property(nonatomic, readonly) uint32_t maxCrsBytesPerWarp;
 @property(nonatomic, readonly) uint64_t icbTemplateGpuVa;
@@ -812,10 +826,14 @@ struct NVMTLStageHwCbufs {
 - (NVMTLRenderPipelineState *)icbNoHwCbufPipeline;
 - (MTLResourceID)gpuResourceID;
 - (uint64_t)uniqueIdentifier;
-- (const NVMTLRenderPipelineHW *)hwPipelineForObjectThreads:(MTLSize)objThreads
-                                                meshThreads:(MTLSize)meshThreads
-                                             outExtraBuffer:
-                                                 (NVMTLBuffer *__autoreleasing _Nullable *_Nullable)outExtraBuffer;
+- (const NVMTLRenderPipelineHW *_Nullable)hwPipelineForObjectThreads:(MTLSize)objThreads
+                                                         meshThreads:(MTLSize)meshThreads
+                                                            bindings:(const NVMTLMeshBindings **)bindings;
+- (MTLSize)defaultMeshGroup:(bool)object;
+- (const NVMTLRenderPipelineHW *_Nullable)hwPipelineForObjectThreads:(MTLSize)objThreads
+                                                         meshThreads:(MTLSize)meshThreads
+                                                             partial:(bool)partial
+                                                            bindings:(const NVMTLMeshBindings **)bindings;
 - (nullable instancetype)initWithDevice:(NVMTLDevice *)device
                              descriptor:(MTLRenderPipelineDescriptor *)descriptor
                                 options:(MTLPipelineOption)options
@@ -992,8 +1010,7 @@ MTLRenderPipelineReflection *_Nullable NVMTLBuildRenderPipelineReflection(NVMTLD
                                visibilityBuffer:(nullable id<MTLBuffer>)visibilityBuffer
                                      openGLMode:(BOOL)openGLMode
                                 pointCoordYFlip:(BOOL)pointCoordYFlip
-                            hasCustomSampleLocs:(BOOL)hasCustomSampleLocs
-                               customSampleLocs:(nullable const uint32_t *)customSampleLocs;
+                                sampleLocations:(const uint32_t *)sampleLocations;
 - (void)mergeIntoCommandBuffer:(NVMTLCommandBuffer *)commandBuffer;
 @end
 

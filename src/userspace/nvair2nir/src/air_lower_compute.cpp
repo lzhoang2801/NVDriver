@@ -1124,7 +1124,7 @@ void AirToNirConverter::lower_memory_call(const AirInst &inst, bool fill, bool m
 }
 
 nir_def *AirToNirConverter::dispatch_size() {
-    if (ep.stage == NVAIR_STAGE_COMPUTE && opts && opts->nonuniform_dispatch) {
+    if ((ep.stage == NVAIR_STAGE_COMPUTE || ep.stage == NVAIR_STAGE_OBJECT) && opts && opts->nonuniform_dispatch) {
         return emit_ldc(&b, 3, 32, NV_ROOT_CBUF_INDEX, nir_imm_int(&b, NV_ROOT_CBUF_DISPATCH_TG_OFFSET), 4);
     }
     return nir_load_workgroup_size(&b);
@@ -1132,7 +1132,7 @@ nir_def *AirToNirConverter::dispatch_size() {
 
 nir_def *AirToNirConverter::group_position() {
     nir_def *group = nir_load_workgroup_id(&b);
-    if (ep.stage == NVAIR_STAGE_COMPUTE && opts && opts->nonuniform_dispatch) {
+    if ((ep.stage == NVAIR_STAGE_COMPUTE || ep.stage == NVAIR_STAGE_OBJECT) && opts && opts->nonuniform_dispatch) {
         nir_def *origin = emit_ldc(&b, 3, 32, NV_ROOT_CBUF_INDEX, nir_imm_int(&b, NV_ROOT_CBUF_GROUP_ORIGIN_OFFSET), 4);
         group = nir_iadd(&b, group, origin);
     }
@@ -1141,7 +1141,7 @@ nir_def *AirToNirConverter::group_position() {
 
 nir_def *AirToNirConverter::global_position() {
     // A short edge group starts at the nominal stride but local indices use its physical size.
-    if (ep.stage == NVAIR_STAGE_COMPUTE && opts && opts->nonuniform_dispatch) {
+    if ((ep.stage == NVAIR_STAGE_COMPUTE || ep.stage == NVAIR_STAGE_OBJECT) && opts && opts->nonuniform_dispatch) {
         return nir_iadd(&b, nir_imul(&b, group_position(), dispatch_size()), nir_load_local_invocation_id(&b));
     }
     return nir_load_global_invocation_id(&b, 32);

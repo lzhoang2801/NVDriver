@@ -1827,6 +1827,103 @@ void AirToNirConverter::find_escaped_allocas() {
     }
 }
 
+void AirToNirConverter::propagate_interpolant_spills() {
+    if (ep.stage != NVAIR_STAGE_FRAGMENT || stage_in_vars.empty() || alloca_paths.empty() || fn.blocks.empty()) {
+        return;
+    }
+
+    using Spills = std::unordered_map<uint32_t, uint32_t>;
+    auto transfer = [&](const AirBasicBlock &block, Spills &spills, bool bindLoads) {
+        for (uint32_t ii : block.insts) {
+            const AirInst &inst = fn.insts[ii];
+            if ((inst.op != InstOp::Store && inst.op != InstOp::Load) || inst.operands.empty()) {
+                continue;
+            }
+            const uint32_t ptr = inst.operands[0];
+            auto it = alloca_paths.find(ptr);
+            if (it == alloca_paths.end()) {
+                continue;
+            }
+            const AllocaPath &path = it->second;
+            if (inst.op == InstOp::Store) {
+                spills.erase(path.root_alloca);
+            }
+            if (ptr != path.root_alloca ||
+                path.is_counted_array ||
+                path.cur_air_ty >= mod.types.size() ||
+                inst.is_volatile ||
+                inst.atomic_ordering) {
+                continue;
+            }
+            const TypeKind kind = mod.types[path.cur_air_ty].kind;
+            if (kind != TypeKind::Pointer && kind != TypeKind::OpaquePointer) {
+                continue;
+            }
+            if (inst.op == InstOp::Store && inst.operands.size() == 2) {
+                const uint32_t src = inst.operands[1];
+                const AirValue *val = get_value(mod, &fn, src);
+                if (!val || val->type_id != path.cur_air_ty) {
+                    continue;
+                }
+                if (stage_in_vars.count(src)) {
+                    spills[ptr] = src;
+                } else if (auto reload = spills.find(src); reload != spills.end() && !alloca_paths.count(src)) {
+                    spills[ptr] = reload->second;
+                }
+            } else if (inst.op == InstOp::Load && inst.type_id == path.cur_air_ty) {
+                auto src = spills.find(ptr);
+                if (src != spills.end()) {
+                    // A re-spill copies the loaded value even if its original slot is overwritten.
+                    const uint32_t input = src->second;
+                    spills[inst.result_val] = input;
+                    if (bindLoads) {
+                        stage_in_vars[inst.result_val] = stage_in_vars.at(input);
+                    }
+                }
+            }
+        }
+    };
+
+    // GL-AIR spills opaque inputs before branching. Bind reloads only after every
+    // reachable predecessor, including loop back-edges, agrees on the same input.
+    std::vector<Spills> incoming(fn.blocks.size());
+    std::vector<bool> reached(fn.blocks.size());
+    std::vector<uint32_t> pending {0u};
+    reached[0] = true;
+    while (!pending.empty()) {
+        const uint32_t bi = pending.back();
+        pending.pop_back();
+        Spills out = incoming[bi];
+        transfer(fn.blocks[bi], out, false);
+        for (uint32_t succ : fn.blocks[bi].succs) {
+            Spills &in = incoming[succ];
+            if (!reached[succ]) {
+                reached[succ] = true;
+                in = out;
+                pending.push_back(succ);
+                continue;
+            }
+            const size_t count = in.size();
+            for (auto it = in.begin(); it != in.end();) {
+                auto src = out.find(it->first);
+                if (src == out.end() || src->second != it->second) {
+                    it = in.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            if (in.size() != count) {
+                pending.push_back(succ);
+            }
+        }
+    }
+    for (size_t bi = 0; bi < fn.blocks.size(); ++bi) {
+        if (reached[bi]) {
+            transfer(fn.blocks[bi], incoming[bi], true);
+        }
+    }
+}
+
 void AirToNirConverter::propagate_pointer_provenance() {
     def_inst_map.clear();
     def_inst_map.reserve(fn.insts.size());
@@ -1851,6 +1948,7 @@ void AirToNirConverter::propagate_pointer_provenance() {
             }
         }
     }
+    propagate_interpolant_spills();
     // Greatest fixed point for read-only provenance so loop-carried pointer PHIs
     // (p = phi [ro_base, gep(p, stride)]) keep read-only provenance while any mixed
     // non-readonly branch is pruned in the subsequent refinement pass.

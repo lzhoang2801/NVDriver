@@ -258,6 +258,8 @@ struct NVMTLComputeUpload {
     uint64_t _descriptorGpu;
 
     std::mutex _poolLock;
+    uint32_t _renderSlmBytesPerLane;
+    uint32_t _renderCrsBytesPerWarp;
     uint32_t _icbSlmBytesPerLane;
     uint32_t _icbCrsBytesPerWarp;
     std::vector<uint32_t> _freeTicSlots;
@@ -1550,14 +1552,24 @@ static bool copySurfaceRows(IOSurfaceRef surface,
     }
 }
 
-- (NSArray<NVMTLBuffer *> *)persistentTemplateSlabs NS_RETURNS_RETAINED {
+- (void)publishRenderTemplateSlm:(uint32_t)slm crs:(uint32_t)crs {
     std::lock_guard<std::mutex> lock(_poolLock);
-    return _persistentSlabs ? [_persistentSlabs copy] : @[];
+    _renderSlmBytesPerLane = MAX(_renderSlmBytesPerLane, slm);
+    _renderCrsBytesPerWarp = MAX(_renderCrsBytesPerWarp, crs);
 }
 
-- (NSArray<NVMTLBuffer *> *)shaderSlabsSnapshot NS_RETURNS_RETAINED {
+- (NSArray<NVMTLBuffer *> *)renderTemplateResourcesWithSlm:(uint32_t *)slm crs:(uint32_t *)crs {
+    // A GPU-selected or copied ID can name any previously published render template.
     std::lock_guard<std::mutex> lock(_poolLock);
-    return _shaderSlabs ? [_shaderSlabs copy] : @[];
+    *slm = _renderSlmBytesPerLane;
+    *crs = _renderCrsBytesPerWarp;
+    NSMutableArray<NVMTLBuffer *> *resources =
+        [[NSMutableArray alloc] initWithCapacity:_persistentSlabs.count + _shaderSlabs.count];
+    if (_persistentSlabs)
+        [resources addObjectsFromArray:_persistentSlabs];
+    if (_shaderSlabs)
+        [resources addObjectsFromArray:_shaderSlabs];
+    return resources;
 }
 
 - (nullable NVMTLBuffer *)acquireTransientSlabMinBytes:(size_t)minBytes NS_RETURNS_RETAINED {
@@ -1858,7 +1870,8 @@ static bool copySurfaceRows(IOSurfaceRef surface,
     return YES;
 }
 - (BOOL)supportsPipelineLibraries {
-    return YES;
+    // Named lookup currently supports compute pipelines only.
+    return NO;
 }
 - (BOOL)supportsBufferlessClientStorageTexture {
     return NO;
@@ -1947,6 +1960,12 @@ static bool copySurfaceRows(IOSurfaceRef surface,
 - (BOOL)supportsShaderBarycentricCoordinates {
     return YES;
 }
+- (BOOL)supportsCustomBorderColor {
+    return YES;
+}
+- (BOOL)supportsSamplerAddressModeClampToHalfBorder {
+    return YES;
+}
 - (BOOL)supportsQueryTextureLOD {
     return YES;
 }
@@ -2027,27 +2046,13 @@ static bool copySurfaceRows(IOSurfaceRef surface,
     if (!positions || count == 0u) {
         return;
     }
-    if (count == 2u) {
-        positions[0] = MTLSamplePositionMake(4.0f / 16.0f, 4.0f / 16.0f);
-        positions[1] = MTLSamplePositionMake(12.0f / 16.0f, 12.0f / 16.0f);
-    } else if (count == 4u) {
-        positions[0] = MTLSamplePositionMake(6.0f / 16.0f, 2.0f / 16.0f);
-        positions[1] = MTLSamplePositionMake(14.0f / 16.0f, 6.0f / 16.0f);
-        positions[2] = MTLSamplePositionMake(2.0f / 16.0f, 10.0f / 16.0f);
-        positions[3] = MTLSamplePositionMake(10.0f / 16.0f, 14.0f / 16.0f);
-    } else if (count == 8u) {
-        positions[0] = MTLSamplePositionMake(9.0f / 16.0f, 5.0f / 16.0f);
-        positions[1] = MTLSamplePositionMake(7.0f / 16.0f, 11.0f / 16.0f);
-        positions[2] = MTLSamplePositionMake(13.0f / 16.0f, 9.0f / 16.0f);
-        positions[3] = MTLSamplePositionMake(5.0f / 16.0f, 3.0f / 16.0f);
-        positions[4] = MTLSamplePositionMake(3.0f / 16.0f, 13.0f / 16.0f);
-        positions[5] = MTLSamplePositionMake(1.0f / 16.0f, 7.0f / 16.0f);
-        positions[6] = MTLSamplePositionMake(11.0f / 16.0f, 15.0f / 16.0f);
-        positions[7] = MTLSamplePositionMake(15.0f / 16.0f, 1.0f / 16.0f);
-    } else {
-        for (NSUInteger i = 0u; i < count; ++i) {
-            positions[i] = MTLSamplePositionMake(0.5f, 0.5f);
-        }
+    NVMTLRenderPassDesc rp {};
+    rp.sample_count = static_cast<uint32_t>(count);
+    uint32_t words[4];
+    nvmtl_pack_sample_positions(&rp, words);
+    for (NSUInteger i = 0; i < count; ++i) {
+        const uint8_t xy = reinterpret_cast<const uint8_t *>(words)[i % 16u];
+        positions[i] = MTLSamplePositionMake((xy & 15u) / 16.0f, (xy >> 4u) / 16.0f);
     }
 }
 

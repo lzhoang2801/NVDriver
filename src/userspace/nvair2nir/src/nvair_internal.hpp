@@ -349,6 +349,7 @@ struct AirArgDesc {
     InterpLoc interp_loc = InterpLoc::Center;
     uint32_t location_index = 0;
     uint32_t location_global_val = kInvalidId;
+    bool has_location = false;
     uint32_t array_size = 1;
     uint32_t address_space = 0;
     uint32_t elem_size = 0;
@@ -384,6 +385,9 @@ struct AirOutDesc {
 };
 
 struct AirEntryPoint {
+    uint32_t max_mesh_workgroups = 0;
+    NVAirObjectStorage object_storage {};
+    bool metal_instance_id = false;
     NVAirStage stage = NVAIR_STAGE_UNKNOWN;
     uint32_t func_index = kInvalidId;
     std::string name;
@@ -471,6 +475,18 @@ void compute_compile_cache_key(uint8_t sm,
                                const uint8_t *bitcode,
                                size_t bitcode_size,
                                const NVAirCompileOptions *opts,
+                               uint8_t out_key[32]);
+
+#if !defined(_WIN32)
+__attribute__((visibility("hidden")))
+#endif
+void compute_compile_cache_key(uint8_t sm,
+                               uint16_t chipset,
+                               const uint8_t *bitcode,
+                               size_t bitcode_size,
+                               const NVAirCompileOptions *opts,
+                               bool revisedMeshStage,
+                               const AirEntryPoint *entry,
                                uint8_t out_key[32]);
 
 bool cache_load_record(const char *cache_dir, const uint8_t key[32], CacheRecord &out_rec);

@@ -38,7 +38,7 @@ static constexpr uint32_t kLegacyCacheFormatVersion = 37u;
 static constexpr uint32_t kPreMatrixCacheVersion = 42u;
 static constexpr uint32_t kMatrixCacheVersion = 43u;
 static constexpr uint32_t kCacheFormatVersion = 44u;
-static constexpr uint32_t kDiskCacheVersion = 66u;
+static constexpr uint32_t kDiskCacheVersion = 67u;
 
 #ifdef __APPLE__
 using Sha256Ctx = CC_SHA256_CTX;
@@ -404,9 +404,32 @@ void compute_compile_cache_key(uint8_t sm,
                                size_t bitcode_size,
                                const NVAirCompileOptions *opts,
                                uint8_t out_key[32]) {
+    compute_compile_cache_key(sm, chipset, bitcode, bitcode_size, opts, false, nullptr, out_key);
+}
+
+void compute_compile_cache_key(uint8_t sm,
+                               uint16_t chipset,
+                               const uint8_t *bitcode,
+                               size_t bitcode_size,
+                               const NVAirCompileOptions *opts,
+                               bool revisedMeshStage,
+                               const AirEntryPoint *entry,
+                               uint8_t out_key[32]) {
     Sha256Ctx ctx;
     sha256_init(ctx);
     sha256_update(ctx, &kDiskCacheVersion, sizeof(kDiskCacheVersion));
+    if (revisedMeshStage) {
+        static constexpr char revision[] = "mesh-workgroup-v1";
+        sha256_update(ctx, revision, sizeof(revision));
+    }
+    if (entry && entry->metal_instance_id) {
+        static constexpr char revision[] = "metal-instance-id-v1";
+        sha256_update(ctx, revision, sizeof(revision));
+    }
+    if (entry && entry->object_storage.mask) {
+        static constexpr char revision[] = "object-threadgroup-v1";
+        sha256_update(ctx, revision, sizeof(revision));
+    }
     sha256_update(ctx, &sm, sizeof(sm));
     sha256_update(ctx, &chipset, sizeof(chipset));
     if (bitcode && bitcode_size > 0) {
@@ -484,6 +507,9 @@ void compute_compile_cache_key(uint8_t sm,
             }
         }
         sha256_update(ctx, opts->prev_stage_prim_omap, sizeof(opts->prev_stage_prim_omap));
+        if (opts->gl_point_size_slot) {
+            sha256_update(ctx, &opts->gl_point_size_slot, sizeof(opts->gl_point_size_slot));
+        }
     }
     sha256_final(ctx, out_key);
 }
@@ -555,7 +581,7 @@ bool cache_store_record(const char *cache_dir, const uint8_t key[32], const Cach
 
     DiskHeader hdr {};
     pack_disk_header(key, rec, hdr);
-    // Explicit binary archives retain their format and lookup key across codegen revisions.
+    // Disk entries and archive keys share the codegen revision. Archive blobs use a separate format version.
     hdr.version = kDiskCacheVersion;
 
     {

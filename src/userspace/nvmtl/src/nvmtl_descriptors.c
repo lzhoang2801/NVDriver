@@ -923,6 +923,8 @@ static uint32_t to_hw_addr_mode(NVMTLAddressMode m) {
         return NV9097_TEXSAMP0_ADDRESS_U_MIRROR;
     case NVMTL_ADDR_MIRROR_CLAMP_TO_EDGE:
         return NV9097_TEXSAMP0_ADDRESS_U_MIRROR_ONCE_CLAMP_TO_EDGE;
+    case NVMTL_ADDR_CLAMP_TO_HALF_BORDER:
+        return NV9097_TEXSAMP0_ADDRESS_U_CLAMP_OGL;
     case NVMTL_ADDR_CLAMP_TO_ZERO:
     case NVMTL_ADDR_CLAMP_TO_BORDER:
         return NV9097_TEXSAMP0_ADDRESS_U_BORDER;
@@ -1067,7 +1069,14 @@ void nvmtl_sampler_pack_tsc(const NVMTLDeviceInfo *dev, const NVMTLSamplerDesc *
     }
 
     uint32_t border_u32[4];
-    memcpy(border_u32, border_f, sizeof(border_u32));
+    if (!clamp_zero && desc->border_color == NVMTL_BORDER_CUSTOM) {
+        // Integer lanes may hold arbitrary bit patterns. Only float borders have an sRGB representation.
+        memcpy(border_u32, desc->border_components, sizeof(border_u32));
+        if (!desc->integer_border)
+            memcpy(border_f, border_u32, sizeof(border_f));
+    } else {
+        memcpy(border_u32, border_f, sizeof(border_u32));
+    }
 
     uint8_t srgb_r = util_format_linear_float_to_srgb_8unorm(border_f[0]);
     uint8_t srgb_g = util_format_linear_float_to_srgb_8unorm(border_f[1]);

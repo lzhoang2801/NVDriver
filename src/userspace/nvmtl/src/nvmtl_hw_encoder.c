@@ -186,24 +186,26 @@ static const uint32_t kMmeDrawIndirect[45] = {
     0x00000003u, 0x1d080000u, 0x31c00300u, 0x00140003u, 0x1d180455u, 0x31c10300u, 0x20200003u, 0x01c00000u, 0x300c0300u,
     0x00d40013u, 0x18c00456u, 0x318c0300u, 0x00000007u, 0x18c00400u, 0x359c1f00u, 0x00000003u, 0x1d280000u, 0x31c20300u,
     0x00d41403u, 0x1d380638u, 0x31c30300u, 0x20200003u, 0x03c00000u, 0x302c0300u, 0x10d411c3u, 0x18c00638u, 0xf06c0300u,
-    0x6a200003u, 0x18c00543u, 0x707c0300u, 0x0c344263u, 0x18c00543u, 0xb07c0300u, 0x10a00003u, 0x18c00080u, 0x305c0300u,
+    0x6a200003u, 0x18c00543u, 0x707c0300u, 0x2c34543bu, 0x07c00511u, 0xb18c0300u, 0x10d40803u, 0x18c00426u, 0x305c0300u,
     0x20340003u, 0x04c00427u, 0x306c0300u, 0x00000003u, 0x18c00000u, 0x318c0301u, 0x00000003u, 0x18c00000u, 0x318c0300u,
 };
 
 static const uint32_t kMmeDrawIndexedIndirect[45] = {
     0x00000003u, 0x1d080000u, 0x31c00300u, 0x00140003u, 0x1d180455u, 0x31c10300u, 0x20200003u, 0x01c00000u, 0x300c0300u,
-    0x00d40017u, 0x18c00456u, 0x318c0300u, 0x00000007u, 0x18c00400u, 0x359c1f00u, 0x00000003u, 0x1d280000u, 0x31c20300u,
-    0x00000003u, 0x1d380000u, 0x31c30300u, 0x20d41403u, 0x02c00638u, 0x31c40300u, 0x6a2011c3u, 0x18c00638u, 0xf03c0300u,
-    0x20200003u, 0x08c00000u, 0x307c0300u, 0x2c34543bu, 0x08c00543u, 0x707c0300u, 0x10d40803u, 0x18c00426u, 0x305c0300u,
+    0x00d40017u, 0x18c00456u, 0x318c0300u, 0x00000007u, 0x18c00400u, 0x359c1f00u, 0x00d41403u, 0x1d280638u, 0x31c20300u,
+    0x00000003u, 0x1d380000u, 0x31c30300u, 0x20200003u, 0x03c00000u, 0x302c0300u, 0x20d411c3u, 0x07c00638u, 0xf1c40300u,
+    0x2a200003u, 0x07c00543u, 0x708c0300u, 0x2c34543bu, 0x08c00511u, 0xb07c0300u, 0x10d40803u, 0x18c00426u, 0x305c0300u,
     0x20200003u, 0x04c00000u, 0x306c0300u, 0x00000003u, 0x18c00000u, 0x318c0301u, 0x00000003u, 0x18c00000u, 0x318c0300u,
 };
 
-static const uint32_t kMmeDrawMeshIndirect[45] = {
+static const uint32_t kMmeDrawMeshIndirect[57] = {
     0x00000003u, 0x1d080000u, 0x31c00300u, 0x00140003u, 0x1d180455u, 0x31c10300u, 0x20200003u, 0x01c00000u, 0x300c0300u,
-    0x00d4000fu, 0x18c00456u, 0x318c0300u, 0x00000007u, 0x18c00400u, 0x359c1f00u, 0x00000003u, 0x1d080000u, 0x31c00300u,
-    0x20d41403u, 0x02c00638u, 0x31c20300u, 0x6a201143u, 0x18c00638u, 0xf03c0300u, 0x20200003u, 0x01c00000u, 0x300c0300u,
-    0x6a204000u, 0x201104dau, 0x704c0300u, 0x00d40003u, 0x18c00511u, 0x88219300u, 0x00d43003u, 0x18c00426u, 0x318c0300u,
-    0x10d40003u, 0x18c00427u, 0x303c0300u, 0x00000003u, 0x18c00000u, 0x318c0301u, 0x00000003u, 0x18c00000u, 0x318c0300u,
+    0x00000003u, 0x1d300000u, 0x31c28300u, 0x00d4000fu, 0x18c00456u, 0x31c38300u, 0x00000007u, 0x18c00400u, 0x359c1f00u,
+    0x00000003u, 0x1d080000u, 0x31c00300u, 0x20d41403u, 0x02c00638u, 0x31c20300u, 0x6a201143u, 0x18c00638u, 0xf03c0300u,
+    0x20200003u, 0x01c00000u, 0x300c0300u, 0x6a201100u, 0x20110638u, 0xf04c0300u, 0x00200003u, 0x18c00000u, 0x0a0c1300u,
+    0x00200003u, 0x18c00000u, 0x0c1c1300u, 0x6a204003u, 0x18c004dau, 0x4e4c1300u, 0x00d40003u, 0x18c00511u, 0x88219300u,
+    0x00d43003u, 0x18c00426u, 0x318c0300u, 0x10d40003u, 0x18c00427u, 0x303c0300u, 0x00000003u, 0x18c00000u, 0x318c0301u,
+    0x00000003u, 0x18c00000u, 0x318c0300u,
 };
 
 bool nvmtl_emit_channel_init(const NVMTLDeviceInfo *dev,
@@ -222,7 +224,7 @@ bool nvmtl_emit_channel_init(const NVMTLDeviceInfo *dev,
 
     const struct nv_device_info *nvdev = get_nv_dev(dev);
     struct nv_push p;
-    if (!push_begin(pb, 720u, &p)) {
+    if (!push_begin(pb, 732u, &p)) {
         return false;
     }
 
@@ -738,15 +740,142 @@ static uint32_t to_hw_anti_alias(uint32_t sample_count) {
     }
 }
 
-bool nvmtl_emit_render_pass_begin(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, const NVMTLRenderPassDesc *rp) {
-    if (!dev || !pb || !rp) {
+void nvmtl_pack_sample_positions(const NVMTLRenderPassDesc *rp, uint32_t words[4]) {
+    static const uint8_t default2[] = {0x44, 0xcc};
+    static const uint8_t default4[] = {0x26, 0x6e, 0xa2, 0xea};
+    static const uint8_t default8[] = {0x59, 0xb7, 0x9d, 0x35, 0xd3, 0x71, 0xfb, 0x1f};
+    const uint32_t count = rp->sample_count;
+    const uint8_t *pattern = count == 8u ? default8 : count == 4u ? default4 : count == 2u ? default2 : NULL;
+    // The raster grid repeats one byte per sample, X in the low nibble and Y in the high.
+    for (uint32_t i = 0; i < 16u; ++i) {
+        const uint32_t s = pattern ? i % count : 0u;
+        uint8_t xy = pattern ? pattern[s] : 0x88u;
+        if (rp->has_custom_sample_positions && (pattern || count == 1u)) {
+            xy = (uint8_t)((rp->sample_pos_y[s] << 4u) | (rp->sample_pos_x[s] & 15u));
+        }
+        ((uint8_t *)words)[i] = xy;
+    }
+}
+
+static bool depth_stencil_format(const NVMTLDeviceInfo *dev, const NVMTLRenderPassDesc *rp, uint32_t *format) {
+    const NVMTLDepthStencilAttachmentHW *ds = &rp->depth_stencil;
+    const NVMTLTextureLayout *layout = ds->layout;
+    const uint32_t layers = rp->layer_count ? rp->layer_count : 1u;
+    const uint64_t end_slice = (uint64_t)ds->base_slice + (ds->slice_count ? ds->slice_count : layers);
+    if (!layout ||
+        !ds->gpu_va ||
+        end_slice > layout->array_len ||
+        ds->mip_level >= layout->mip_levels ||
+        ds->mip_level >= get_nil_image(layout)->num_levels) {
         return false;
     }
-
-    uint32_t color_count = rp->color_count;
-    if (color_count > NVMTL_MAX_COLOR_TARGETS) {
-        color_count = NVMTL_MAX_COLOR_TARGETS;
+    NVMTLFormatInfo info;
+    if (!nvmtl_format_lookup_for_device(dev, layout->mtl_pixel_format, &info) ||
+        !info.zs_format ||
+        info.pipe_format != layout->pipe_format ||
+        (ds->has_depth && !info.is_depth)) {
+        return false;
     }
+    const bool split = ds->stencil_layout && ds->stencil_gpu_va != ds->gpu_va;
+    if (ds->has_stencil && !split && !info.is_stencil) {
+        return false;
+    }
+    if (ds->stencil_layout) {
+        const NVMTLTextureLayout *st = ds->stencil_layout;
+        const struct nil_image *plane = st->has_separate_stencil ? get_nil_stencil_image(st) : get_nil_image(st);
+        // Both planes share SET_ZT_LAYER. Packed views also share the selected mip.
+        if (!ds->has_stencil ||
+            !ds->stencil_gpu_va ||
+            ds->stencil_mip_level >= st->mip_levels ||
+            ds->stencil_mip_level >= plane->num_levels ||
+            ds->stencil_base_slice != ds->base_slice ||
+            end_slice > st->array_len ||
+            (!split && (ds->stencil_mip_level != ds->mip_level || st->pipe_format != layout->pipe_format))) {
+            return false;
+        }
+        if (split) {
+            if (!ds->has_depth ||
+                dev->cls_eng3d < NVMTL_CLS_BLACKWELL_3D ||
+                plane->format.p_format != PIPE_FORMAT_S8_UINT) {
+                return false;
+            }
+            enum pipe_format combined = (enum pipe_format)info.pipe_format;
+            if (combined == PIPE_FORMAT_Z32_FLOAT) {
+                combined = PIPE_FORMAT_Z32_FLOAT_S8X24_UINT;
+            } else if (combined == PIPE_FORMAT_Z24X8_UNORM) {
+                combined = PIPE_FORMAT_Z24_UNORM_S8_UINT;
+            } else if (!info.is_stencil) {
+                return false;
+            }
+            if (!nil_format_supports_depth_stencil(get_nv_dev(dev), combined)) {
+                return false;
+            }
+            info.zs_format = nil_format_to_depth_stencil(combined);
+        }
+    }
+    if (!split && layout->has_separate_stencil && ds->mip_level >= get_nil_stencil_image(layout)->num_levels) {
+        return false;
+    }
+    *format = info.zs_format;
+    return *format != 0u;
+}
+
+static bool validate_render_targets(const NVMTLDeviceInfo *dev,
+                                    const NVMTLRenderPassDesc *rp,
+                                    NVMTLFormatInfo formats[NVMTL_MAX_COLOR_TARGETS],
+                                    uint32_t *zs_format) {
+    if (!dev || !rp || rp->color_count > NVMTL_MAX_COLOR_TARGETS) {
+        return false;
+    }
+    const NVMTLDepthStencilAttachmentHW *ds = &rp->depth_stencil;
+    if ((ds->has_depth || ds->has_stencil) && !depth_stencil_format(dev, rp, zs_format)) {
+        return false;
+    }
+    // The backing image owns the strides, but the view determines conversion and clear encoding.
+    for (uint32_t i = 0; i < rp->color_count; ++i) {
+        const NVMTLColorAttachmentHW *att = &rp->color[i];
+        if (!att->enabled) {
+            continue;
+        }
+        if (!att->layout ||
+            !att->gpu_va ||
+            att->mip_level >= att->layout->mip_levels ||
+            att->mip_level >= get_nil_image(att->layout)->num_levels) {
+            return false;
+        }
+        const uint32_t slices = att->slice_count ? att->slice_count : (rp->layer_count ? rp->layer_count : 1u);
+        const uint32_t available = att->layout->dim == NVMTL_TEX_DIM_3D
+                                       ? nil_image_level_extent_sa(get_nil_image(att->layout), att->mip_level).depth
+                                       : att->layout->array_len;
+        if ((uint64_t)att->base_slice + slices > available) {
+            return false;
+        }
+        const uint64_t fmt = att->mtl_pixel_format ? att->mtl_pixel_format : att->layout->mtl_pixel_format;
+        const enum pipe_format backing = get_nil_image(att->layout)->format.p_format;
+        if (!nvmtl_format_lookup_for_device(dev, fmt, &formats[i]) ||
+            !formats[i].rt_format ||
+            formats[i].block_bytes != util_format_get_blocksize(backing) ||
+            formats[i].block_width != util_format_get_blockwidth(backing) ||
+            formats[i].block_height != util_format_get_blockheight(backing)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool nvmtl_render_pass_is_valid(const NVMTLDeviceInfo *dev, const NVMTLRenderPassDesc *rp) {
+    NVMTLFormatInfo formats[NVMTL_MAX_COLOR_TARGETS];
+    uint32_t zs_fmt = 0u;
+    return validate_render_targets(dev, rp, formats, &zs_fmt);
+}
+
+bool nvmtl_emit_render_pass_begin(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, const NVMTLRenderPassDesc *rp) {
+    NVMTLFormatInfo formats[NVMTL_MAX_COLOR_TARGETS];
+    uint32_t zs_fmt = 0u;
+    if (!pb || !validate_render_targets(dev, rp, formats, &zs_fmt)) {
+        return false;
+    }
+    const uint32_t color_count = rp->color_count;
     uint32_t layer_count = rp->layer_count ? rp->layer_count : 1u;
     uint32_t sample_count = rp->sample_count ? rp->sample_count : 1u;
 
@@ -778,61 +907,10 @@ bool nvmtl_emit_render_pass_begin(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, 
 
     P_IMMD(&p, NV9097, SET_ANTI_ALIAS, to_hw_anti_alias(sample_count));
     P_MTHD(&p, NVB197, SET_ANTI_ALIAS_SAMPLE_POSITIONS(0));
-    if (rp->has_custom_sample_positions) {
-        uint8_t px[16];
-        uint8_t py[16];
-        for (uint32_t si = 0u; si < 16u; ++si) {
-            if (si < sample_count && si < 8u) {
-                px[si] = rp->sample_pos_x[si] & 0xFu;
-                py[si] = rp->sample_pos_y[si] & 0xFu;
-            } else {
-                px[si] = 8u;
-                py[si] = 8u;
-            }
-        }
-        for (uint32_t sp = 0u; sp < 4u; ++sp) {
-            uint32_t b = sp * 4u;
-            P_NVB197_SET_ANTI_ALIAS_SAMPLE_POSITIONS(&p,
-                                                     sp,
-                                                     {
-                                                         .x0 = px[b + 0u],
-                                                         .y0 = py[b + 0u],
-                                                         .x1 = px[b + 1u],
-                                                         .y1 = py[b + 1u],
-                                                         .x2 = px[b + 2u],
-                                                         .y2 = py[b + 2u],
-                                                         .x3 = px[b + 3u],
-                                                         .y3 = py[b + 3u],
-                                                     });
-        }
-    } else if (sample_count == 2u) {
-        P_NVB197_SET_ANTI_ALIAS_SAMPLE_POSITIONS(
-            &p, 0, {.x0 = 4u, .y0 = 4u, .x1 = 12u, .y1 = 12u, .x2 = 8u, .y2 = 8u, .x3 = 8u, .y3 = 8u});
-        for (uint32_t sp = 1u; sp < 4u; ++sp) {
-            P_NVB197_SET_ANTI_ALIAS_SAMPLE_POSITIONS(
-                &p, sp, {.x0 = 8u, .y0 = 8u, .x1 = 8u, .y1 = 8u, .x2 = 8u, .y2 = 8u, .x3 = 8u, .y3 = 8u});
-        }
-    } else if (sample_count == 4u) {
-        P_NVB197_SET_ANTI_ALIAS_SAMPLE_POSITIONS(
-            &p, 0, {.x0 = 6u, .y0 = 2u, .x1 = 14u, .y1 = 6u, .x2 = 2u, .y2 = 10u, .x3 = 10u, .y3 = 14u});
-        for (uint32_t sp = 1u; sp < 4u; ++sp) {
-            P_NVB197_SET_ANTI_ALIAS_SAMPLE_POSITIONS(
-                &p, sp, {.x0 = 8u, .y0 = 8u, .x1 = 8u, .y1 = 8u, .x2 = 8u, .y2 = 8u, .x3 = 8u, .y3 = 8u});
-        }
-    } else if (sample_count >= 8u) {
-        P_NVB197_SET_ANTI_ALIAS_SAMPLE_POSITIONS(
-            &p, 0, {.x0 = 9u, .y0 = 5u, .x1 = 7u, .y1 = 11u, .x2 = 13u, .y2 = 9u, .x3 = 5u, .y3 = 3u});
-        P_NVB197_SET_ANTI_ALIAS_SAMPLE_POSITIONS(
-            &p, 1, {.x0 = 3u, .y0 = 13u, .x1 = 1u, .y1 = 7u, .x2 = 11u, .y2 = 15u, .x3 = 15u, .y3 = 1u});
-        P_NVB197_SET_ANTI_ALIAS_SAMPLE_POSITIONS(
-            &p, 2, {.x0 = 8u, .y0 = 8u, .x1 = 8u, .y1 = 8u, .x2 = 8u, .y2 = 8u, .x3 = 8u, .y3 = 8u});
-        P_NVB197_SET_ANTI_ALIAS_SAMPLE_POSITIONS(
-            &p, 3, {.x0 = 8u, .y0 = 8u, .x1 = 8u, .y1 = 8u, .x2 = 8u, .y2 = 8u, .x3 = 8u, .y3 = 8u});
-    } else {
-        for (uint32_t sp = 0u; sp < 4u; ++sp) {
-            P_NVB197_SET_ANTI_ALIAS_SAMPLE_POSITIONS(
-                &p, sp, {.x0 = 8u, .y0 = 8u, .x1 = 8u, .y1 = 8u, .x2 = 8u, .y2 = 8u, .x3 = 8u, .y3 = 8u});
-        }
+    uint32_t positions[4];
+    nvmtl_pack_sample_positions(rp, positions);
+    for (uint32_t i = 0; i < 4u; ++i) {
+        P_INLINE_DATA(&p, positions[i]);
     }
     P_IMMD(&p,
            NV9097,
@@ -851,9 +929,9 @@ bool nvmtl_emit_render_pass_begin(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, 
 
     for (uint32_t i = 0; i < NVMTL_MAX_COLOR_TARGETS; ++i) {
         const NVMTLColorAttachmentHW *att = &rp->color[i];
-        if (i < color_count && att->enabled && att->layout && att->gpu_va != 0u) {
+        if (i < color_count && att->enabled) {
             const struct nil_image *img = get_nil_image(att->layout);
-            uint32_t mip = att->mip_level < img->num_levels ? att->mip_level : 0u;
+            const uint32_t mip = att->mip_level;
             const struct nil_image_level *lvl = &img->levels[mip];
             struct nil_Extent4D_Samples ext_sa = nil_image_level_extent_sa(img, mip);
 
@@ -862,8 +940,8 @@ bool nvmtl_emit_render_pass_begin(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, 
                 addr += (uint64_t)att->base_slice * img->array_stride_B;
             }
 
-            uint32_t ct_fmt = nil_format_to_color_target(img->format.p_format);
-            uint32_t bpp = util_format_get_blocksize(img->format.p_format);
+            const uint32_t ct_fmt = formats[i].rt_format;
+            const uint32_t bpp = formats[i].block_bytes;
             uint32_t slices = att->slice_count ? att->slice_count : layer_count;
 
             P_MTHD(&p, NV9097, SET_COLOR_TARGET_A(i));
@@ -928,25 +1006,15 @@ bool nvmtl_emit_render_pass_begin(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, 
     }
 
     const NVMTLDepthStencilAttachmentHW *ds = &rp->depth_stencil;
-    if ((ds->has_depth || ds->has_stencil) && ds->layout && ds->gpu_va != 0u) {
+    if (ds->has_depth || ds->has_stencil) {
+        const bool separate_st_att = ds->stencil_layout && ds->stencil_gpu_va != ds->gpu_va;
         const struct nil_image *img = get_nil_image(ds->layout);
-        uint32_t mip = ds->mip_level < img->num_levels ? ds->mip_level : 0u;
+        const uint32_t mip = ds->mip_level;
         const struct nil_image_level *lvl = &img->levels[mip];
         struct nil_Extent4D_Samples ext_sa = nil_image_level_extent_sa(img, mip);
         uint64_t addr = ds->gpu_va + lvl->offset_B;
-        const bool separate_st_att =
-            (ds->stencil_layout != NULL && ds->stencil_gpu_va != 0u && ds->stencil_gpu_va != ds->gpu_va);
         const bool is_blackwell_separate_zs =
             (dev->cls_eng3d >= NVMTL_CLS_BLACKWELL_3D) && (ds->layout->has_separate_stencil || separate_st_att);
-        enum pipe_format zt_pipe_fmt = (enum pipe_format)ds->layout->pipe_format;
-        if (separate_st_att && ds->has_depth && ds->has_stencil) {
-            if (zt_pipe_fmt == PIPE_FORMAT_Z32_FLOAT) {
-                zt_pipe_fmt = PIPE_FORMAT_Z32_FLOAT_S8X24_UINT;
-            } else if (zt_pipe_fmt == PIPE_FORMAT_Z24X8_UNORM) {
-                zt_pipe_fmt = PIPE_FORMAT_Z24_UNORM_S8_UINT;
-            }
-        }
-        uint32_t zs_fmt = nil_format_to_depth_stencil(zt_pipe_fmt);
         uint32_t bpp = util_format_get_blocksize(img->format.p_format);
         uint32_t row_stride_el = bpp ? (lvl->row_stride_B / bpp) : ext_sa.width;
         uint32_t slices = ds->slice_count ? ds->slice_count : layer_count;
@@ -1002,7 +1070,7 @@ bool nvmtl_emit_render_pass_begin(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, 
                 st_base_va =
                     ds->stencil_gpu_va +
                     (ds->stencil_layout->has_separate_stencil ? ds->stencil_layout->stencil_offset_bytes : 0ull);
-                st_mip = ds->stencil_mip_level < st_img->num_levels ? ds->stencil_mip_level : 0u;
+                st_mip = ds->stencil_mip_level;
             } else if (ds->layout->has_separate_stencil) {
                 st_img = get_nil_stencil_image(ds->layout);
                 st_base_va = ds->gpu_va + ds->layout->stencil_offset_bytes;
@@ -1087,7 +1155,7 @@ bool nvmtl_emit_render_pass_begin(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, 
             if (!push_begin(pb, 6u, &p)) {
                 return false;
             }
-            const enum pipe_format pf = att->layout ? (enum pipe_format)att->layout->pipe_format : PIPE_FORMAT_NONE;
+            const enum pipe_format pf = (enum pipe_format)formats[i].pipe_format;
             uint32_t clear_u32[4];
             if (pf != PIPE_FORMAT_NONE && util_format_is_pure_sint(pf)) {
                 for (uint32_t c = 0u; c < 4u; ++c) {
@@ -1488,13 +1556,22 @@ bool nvmtl_emit_render_pipeline(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, co
         return false;
     }
 
+    if (pipe->object_shader.enabled) {
+        const NVMTLShaderBindHW *object = &pipe->object_shader;
+        if (object->smem_size > 511u * 128u ||
+            object->smem_size > dev->metal_shared_bytes ||
+            object->payload_smem_size > object->smem_size ||
+            (object->payload_smem_size & 127u))
+            return false;
+    }
+
     uint32_t color_count = pipe->color_count;
     if (color_count > NVMTL_MAX_COLOR_TARGETS) {
         color_count = NVMTL_MAX_COLOR_TARGETS;
     }
 
     struct nv_push p;
-    if (!push_begin(pb, 268u, &p)) {
+    if (!push_begin(pb, 273u, &p)) {
         return false;
     }
 
@@ -1508,9 +1585,6 @@ bool nvmtl_emit_render_pipeline(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, co
             emit_shader_stage(dev, &p, NV9097_SET_PIPELINE_SHADER_TYPE_TESSELLATION, 2u, &pipe->mesh_shader);
             uint32_t smem_lines = (pipe->object_shader.smem_size + 127u) / 128u;
             uint32_t payload_lines = (pipe->object_shader.payload_smem_size + 127u) / 128u;
-            if (payload_lines > smem_lines) {
-                smem_lines = payload_lines;
-            }
             P_IMMD(&p,
                    NVC597,
                    SET_MESH_INIT_SHADER,
@@ -1645,6 +1719,12 @@ bool nvmtl_emit_render_pipeline(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, co
 
     P_IMMD(&p, NV9097, SET_RASTER_ENABLE, pipe->rasterization_enabled ? V_TRUE : V_FALSE);
     P_IMMD(&p, NV9097, SET_ANTI_ALIAS_ENABLE, (pipe->sample_count > 1u) ? V_TRUE : V_FALSE);
+    const uint16_t sample_mask = (uint16_t)~pipe->disabled_samples;
+    P_MTHD(&p, NV9097, SET_SAMPLE_MASK_X0_Y0);
+    P_NV9097_SET_SAMPLE_MASK_X0_Y0(&p, sample_mask);
+    P_NV9097_SET_SAMPLE_MASK_X1_Y0(&p, sample_mask);
+    P_NV9097_SET_SAMPLE_MASK_X0_Y1(&p, sample_mask);
+    P_NV9097_SET_SAMPLE_MASK_X1_Y1(&p, sample_mask);
     uint32_t aa_passes =
         (pipe->fragment_shader.enabled && pipe->fragment_shader.uses_sample_shading && pipe->sample_count > 1u)
             ? (pipe->sample_count > 8u ? 8u : pipe->sample_count)
@@ -2066,6 +2146,25 @@ bool nvmtl_emit_depth_stencil_state(const NVMTLDeviceInfo *dev,
     return true;
 }
 
+bool nvmtl_emit_render_template(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, const NVMTLRenderPipelineHW *pipe) {
+    _Static_assert(NVMTL_MAX_VERTEX_STREAMS == NV_ROOT_CBUF_MAX_BUFFERS, "Render stream count");
+    _Static_assert(273u + 4u * NVMTL_MAX_VERTEX_STREAMS <= NV_ICB_RENDER_TMPL_MAX_DWORDS, "Render template capacity");
+    if (!nvmtl_emit_render_pipeline(dev, pb, pipe))
+        return false;
+    struct nv_push p;
+    if (!push_begin(pb, 4u * NVMTL_MAX_VERTEX_STREAMS, &p))
+        return false;
+    for (uint32_t i = 0; i < NVMTL_MAX_VERTEX_STREAMS; ++i) {
+        const NVMTLVertexStreamLayoutHW *stream = &pipe->vertex_streams[i];
+        if (!stream->enabled)
+            continue;
+        P_IMMD(&p, NV9097, SET_VERTEX_STREAM_INSTANCE_A(i), stream->per_instance);
+        P_IMMD(&p, NV9097, SET_VERTEX_STREAM_A_FREQUENCY(i), stream->divisor ? stream->divisor : 1u);
+    }
+    push_end(pb, &p);
+    return !pb->overflowed;
+}
+
 bool nvmtl_emit_vertex_buffer(const NVMTLDeviceInfo *dev,
                               NVMTLPushBuf *pb,
                               uint32_t stream,
@@ -2434,14 +2533,10 @@ bool nvmtl_emit_draw_indexed_indirect(const NVMTLDeviceInfo *dev,
 bool nvmtl_emit_draw_mesh(
     const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, uint32_t groups_x, uint32_t groups_y, uint32_t groups_z) {
     (void)dev;
-    if (!pb || groups_x == 0u || groups_y == 0u || groups_z == 0u) {
+    if (!pb || !nvmtl_valid_mesh_grid(groups_x, groups_y, groups_z))
         return false;
-    }
 
-    uint64_t total_tasks = (uint64_t)groups_x * (uint64_t)groups_y * (uint64_t)groups_z;
-    if (total_tasks > 0xffffffffull) {
-        return false;
-    }
+    const uint32_t total_tasks = groups_x * groups_y * groups_z;
 
     struct nv_push p;
     if (!push_begin(pb, 14u, &p)) {
@@ -2474,8 +2569,17 @@ bool nvmtl_emit_draw_mesh(
 bool nvmtl_emit_draw_mesh_indirect(const NVMTLDeviceInfo *dev,
                                    NVMTLPushBuf *pb,
                                    uint64_t indirect_va,
-                                   uint64_t first_stage_cb0_va) {
-    if (!dev || !pb || indirect_va == 0u || first_stage_cb0_va == 0u || dev->cls_eng3d < NVMTL_CLS_TURING_3D) {
+                                   uint64_t first_stage_cb0_va,
+                                   const uint32_t threads[3]) {
+    if (!dev ||
+        !pb ||
+        indirect_va == 0u ||
+        first_stage_cb0_va == 0u ||
+        !threads ||
+        !threads[0] ||
+        !threads[1] ||
+        !threads[2] ||
+        dev->cls_eng3d < NVMTL_CLS_TURING_3D) {
         return false;
     }
 
@@ -2491,6 +2595,8 @@ bool nvmtl_emit_draw_mesh_indirect(const NVMTLDeviceInfo *dev,
     P_INLINE_DATA(&p, (uint32_t)(indirect_va & 0xffffffffu));
     P_INLINE_DATA(&p, (uint32_t)(first_stage_cb0_va >> 32));
     P_INLINE_DATA(&p, (uint32_t)(first_stage_cb0_va & 0xffffffffu));
+    for (unsigned axis = 0; axis < 3; ++axis)
+        P_INLINE_DATA(&p, threads[axis]);
 
     push_end(pb, &p);
     return true;
@@ -2744,6 +2850,117 @@ static uint32_t to_blackwell_gob_kind(uint8_t gob_type) {
     }
 }
 
+// Remap (2), addresses and pitches (9), two tiled endpoints (9 each) and launch (up to 2).
+enum { COPY_LAUNCH_DWORDS = 31 };
+
+struct copy_remap {
+    uint8_t src_bpp, dst_bpp, size;
+    uint8_t lane[4];
+    bool ordered;
+};
+
+static bool is_buffer_texture(const NVMTLCopySurface *s) {
+    return !s->is_buffer && s->layout && s->layout->is_linear && s->layout->dim == NVMTL_TEX_DIM_1D;
+}
+
+static bool valid_copy_surface(const NVMTLCopySurface *s, uint32_t width, uint32_t height, uint32_t layers) {
+    if (!s || !s->gpu_va)
+        return false;
+    if (s->is_buffer)
+        return true;
+    if (is_buffer_texture(s)) {
+        const NVMTLTextureLayout *l = s->layout;
+        return !s->aspect &&
+               !s->mip_level &&
+               !s->slice &&
+               !s->y &&
+               !s->z &&
+               height == 1u &&
+               layers == 1u &&
+               width <= l->width &&
+               s->x <= l->width - width;
+    }
+    if (!s->layout ||
+        s->mip_level >= get_nil_image(s->layout)->num_levels ||
+        (s->layout->has_separate_stencil && s->mip_level >= get_nil_stencil_image(s->layout)->num_levels))
+        return false;
+    const struct nil_Extent4D_Pixels ext = nil_image_level_extent_px(get_nil_image(s->layout), s->mip_level);
+    const bool volume = s->layout->dim == NVMTL_TEX_DIM_3D;
+    const uint32_t count = volume ? ext.depth : s->layout->array_len;
+    return layers <= count &&
+           (volume ? s->z : s->slice) <= count - layers &&
+           width <= ext.width &&
+           s->x <= ext.width - width &&
+           height <= ext.height &&
+           s->y <= ext.height - height;
+}
+
+bool nvmtl_copy_texture_requirements(const NVMTLCopySurface *src,
+                                     const NVMTLCopySurface *dst,
+                                     uint32_t width,
+                                     uint32_t height,
+                                     uint32_t layers,
+                                     NVMTLCopyRequirements *out) {
+    if (!out ||
+        !width ||
+        !height ||
+        !layers ||
+        !valid_copy_surface(src, width, height, layers) ||
+        !valid_copy_surface(dst, width, height, layers) ||
+        (src->is_buffer && dst->is_buffer))
+        return false;
+    const NVMTLCopySurface *buf = src->is_buffer ? src : dst->is_buffer ? dst : NULL;
+    const NVMTLTextureLayout *layout = src->is_buffer ? dst->layout : src->layout;
+    const uint32_t aspect = src->aspect ? src->aspect : dst->aspect;
+    if (aspect > NVMTL_COPY_ASPECT_STENCIL || (src->aspect && dst->aspect && src->aspect != dst->aspect))
+        return false;
+    *out = (NVMTLCopyRequirements) {.dwords = (size_t)layers * COPY_LAUNCH_DWORDS};
+    if (is_buffer_texture(src) || is_buffer_texture(dst)) {
+        const NVMTLCopySurface *tex = is_buffer_texture(src) ? src : dst;
+        const NVMTLCopySurface *other = tex == src ? dst : src;
+        NVMTLFormatInfo info;
+        if (aspect ||
+            !nvmtl_format_lookup(tex->layout->mtl_pixel_format, &info) ||
+            !info.block_bytes ||
+            info.is_compressed ||
+            info.is_depth ||
+            info.is_stencil ||
+            width > UINT32_MAX / info.block_bytes ||
+            (!other->is_buffer &&
+             (other->layout->pipe_format != tex->layout->pipe_format || other->layout->sample_count != 1u)))
+            return false;
+        out->linear_bpp = info.block_bytes;
+        return true;
+    }
+    if (!buf) {
+        if (src->layout->has_separate_stencil != dst->layout->has_separate_stencil ||
+            (aspect && get_nil_image(src->layout)->format.p_format != get_nil_image(dst->layout)->format.p_format))
+            return false;
+        if (layout->has_separate_stencil && !aspect)
+            out->dwords *= 2u;
+        return true;
+    }
+    if (!aspect)
+        return true;
+    if (layout->sample_count != 1u || (layout->pipe_format != PIPE_FORMAT_Z24_UNORM_S8_UINT &&
+                                       layout->pipe_format != PIPE_FORMAT_Z32_FLOAT_S8X24_UINT))
+        return false;
+    const uint32_t bpp = aspect == NVMTL_COPY_ASPECT_STENCIL ? 1u : 4u;
+    if (width > UINT32_MAX / bpp || (buf->row_stride_bytes && buf->row_stride_bytes < width * bpp))
+        return false;
+    if (aspect == NVMTL_COPY_ASPECT_STENCIL &&
+        get_nil_image(layout)->format.p_format == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT) {
+        // Bound the intermediate even for a full-size depth attachment.
+        const uint32_t limit = 2u << 20;
+        if (width > limit / 4u)
+            return false;
+        out->scratch_pitch = (width * 4u + 255u) & ~255u;
+        out->scratch_rows = MIN2(height, limit / out->scratch_pitch);
+        out->dwords *= 2ull * (1ull + (height - 1u) / out->scratch_rows);
+    }
+    return true;
+}
+
 static bool emit_copy_texture_plane(const NVMTLDeviceInfo *dev,
                                     NVMTLPushBuf *pb,
                                     const NVMTLCopySurface *src,
@@ -2754,20 +2971,18 @@ static bool emit_copy_texture_plane(const NVMTLDeviceInfo *dev,
                                     uint64_t dst_base_va,
                                     uint32_t width_px,
                                     uint32_t height_px,
-                                    uint32_t depth_or_layers) {
-    uint32_t bpp = src->bpp;
-    if (bpp == 0u && src_img)
-        bpp = util_format_get_blocksize(src_img->format.p_format);
-    if (bpp == 0u && dst_img)
-        bpp = util_format_get_blocksize(dst_img->format.p_format);
-    if (bpp == 0u)
-        bpp = dst->bpp;
-    if (bpp == 0u) {
+                                    uint32_t depth_or_layers,
+                                    const struct copy_remap *map) {
+    const uint32_t bpp = src_img   ? util_format_get_blocksize(src_img->format.p_format)
+                         : dst_img ? util_format_get_blocksize(dst_img->format.p_format)
+                                   : src->bpp;
+    const bool remap = map->size != 0u;
+    const uint32_t src_bpp = remap ? map->src_bpp : bpp;
+    const uint32_t dst_bpp = remap ? map->dst_bpp : bpp;
+    if (!src_bpp || !dst_bpp)
         return false;
-    }
-
-    uint32_t src_mip = (src_img && src->mip_level < src_img->num_levels) ? src->mip_level : 0u;
-    uint32_t dst_mip = (dst_img && dst->mip_level < dst_img->num_levels) ? dst->mip_level : 0u;
+    const uint32_t src_mip = src->mip_level;
+    const uint32_t dst_mip = dst->mip_level;
 
     const struct nil_image *ref_img = src_img ? src_img : dst_img;
     uint32_t copy_w_el = width_px;
@@ -2778,7 +2993,8 @@ static bool emit_copy_texture_plane(const NVMTLDeviceInfo *dev,
         copy_w_el = cel.width;
         copy_h_el = cel.height;
     }
-    uint32_t line_bytes = copy_w_el * bpp;
+    // Remapping changes line length, tiled width and X origin to elements. Pitches remain byte counts.
+    const uint32_t length = copy_w_el * (remap ? 1u : bpp);
 
     uint32_t src_ox = src->x;
     uint32_t src_oy = src->y;
@@ -2800,7 +3016,7 @@ static bool emit_copy_texture_plane(const NVMTLDeviceInfo *dev,
 
     for (uint32_t z = 0u; z < depth_or_layers; ++z) {
         struct nv_push p;
-        if (!push_begin(pb, 40u, &p)) {
+        if (!push_begin(pb, COPY_LAUNCH_DWORDS, &p)) {
             return false;
         }
 
@@ -2823,13 +3039,14 @@ static bool emit_copy_texture_plane(const NVMTLDeviceInfo *dev,
             struct nil_Extent4D_Pixels ext_px = nil_image_level_extent_px(src_img, src_mip);
             src_ext_el = nil_extent4d_px_to_el(ext_px, src_img->format, src_img->sample_layout);
             if (!src_tiled) {
-                src_addr += (uint64_t)src_ox * bpp + (uint64_t)src_oy * src_pitch;
+                src_addr += (uint64_t)src_ox * src_bpp + (uint64_t)src_oy * src_pitch;
             }
         } else {
             if (src_pitch == 0u) {
-                src_pitch = line_bytes;
+                src_pitch = copy_w_el * src_bpp;
             }
-            uint32_t img_stride = src->image_stride_bytes ? src->image_stride_bytes : (src_pitch * copy_h_el);
+            const uint64_t img_stride =
+                src->image_stride_bytes ? src->image_stride_bytes : (uint64_t)src_pitch * copy_h_el;
             src_addr += (uint64_t)z * img_stride;
         }
 
@@ -2852,16 +3069,31 @@ static bool emit_copy_texture_plane(const NVMTLDeviceInfo *dev,
             struct nil_Extent4D_Pixels ext_px = nil_image_level_extent_px(dst_img, dst_mip);
             dst_ext_el = nil_extent4d_px_to_el(ext_px, dst_img->format, dst_img->sample_layout);
             if (!dst_tiled) {
-                dst_addr += (uint64_t)dst_ox * bpp + (uint64_t)dst_oy * dst_pitch;
+                dst_addr += (uint64_t)dst_ox * dst_bpp + (uint64_t)dst_oy * dst_pitch;
             }
         } else {
             if (dst_pitch == 0u) {
-                dst_pitch = line_bytes;
+                dst_pitch = copy_w_el * dst_bpp;
             }
-            uint32_t img_stride = dst->image_stride_bytes ? dst->image_stride_bytes : (dst_pitch * copy_h_el);
+            const uint64_t img_stride =
+                dst->image_stride_bytes ? dst->image_stride_bytes : (uint64_t)dst_pitch * copy_h_el;
             dst_addr += (uint64_t)z * img_stride;
         }
 
+        if (remap) {
+            P_IMMD(&p,
+                   NV90B5,
+                   SET_REMAP_COMPONENTS,
+                   {
+                       .dst_x = map->lane[0],
+                       .dst_y = map->lane[1],
+                       .dst_z = map->lane[2],
+                       .dst_w = map->lane[3],
+                       .component_size = map->size - 1u,
+                       .num_src_components = src_bpp / map->size - 1u,
+                       .num_dst_components = dst_bpp / map->size - 1u,
+                   });
+        }
         P_MTHD(&p, NVC1B5, OFFSET_IN_UPPER);
         P_NVC1B5_OFFSET_IN_UPPER(&p, (uint32_t)(src_addr >> 32));
         P_NVC1B5_OFFSET_IN_LOWER(&p, (uint32_t)(src_addr & 0xffffffffu));
@@ -2869,7 +3101,7 @@ static bool emit_copy_texture_plane(const NVMTLDeviceInfo *dev,
         P_NVC1B5_OFFSET_OUT_LOWER(&p, (uint32_t)(dst_addr & 0xffffffffu));
         P_NV90B5_PITCH_IN(&p, src_pitch);
         P_NV90B5_PITCH_OUT(&p, dst_pitch);
-        P_NV90B5_LINE_LENGTH_IN(&p, line_bytes);
+        P_NV90B5_LINE_LENGTH_IN(&p, length);
         P_NV90B5_LINE_COUNT(&p, copy_h_el);
 
         if (src_tiled) {
@@ -2892,13 +3124,13 @@ static bool emit_copy_texture_plane(const NVMTLDeviceInfo *dev,
                                                 .gob_height = GOB_HEIGHT_GOB_HEIGHT_FERMI_8,
                                             });
             }
-            P_NV90B5_SET_SRC_WIDTH(&p, src_pitch);
+            P_NV90B5_SET_SRC_WIDTH(&p, remap ? src_pitch / src_bpp : src_pitch);
             P_NV90B5_SET_SRC_HEIGHT(&p, src_ext_el.height);
             P_NV90B5_SET_SRC_DEPTH(&p, src_ext_el.depth);
             P_NV90B5_SET_SRC_LAYER(&p, (src_img && src_img->dim == NIL_IMAGE_DIM_3D) ? (src->z + z) : 0u);
 
             P_MTHD(&p, NVC1B5, SRC_ORIGIN_X);
-            P_NVC1B5_SRC_ORIGIN_X(&p, src_ox * bpp);
+            P_NVC1B5_SRC_ORIGIN_X(&p, remap ? src_ox : src_ox * src_bpp);
             P_NVC1B5_SRC_ORIGIN_Y(&p, src_oy);
         }
 
@@ -2922,13 +3154,13 @@ static bool emit_copy_texture_plane(const NVMTLDeviceInfo *dev,
                                                 .gob_height = GOB_HEIGHT_GOB_HEIGHT_FERMI_8,
                                             });
             }
-            P_NV90B5_SET_DST_WIDTH(&p, dst_pitch);
+            P_NV90B5_SET_DST_WIDTH(&p, remap ? dst_pitch / dst_bpp : dst_pitch);
             P_NV90B5_SET_DST_HEIGHT(&p, dst_ext_el.height);
             P_NV90B5_SET_DST_DEPTH(&p, dst_ext_el.depth);
             P_NV90B5_SET_DST_LAYER(&p, (dst_img && dst_img->dim == NIL_IMAGE_DIM_3D) ? (dst->z + z) : 0u);
 
             P_MTHD(&p, NVC1B5, DST_ORIGIN_X);
-            P_NVC1B5_DST_ORIGIN_X(&p, dst_ox * bpp);
+            P_NVC1B5_DST_ORIGIN_X(&p, remap ? dst_ox : dst_ox * dst_bpp);
             P_NVC1B5_DST_ORIGIN_Y(&p, dst_oy);
         }
 
@@ -2936,14 +3168,15 @@ static bool emit_copy_texture_plane(const NVMTLDeviceInfo *dev,
                NV90B5,
                LAUNCH_DMA,
                {
-                   .data_transfer_type = DATA_TRANSFER_TYPE_PIPELINED,
+                   .data_transfer_type = map->ordered ? NV90B5_LAUNCH_DMA_DATA_TRANSFER_TYPE_NON_PIPELINED
+                                                      : NV90B5_LAUNCH_DMA_DATA_TRANSFER_TYPE_PIPELINED,
                    .multi_line_enable = MULTI_LINE_ENABLE_TRUE,
                    .flush_enable = FLUSH_ENABLE_TRUE,
                    .src_memory_layout = src_tiled ? NV90B5_LAUNCH_DMA_SRC_MEMORY_LAYOUT_BLOCKLINEAR
                                                   : NV90B5_LAUNCH_DMA_SRC_MEMORY_LAYOUT_PITCH,
                    .dst_memory_layout = dst_tiled ? NV90B5_LAUNCH_DMA_DST_MEMORY_LAYOUT_BLOCKLINEAR
                                                   : NV90B5_LAUNCH_DMA_DST_MEMORY_LAYOUT_PITCH,
-                   .remap_enable = REMAP_ENABLE_FALSE,
+                   .remap_enable = remap,
                });
 
         push_end(pb, &p);
@@ -2959,51 +3192,121 @@ bool nvmtl_emit_copy_texture(const NVMTLDeviceInfo *dev,
                              uint32_t width_px,
                              uint32_t height_px,
                              uint32_t depth_or_layers) {
-    if (!dev || !pb || !src || !dst || width_px == 0u || height_px == 0u || depth_or_layers == 0u) {
+    NVMTLCopyRequirements req;
+    if (!dev ||
+        !depth_or_layers ||
+        !nvmtl_copy_texture_requirements(src, dst, width_px, height_px, depth_or_layers, &req))
         return false;
-    }
-
-    const bool src_sep_zs = (!src->is_buffer && src->layout && src->layout->has_separate_stencil);
-    const bool dst_sep_zs = (!dst->is_buffer && dst->layout && dst->layout->has_separate_stencil);
-    const uint32_t eff_aspect = (src->aspect != NVMTL_COPY_ASPECT_ALL) ? src->aspect : dst->aspect;
-
-    if (eff_aspect == NVMTL_COPY_ASPECT_STENCIL) {
-        const struct nil_image *s_img =
-            (!src->is_buffer && src->layout)
-                ? (src_sep_zs ? get_nil_stencil_image(src->layout) : get_nil_image(src->layout))
-                : NULL;
-        const struct nil_image *d_img =
-            (!dst->is_buffer && dst->layout)
-                ? (dst_sep_zs ? get_nil_stencil_image(dst->layout) : get_nil_image(dst->layout))
-                : NULL;
-        uint64_t s_va = src->gpu_va + (src_sep_zs ? src->layout->stencil_offset_bytes : 0ull);
-        uint64_t d_va = dst->gpu_va + (dst_sep_zs ? dst->layout->stencil_offset_bytes : 0ull);
-        return emit_copy_texture_plane(
-            dev, pb, src, s_img, s_va, dst, d_img, d_va, width_px, height_px, depth_or_layers);
-    }
-
-    const struct nil_image *src_img = (!src->is_buffer && src->layout) ? get_nil_image(src->layout) : NULL;
-    const struct nil_image *dst_img = (!dst->is_buffer && dst->layout) ? get_nil_image(dst->layout) : NULL;
-    if (!emit_copy_texture_plane(
-            dev, pb, src, src_img, src->gpu_va, dst, dst_img, dst->gpu_va, width_px, height_px, depth_or_layers)) {
+    struct nv_push reserve;
+    if (!push_begin(pb, req.dwords, &reserve))
         return false;
+
+    if (req.linear_bpp) {
+        // Buffer textures carry a pre-offset VA without a NIL image. Fold their X origins into pitch addresses.
+        NVMTLCopySurface a = *src, b = *dst;
+        if (is_buffer_texture(src))
+            a.gpu_va += (uint64_t)a.x * req.linear_bpp;
+        if (is_buffer_texture(dst))
+            b.gpu_va += (uint64_t)b.x * req.linear_bpp;
+        a.bpp = req.linear_bpp;
+        const struct nil_image *in = a.is_buffer || is_buffer_texture(&a) ? NULL : get_nil_image(a.layout);
+        const struct nil_image *out = b.is_buffer || is_buffer_texture(&b) ? NULL : get_nil_image(b.layout);
+        const struct copy_remap identity = {0};
+        return emit_copy_texture_plane(dev, pb, &a, in, a.gpu_va, &b, out, b.gpu_va, width_px, 1, 1, &identity);
     }
-    if (eff_aspect == NVMTL_COPY_ASPECT_ALL && src_sep_zs && dst_sep_zs) {
-        if (!emit_copy_texture_plane(dev,
-                                     pb,
-                                     src,
-                                     get_nil_stencil_image(src->layout),
-                                     src->gpu_va + src->layout->stencil_offset_bytes,
-                                     dst,
-                                     get_nil_stencil_image(dst->layout),
-                                     dst->gpu_va + dst->layout->stencil_offset_bytes,
-                                     width_px,
-                                     height_px,
-                                     depth_or_layers)) {
+    const bool read = dst->is_buffer;
+    const NVMTLCopySurface *buf = read ? dst : src;
+    const uint32_t aspect = src->aspect ? src->aspect : dst->aspect;
+    const uint8_t skip = NV90B5_SET_REMAP_COMPONENTS_DST_X_NO_WRITE;
+    const struct nil_image *si = src->is_buffer ? NULL : get_nil_image(src->layout);
+    const struct nil_image *di = dst->is_buffer ? NULL : get_nil_image(dst->layout);
+    if (req.scratch_rows) {
+        if (!buf->scratch_va || buf->scratch_bytes < req.scratch_rows * req.scratch_pitch)
             return false;
+        const NVMTLCopySurface *tex = read ? src : dst;
+        NVMTLCopySurface temp = {.is_buffer = true, .gpu_va = buf->scratch_va, .row_stride_bytes = req.scratch_pitch};
+        // A four-lane remap reaches byte 4 via a halfword. Serialize both passes before reusing the same rows.
+        const struct copy_remap byte = {read ? 4 : 1, read ? 1 : 4, 1, {0, skip, skip, skip}, true};
+        const struct copy_remap half = {
+            read ? 8 : 4, read ? 4 : 8, 2, {read ? 2 : skip, skip, read ? skip : 0, skip}, true};
+        const uint32_t pitch = buf->row_stride_bytes ? buf->row_stride_bytes : width_px;
+        const uint64_t stride = buf->image_stride_bytes ? buf->image_stride_bytes : (uint64_t)pitch * height_px;
+        for (uint32_t z = 0; z < depth_or_layers; z++) {
+            for (uint32_t y = 0; y < height_px;) {
+                const uint32_t rows = MIN2(req.scratch_rows, height_px - y);
+                NVMTLCopySurface t = *tex, b = *buf;
+                t.y += y;
+                if (t.layout->dim == NVMTL_TEX_DIM_3D)
+                    t.z += z;
+                else
+                    t.slice += z;
+                b.gpu_va += z * stride + (uint64_t)y * pitch;
+                const NVMTLCopySurface *first = read ? &t : &b, *last = read ? &b : &t;
+                if (!emit_copy_texture_plane(dev,
+                                             pb,
+                                             first,
+                                             si,
+                                             first->gpu_va,
+                                             &temp,
+                                             NULL,
+                                             temp.gpu_va,
+                                             width_px,
+                                             rows,
+                                             1,
+                                             read ? &half : &byte) ||
+                    !emit_copy_texture_plane(dev,
+                                             pb,
+                                             &temp,
+                                             NULL,
+                                             temp.gpu_va,
+                                             last,
+                                             di,
+                                             last->gpu_va,
+                                             width_px,
+                                             rows,
+                                             1,
+                                             read ? &byte : &half))
+                    return false;
+                y += rows;
+            }
         }
+        return true;
     }
-    return true;
+
+    struct copy_remap map = {0};
+    const enum pipe_format fmt = (si ? si : di)->format.p_format;
+    const bool stencil = aspect == NVMTL_COPY_ASPECT_STENCIL;
+    if (aspect && fmt == PIPE_FORMAT_Z24_UNORM_S8_UINT) {
+        if (stencil)
+            map = (struct copy_remap) {
+                si ? 4 : 1, di ? 4 : 1, 1, {di ? skip : 3, skip, skip, di ? (si ? 3 : 0) : skip}, false};
+        else
+            map = (struct copy_remap) {4, 4, 1, {0, 1, 2, skip}, false};
+    } else if (aspect && fmt == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT) {
+        map = (struct copy_remap) {
+            si ? 8 : 4, di ? 8 : 4, 4, {stencil ? skip : 0, stencil ? 1 : skip, skip, skip}, false};
+    }
+    const bool src_sep = si && src->layout->has_separate_stencil;
+    const bool dst_sep = di && dst->layout->has_separate_stencil;
+    if (!(stencil && (src_sep || dst_sep))) {
+        if (!emit_copy_texture_plane(
+                dev, pb, src, si, src->gpu_va, dst, di, dst->gpu_va, width_px, height_px, depth_or_layers, &map))
+            return false;
+        if (aspect || !src_sep || !dst_sep)
+            return true;
+    }
+    return emit_copy_texture_plane(dev,
+                                   pb,
+                                   src,
+                                   src_sep ? get_nil_stencil_image(src->layout) : NULL,
+                                   src->gpu_va + (src_sep ? src->layout->stencil_offset_bytes : 0u),
+                                   dst,
+                                   dst_sep ? get_nil_stencil_image(dst->layout) : NULL,
+                                   dst->gpu_va + (dst_sep ? dst->layout->stencil_offset_bytes : 0u),
+                                   width_px,
+                                   height_px,
+                                   depth_or_layers,
+                                   &map);
 }
 
 bool nvmtl_emit_cb_prologue(const NVMTLDeviceInfo *dev,
@@ -3719,6 +4022,20 @@ void nvmtl_icb_fill_compute_hw_words(const NVMTLDeviceInfo *dev, NVAirIcbCompute
     params->hw_pcas_b_immd = scratch[0];
 }
 
+void nvmtl_icb_render_draw_state(uint32_t words[4]) {
+    struct nv_push p;
+    uint32_t scratch[8];
+    nv_push_init(&p, scratch, 8u, SUBC_MASK_ALL);
+    P_MTHD(&p, NV9097, SET_VERTEX_ID_BASE);
+    P_NV9097_SET_VERTEX_ID_BASE(&p, 0u);
+    words[0] = scratch[0];
+    nv_push_init(&p, scratch, 8u, SUBC_MASK_ALL);
+    P_MTHD(&p, NV9097, SET_DA_PRIMITIVE_RESTART);
+    P_NV9097_SET_DA_PRIMITIVE_RESTART(&p, ENABLE_TRUE);
+    P_NV9097_SET_DA_PRIMITIVE_RESTART_INDEX(&p, 0u);
+    words[1] = scratch[0];
+}
+
 void nvmtl_icb_fill_render_hw_words(const NVMTLDeviceInfo *dev, NVAirIcbRenderPrepParams *params) {
     (void)dev;
     if (!params) {
@@ -3851,7 +4168,7 @@ void nvmtl_icb_fill_render_hw_words(const NVMTLDeviceInfo *dev, NVAirIcbRenderPr
     P_NVC597_DRAW_INDEX_BUFFER_BEGIN_END_B(&p, 0u);
     params->hw_draw_idx_be_hdr = scratch[0];
 
-    for (uint32_t i = 0u; i < 16u; ++i) {
+    for (uint32_t i = 0u; i < NVMTL_MAX_VERTEX_STREAMS; ++i) {
         nv_push_init(&p, scratch, 16u, SUBC_MASK_ALL);
         P_MTHD(&p, NV9097, SET_VERTEX_STREAM_A_FORMAT(i));
         P_NV9097_SET_VERTEX_STREAM_A_FORMAT(&p, i, {.stride = 0u, .enable = ENABLE_TRUE});

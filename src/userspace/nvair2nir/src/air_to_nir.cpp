@@ -821,7 +821,7 @@ void AirToNirConverter::emit_mem_copy_loop(uint32_t dst_aspace,
     }
 }
 
-void AirToNirConverter::serialize_const_val(uint32_t vid, uint32_t ty_id, uint8_t *dst, size_t dst_sz) const {
+static void serialize_air_constant(const AirModule &mod, uint32_t vid, uint32_t ty_id, uint8_t *dst, size_t dst_sz) {
     if (dst_sz == 0) {
         return;
     }
@@ -862,19 +862,32 @@ void AirToNirConverter::serialize_const_val(uint32_t vid, uint32_t ty_id, uint8_
                 const size_t foff = static_cast<size_t>(mod.struct_field_offset(eff_ty, static_cast<uint32_t>(i)));
                 const size_t fsz = static_cast<size_t>(mod.type_size_bytes(t.fields[i]));
                 if (foff < dst_sz) {
-                    serialize_const_val(v->elements[i], t.fields[i], dst + foff, std::min(fsz, dst_sz - foff));
+                    serialize_air_constant(mod, v->elements[i], t.fields[i], dst + foff, std::min(fsz, dst_sz - foff));
                 }
             }
         } else if (t.kind == TypeKind::Array || t.kind == TypeKind::Vector) {
             const size_t esz = std::max<size_t>(1u, static_cast<size_t>(mod.type_size_bytes(t.elem_type)));
             for (size_t i = 0; i < v->elements.size() && (i * esz) < dst_sz; ++i) {
-                serialize_const_val(v->elements[i], t.elem_type, dst + i * esz, std::min(esz, dst_sz - i * esz));
+                serialize_air_constant(
+                    mod, v->elements[i], t.elem_type, dst + i * esz, std::min(esz, dst_sz - i * esz));
             }
         }
     }
 }
 
+void AirToNirConverter::serialize_const_val(uint32_t vid, uint32_t ty_id, uint8_t *dst, size_t dst_sz) const {
+    serialize_air_constant(mod, vid, ty_id, dst, dst_sz);
+}
+
 void AirToNirConverter::init_and_eval_const_globals() {
+    evaluate_air_globals(mod, opts, const_global_bytes, defined_func_const_globals, nullptr);
+}
+
+void evaluate_air_globals(const AirModule &mod,
+                          const NVAirCompileOptions *opts,
+                          std::unordered_map<uint32_t, std::vector<uint8_t>> &const_global_bytes,
+                          std::unordered_set<uint32_t> &defined_func_const_globals,
+                          std::unordered_set<uint32_t> *unresolved) {
     for (uint32_t gid = 0; gid < mod.values.size(); ++gid) {
         const AirValue &v = mod.values[gid];
         if (v.kind != ValueKind::GlobalVar) {
@@ -892,22 +905,34 @@ void AirToNirConverter::init_and_eval_const_globals() {
             if (opts && opts->function_constants) {
                 for (uint32_t i = 0; i < opts->num_function_constants; ++i) {
                     if (opts->function_constants[i].index == fcit->second) {
-                        const size_t copy_n = std::min<size_t>(sz, opts->function_constants[i].byte_size);
+                        const auto &constant = opts->function_constants[i];
+                        if (unresolved && (constant.byte_size != sz || sz > sizeof(constant.data))) {
+                            unresolved->insert(gid);
+                            break;
+                        }
+                        const size_t copy_n = std::min<size_t>(sz, constant.byte_size);
                         if (copy_n > 0) {
-                            std::memcpy(bytes.data(), opts->function_constants[i].data, copy_n);
+                            std::memcpy(bytes.data(), constant.data, copy_n);
                         }
                         defined_func_const_globals.insert(gid);
                         break;
                     }
                 }
             }
+            if (unresolved && !defined_func_const_globals.count(gid))
+                unresolved->insert(gid);
             const_global_bytes[gid] = std::move(bytes);
             continue;
         }
         if (v.addrspace == kAddrSpaceConstant || v.is_constant_global) {
             std::vector<uint8_t> bytes(sz, 0u);
+            if (unresolved) {
+                const auto *init = get_value(mod, nullptr, v.global_init_val);
+                if (!v.is_constant_global || !init || init->kind == ValueKind::ConstUndef)
+                    unresolved->insert(gid);
+            }
             if (v.global_init_val != kInvalidId) {
-                serialize_const_val(v.global_init_val, v.global_elem_type, bytes.data(), sz);
+                serialize_air_constant(mod, v.global_init_val, v.global_elem_type, bytes.data(), sz);
             }
             const_global_bytes[gid] = std::move(bytes);
         }
@@ -919,7 +944,13 @@ void AirToNirConverter::init_and_eval_const_globals() {
             continue;
         }
         std::unordered_map<uint32_t, std::vector<uint8_t>> regs;
+        // A missing constant may be zero-filled for lowering, but cannot select a storage slot.
+        std::unordered_set<uint32_t> unknown_regs;
+        bool unknown = false;
+        bool unknown_branch = false;
         auto get_bytes = [&](uint32_t vid, size_t want_sz) -> std::vector<uint8_t> {
+            if (unresolved && unknown_regs.count(vid))
+                unknown = true;
             auto it = regs.find(vid);
             if (it != regs.end()) {
                 std::vector<uint8_t> out = it->second;
@@ -929,9 +960,13 @@ void AirToNirConverter::init_and_eval_const_globals() {
             }
             std::vector<uint8_t> out(want_sz, 0u);
             const AirValue *av = get_value(mod, &ctor, vid);
-            if (av) {
-                serialize_const_val(vid, av->type_id, out.data(), want_sz);
-            }
+            if (unresolved && (!av ||
+                               av->kind == ValueKind::Instruction ||
+                               av->kind == ValueKind::ConstUndef ||
+                               av->kind == ValueKind::ConstExpr))
+                unknown = true;
+            if (av)
+                serialize_air_constant(mod, vid, av->type_id, out.data(), want_sz);
             return out;
         };
         auto read_u64 = [&](uint32_t vid, unsigned bits, bool sign_ext) -> uint64_t {
@@ -959,6 +994,7 @@ void AirToNirConverter::init_and_eval_const_globals() {
             uint32_t next_bb = kInvalidId;
             for (uint32_t ii : ctor.blocks[cur_bb].insts) {
                 const AirInst &ins = ctor.insts[ii];
+                unknown = unknown_branch;
                 const unsigned rbits = scalar_bit_size(mod, ins.type_id);
                 const unsigned rcomps = value_num_components(mod, ins.type_id);
                 const size_t rbytes = std::max<size_t>(1u, static_cast<size_t>(rcomps) * ((rbits + 7u) / 8u));
@@ -970,11 +1006,13 @@ void AirToNirConverter::init_and_eval_const_globals() {
                         next_bb = ins.true_bb;
                     } else {
                         const uint64_t c = read_u64(ins.operands[0], 1u, false);
+                        unknown_branch = unknown;
                         next_bb = c ? ins.true_bb : ins.false_bb;
                     }
                     break;
                 } else if (ins.op == InstOp::Switch) {
                     const uint64_t c = read_u64(ins.operands[0], 64u, false);
+                    unknown_branch = unknown;
                     next_bb = ins.switch_default_bb;
                     for (size_t ci = 0; ci < ins.switch_vals.size() && ci < ins.switch_bbs.size(); ++ci) {
                         if (ins.switch_vals[ci] == c) {
@@ -993,6 +1031,8 @@ void AirToNirConverter::init_and_eval_const_globals() {
                 } else if (ins.op == InstOp::Load && !ins.operands.empty()) {
                     const uint32_t ptr_vid = ins.operands[0];
                     auto git = const_global_bytes.find(ptr_vid);
+                    if (unresolved && (git == const_global_bytes.end() || unresolved->count(ptr_vid)))
+                        unknown = true;
                     if (git != const_global_bytes.end()) {
                         std::vector<uint8_t> out(rbytes, 0u);
                         const size_t n = std::min(rbytes, git->second.size());
@@ -1009,6 +1049,12 @@ void AirToNirConverter::init_and_eval_const_globals() {
                         sv ? std::max<size_t>(1u, static_cast<size_t>(mod.type_size_bytes(sv->type_id))) : 4u;
                     auto val_bytes = get_bytes(ins.operands[1], ssz);
                     auto git = const_global_bytes.find(ptr_vid);
+                    if (unresolved) {
+                        if (unknown || git == const_global_bytes.end() || git->second.size() != val_bytes.size())
+                            unresolved->insert(ptr_vid);
+                        else
+                            unresolved->erase(ptr_vid);
+                    }
                     if (git != const_global_bytes.end()) {
                         if (git->second.size() < val_bytes.size()) {
                             git->second.resize(val_bytes.size(), 0u);
@@ -1065,6 +1111,7 @@ void AirToNirConverter::init_and_eval_const_globals() {
                         res = a ^ bv;
                         break;
                     default:
+                        unknown = true;
                         break;
                     }
                     write_u64(ins.result_val, res, rbytes);
@@ -1146,6 +1193,12 @@ void AirToNirConverter::init_and_eval_const_globals() {
                     } else if (cname.find("air.is_uniform") == 0 && ins.operands.size() >= 2) {
                         regs[ins.result_val] = get_bytes(ins.operands[1], rbytes);
                     }
+                }
+                if (unresolved && ins.result_val != kInvalidId) {
+                    if (unknown || !regs.count(ins.result_val))
+                        unknown_regs.insert(ins.result_val);
+                    else
+                        unknown_regs.erase(ins.result_val);
                 }
             }
             if (next_bb == kInvalidId) {
@@ -3495,11 +3548,7 @@ NVAirStatus translate_air_to_nir(const AirModule &mod,
     if (stage == MESA_SHADER_COMPUTE || stage == MESA_SHADER_MESH || stage == MESA_SHADER_TASK) {
         uint16_t wg[3] {32, 1, 1};
         bool variable_wg = false;
-        if (stage != MESA_SHADER_COMPUTE && opts && opts->workgroup_size_override[0] > 0) {
-            wg[0] = opts->workgroup_size_override[0];
-            wg[1] = opts->workgroup_size_override[1] ? opts->workgroup_size_override[1] : 1;
-            wg[2] = opts->workgroup_size_override[2] ? opts->workgroup_size_override[2] : 1;
-        } else if (ep.has_fixed_workgroup_size) {
+        if (stage != MESA_SHADER_COMPUTE || ep.has_fixed_workgroup_size) {
             wg[0] = ep.workgroup_size[0] ? ep.workgroup_size[0] : 1;
             wg[1] = ep.workgroup_size[1] ? ep.workgroup_size[1] : 1;
             wg[2] = ep.workgroup_size[2] ? ep.workgroup_size[2] : 1;
