@@ -45,13 +45,6 @@ public:
     bool isDisplayable() const;
 };
 
-class IOSurfaceSharedEvent : public OSObject {
-public:
-    static IOSurfaceSharedEvent *retainFromTask(task *owningTask, uint32_t portName);
-    uint64_t getTraceID() const;
-    uint64_t getCompletedValue() const;
-};
-
 class IOGraphicsAccelerator2;
 class IOAccelSubmitter2;
 class IOAccelCommandQueue;

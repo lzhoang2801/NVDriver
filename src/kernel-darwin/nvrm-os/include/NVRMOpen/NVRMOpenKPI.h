@@ -20,10 +20,9 @@ extern "C" {
 #define NVRM_EXPORT __attribute__((visibility("default")))
 #endif
 
-#define NVRM_OPEN_KPI_VERSION 10U
+#define NVRM_OPEN_KPI_VERSION 11U
 
 #define NVRM_EVENT_MASK_FIFO_COMPLETE (1U << 0)
-#define NVRM_EVENT_MASK_DISPLAY_HOTPLUG (1U << 1)
 #define NVRM_EVENT_MASK_RC_ERROR (1U << 31)
 
 typedef enum NVRMGpuArch {
@@ -45,6 +44,12 @@ typedef struct NVRMGpuClassTable {
     uint32_t clsDisplay;
 } NVRMGpuClassTable;
 
+typedef enum NVRMDisplayCapability {
+    NVRM_DISPLAY_QUERY_FAILED = 0,
+    NVRM_DISPLAYLESS,
+    NVRM_DISPLAY_CAPABLE,
+} NVRMDisplayCapability;
+
 typedef struct NVRMGpuInfo {
     uint32_t kpiVersion;
     uint32_t gpuIndex;
@@ -62,8 +67,6 @@ typedef struct NVRMGpuInfo {
     NVRMGpuArch arch;
     uint8_t smVersion;
     uint8_t gspRmActive;
-    uint8_t isExternalGpu;
-    uint8_t displayConnectedMask;
     uint64_t vramSizeBytes;
     uint64_t bar0PhysAddr;
     uint64_t bar0Length;
@@ -76,6 +79,7 @@ typedef struct NVRMGpuInfo {
     uint8_t asyncComputeSupported;
     uint8_t nvdecEngineCount;
     uint8_t nvencEngineCount;
+    NVRMDisplayCapability displayCapability;
     NVRMGpuClassTable classes;
     char chipName[64];
     uint16_t chipset;
@@ -86,9 +90,6 @@ typedef struct NVRMChannelHandle NVRMChannelHandle;
 typedef struct NVRMMemoryHandle NVRMMemoryHandle;
 typedef struct NVRMVASpaceHandle NVRMVASpaceHandle;
 typedef struct NVRMDisplaySurfaceHandle NVRMDisplaySurfaceHandle;
-
-struct NvKmsKapiFunctionsTable;
-struct NvKmsKapiDevice;
 
 typedef void (*NVRMEventCallbackFn)(void *context, uint32_t engineMask);
 
@@ -149,12 +150,6 @@ typedef struct NVRMMemoryDesc {
     uint32_t pteKind;
 } NVRMMemoryDesc;
 
-#define NVRM_DISPLAY_FLIP_FLAG_COMMIT (1U << 0)
-#define NVRM_DISPLAY_FLIP_FLAG_TEARING (1U << 1)
-#define NVRM_DISPLAY_FLIP_FLAG_BLOCK_LINEAR (1U << 2)
-#define NVRM_DISPLAY_FLIP_LOG2_Y_SHIFT 8U
-#define NVRM_DISPLAY_FLIP_LOG2_Y_MASK 0x0FU
-
 typedef enum NVRMDisplayPixelFormat {
     NVRM_DISPLAY_FMT_A8R8G8B8 = 0,
     NVRM_DISPLAY_FMT_X8R8G8B8 = 1,
@@ -163,29 +158,16 @@ typedef enum NVRMDisplayPixelFormat {
     NVRM_DISPLAY_FMT_A8B8G8R8 = 4,
     NVRM_DISPLAY_FMT_X8B8G8R8 = 5,
     NVRM_DISPLAY_FMT_RF16GF16BF16AF16 = 6,
-    NVRM_DISPLAY_FMT_Y8_V8U8_420 = 7,
-    NVRM_DISPLAY_FMT_Y10_V10U10_420 = 8,
     NVRM_DISPLAY_FMT_X2B10G10R10_XR = 9,
 } NVRMDisplayPixelFormat;
 
 typedef enum NVRMDisplayBlendMode {
     NVRM_DISPLAY_BLEND_OPAQUE = 0,
     NVRM_DISPLAY_BLEND_PREMULT_ALPHA = 1,
-    NVRM_DISPLAY_BLEND_NON_PREMULT_ALPHA = 2,
 } NVRMDisplayBlendMode;
-
-typedef enum NVRMDisplayColorSpace {
-    NVRM_DISPLAY_CS_NONE = 0,
-    NVRM_DISPLAY_CS_BT601 = 1,
-    NVRM_DISPLAY_CS_BT709 = 2,
-    NVRM_DISPLAY_CS_BT2020 = 3,
-    NVRM_DISPLAY_CS_SCRGB = 4,
-} NVRMDisplayColorSpace;
 
 typedef enum NVRMDisplayHeadEventType {
     NVRM_DISPLAY_EVENT_FLIP_OCCURRED = 1,
-    NVRM_DISPLAY_EVENT_VBLANK = 2,
-    NVRM_DISPLAY_EVENT_HOTPLUG = 3,
     NVRM_DISPLAY_EVENT_MODESET = 4,
 } NVRMDisplayHeadEventType;
 
@@ -195,52 +177,33 @@ typedef struct NVRMDisplaySurfaceDesc {
     uint32_t width;
     uint32_t height;
     uint32_t pixelFormat; // NVRMDisplayPixelFormat
-    uint32_t planeCount;  // 1 or 2
-    uint32_t planeOffsets[2];
-    uint32_t planePitches[2];
+    uint32_t pitch;
     uint8_t blockLinear;
     uint8_t log2GobsPerBlockY;
-    uint8_t genericMemory;
-    uint8_t reserved;
     NVRMMemoryHandle *rmMemory;
-    const uint64_t *pagePhysAddrs;
-    uint32_t pageCount;
 } NVRMDisplaySurfaceDesc;
 
 static inline bool nvrmDisplaySurfaceFits(const NVRMDisplaySurfaceDesc *desc, uint32_t flags, uint64_t bytes) {
     const uint32_t required = NVRM_MEM_FLAG_VIDMEM | NVRM_MEM_FLAG_SCANOUT | NVRM_MEM_FLAG_CONTIGUOUS;
     const uint32_t forbidden = NVRM_MEM_FLAG_SYSMEM | NVRM_MEM_FLAG_COMPRESSED | NVRM_MEM_FLAG_DEPTH_MASK;
-    if (desc->pagePhysAddrs || desc->pageCount) {
-        if (desc->rmMemory ||
-            !desc->pagePhysAddrs ||
-            !desc->pageCount ||
-            desc->pageCount >= (1U << 20) ||
-            flags != NVRM_MEM_FLAG_SYSMEM ||
-            bytes > ((uint64_t)desc->pageCount << 12)) {
-            return false;
-        }
-    } else if ((flags & required) != required || (flags & forbidden) != 0U) {
+    if ((flags & required) != required || (flags & forbidden) != 0U) {
         return false;
     }
-    if (desc->planeCount != 1U ||
-        desc->planeOffsets[0] != 0U ||
-        desc->width == 0U ||
+    if (desc->width == 0U ||
         desc->width > UINT16_MAX ||
         desc->height == 0U ||
         desc->height > UINT16_MAX ||
-        desc->pixelFormat > NVRM_DISPLAY_FMT_X2B10G10R10_XR ||
-        desc->pixelFormat == NVRM_DISPLAY_FMT_Y8_V8U8_420 ||
-        desc->pixelFormat == NVRM_DISPLAY_FMT_Y10_V10U10_420) {
+        (desc->pixelFormat > NVRM_DISPLAY_FMT_RF16GF16BF16AF16 &&
+         desc->pixelFormat != NVRM_DISPLAY_FMT_X2B10G10R10_XR)) {
         return false;
     }
     const uint32_t bpp = desc->pixelFormat == NVRM_DISPLAY_FMT_RF16GF16BF16AF16 ? 8U : 4U;
-    const uint32_t pitch = desc->planePitches[0];
+    const uint32_t pitch = desc->pitch;
     const bool tiled = (flags & NVRM_MEM_FLAG_BLOCK_LINEAR) != 0U;
     if (pitch < desc->width * bpp ||
         (pitch & (tiled ? 63U : 255U)) != 0U ||
         (pitch >> 6) > 8191U ||
         desc->blockLinear != tiled ||
-        desc->genericMemory != tiled ||
         desc->log2GobsPerBlockY > (tiled ? 5U : 0U)) {
         return false;
     }
@@ -250,24 +213,9 @@ static inline bool nvrmDisplaySurfaceFits(const NVRMDisplaySurfaceDesc *desc, ui
 }
 
 typedef struct NVRMDisplayHeadInfo {
-    uint32_t headIndex;
     uint8_t active;
-    uint8_t connected;
-    uint8_t vrrSupported;
-    uint8_t vrrEnabled;
     uint32_t width;
     uint32_t height;
-    uint32_t refreshHzMilli;
-    uint32_t maxCursorSize;
-    uint32_t numLayers;
-    uint32_t numDisplaySemaphores;
-    uint8_t olutSupported;
-    uint8_t ilutSupported;
-    uint16_t reserved;
-    uint32_t olutVssSegments;
-    uint32_t olutEntries;
-    uint32_t ilutVssSegments;
-    uint32_t ilutEntries;
 } NVRMDisplayHeadInfo;
 
 typedef struct NVRMDisplayCscMatrix {
@@ -289,7 +237,6 @@ typedef struct NVRMDisplayLayerFlip {
     uint8_t enabled;
     uint8_t layerIndex;
     uint8_t blendMode; // NVRMDisplayBlendMode
-    uint8_t surfaceAlpha;
     NVRMDisplaySurfaceHandle *surface;
     uint16_t srcX;
     uint16_t srcY;
@@ -301,13 +248,6 @@ typedef struct NVRMDisplayLayerFlip {
     uint16_t dstHeight;
     uint8_t minPresentInterval;
     uint8_t tearing;
-    uint8_t swapRB;
-    uint8_t colorRangeFull;
-    uint8_t colorSpace; // NVRMDisplayColorSpace
-    uint8_t inputLinear;
-    uint8_t useDisplaySemaphore;
-    uint8_t reserved;
-    uint32_t displaySemaphoreIndex;
 } NVRMDisplayLayerFlip;
 
 #define NVRM_DISPLAY_MAX_FLIP_LAYERS 2U
@@ -325,21 +265,8 @@ typedef struct NVRMDisplayFlipRequestEx {
     NVRMDisplayLutUpdate preLut;
     NVRMDisplayLutUpdate postLut;
     uint64_t *outFlipSeq;
-    bool *outVrrFlip;
     void *readerOwner; // Optional OSObject retained through head quiescence.
 } NVRMDisplayFlipRequestEx;
-
-typedef struct NVRMDisplayFlipRequest {
-    uint32_t headIndex;
-    uint32_t width;
-    uint32_t height;
-    uint32_t pitch;
-    uint32_t pixelFormat;
-    uint32_t flags;
-    const uint64_t *pagePhysAddrs;
-    uint32_t pageCount;
-    NVRMMemoryHandle *rmMemory;
-} NVRMDisplayFlipRequest;
 
 NVRM_EXPORT uint32_t nvrm_kpi_get_version(void);
 
@@ -351,8 +278,6 @@ NVRM_EXPORT NVRMOpenAdapter *nvrm_kpi_lookup_adapter_by_bdf(uint32_t domain,
 NVRM_EXPORT NVRMOpenAdapter *nvrm_kpi_lookup_adapter_by_index(uint32_t gpuIndex);
 
 NVRM_EXPORT IOReturn nvrm_kpi_get_gpu_info(NVRMOpenAdapter *adapter, NVRMGpuInfo *outInfo);
-
-NVRM_EXPORT uint8_t nvrm_kpi_get_display_connected_mask(NVRMOpenAdapter *adapter);
 
 NVRM_EXPORT IOReturn nvrm_kpi_rmapi_op(NVRMOpenAdapter *adapter, void *opsCmd);
 
@@ -486,14 +411,6 @@ NVRM_EXPORT IOReturn nvrm_kpi_register_event_cb(NVRMOpenAdapter *adapter, NVRMEv
 
 NVRM_EXPORT void nvrm_kpi_unregister_event_cb(NVRMOpenAdapter *adapter, NVRMEventCallbackFn callback, void *context);
 
-NVRM_EXPORT IOReturn nvrm_kpi_get_nvkms_kapi(NVRMOpenAdapter *adapter,
-                                             const struct NvKmsKapiFunctionsTable **outTable,
-                                             struct NvKmsKapiDevice **outDevice);
-
-NVRM_EXPORT IOReturn nvrm_kpi_display_flip(NVRMOpenAdapter *adapter, const NVRMDisplayFlipRequest *req);
-
-NVRM_EXPORT bool nvrm_kpi_display_is_flip_pending(NVRMOpenAdapter *adapter, uint32_t headIndex);
-
 NVRM_EXPORT IOReturn nvrm_kpi_display_get_head_for_framebuffer(NVRMOpenAdapter *adapter,
                                                                const void *ioFramebuffer,
                                                                uint32_t *outHeadIndex);
@@ -513,12 +430,6 @@ NVRM_EXPORT void nvrm_kpi_display_surface_destroy(NVRMOpenAdapter *adapter, NVRM
 NVRM_EXPORT IOReturn nvrm_kpi_display_flip_ex(NVRMOpenAdapter *adapter, const NVRMDisplayFlipRequestEx *req);
 
 NVRM_EXPORT uint64_t nvrm_kpi_display_get_completed_flip_seq(NVRMOpenAdapter *adapter, uint32_t headIndex);
-
-NVRM_EXPORT bool nvrm_kpi_display_semaphore_try_init(NVRMOpenAdapter *adapter, uint32_t semIndex);
-
-NVRM_EXPORT void nvrm_kpi_display_semaphore_signal(NVRMOpenAdapter *adapter, uint32_t semIndex);
-
-NVRM_EXPORT void nvrm_kpi_display_semaphore_cancel(NVRMOpenAdapter *adapter, uint32_t semIndex);
 
 NVRM_EXPORT IOReturn nvrm_kpi_display_register_head_cb(NVRMOpenAdapter *adapter,
                                                        uint32_t headIndex,

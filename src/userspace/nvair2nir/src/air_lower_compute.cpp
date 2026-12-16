@@ -2440,6 +2440,135 @@ void AirToNirConverter::lower_call(const AirInst &inst) {
                 acc = nir_iand(&b, acc, nir_channel(&b, v, c));
             }
             res = acc;
+        } else if (m.find("unpack.") == 0) {
+            b.fp_math_ctrl = nir_fp_no_fast_math;
+            nir_def *u = coerce_bits(&b, arg(0), 32, false);
+            nir_def *ch[4] {};
+            unsigned count = 0;
+            bool srgb = false;
+            auto unpack_unorm = [&](unsigned shift, unsigned bits) {
+                const uint32_t mask = (1u << bits) - 1u;
+                nir_def *lane = nir_iand_imm(&b, nir_ushr_imm(&b, u, shift), mask);
+                return nir_fmul_imm(&b, nir_u2f32(&b, lane), 1.0 / static_cast<double>(mask));
+            };
+            auto unpack_snorm = [&](unsigned shift, unsigned bits) {
+                const uint32_t max_pos = (1u << (bits - 1u)) - 1u;
+                nir_def *lane = nir_ishr_imm(&b, nir_ishl_imm(&b, u, 32u - shift - bits), 32u - bits);
+                nir_def *scaled = nir_fmul_imm(&b, nir_i2f32(&b, lane), 1.0 / static_cast<double>(max_pos));
+                return nir_fclamp(&b, scaled, nir_imm_float(&b, -1.0f), nir_imm_float(&b, 1.0f));
+            };
+            if (m.find("unpack.unorm4x8.") == 0) {
+                count = 4;
+                srgb = (m.find(".srgb.") != std::string::npos);
+                for (unsigned i = 0; i < 4; ++i) {
+                    ch[i] = unpack_unorm(i * 8u, 8u);
+                }
+            } else if (m.find("unpack.snorm4x8.") == 0) {
+                count = 4;
+                for (unsigned i = 0; i < 4; ++i) {
+                    ch[i] = unpack_snorm(i * 8u, 8u);
+                }
+            } else if (m.find("unpack.unorm2x16.") == 0) {
+                count = 2;
+                for (unsigned i = 0; i < 2; ++i) {
+                    ch[i] = unpack_unorm(i * 16u, 16u);
+                }
+            } else if (m.find("unpack.snorm2x16.") == 0) {
+                count = 2;
+                for (unsigned i = 0; i < 2; ++i) {
+                    ch[i] = unpack_snorm(i * 16u, 16u);
+                }
+            } else if (m.find("unpack.unorm.rgb565.") == 0) {
+                count = 3;
+                ch[0] = unpack_unorm(0u, 5u);
+                ch[1] = unpack_unorm(5u, 6u);
+                ch[2] = unpack_unorm(11u, 5u);
+            } else if (m.find("unpack.unorm.rgb10a2.") == 0) {
+                count = 4;
+                ch[0] = unpack_unorm(0u, 10u);
+                ch[1] = unpack_unorm(10u, 10u);
+                ch[2] = unpack_unorm(20u, 10u);
+                ch[3] = unpack_unorm(30u, 2u);
+            }
+            if (count > 0) {
+                if (srgb) {
+                    for (unsigned i = 0; i < 3; ++i) {
+                        nir_def *lo = nir_fmul_imm(&b, ch[i], 1.0 / 12.92);
+                        nir_def *base = nir_fmax(&b,
+                                                 nir_fmul_imm(&b, nir_fadd_imm(&b, ch[i], 0.055), 1.0 / 1.055),
+                                                 nir_imm_float(&b, 1e-7f));
+                        nir_def *hi = nir_fexp2(&b, nir_fmul_imm(&b, nir_flog2(&b, base), 2.4));
+                        ch[i] = nir_bcsel(&b, nir_fle_imm(&b, ch[i], 0.04045), lo, hi);
+                    }
+                }
+                res = nir_vec(&b, ch, count);
+                if (scalar_bit_size(mod, inst.type_id) == 16u) {
+                    res = nir_f2f16(&b, res);
+                }
+            }
+        } else if (m.find("pack.") == 0) {
+            b.fp_math_ctrl = nir_fp_no_fast_math;
+            nir_def *v = arg(0);
+            if (v->bit_size != 32u) {
+                v = nir_f2f32(&b, v);
+            }
+            auto pack_unorm = [&](nir_def *c, unsigned shift, unsigned bits) {
+                const uint32_t mask = (1u << bits) - 1u;
+                nir_def *q = nir_f2u32(&b, nir_fround_even(&b, nir_fmul_imm(&b, nir_fsat(&b, c), mask)));
+                return nir_ishl_imm(&b, nir_iand_imm(&b, q, mask), shift);
+            };
+            auto pack_snorm = [&](nir_def *c, unsigned shift, unsigned bits) {
+                const uint32_t mask = (1u << bits) - 1u;
+                const uint32_t max_pos = (1u << (bits - 1u)) - 1u;
+                nir_def *cl = nir_fclamp(&b, c, nir_imm_float(&b, -1.0f), nir_imm_float(&b, 1.0f));
+                nir_def *q = nir_f2i32(&b, nir_fround_even(&b, nir_fmul_imm(&b, cl, max_pos)));
+                return nir_ishl_imm(&b, nir_iand_imm(&b, q, mask), shift);
+            };
+            nir_def *packed = nullptr;
+            if (m.find("pack.unorm4x8.") == 0 && v->num_components >= 4u) {
+                const bool srgb = (m.find(".srgb.") != std::string::npos);
+                packed = nir_imm_int(&b, 0);
+                for (unsigned i = 0; i < 4; ++i) {
+                    nir_def *c = nir_channel(&b, v, i);
+                    if (srgb && i < 3) {
+                        nir_def *cl = nir_fsat(&b, c);
+                        nir_def *lo = nir_fmul_imm(&b, cl, 12.92);
+                        nir_def *base = nir_fmax(&b, cl, nir_imm_float(&b, 1e-7f));
+                        nir_def *hi = nir_fadd_imm(
+                            &b,
+                            nir_fmul_imm(&b, nir_fexp2(&b, nir_fmul_imm(&b, nir_flog2(&b, base), 1.0 / 2.4)), 1.055),
+                            -0.055);
+                        c = nir_bcsel(&b, nir_fle_imm(&b, cl, 0.0031308), lo, hi);
+                    }
+                    packed = nir_ior(&b, packed, pack_unorm(c, i * 8u, 8u));
+                }
+            } else if (m.find("pack.snorm4x8.") == 0 && v->num_components >= 4u) {
+                packed = nir_imm_int(&b, 0);
+                for (unsigned i = 0; i < 4; ++i) {
+                    packed = nir_ior(&b, packed, pack_snorm(nir_channel(&b, v, i), i * 8u, 8u));
+                }
+            } else if (m.find("pack.unorm2x16.") == 0 && v->num_components >= 2u) {
+                packed = nir_ior(
+                    &b, pack_unorm(nir_channel(&b, v, 0), 0u, 16u), pack_unorm(nir_channel(&b, v, 1), 16u, 16u));
+            } else if (m.find("pack.snorm2x16.") == 0 && v->num_components >= 2u) {
+                packed = nir_ior(
+                    &b, pack_snorm(nir_channel(&b, v, 0), 0u, 16u), pack_snorm(nir_channel(&b, v, 1), 16u, 16u));
+            } else if (m.find("pack.unorm.rgb565.") == 0 && v->num_components >= 3u) {
+                packed = nir_ior(
+                    &b,
+                    nir_ior(&b, pack_unorm(nir_channel(&b, v, 0), 0u, 5u), pack_unorm(nir_channel(&b, v, 1), 5u, 6u)),
+                    pack_unorm(nir_channel(&b, v, 2), 11u, 5u));
+            } else if (m.find("pack.unorm.rgb10a2.") == 0 && v->num_components >= 4u) {
+                packed = nir_ior(
+                    &b,
+                    nir_ior(
+                        &b, pack_unorm(nir_channel(&b, v, 0), 0u, 10u), pack_unorm(nir_channel(&b, v, 1), 10u, 10u)),
+                    nir_ior(
+                        &b, pack_unorm(nir_channel(&b, v, 2), 20u, 10u), pack_unorm(nir_channel(&b, v, 3), 30u, 2u)));
+            }
+            if (packed) {
+                res = coerce_bits(&b, packed, scalar_bit_size(mod, inst.type_id), false);
+            }
         }
 
         b.fp_math_ctrl = saved_fp;

@@ -37,13 +37,6 @@ NVRM_EXPORT IOReturn nvrm_kpi_get_gpu_info(NVRMOpenAdapter *adapter, NVRMGpuInfo
     return kIOReturnSuccess;
 }
 
-NVRM_EXPORT uint8_t nvrm_kpi_get_display_connected_mask(NVRMOpenAdapter *adapter) {
-    if (adapter == nullptr) {
-        return 0U;
-    }
-    return __atomic_load_n(&adapter->info.displayConnectedMask, __ATOMIC_ACQUIRE);
-}
-
 NVRM_EXPORT IOReturn nvrm_kpi_rmapi_op(NVRMOpenAdapter *adapter, void *opsCmd) {
     if (adapter == nullptr || opsCmd == nullptr || !adapter->rmAdapterInit) {
         return kIOReturnNotReady;
@@ -253,30 +246,6 @@ NVRM_EXPORT void nvrm_kpi_unregister_event_cb(NVRMOpenAdapter *adapter, NVRMEven
     IOSimpleLockUnlockEnableInterrupt(adapter->eventLock, state);
 }
 
-NVRM_EXPORT IOReturn nvrm_kpi_get_nvkms_kapi(NVRMOpenAdapter *adapter,
-                                             const struct NvKmsKapiFunctionsTable **outTable,
-                                             struct NvKmsKapiDevice **outDevice) {
-    if (adapter == nullptr || outTable == nullptr || outDevice == nullptr) {
-        return kIOReturnBadArgument;
-    }
-    if (!adapter->nvkmsKapiReady || adapter->nvkmsKapiDevice == nullptr) {
-        *outTable = nullptr;
-        *outDevice = nullptr;
-        return kIOReturnNotReady;
-    }
-    *outTable = &adapter->nvkmsKapiTable;
-    *outDevice = adapter->nvkmsKapiDevice;
-    return kIOReturnSuccess;
-}
-
-NVRM_EXPORT IOReturn nvrm_kpi_display_flip(NVRMOpenAdapter *adapter, const NVRMDisplayFlipRequest *req) {
-    return NVRMOpenRegistry::nvkmsDisplayFlip(adapter, req);
-}
-
-NVRM_EXPORT bool nvrm_kpi_display_is_flip_pending(NVRMOpenAdapter *adapter, uint32_t headIndex) {
-    return NVRMOpenRegistry::nvkmsDisplayIsFlipPending(adapter, headIndex);
-}
-
 NVRM_EXPORT IOReturn nvrm_kpi_display_get_head_for_framebuffer(NVRMOpenAdapter *adapter,
                                                                const void *ioFramebuffer,
                                                                uint32_t *outHeadIndex) {
@@ -309,18 +278,6 @@ NVRM_EXPORT IOReturn nvrm_kpi_display_flip_ex(NVRMOpenAdapter *adapter, const NV
 
 NVRM_EXPORT uint64_t nvrm_kpi_display_get_completed_flip_seq(NVRMOpenAdapter *adapter, uint32_t headIndex) {
     return NVRMOpenRegistry::nvkmsDisplayGetCompletedFlipSeq(adapter, headIndex);
-}
-
-NVRM_EXPORT bool nvrm_kpi_display_semaphore_try_init(NVRMOpenAdapter *adapter, uint32_t semIndex) {
-    return NVRMOpenRegistry::nvkmsDisplaySemaphoreTryInit(adapter, semIndex);
-}
-
-NVRM_EXPORT void nvrm_kpi_display_semaphore_signal(NVRMOpenAdapter *adapter, uint32_t semIndex) {
-    NVRMOpenRegistry::nvkmsDisplaySemaphoreSignal(adapter, semIndex);
-}
-
-NVRM_EXPORT void nvrm_kpi_display_semaphore_cancel(NVRMOpenAdapter *adapter, uint32_t semIndex) {
-    NVRMOpenRegistry::nvkmsDisplaySemaphoreCancel(adapter, semIndex);
 }
 
 NVRM_EXPORT IOReturn nvrm_kpi_display_register_head_cb(NVRMOpenAdapter *adapter,

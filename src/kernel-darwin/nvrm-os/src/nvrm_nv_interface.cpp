@@ -693,7 +693,6 @@ NV_STATUS NV_API_CALL nv_register_phys_pages(nv_state_t *nv, NvU64 *phys, NvU64 
         return NV_ERR_NO_MEMORY;
     }
     imp->pageCount = static_cast<uint32_t>(page_cnt);
-    imp->ownsPages = false;
     *priv = imp;
     return NV_OK;
 }
