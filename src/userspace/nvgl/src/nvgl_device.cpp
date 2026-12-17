@@ -105,6 +105,66 @@ extern "C" NVGL_EXPORT uint32_t gldGetVersion(int *major, int *minor, int *revis
     return (g_nvgl_lib.display_mask != 0) ? 1u : 1u;
 }
 
+// Supported OpenCL image format table exposed via GLDDeviceConfigRec +0x168/+0x170
+// Exact 81-entry layout matching AppleMetalOpenGLRenderer
+typedef struct GLDImageFormatRec {
+    uint32_t cld_order;
+    uint32_t cld_type;
+} GLDImageFormatRec;
+
+static const GLDImageFormatRec kSupportedCLImageFormats[81] = {
+    // CL_R (1) x 12 types
+    {1u, 1u}, {1u, 2u}, {1u, 3u}, {1u, 4u}, {1u, 8u}, {1u, 9u},
+    {1u, 10u}, {1u, 11u}, {1u, 12u}, {1u, 13u}, {1u, 14u}, {1u, 15u},
+    // CL_RG (3) x 12 types
+    {3u, 1u}, {3u, 2u}, {3u, 3u}, {3u, 4u}, {3u, 8u}, {3u, 9u},
+    {3u, 10u}, {3u, 11u}, {3u, 12u}, {3u, 13u}, {3u, 14u}, {3u, 15u},
+    // CL_A (2) x 12 types
+    {2u, 1u}, {2u, 2u}, {2u, 3u}, {2u, 4u}, {2u, 8u}, {2u, 9u},
+    {2u, 10u}, {2u, 11u}, {2u, 12u}, {2u, 13u}, {2u, 14u}, {2u, 15u},
+    // CL_RA (4) x 12 types
+    {4u, 1u}, {4u, 2u}, {4u, 3u}, {4u, 4u}, {4u, 8u}, {4u, 9u},
+    {4u, 10u}, {4u, 11u}, {4u, 12u}, {4u, 13u}, {4u, 14u}, {4u, 15u},
+    // CL_RGBA (6) x 12 types
+    {6u, 1u}, {6u, 2u}, {6u, 3u}, {6u, 4u}, {6u, 8u}, {6u, 9u},
+    {6u, 10u}, {6u, 11u}, {6u, 12u}, {6u, 13u}, {6u, 14u}, {6u, 15u},
+    // BGRA/UNORM8, ARGB/UNORM8
+    {7u, 3u}, {8u, 3u},
+    // INTENSITY (9) x {3, 4, 14, 15}
+    {9u, 3u}, {9u, 4u}, {9u, 14u}, {9u, 15u},
+    // RGB (5) x {7, 3, 4, 14, 15}
+    {5u, 7u}, {5u, 3u}, {5u, 4u}, {5u, 14u}, {5u, 15u},
+    // RGBx (13) x {3, 4, 14, 15}
+    {13u, 3u}, {13u, 4u}, {13u, 14u}, {13u, 15u},
+    // 1RGB (16) x {3, 11}
+    {16u, 3u}, {16u, 11u},
+    // BGR1 (17) x {3, 11}
+    {17u, 3u}, {17u, 11u},
+    // DEPTH (19) x {4, 15}
+    {19u, 4u}, {19u, 15u},
+};
+
+static_assert(sizeof(kSupportedCLImageFormats) / sizeof(kSupportedCLImageFormats[0]) == 81,
+              "kSupportedCLImageFormats must contain exactly 81 entries");
+
+extern "C" NVAirCompiler *nvgl_device_get_air_compiler(NVGLDeviceRec *dev) {
+    if (!dev) {
+        return nullptr;
+    }
+    NVAirCompiler *compiler = __atomic_load_n(&dev->air_compiler, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(compiler != nullptr, 1)) {
+        return compiler;
+    }
+    pthread_mutex_lock(&dev->air_lock);
+    compiler = dev->air_compiler;
+    if (!compiler) {
+        compiler = nvair_compiler_create_for_device(&dev->air_desc);
+        __atomic_store_n(&dev->air_compiler, compiler, __ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&dev->air_lock);
+    return compiler;
+}
+
 // ============================================================================
 // Device Creation & Destruction
 // ============================================================================
@@ -141,6 +201,8 @@ extern "C" NVGL_EXPORT int gldCreateDevice(void **out_dev, uint32_t display_mask
 
     dev->ioaccel_dev = io_dev;
     dev->accelerator_port = accel_port;
+    dev->air_compiler = nullptr;
+    pthread_mutex_init(&dev->air_lock, nullptr);
     pthread_mutex_init(&dev->drawable_lock, nullptr);
     pthread_mutex_init(&dev->ctx_lock, nullptr);
     pthread_mutex_init(&dev->buf_pool_lock, nullptr);
@@ -166,66 +228,86 @@ extern "C" NVGL_EXPORT int gldCreateDevice(void **out_dev, uint32_t display_mask
     snprintf(dev->vendor_name, sizeof(dev->vendor_name), "NVIDIA Corporation");
     snprintf(dev->version_suffix, sizeof(dev->version_suffix), "NVDriver Native 1.0");
     snprintf(dev->device_short, sizeof(dev->device_short), "NVDriver");
+    snprintf(dev->cl_driver_version, sizeof(dev->cl_driver_version), "1.2 1.0");
+    snprintf(dev->cl_device_profile, sizeof(dev->cl_device_profile), "FULL_PROFILE");
+    snprintf(dev->cl_device_version, sizeof(dev->cl_device_version), "OpenCL 1.2 ");
+    snprintf(dev->cl_opencl_c_version, sizeof(dev->cl_opencl_c_version), "OpenCL C 1.2 ");
+    snprintf(dev->cl_extensions,
+             sizeof(dev->cl_extensions),
+             "cl_APPLE_SetMemObjectDestructor cl_APPLE_ContextLoggingFunctions cl_APPLE_clut "
+             "cl_APPLE_query_kernel_names cl_APPLE_gl_sharing cl_khr_gl_event cl_khr_fp64 "
+             "cl_khr_global_int32_base_atomics cl_khr_global_int32_extended_atomics "
+             "cl_khr_local_int32_base_atomics cl_khr_local_int32_extended_atomics "
+             "cl_khr_byte_addressable_store cl_khr_image2d_from_buffer");
 
     *out_dev = dev;
 
-    // Populate GLDDeviceConfigRec (verified against AppleMetalOpenGLRenderer _gldCreateDevice)
+    // Populate GLDDeviceConfigRec (verified against AppleMetalOpenGLRenderer _gldCreateDevice + OpenCL GLD ABI)
     if (dev_cfg_raw) {
         uint8_t *cfg = (uint8_t *)dev_cfg_raw;
         uint64_t vram_bytes = (uint64_t)dev->vram_mb * 1024ull * 1024ull;
+        uint32_t sm_count = dev->hw_info.tpc_count ? (uint32_t)dev->hw_info.tpc_count * 2u : 16u;
         wr_u32(cfg, 0x00, 0u);
         wr_u8(cfg, 0x04, 1u);
         wr_u8(cfg, 0x06, 1u);
-        wr_u32(cfg, 0x10, 8u);
+        wr_u32(cfg, 0x10, sm_count);
         wr_u32(cfg, 0x14, 8u);
-        // +0x18..+0x27: {1, 1, 1, 1}
+        // +0x18..+0x2c: PREFERRED/NATIVE_VECTOR_WIDTH_{CHAR,SHORT,INT,LONG,FLOAT,DOUBLE} = {1,1,1,1,1,1}
         wr_u32(cfg, 0x18, 1u);
         wr_u32(cfg, 0x1c, 1u);
         wr_u32(cfg, 0x20, 1u);
         wr_u32(cfg, 0x24, 1u);
-        // +0x28..+0x37: {1, 1, 0, 0x3e8}
         wr_u32(cfg, 0x28, 1u);
         wr_u32(cfg, 0x2c, 1u);
         wr_u32(cfg, 0x30, 0u);
-        wr_u32(cfg, 0x34, 0x3e8u);
+        wr_u32(cfg, 0x34, 1680u);
         wr_u64(cfg, 0x38, 0x00000001000003e8ull);
         wr_u32(cfg, 0x40, 0x40u);
         wr_u32(cfg, 0x44, 0x10u);
         wr_u32(cfg, 0x48, 0x10u);
         wr_u32(cfg, 0x4c, 0x20u);
-        wr_u32(cfg, 0x50, 0x7bu);
-        wr_u32(cfg, 0x54, 0x3u);
-        wr_u64(cfg, 0x58, 0u);
-        wr_u32(cfg, 0x60, 0u);
-        wr_u32(cfg, 0x64, 0x80u);
-        wr_u32(cfg, 0x68, 0x8u);
-        wr_u32(cfg, 0x6c, dev->hw_info.tpc_count ? dev->hw_info.tpc_count : 16u);
-        wr_u64(cfg, 0x70, 0x40000000ull);
-        wr_u64(cfg, 0x78, 0x0000000200000001ull);
-        wr_u32(cfg, 0x80, 0xbeu);
-        wr_u32(cfg, 0x84, 0u);
+        wr_u32(cfg, 0x50, 0x73u); // IMAGE_SUPPORT | ENDIAN_LITTLE | COMPILER_AVAILABLE | bit6 (discrete GPU: HOST_UNIFIED_MEMORY=0)
+        wr_u32(cfg, 0x54, 2u);    // CL_READ_WRITE_CACHE
+        wr_u64(cfg, 0x58, 3145728ull); // 3 MB L2 cache
+        wr_u32(cfg, 0x60, 128u);  // cacheline size
+        wr_u32(cfg, 0x64, 128u);  // MAX_READ_IMAGE_ARGS
+        wr_u32(cfg, 0x68, 8u);    // MAX_WRITE_IMAGE_ARGS
+        wr_u32(cfg, 0x6c, 8u);    // MAX_CONSTANT_ARGS
+        wr_u64(cfg, 0x70, 65536ull); // MAX_CONSTANT_BUFFER_SIZE
+        wr_u64(cfg, 0x78, 0x0000000200000001ull); // +0x78=CL_EXEC_KERNEL(1), +0x7c=CL_QUEUE_PROFILING_ENABLE(2)
+        wr_u32(cfg, 0x80, 0xbeu); // SINGLE_FP_CONFIG
+        wr_u32(cfg, 0x84, 0x3fu); // DOUBLE_FP_CONFIG
         wr_u64(cfg, 0x88, vram_bytes);
         wr_u64(cfg, 0x90, vram_bytes / 4u);
-        wr_u64(cfg, 0xa8, 0x8000u);
-        wr_u64(cfg, 0xb0, 0x800u);
+        wr_u32(cfg, 0x98, 4096u); // MEM_BASE_ADDR_ALIGN (bits)
+        wr_u32(cfg, 0x9c, 128u);  // MIN_DATA_TYPE_ALIGN_SIZE (bytes)
+        wr_u64(cfg, 0xa8, 65536ull); // IMAGE_MAX_BUFFER_SIZE
+        wr_u64(cfg, 0xb0, 2048ull);  // IMAGE_MAX_ARRAY_SIZE
         wr_u64(cfg, 0xb8, 0u);
-        wr_u64(cfg, 0xc0, 0x100000ull);
-        wr_u64(cfg, 0xc8, 0x1000ull);
-        wr_u64(cfg, 0xd0, 0x3e8ull);
-        wr_u64(cfg, 0xd8, 0x8000ull);
-        wr_u64(cfg, 0xe0, 0x0000000300000001ull);
-        wr_u64(cfg, 0xe8, 0x100ull);
-        wr_u64(cfg, 0xf0, 0x100ull);
-        wr_u64(cfg, 0xf8, 0x100ull);
-        wr_u64(cfg, 0x100, 0x100ull);
-        wr_u64(cfg, 0x108, 0x4000ull);
-        wr_u64(cfg, 0x110, 0x4000ull);
-        wr_u64(cfg, 0x118, 0x800ull);
-        wr_u64(cfg, 0x120, 0x800ull);
-        wr_u64(cfg, 0x128, 0x800ull);
+        wr_u64(cfg, 0xc0, 0x100000ull); // PRINTF_BUFFER_SIZE
+        wr_u64(cfg, 0xc8, 1024ull);     // MAX_PARAMETER_SIZE
+        wr_u64(cfg, 0xd0, 80ull);       // PROFILING_TIMER_RESOLUTION (ns)
+        wr_u64(cfg, 0xd8, 49152ull);    // LOCAL_MEM_SIZE (48 KB)
+        wr_u64(cfg, 0xe0, 0x0000000300000001ull); // +0xe0=CL_LOCAL(1), +0xe4=MAX_WORK_ITEM_DIMENSIONS(3)
+        wr_u64(cfg, 0xe8, 1024ull);     // MAX_WORK_GROUP_SIZE
+        wr_u64(cfg, 0xf0, 1024ull);     // MAX_WORK_ITEM_SIZES[0]
+        wr_u64(cfg, 0xf8, 1024ull);     // MAX_WORK_ITEM_SIZES[1]
+        wr_u64(cfg, 0x100, 64ull);      // MAX_WORK_ITEM_SIZES[2]
+        wr_u64(cfg, 0x108, 16384ull);   // IMAGE2D_MAX_WIDTH
+        wr_u64(cfg, 0x110, 16384ull);   // IMAGE2D_MAX_HEIGHT
+        wr_u64(cfg, 0x118, 2048ull);    // IMAGE3D_MAX_WIDTH
+        wr_u64(cfg, 0x120, 2048ull);    // IMAGE3D_MAX_HEIGHT
+        wr_u64(cfg, 0x128, 2048ull);    // IMAGE3D_MAX_DEPTH
         wr_u64(cfg, 0x130, (uint64_t)(uintptr_t)dev->chip_name);
         wr_u64(cfg, 0x138, (uint64_t)(uintptr_t)dev->vendor_name);
-        wr_u64(cfg, 0x188, 0x4000ull);
+        wr_u64(cfg, 0x140, (uint64_t)(uintptr_t)dev->cl_driver_version);
+        wr_u64(cfg, 0x148, (uint64_t)(uintptr_t)dev->cl_device_profile);
+        wr_u64(cfg, 0x150, (uint64_t)(uintptr_t)dev->cl_device_version);
+        wr_u64(cfg, 0x158, (uint64_t)(uintptr_t)dev->cl_opencl_c_version);
+        wr_u64(cfg, 0x160, (uint64_t)(uintptr_t)dev->cl_extensions);
+        wr_u64(cfg, 0x168, (uint64_t)(uintptr_t)kSupportedCLImageFormats);
+        wr_u32(cfg, 0x170, (uint32_t)(sizeof(kSupportedCLImageFormats) / sizeof(kSupportedCLImageFormats[0])));
+        wr_u64(cfg, 0x188, 16384ull);
     }
 
     NVGL_LOG("gldCreateDevice OK: %s (sm_%u, chipset=0x%x, vram=%uMB, regID=0x%llx, renderer=0x%x)",
@@ -244,6 +326,10 @@ extern "C" NVGL_EXPORT int gldDestroyDevice(void *dev_raw) {
         return NVGL_CGL_NO_ERROR;
     }
     NVGL_LOG("gldDestroyDevice(%p)", dev_raw);
+    if (dev->air_compiler) {
+        nvair_compiler_destroy(dev->air_compiler);
+        dev->air_compiler = nullptr;
+    }
     if (dev->pp_compiler) {
         nvpp_compiler_destroy(dev->pp_compiler);
         dev->pp_compiler = nullptr;
@@ -279,6 +365,7 @@ extern "C" NVGL_EXPORT int gldDestroyDevice(void *dev_raw) {
     pthread_mutex_destroy(&dev->buf_pool_lock);
     pthread_mutex_destroy(&dev->ctx_lock);
     pthread_mutex_destroy(&dev->drawable_lock);
+    pthread_mutex_destroy(&dev->air_lock);
     free(dev);
     return NVGL_CGL_NO_ERROR;
 }

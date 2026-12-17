@@ -18,6 +18,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "nvair2nir/nvair2nir.h"
 #include "nvgl/nvgl_ioaccel.h"
 #include "nvmtl/nvmtl_hw.h"
 #include "nvpp2nir/nvpp2nir.h"
@@ -147,6 +148,8 @@ _Static_assert(sizeof(NVGLPrimBufDesc) == 0x80, "NVGLPrimBufDesc must be 0x80 by
 struct NVGLDeviceRec {
     NVGLDevice *ioaccel_dev;
     NVPPCompiler *pp_compiler;
+    NVAirCompiler *air_compiler;
+    pthread_mutex_t air_lock;
     io_service_t accelerator_port;
     NVMTLDeviceInfo hw_info;
     NVAirDeviceDesc air_desc;
@@ -159,6 +162,11 @@ struct NVGLDeviceRec {
     char vendor_name[64];
     char version_suffix[64];
     char device_short[64];
+    char cl_driver_version[64];
+    char cl_device_profile[32];
+    char cl_device_version[64];
+    char cl_opencl_c_version[64];
+    char cl_extensions[512];
     pthread_mutex_t drawable_lock;
     NVGLRegDrawable reg_drawables[NVGL_MAX_REG_DRAWABLES];
 
@@ -215,6 +223,8 @@ struct NVGLTextureRec {
     uint32_t gl_format;
     uint32_t gl_type;
     uint64_t mtl_pixel_format;
+    uint32_t cl_channel_order;
+    uint32_t cl_channel_type;
     uint32_t width;
     uint32_t height;
     uint32_t depth;
@@ -292,6 +302,10 @@ struct NVGLQueryRec {
 struct NVGLFenceRec {
     NVGLShareGroupRec *sg;
     bool signaled;
+    uint32_t status;      // 0=QUEUED, 1=SUBMITTED, 2=RUNNING, 3=COMPLETE
+    void *cl_queue;       // NVGLCLQueueRec* (opaque here)
+    uint64_t seq;         // queue submission sequence number
+    uint64_t timestamps[4]; // [0]=START, [1]=END, [2]=QUEUED, [3]=SUBMIT (mach_absolute_time ticks)
 };
 
 // Attached WindowServer / Offscreen Drawable state on a context
@@ -498,10 +512,16 @@ struct NVGLContextRec {
 
 // Format conversion helpers (nvgl_objects.cpp)
 uint64_t nvgl_gl_to_mtl_format(uint32_t gl_internal_fmt, uint32_t gl_fmt, uint32_t gl_type);
+void nvgl_mtl_format_to_cl_image_format(uint64_t mtl_fmt, uint32_t *out_order, uint32_t *out_type);
+uint64_t nvgl_cl_image_format_to_mtl(uint32_t cld_order,
+                                     uint32_t cld_type,
+                                     uint32_t *out_cl_order,
+                                     uint32_t *out_cl_type);
 uint32_t nvgl_gl_vertex_to_mtl_format(uint16_t gl_type, int8_t size, uint8_t normalized, bool is_integer);
 uint32_t nvgl_gl_type_bytes(uint16_t gl_type);
 
 // Internal helpers across compilation units
+NVAirCompiler *nvgl_device_get_air_compiler(NVGLDeviceRec *dev);
 bool nvgl_context_ensure_channel_init(NVGLContextRec *ctx);
 bool nvgl_context_ensure_slm(NVGLContextRec *ctx, uint32_t slm_bytes_per_lane, bool *out_need_emit);
 bool nvgl_context_flush_batch(NVGLContextRec *ctx);

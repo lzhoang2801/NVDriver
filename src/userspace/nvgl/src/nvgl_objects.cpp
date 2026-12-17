@@ -51,8 +51,12 @@ static inline void wr_u32(void *p, size_t off, uint32_t v) {
 extern "C" uint64_t nvgl_gl_to_mtl_format(uint32_t gl_internal_fmt, uint32_t gl_fmt, uint32_t gl_type) {
     switch (gl_internal_fmt) {
         // 8-bit normalized / sRGB / integer
+        case 0x803Cu: // GL_ALPHA8
+            return 1u;  // A8Unorm
         case GL_R8:
         case GL_RED:
+        case 0x8040u: // GL_LUMINANCE8
+        case 0x804Bu: // GL_INTENSITY8
             return 10u; // R8Unorm
         case GL_R8_SNORM:
             return 12u;
@@ -62,6 +66,7 @@ extern "C" uint64_t nvgl_gl_to_mtl_format(uint32_t gl_internal_fmt, uint32_t gl_
             return 14u;
         case GL_RG8:
         case GL_RG:
+        case 0x8045u: // GL_LUMINANCE8_ALPHA8
             return 30u; // RG8Unorm
         case GL_RG8_SNORM:
             return 32u;
@@ -83,12 +88,23 @@ extern "C" uint64_t nvgl_gl_to_mtl_format(uint32_t gl_internal_fmt, uint32_t gl_
         case GL_RGBA8_SNORM:
             return 72u;
         case GL_RGBA8UI:
+        case GL_RGB8UI:
             return 73u;
         case GL_RGBA8I:
+        case GL_RGB8I:
             return 74u;
         // 16-bit / 32-bit float & int
         case GL_R16:
+        case 0x803Eu: // GL_ALPHA16
+        case 0x8042u: // GL_LUMINANCE16
+        case 0x804Du: // GL_INTENSITY16
             return 20u;
+        case GL_R16_SNORM:
+            return 22u;
+        case GL_R16UI:
+            return 23u;
+        case GL_R16I:
+            return 24u;
         case GL_R16F:
             return 25u;
         case GL_R32UI:
@@ -97,6 +113,15 @@ extern "C" uint64_t nvgl_gl_to_mtl_format(uint32_t gl_internal_fmt, uint32_t gl_
             return 54u;
         case GL_R32F:
             return 55u;
+        case GL_RG16:
+        case 0x8048u: // GL_LUMINANCE16_ALPHA16
+            return 60u;
+        case GL_RG16_SNORM:
+            return 62u;
+        case GL_RG16UI:
+            return 63u;
+        case GL_RG16I:
+            return 64u;
         case GL_RG16F:
             return 65u;
         case GL_RG32UI:
@@ -106,13 +131,24 @@ extern "C" uint64_t nvgl_gl_to_mtl_format(uint32_t gl_internal_fmt, uint32_t gl_
         case GL_RG32F:
             return 105u;
         case GL_RGBA16:
+        case GL_RGB16:
             return 110u;
+        case GL_RGBA16_SNORM:
+            return 112u;
+        case GL_RGBA16UI:
+        case GL_RGB16UI:
+            return 113u;
+        case GL_RGBA16I:
+        case GL_RGB16I:
+            return 114u;
         case GL_RGBA16F:
         case GL_RGB16F:
             return 115u;
         case GL_RGBA32UI:
+        case GL_RGB32UI:
             return 123u;
         case GL_RGBA32I:
+        case GL_RGB32I:
             return 124u;
         case GL_RGBA32F:
         case GL_RGB32F:
@@ -154,6 +190,230 @@ extern "C" uint64_t nvgl_gl_to_mtl_format(uint32_t gl_internal_fmt, uint32_t gl_
         return 80u;
     }
     return 70u; // RGBA8Unorm fallback
+}
+
+// ============================================================================
+// OpenCL Image Format <-> NVMTL Pixel Format Mapping Helpers
+// ============================================================================
+
+static uint32_t cld_order_to_cl_order(uint32_t cld_order) {
+    switch (cld_order) {
+        case 1u:  return 0x10B0u; // CL_R
+        case 2u:  return 0x10B1u; // CL_A
+        case 3u:  return 0x10B2u; // CL_RG
+        case 4u:  return 0x10B3u; // CL_RA
+        case 5u:  return 0x10B4u; // CL_RGB
+        case 6u:  return 0x10B5u; // CL_RGBA
+        case 7u:  return 0x10B6u; // CL_BGRA
+        case 8u:  return 0x10B7u; // CL_ARGB
+        case 9u:  return 0x10B8u; // CL_INTENSITY
+        case 10u: return 0x10B9u; // CL_LUMINANCE
+        case 11u: return 0x10BAu; // CL_Rx
+        case 12u: return 0x10BBu; // CL_RGx
+        case 13u: return 0x10BCu; // CL_RGBx
+        case 16u: return 0x10000006u; // CL_1RGB_APPLE
+        case 17u: return 0x10000007u; // CL_BGR1_APPLE
+        case 18u: return 0x10BEu; // CL_DEPTH_STENCIL
+        case 19u: return 0x10BDu; // CL_DEPTH
+        default:  return 0x10B5u; // CL_RGBA
+    }
+}
+
+static uint32_t cld_type_to_cl_type(uint32_t cld_type) {
+    switch (cld_type) {
+        case 1u:  return 0x10D0u; // CL_SNORM_INT8
+        case 2u:  return 0x10D1u; // CL_SNORM_INT16
+        case 3u:  return 0x10D2u; // CL_UNORM_INT8
+        case 4u:  return 0x10D3u; // CL_UNORM_INT16
+        case 5u:  return 0x10D4u; // CL_UNORM_SHORT_565
+        case 6u:  return 0x10D5u; // CL_UNORM_SHORT_555
+        case 7u:  return 0x10D6u; // CL_UNORM_INT_101010
+        case 8u:  return 0x10D7u; // CL_SIGNED_INT8
+        case 9u:  return 0x10D8u; // CL_SIGNED_INT16
+        case 10u: return 0x10D9u; // CL_SIGNED_INT32
+        case 11u: return 0x10DAu; // CL_UNSIGNED_INT8
+        case 12u: return 0x10DBu; // CL_UNSIGNED_INT16
+        case 13u: return 0x10DCu; // CL_UNSIGNED_INT32
+        case 14u: return 0x10DDu; // CL_HALF_FLOAT
+        case 15u: return 0x10DEu; // CL_FLOAT
+        case 17u: return 0x10DFu; // CL_UNORM_INT24
+        default:  return 0x10D2u; // CL_UNORM_INT8
+    }
+}
+
+extern "C" uint64_t nvgl_cl_image_format_to_mtl(uint32_t cld_order,
+                                                uint32_t cld_type,
+                                                uint32_t *out_cl_order,
+                                                uint32_t *out_cl_type) {
+    if (out_cl_order) {
+        *out_cl_order = cld_order_to_cl_order(cld_order);
+    }
+    if (out_cl_type) {
+        *out_cl_type = cld_type_to_cl_type(cld_type);
+    }
+
+    // Special depth / packed / swizzled orders first
+    if (cld_order == 19u) { // CL_DEPTH
+        if (cld_type == 4u)  return 250u; // Depth16Unorm
+        if (cld_type == 15u) return 252u; // Depth32Float
+        return 252u;
+    }
+    if (cld_order == 18u) { // CL_DEPTH_STENCIL
+        return (cld_type == 15u) ? 260u : 255u;
+    }
+    if (cld_order == 7u || cld_order == 17u) { // CL_BGRA, CL_BGR1
+        if (cld_type == 3u)  return 80u; // BGRA8Unorm
+        if (cld_type == 11u) return 73u; // RGBA8Uint (swizzled)
+        return 80u;
+    }
+    if (cld_order == 8u || cld_order == 16u) { // CL_ARGB, CL_1RGB
+        if (cld_type == 3u)  return NVMTL_PIXEL_FORMAT_ARGB8_UNORM; // 84u
+        if (cld_type == 11u) return 73u; // RGBA8Uint
+        return NVMTL_PIXEL_FORMAT_ARGB8_UNORM;
+    }
+    if (cld_order == 5u && cld_type == 7u) { // CL_RGB + CL_UNORM_INT_101010
+        return 90u; // RGB10A2Unorm
+    }
+    if (cld_order == 5u && cld_type == 5u) { // CL_RGB + CL_UNORM_SHORT_565
+        return 40u; // B5G6R5Unorm
+    }
+    if (cld_order == 5u && cld_type == 6u) { // CL_RGB + CL_UNORM_SHORT_555
+        return 41u; // A1BGR5Unorm
+    }
+
+    // Channel count grouping: 1-ch (R, A, INTENSITY, LUMINANCE, Rx), 2-ch (RG, RA, RGx), 4-ch (RGB, RGBA, RGBx)
+    int channels = 4;
+    switch (cld_order) {
+        case 1u:  // CL_R
+        case 2u:  // CL_A
+        case 9u:  // CL_INTENSITY
+        case 10u: // CL_LUMINANCE
+        case 11u: // CL_Rx
+            channels = 1;
+            break;
+        case 3u:  // CL_RG
+        case 4u:  // CL_RA
+        case 12u: // CL_RGx
+            channels = 2;
+            break;
+        case 5u:  // CL_RGB
+        case 6u:  // CL_RGBA
+        case 13u: // CL_RGBx
+        default:
+            channels = 4;
+            break;
+    }
+
+    if (channels == 1) {
+        switch (cld_type) {
+            case 1u:  return 12u; // R8Snorm
+            case 2u:  return 22u; // R16Snorm
+            case 3u:  return (cld_order == 2u) ? 1u : 10u; // A8Unorm / R8Unorm
+            case 4u:  return 20u; // R16Unorm
+            case 8u:  return 14u; // R8Sint
+            case 9u:  return 24u; // R16Sint
+            case 10u: return 54u; // R32Sint
+            case 11u: return 13u; // R8Uint
+            case 12u: return 23u; // R16Uint
+            case 13u: return 53u; // R32Uint
+            case 14u: return 25u; // R16Float
+            case 15u: return 55u; // R32Float
+            default:  return 10u;
+        }
+    }
+    if (channels == 2) {
+        switch (cld_type) {
+            case 1u:  return 32u;  // RG8Snorm
+            case 2u:  return 62u;  // RG16Snorm
+            case 3u:  return 30u;  // RG8Unorm
+            case 4u:  return 60u;  // RG16Unorm
+            case 8u:  return 34u;  // RG8Sint
+            case 9u:  return 64u;  // RG16Sint
+            case 10u: return 104u; // RG32Sint
+            case 11u: return 33u;  // RG8Uint
+            case 12u: return 63u;  // RG16Uint
+            case 13u: return 103u; // RG32Uint
+            case 14u: return 65u;  // RG16Float
+            case 15u: return 105u; // RG32Float
+            default:  return 30u;
+        }
+    }
+    switch (cld_type) {
+        case 1u:  return 72u;  // RGBA8Snorm
+        case 2u:  return 112u; // RGBA16Snorm
+        case 3u:  return 70u;  // RGBA8Unorm
+        case 4u:  return 110u; // RGBA16Unorm
+        case 8u:  return 74u;  // RGBA8Sint
+        case 9u:  return 114u; // RGBA16Sint
+        case 10u: return 124u; // RGBA32Sint
+        case 11u: return 73u;  // RGBA8Uint
+        case 12u: return 113u; // RGBA16Uint
+        case 13u: return 123u; // RGBA32Uint
+        case 14u: return 115u; // RGBA16Float
+        case 15u: return 125u; // RGBA32Float
+        default:  return 70u;
+    }
+}
+
+extern "C" void nvgl_mtl_format_to_cl_image_format(uint64_t mtl_fmt, uint32_t *out_order, uint32_t *out_type) {
+    uint32_t order = 0x10B5u; // CL_RGBA
+    uint32_t type = 0x10D2u;  // CL_UNORM_INT8
+    switch (mtl_fmt) {
+        case 1u:   order = 0x10B1u; type = 0x10D2u; break; // A8Unorm -> CL_A, CL_UNORM_INT8
+        case 10u:
+        case 11u:  order = 0x10B0u; type = 0x10D2u; break; // R8Unorm -> CL_R, CL_UNORM_INT8
+        case 12u:  order = 0x10B0u; type = 0x10D0u; break; // R8Snorm -> CL_R, CL_SNORM_INT8
+        case 13u:  order = 0x10B0u; type = 0x10DAu; break; // R8Uint -> CL_R, CL_UNSIGNED_INT8
+        case 14u:  order = 0x10B0u; type = 0x10D7u; break; // R8Sint -> CL_R, CL_SIGNED_INT8
+        case 20u:  order = 0x10B0u; type = 0x10D3u; break; // R16Unorm -> CL_R, CL_UNORM_INT16
+        case 22u:  order = 0x10B0u; type = 0x10D1u; break; // R16Snorm -> CL_R, CL_SNORM_INT16
+        case 23u:  order = 0x10B0u; type = 0x10DBu; break; // R16Uint -> CL_R, CL_UNSIGNED_INT16
+        case 24u:  order = 0x10B0u; type = 0x10D8u; break; // R16Sint -> CL_R, CL_SIGNED_INT16
+        case 25u:  order = 0x10B0u; type = 0x10DDu; break; // R16Float -> CL_R, CL_HALF_FLOAT
+        case 30u:
+        case 31u:  order = 0x10B2u; type = 0x10D2u; break; // RG8Unorm -> CL_RG, CL_UNORM_INT8
+        case 32u:  order = 0x10B2u; type = 0x10D0u; break; // RG8Snorm -> CL_RG, CL_SNORM_INT8
+        case 33u:  order = 0x10B2u; type = 0x10DAu; break; // RG8Uint -> CL_RG, CL_UNSIGNED_INT8
+        case 34u:  order = 0x10B2u; type = 0x10D7u; break; // RG8Sint -> CL_RG, CL_SIGNED_INT8
+        case 40u:  order = 0x10B4u; type = 0x10D4u; break; // B5G6R5Unorm -> CL_RGB, CL_UNORM_SHORT_565
+        case 41u:  order = 0x10B4u; type = 0x10D5u; break; // A1BGR5Unorm -> CL_RGB, CL_UNORM_SHORT_555
+        case 53u:  order = 0x10B0u; type = 0x10DCu; break; // R32Uint -> CL_R, CL_UNSIGNED_INT32
+        case 54u:  order = 0x10B0u; type = 0x10D9u; break; // R32Sint -> CL_R, CL_SIGNED_INT32
+        case 55u:  order = 0x10B0u; type = 0x10DEu; break; // R32Float -> CL_R, CL_FLOAT
+        case 60u:  order = 0x10B2u; type = 0x10D3u; break; // RG16Unorm -> CL_RG, CL_UNORM_INT16
+        case 62u:  order = 0x10B2u; type = 0x10D1u; break; // RG16Snorm -> CL_RG, CL_SNORM_INT16
+        case 63u:  order = 0x10B2u; type = 0x10DBu; break; // RG16Uint -> CL_RG, CL_UNSIGNED_INT16
+        case 64u:  order = 0x10B2u; type = 0x10D8u; break; // RG16Sint -> CL_RG, CL_SIGNED_INT16
+        case 65u:  order = 0x10B2u; type = 0x10DDu; break; // RG16Float -> CL_RG, CL_HALF_FLOAT
+        case 70u:
+        case 71u:  order = 0x10B5u; type = 0x10D2u; break; // RGBA8Unorm -> CL_RGBA, CL_UNORM_INT8
+        case 72u:  order = 0x10B5u; type = 0x10D0u; break; // RGBA8Snorm -> CL_RGBA, CL_SNORM_INT8
+        case 73u:  order = 0x10B5u; type = 0x10DAu; break; // RGBA8Uint -> CL_RGBA, CL_UNSIGNED_INT8
+        case 74u:  order = 0x10B5u; type = 0x10D7u; break; // RGBA8Sint -> CL_RGBA, CL_SIGNED_INT8
+        case 80u:
+        case 81u:  order = 0x10B6u; type = 0x10D2u; break; // BGRA8Unorm -> CL_BGRA, CL_UNORM_INT8
+        case NVMTL_PIXEL_FORMAT_ARGB8_UNORM:
+                   order = 0x10B7u; type = 0x10D2u; break; // ARGB8Unorm -> CL_ARGB, CL_UNORM_INT8
+        case 90u:  order = 0x10B4u; type = 0x10D6u; break; // RGB10A2Unorm -> CL_RGB, CL_UNORM_INT_101010
+        case 103u: order = 0x10B2u; type = 0x10DCu; break; // RG32Uint -> CL_RG, CL_UNSIGNED_INT32
+        case 104u: order = 0x10B2u; type = 0x10D9u; break; // RG32Sint -> CL_RG, CL_SIGNED_INT32
+        case 105u: order = 0x10B2u; type = 0x10DEu; break; // RG32Float -> CL_RG, CL_FLOAT
+        case 110u: order = 0x10B5u; type = 0x10D3u; break; // RGBA16Unorm -> CL_RGBA, CL_UNORM_INT16
+        case 112u: order = 0x10B5u; type = 0x10D1u; break; // RGBA16Snorm -> CL_RGBA, CL_SNORM_INT16
+        case 113u: order = 0x10B5u; type = 0x10DBu; break; // RGBA16Uint -> CL_RGBA, CL_UNSIGNED_INT16
+        case 114u: order = 0x10B5u; type = 0x10D8u; break; // RGBA16Sint -> CL_RGBA, CL_SIGNED_INT16
+        case 115u: order = 0x10B5u; type = 0x10DDu; break; // RGBA16Float -> CL_RGBA, CL_HALF_FLOAT
+        case 123u: order = 0x10B5u; type = 0x10DCu; break; // RGBA32Uint -> CL_RGBA, CL_UNSIGNED_INT32
+        case 124u: order = 0x10B5u; type = 0x10D9u; break; // RGBA32Sint -> CL_RGBA, CL_SIGNED_INT32
+        case 125u: order = 0x10B5u; type = 0x10DEu; break; // RGBA32Float -> CL_RGBA, CL_FLOAT
+        case 250u: order = 0x10BDu; type = 0x10D3u; break; // Depth16Unorm -> CL_DEPTH, CL_UNORM_INT16
+        case 252u: order = 0x10BDu; type = 0x10DEu; break; // Depth32Float -> CL_DEPTH, CL_FLOAT
+        case 255u: order = 0x10BEu; type = 0x10DFu; break; // Depth24Unorm_Stencil8 -> CL_DEPTH_STENCIL, CL_UNORM_INT24
+        case 260u: order = 0x10BEu; type = 0x10DEu; break; // Depth32Float_Stencil8 -> CL_DEPTH_STENCIL, CL_FLOAT
+        default:   break;
+    }
+    if (out_order) *out_order = order;
+    if (out_type) *out_type = type;
 }
 
 extern "C" uint32_t nvgl_gl_type_bytes(uint16_t gl_type) {
@@ -340,8 +600,17 @@ extern "C" NVGL_EXPORT int gldCreateBuffer(void *sg_raw, void **out_buf, void *s
 
 extern "C" NVGL_EXPORT int gldLoadBuffer(void *ctx_raw, void *buf_raw) {
     (void)ctx_raw;
-    nvgl_buffer_ensure_loaded((NVGLBufferRec *)buf_raw);
-    return NVGL_CGL_NO_ERROR;
+    NVGLBufferRec *buf = (NVGLBufferRec *)buf_raw;
+    if (!buf) {
+        return 0;
+    }
+    // OpenCL temporary host-backed transfer buffers (gl_state+0x1F != 0) carry the raw CPU host_ptr;
+    // avoid allocating a redundant GPU staging buffer when gldCopyBufferDataWithQueue reads/writes host_ptr directly.
+    if (buf->gl_state && rd_ptr(buf->gl_state, 0x00) != nullptr && rd_u8(buf->gl_state, 0x1F) != 0u) {
+        return 1;
+    }
+    nvgl_buffer_ensure_loaded(buf);
+    return 1;
 }
 
 extern "C" NVGL_EXPORT int gldBufferSubData(void *ctx_raw,
@@ -580,6 +849,7 @@ extern "C" void nvgl_texture_ensure_loaded(NVGLTextureRec *tex) {
         tex->gl_format = fmt;
         tex->gl_type = type;
         tex->mtl_pixel_format = nvgl_gl_to_mtl_format(internal_fmt, fmt, type);
+        nvgl_mtl_format_to_cl_image_format(tex->mtl_pixel_format, &tex->cl_channel_order, &tex->cl_channel_type);
         NVGLBufferRec *tbo = tex->gl_plugin_data ? (NVGLBufferRec *)rd_ptr(tex->gl_plugin_data, 0x00) : nullptr;
         if (tbo) {
             nvgl_buffer_ensure_loaded(tbo);
@@ -663,6 +933,7 @@ extern "C" void nvgl_texture_ensure_loaded(NVGLTextureRec *tex) {
         tex->gl_format = fmt;
         tex->gl_type = type;
         tex->mtl_pixel_format = mtl_fmt;
+        nvgl_mtl_format_to_cl_image_format(mtl_fmt, &tex->cl_channel_order, &tex->cl_channel_type);
         tex->width = w;
         tex->height = h;
         tex->depth = d;
@@ -788,6 +1059,9 @@ extern "C" NVGL_EXPORT int gldCreateTexture(void *sg_raw, void **out_tex, void *
 extern "C" NVGL_EXPORT int gldLoadTexture(void *ctx_raw, void *tex_raw) {
     (void)ctx_raw;
     NVGLTextureRec *tex = (NVGLTextureRec *)tex_raw;
+    if (!tex) {
+        return 0;
+    }
     nvgl_texture_ensure_loaded(tex);
     if (tex && tex->gl_state) {
         NVGL_LOG("gldLoadTexture(tex=%p %ux%ux%u fmt=0x%x/0x%x/0x%x mtl=%llu dirty=0x%x)",
@@ -796,7 +1070,7 @@ extern "C" NVGL_EXPORT int gldLoadTexture(void *ctx_raw, void *tex_raw) {
                  (unsigned long long)tex->mtl_pixel_format,
                  tex->gl_plugin_data ? rd_u8(tex->gl_plugin_data, 0x14) : 0);
     }
-    return NVGL_CGL_NO_ERROR;
+    return 1;
 }
 
 extern "C" NVGL_EXPORT int gldModifyTexture(void *ctx_raw, void *tex_raw, uint32_t flags) {
@@ -1721,13 +1995,20 @@ extern "C" NVGL_EXPORT int gldCreateFence(void *sg_raw, void **out_f) {
     if (!f) return NVGL_CGL_BAD_ALLOC;
     f->sg = (NVGLShareGroupRec *)sg_raw;
     f->signaled = true;
+    f->status = 3u; // COMPLETE until attached to a queue
     *out_f = f;
     return NVGL_CGL_NO_ERROR;
 }
 
-extern "C" NVGL_EXPORT int gldClearFence(void *f_raw) {
+extern "C" NVGL_EXPORT int gldClearFence(void *sg_raw, void *f_raw) {
+    (void)sg_raw;
     NVGLFenceRec *f = (NVGLFenceRec *)f_raw;
-    if (f) f->signaled = false;
+    if (f) {
+        f->signaled = true;
+        f->status = 3u;
+        f->cl_queue = nullptr;
+        f->seq = 0;
+    }
     return NVGL_CGL_NO_ERROR;
 }
 
@@ -1737,15 +2018,22 @@ extern "C" NVGL_EXPORT int gldDestroyFence(void *sg_raw, void *f_raw) {
     return NVGL_CGL_NO_ERROR;
 }
 
-extern "C" NVGL_EXPORT int gldGetFenceStatus(void *f_raw) {
+extern "C" NVGL_EXPORT int gldGetFenceStatus(void *sg_raw, void *f_raw) {
+    (void)sg_raw;
     NVGLFenceRec *f = (NVGLFenceRec *)f_raw;
-    return (f && f->signaled) ? 1 : 0;
+    if (!f || f->signaled || f->status >= 3u) {
+        return 3; // COMPLETE
+    }
+    return (int)f->status;
 }
 
 extern "C" NVGL_EXPORT int gldSetFenceOnContext(void *ctx_raw, void *f_raw) {
     (void)ctx_raw;
     NVGLFenceRec *f = (NVGLFenceRec *)f_raw;
-    if (f) f->signaled = true;
+    if (f) {
+        f->signaled = true;
+        f->status = 3u;
+    }
     return NVGL_CGL_NO_ERROR;
 }
 
@@ -1754,8 +2042,16 @@ extern "C" NVGL_EXPORT int gldWaitForFenceOnContext(void *ctx_raw, void *f_raw, 
     return NVGL_CGL_NO_ERROR;
 }
 
-extern "C" NVGL_EXPORT int gldGetFenceProfilingInfo(void *f_raw, void *info_out) {
-    (void)f_raw; (void)info_out;
+extern "C" NVGL_EXPORT int gldGetFenceProfilingInfo(void *sg_raw, void *f_raw, uint64_t *out_times) {
+    (void)sg_raw;
+    NVGLFenceRec *f = (NVGLFenceRec *)f_raw;
+    if (out_times) {
+        if (f) {
+            memcpy(out_times, f->timestamps, sizeof(f->timestamps));
+        } else {
+            memset(out_times, 0, sizeof(uint64_t) * 4u);
+        }
+    }
     return NVGL_CGL_NO_ERROR;
 }
 

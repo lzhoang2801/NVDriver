@@ -66,11 +66,13 @@ C_SRCS=(
 
 CPP_SRCS=(
     "$PP2NIR/src/pp_to_nir.cpp"
+    "$A2N"/src/*.cpp
     "$NVGL/src/nvgl_device.cpp"
     "$NVGL/src/nvgl_objects.cpp"
     "$NVGL/src/nvgl_drawable.cpp"
     "$NVGL/src/nvgl_context.cpp"
     "$NVGL/src/nvgl_draw.cpp"
+    "$NVGL/src/nvgl_cl_compiler.cpp"
     "$NVGL/src/nvgl_opencl_proxy.cpp"
 )
 

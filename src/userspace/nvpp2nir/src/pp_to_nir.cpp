@@ -440,7 +440,7 @@ static nir_def *emit_asin_fast(nir_builder *b, nir_def *x) {
 
 extern "C" {
 
-const struct nak_constant_offset_info nak_const_offsets_base {
+__attribute__((weak)) const struct nak_constant_offset_info nak_const_offsets_base {
     NV_ROOT_CBUF_INDEX,
     NV_ROOT_CBUF_SAMPLE_LOCS_OFFSET,
     NV_ROOT_CBUF_SAMPLE_MASKS_OFFSET,
@@ -448,7 +448,7 @@ const struct nak_constant_offset_info nak_const_offsets_base {
     NV_ROOT_CBUF_PRINTF_BUF_OFFSET,
 };
 
-const struct nak_constant_offset_info nak_const_offsets_turing_graphics {
+__attribute__((weak)) const struct nak_constant_offset_info nak_const_offsets_turing_graphics {
     NV_ROOT_CBUF_INDEX,
     NV_ROOT_CBUF_SAMPLE_LOCS_OFFSET,
     NV_ROOT_CBUF_SAMPLE_MASKS_OFFSET,
