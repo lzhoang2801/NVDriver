@@ -471,6 +471,7 @@ struct NVGLContextRec {
     NVMTLRootCbuf batch_root_cb;
     NVMTLRootCbuf batch_fs_root_cb;
     bool batch_fs_root_cb_valid;
+    bool batch_pending_ce_barrier;
     const void *batch_bound_tex[16];
     uint32_t batch_bound_tex_rid[16];
     uint32_t batch_bound_tex_mip[16];
@@ -504,10 +505,22 @@ bool nvgl_context_flush_batch(NVGLContextRec *ctx);
 bool nvgl_context_flush_batch_async(NVGLContextRec *ctx);
 void nvgl_context_wait_all_inflight(NVGLContextRec *ctx);
 bool nvgl_context_batch_uses_resource(const NVGLContextRec *ctx, uint32_t resource_id);
+bool nvgl_device_resource_is_busy(NVGLDeviceRec *dev, uint32_t resource_id);
 void nvgl_device_flush_resource(NVGLDeviceRec *dev, uint32_t resource_id);
 bool nvgl_device_pool_alloc(NVGLDeviceRec *dev, size_t min_bytes, NVGLBuffer *out);
 void nvgl_device_pool_recycle(NVGLDeviceRec *dev, NVGLBuffer buf);
 bool nvgl_device_try_retire_resource(NVGLDeviceRec *dev, NVGLBuffer old_buf);
+bool nvgl_batch_upload_buffer_subdata(NVGLContextRec *ctx,
+                                      NVGLBufferRec *dst,
+                                      size_t dst_off,
+                                      const void *src_data,
+                                      size_t size);
+bool nvgl_batch_copy_buffer_subdata(NVGLContextRec *ctx,
+                                    NVGLBufferRec *src,
+                                    NVGLBufferRec *dst,
+                                    size_t src_off,
+                                    size_t dst_off,
+                                    size_t size);
 bool nvgl_batch_upload_vram_tex_subimage(NVGLContextRec *ctx,
                                          NVGLTextureRec *tex,
                                          uint32_t level,

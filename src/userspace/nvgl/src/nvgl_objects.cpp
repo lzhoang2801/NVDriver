@@ -348,17 +348,29 @@ extern "C" NVGL_EXPORT int gldBufferSubData(void *ctx_raw,
                                             intptr_t offset,
                                             intptr_t size,
                                             const void *data) {
-    (void)ctx_raw;
     NVGLBufferRec *buf = (NVGLBufferRec *)buf_raw;
     if (!buf || size <= 0 || offset < 0) {
         return NVGL_CGL_NO_ERROR;
     }
     nvgl_buffer_ensure_loaded(buf);
-    if (buf->gpu_valid && buf->gpu_buf.cpu_ptr && data && (size_t)(offset + size) <= buf->capacity) {
+    if (buf->gpu_valid && data && (size_t)(offset + size) <= buf->capacity) {
         bool preserve = !(offset == 0 && (size_t)size >= buf->size);
-        nvgl_buffer_prepare_cpu_write(buf, preserve);
-        if (buf->gpu_buf.cpu_ptr && (size_t)(offset + size) <= buf->capacity) {
-            memcpy((uint8_t *)buf->gpu_buf.cpu_ptr + offset, data, (size_t)size);
+        bool used_dma = false;
+        // For partial updates into an in-use buffer (e.g. Sodium 16-64MB chunk region VBOs),
+        // stage ONLY the delta bytes via hardware Copy Engine DMA instead of copying the entire VBO!
+        if (preserve && buf->sg && buf->sg->dev &&
+            nvgl_device_resource_is_busy(buf->sg->dev, buf->gpu_buf.resource_id)) {
+            used_dma = nvgl_batch_upload_buffer_subdata((NVGLContextRec *)ctx_raw,
+                                                        buf,
+                                                        (size_t)offset,
+                                                        data,
+                                                        (size_t)size);
+        }
+        if (!used_dma && buf->gpu_buf.cpu_ptr) {
+            nvgl_buffer_prepare_cpu_write(buf, preserve);
+            if (buf->gpu_buf.cpu_ptr && (size_t)(offset + size) <= buf->capacity) {
+                memcpy((uint8_t *)buf->gpu_buf.cpu_ptr + offset, data, (size_t)size);
+            }
         }
     }
     if (buf->gl_state) {
@@ -378,7 +390,6 @@ extern "C" NVGL_EXPORT int gldCopyBufferSubData(void *ctx_raw,
                                                 intptr_t src_off,
                                                 intptr_t dst_off,
                                                 intptr_t size) {
-    (void)ctx_raw;
     NVGLBufferRec *src = (NVGLBufferRec *)src_raw;
     NVGLBufferRec *dst = (NVGLBufferRec *)dst_raw;
     if (!src || !dst || size <= 0 || src_off < 0 || dst_off < 0) {
@@ -386,22 +397,36 @@ extern "C" NVGL_EXPORT int gldCopyBufferSubData(void *ctx_raw,
     }
     nvgl_buffer_ensure_loaded(src);
     nvgl_buffer_ensure_loaded(dst);
-    if (src->gpu_valid && dst->gpu_valid && src->gpu_buf.cpu_ptr && dst->gpu_buf.cpu_ptr &&
+    if (src->gpu_valid && dst->gpu_valid &&
         (size_t)(src_off + size) <= src->capacity && (size_t)(dst_off + size) <= dst->capacity) {
-        bool preserve = !(dst_off == 0 && (size_t)size >= dst->size);
-        nvgl_buffer_prepare_cpu_write(dst, preserve);
-        if (dst->gpu_buf.cpu_ptr && (size_t)(dst_off + size) <= dst->capacity) {
-            memmove((uint8_t *)dst->gpu_buf.cpu_ptr + dst_off,
-                    (const uint8_t *)src->gpu_buf.cpu_ptr + src_off,
-                    (size_t)size);
+        // Always prefer pipelined GPU-to-GPU Copy Engine DMA: zero CPU copy, zero kernel realloc, zero GPU stall!
+        if (nvgl_batch_copy_buffer_subdata((NVGLContextRec *)ctx_raw,
+                                           src,
+                                           dst,
+                                           (size_t)src_off,
+                                           (size_t)dst_off,
+                                           (size_t)size)) {
+            return NVGL_CGL_NO_ERROR;
         }
-        if (dst->gl_state) {
-            void *dsh = rd_ptr(dst->gl_state, 0x00);
-            uint64_t dsz = rd_u64(dst->gl_state, 0x10);
-            if (dsh && (uint64_t)(dst_off + size) <= dsz) {
-                memmove((uint8_t *)dsh + dst_off,
-                        (const uint8_t *)dst->gpu_buf.cpu_ptr + dst_off,
+        if (src->gpu_buf.cpu_ptr && dst->gpu_buf.cpu_ptr) {
+            if (src->sg && src->sg->dev) {
+                nvgl_device_flush_resource(src->sg->dev, src->gpu_buf.resource_id);
+            }
+            bool preserve = !(dst_off == 0 && (size_t)size >= dst->size);
+            nvgl_buffer_prepare_cpu_write(dst, preserve);
+            if (dst->gpu_buf.cpu_ptr && (size_t)(dst_off + size) <= dst->capacity) {
+                memmove((uint8_t *)dst->gpu_buf.cpu_ptr + dst_off,
+                        (const uint8_t *)src->gpu_buf.cpu_ptr + src_off,
                         (size_t)size);
+            }
+            if (dst->gl_state) {
+                void *dsh = rd_ptr(dst->gl_state, 0x00);
+                uint64_t dsz = rd_u64(dst->gl_state, 0x10);
+                if (dsh && (uint64_t)(dst_off + size) <= dsz) {
+                    memmove((uint8_t *)dsh + dst_off,
+                            (const uint8_t *)dst->gpu_buf.cpu_ptr + dst_off,
+                            (size_t)size);
+                }
             }
         }
     }
@@ -414,6 +439,9 @@ extern "C" NVGL_EXPORT int gldRestoreBufferData(void *ctx_raw, void *buf_raw) {
     if (!buf || !buf->gpu_valid || !buf->gpu_buf.cpu_ptr || !buf->gl_state) {
         return NVGL_CGL_NO_ERROR;
     }
+    if (buf->sg && buf->sg->dev) {
+        nvgl_device_flush_resource(buf->sg->dev, buf->gpu_buf.resource_id);
+    }
     void *shadow = rd_ptr(buf->gl_state, 0x00);
     uint64_t sz = rd_u64(buf->gl_state, 0x10);
     if (shadow && sz > 0 && sz <= buf->capacity) {
@@ -423,13 +451,12 @@ extern "C" NVGL_EXPORT int gldRestoreBufferData(void *ctx_raw, void *buf_raw) {
 }
 
 extern "C" NVGL_EXPORT void gldFinishBufferCPUAccess(void *ctx_raw, void *buf_raw, intptr_t off, intptr_t sz) {
-    (void)ctx_raw;
     NVGLBufferRec *buf = (NVGLBufferRec *)buf_raw;
     if (!buf || !buf->gl_state) {
         return;
     }
     nvgl_buffer_ensure_loaded(buf);
-    if (!buf->gpu_valid || !buf->gpu_buf.cpu_ptr) {
+    if (!buf->gpu_valid) {
         return;
     }
     void *shadow = rd_ptr(buf->gl_state, 0x00);
@@ -443,9 +470,20 @@ extern "C" NVGL_EXPORT void gldFinishBufferCPUAccess(void *ctx_raw, void *buf_ra
     }
     if ((size_t)(off + sz) <= buf->capacity && (uint64_t)(off + sz) <= total) {
         bool preserve = !(off == 0 && (size_t)sz >= buf->size);
-        nvgl_buffer_prepare_cpu_write(buf, preserve);
-        if (buf->gpu_buf.cpu_ptr && (size_t)(off + sz) <= buf->capacity) {
-            memcpy((uint8_t *)buf->gpu_buf.cpu_ptr + off, (const uint8_t *)shadow + off, (size_t)sz);
+        bool used_dma = false;
+        if (preserve && buf->sg && buf->sg->dev &&
+            nvgl_device_resource_is_busy(buf->sg->dev, buf->gpu_buf.resource_id)) {
+            used_dma = nvgl_batch_upload_buffer_subdata((NVGLContextRec *)ctx_raw,
+                                                        buf,
+                                                        (size_t)off,
+                                                        (const uint8_t *)shadow + off,
+                                                        (size_t)sz);
+        }
+        if (!used_dma && buf->gpu_buf.cpu_ptr) {
+            nvgl_buffer_prepare_cpu_write(buf, preserve);
+            if (buf->gpu_buf.cpu_ptr && (size_t)(off + sz) <= buf->capacity) {
+                memcpy((uint8_t *)buf->gpu_buf.cpu_ptr + off, (const uint8_t *)shadow + off, (size_t)sz);
+            }
         }
     }
 }
@@ -770,7 +808,12 @@ extern "C" NVGL_EXPORT int gldModifyTexSubImage(void *ctx_raw,
         return NVGL_CGL_NO_ERROR;
     }
     tex->has_cpu_upload = true;
-    if (!tex->gpu_buf.is_vram) {
+    // Use pipelined GPU Copy Engine DMA for VRAM textures AND for in-use sysmem textures
+    // (e.g. Minecraft's 16x16 lightmap updated every frame) to avoid synchronous GPU pipeline stalls!
+    bool use_gpu_dma = tex->gpu_buf.is_vram ||
+                       (!tex->is_iosurface && !tex->layout.is_linear && tex->sg && tex->sg->dev &&
+                        nvgl_device_resource_is_busy(tex->sg->dev, tex->gpu_buf.resource_id));
+    if (!use_gpu_dma && !tex->gpu_buf.is_vram) {
         if (!tex->gpu_buf.cpu_ptr) {
             return NVGL_CGL_NO_ERROR;
         }
@@ -927,7 +970,7 @@ extern "C" NVGL_EXPORT int gldModifyTexSubImage(void *ctx_raw,
                 }
             }
         }
-        if (tex->gpu_buf.is_vram) {
+        if (use_gpu_dma) {
             nvgl_batch_upload_vram_tex_subimage(ctx,
                                                 tex,
                                                 level,
@@ -961,7 +1004,7 @@ extern "C" NVGL_EXPORT int gldModifyTexSubImage(void *ctx_raw,
                                      dst_img_bytes);
         }
     } else {
-        if (tex->gpu_buf.is_vram) {
+        if (use_gpu_dma) {
             nvgl_batch_upload_vram_tex_subimage(ctx,
                                                 tex,
                                                 level,
@@ -1215,9 +1258,12 @@ extern "C" NVGL_EXPORT int gldDestroyTexture(void *sg_raw, void *tex_raw) {
     }
     if (tex->gpu_valid) {
         if (tex->sg && tex->sg->dev) {
-            nvgl_device_flush_resource(tex->sg->dev, tex->gpu_buf.resource_id);
+            if (!nvgl_device_try_retire_resource(tex->sg->dev, tex->gpu_buf)) {
+                nvgl_buffer_free(&tex->gpu_buf);
+            }
+        } else {
+            nvgl_buffer_free(&tex->gpu_buf);
         }
-        nvgl_buffer_free(&tex->gpu_buf);
         tex->gpu_valid = false;
     }
     free(tex);
@@ -1268,9 +1314,12 @@ static void pipeline_free_compiled(NVGLPipelineProgramRec *pp) {
     if (!pp) return;
     if (pp->code_buf_valid) {
         if (pp->sg && pp->sg->dev) {
-            nvgl_device_flush_resource(pp->sg->dev, pp->code_buf.resource_id);
+            if (!nvgl_device_try_retire_resource(pp->sg->dev, pp->code_buf)) {
+                nvgl_buffer_free(&pp->code_buf);
+            }
+        } else {
+            nvgl_buffer_free(&pp->code_buf);
         }
-        nvgl_buffer_free(&pp->code_buf);
         pp->code_buf_valid = false;
     }
     if (pp->compiled_shader) {

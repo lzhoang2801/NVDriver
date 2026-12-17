@@ -301,6 +301,7 @@ static inline void batch_mark_dirty_write(NVGLContextRec *ctx, uint32_t rid) {
 
 static inline bool batch_has_dirty_write(const NVGLContextRec *ctx, uint32_t rid) {
     if (!ctx || !ctx->batch_active || rid == 0) return false;
+    if (ctx->batch_dirty_write_count >= 64u) return true;
     for (uint32_t i = 0; i < ctx->batch_dirty_write_count; ++i) {
         if (ctx->batch_dirty_writes[i] == rid) return true;
     }
@@ -379,9 +380,13 @@ extern "C" bool nvgl_device_pool_alloc(NVGLDeviceRec *dev, size_t min_bytes, NVG
 
 extern "C" void nvgl_device_pool_recycle(NVGLDeviceRec *dev, NVGLBuffer buf) {
     if (!buf.ioaccel_res) return;
-    if (dev && !buf.is_vram && !buf.is_iosurface && buf.size <= 4u * 1024u * 1024u) {
+    if (dev && !buf.is_vram && !buf.is_iosurface && buf.size <= 16u * 1024u * 1024u) {
         pthread_mutex_lock(&dev->buf_pool_lock);
-        if (dev->buf_pool_count < 256u) {
+        size_t total_pooled = buf.size;
+        for (uint32_t i = 0; i < dev->buf_pool_count; ++i) {
+            total_pooled += dev->buf_pool[i].size;
+        }
+        if (dev->buf_pool_count < 256u && total_pooled <= 128u * 1024u * 1024u) {
             dev->buf_pool[dev->buf_pool_count++] = buf;
             pthread_mutex_unlock(&dev->buf_pool_lock);
             return;
@@ -389,6 +394,21 @@ extern "C" void nvgl_device_pool_recycle(NVGLDeviceRec *dev, NVGLBuffer buf) {
         pthread_mutex_unlock(&dev->buf_pool_lock);
     }
     nvgl_buffer_free(&buf);
+}
+
+extern "C" bool nvgl_device_resource_is_busy(NVGLDeviceRec *dev, uint32_t resource_id) {
+    if (!dev || resource_id == 0) return false;
+    bool busy = false;
+    pthread_mutex_lock(&dev->ctx_lock);
+    for (int i = 0; i < 32; ++i) {
+        NVGLContextRec *c = dev->active_ctxs[i];
+        if (c && nvgl_context_batch_uses_resource(c, resource_id)) {
+            busy = true;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&dev->ctx_lock);
+    return busy;
 }
 
 extern "C" bool nvgl_device_try_retire_resource(NVGLDeviceRec *dev, NVGLBuffer old_buf) {
@@ -405,8 +425,10 @@ extern "C" bool nvgl_device_try_retire_resource(NVGLDeviceRec *dev, NVGLBuffer o
                       (ht_contains(c->batch_read_ht_gen, c->batch_read_ht_rid, c->batch_ht_gen, old_buf.resource_id) ||
                        ht_contains(c->batch_write_ht_gen, c->batch_write_ht_rid, c->batch_ht_gen, old_buf.resource_id));
         int in_slot = -1;
+        uint64_t max_seq = 0u;
         for (uint32_t s = 0u; s < NVGL_FRAME_SLOTS; ++s) {
-            if (inflight_slot_uses_rid(&c->inflight[s], old_buf.resource_id)) {
+            if (inflight_slot_uses_rid(&c->inflight[s], old_buf.resource_id) && c->inflight[s].seq >= max_seq) {
+                max_seq = c->inflight[s].seq;
                 in_slot = (int)s;
             }
         }
@@ -459,6 +481,10 @@ static bool nvgl_context_flush_batch_ex(NVGLContextRec *ctx, bool wait_gpu) {
     size_t dwords = nvmtl_push_dwords(&ctx->batch_pb);
     uint64_t seq = 0u;
     if (dwords > 0 && ctx->gpu_ready && ctx->queue) {
+        if (ctx->batch_pending_ce_barrier) {
+            nvmtl_emit_copy_barrier(&ctx->dev->hw_info, &ctx->batch_pb);
+            ctx->batch_pending_ce_barrier = false;
+        }
         nvmtl_emit_barrier(&ctx->dev->hw_info, &ctx->batch_pb);
         NVMTLGpfifoWireEntry entry = {};
         entry.gpu_va = ctx->push_buf.gpu_va + slot_push_base(ctx);
@@ -513,6 +539,7 @@ static bool nvgl_context_flush_batch_ex(NVGLContextRec *ctx, bool wait_gpu) {
     ctx->batch_has_target = false;
     ctx->batch_state_valid = false;
     ctx->batch_fs_root_cb_valid = false;
+    ctx->batch_pending_ce_barrier = false;
     ctx->batch_draw_count = 0;
     ctx->batch_read_count = 0;
     ctx->batch_write_count = 0;
@@ -594,6 +621,7 @@ static bool batch_ensure_started(NVGLContextRec *ctx) {
     ctx->batch_has_target = false;
     ctx->batch_state_valid = false;
     ctx->batch_fs_root_cb_valid = false;
+    ctx->batch_pending_ce_barrier = false;
     ctx->batch_draw_count = 0;
     ctx->batch_cb0_off = slot_cb0_base(ctx);
     ctx->batch_uniform_off = slot_uniform_base(ctx);
@@ -745,14 +773,17 @@ extern "C" bool nvgl_batch_upload_vram_tex_subimage(NVGLContextRec *ctx,
     cs_dst.y = y;
     cs_dst.z = is_array_tex ? 0u : z;
 
-    // Synchronize if earlier 3D draws in this batch read or wrote this texture
-    if (nvgl_context_batch_uses_resource(ctx, tex->gpu_buf.resource_id)) {
+    // Synchronize ONLY if earlier 3D draws in THIS active batch read/wrote this texture
+    // (previous in-flight frames are already strictly serialized ahead of this batch in the FIFO!)
+    if (ctx->batch_active &&
+        (ht_contains(ctx->batch_read_ht_gen, ctx->batch_read_ht_rid, ctx->batch_ht_gen, tex->gpu_buf.resource_id) ||
+         ht_contains(ctx->batch_write_ht_gen, ctx->batch_write_ht_rid, ctx->batch_ht_gen, tex->gpu_buf.resource_id))) {
         nvmtl_emit_barrier(&ctx->dev->hw_info, &ctx->batch_pb);
     }
-    bool ok = nvmtl_emit_copy_texture(&ctx->dev->hw_info, &ctx->batch_pb, &cs_src, &cs_dst, w, h, d) &&
-              nvmtl_emit_copy_barrier(&ctx->dev->hw_info, &ctx->batch_pb) &&
-              nvmtl_emit_cb_prologue(&ctx->dev->hw_info, &ctx->batch_pb, true, true, false, false, false, false);
+    bool ok = nvmtl_emit_copy_texture(&ctx->dev->hw_info, &ctx->batch_pb, &cs_src, &cs_dst, w, h, d);
+    ctx->batch_pending_ce_barrier = true;
     batch_add_write(ctx, &tex->gpu_buf);
+    batch_mark_dirty_write(ctx, tex->gpu_buf.resource_id);
     ctx->batch_draw_count++;
     if (temp_stg.ioaccel_res) {
         if (ctx->batch_retired_count < 512u) {
@@ -762,6 +793,141 @@ extern "C" bool nvgl_batch_upload_vram_tex_subimage(NVGLContextRec *ctx,
             nvgl_device_pool_recycle(dev, temp_stg);
         }
     }
+    return ok;
+}
+
+static NVGLContextRec *find_active_gpu_ctx(NVGLContextRec *ctx, NVGLDeviceRec *dev) {
+    if (ctx && ctx->gpu_ready) return ctx;
+    if (!dev) return nullptr;
+    NVGLContextRec *found = nullptr;
+    pthread_mutex_lock(&dev->ctx_lock);
+    for (int i = 0; i < 32; ++i) {
+        if (dev->active_ctxs[i] && dev->active_ctxs[i]->gpu_ready) {
+            found = dev->active_ctxs[i];
+            break;
+        }
+    }
+    pthread_mutex_unlock(&dev->ctx_lock);
+    return found;
+}
+
+// Pipelined GPU Copy Engine DMA for partial glBufferSubData / glFlushMappedBufferRange into
+// large/in-use VBOs (e.g. Sodium 16-64MB chunk region buffers) with ZERO CPU region copy and ZERO GPU stall!
+extern "C" bool nvgl_batch_upload_buffer_subdata(NVGLContextRec *ctx,
+                                                 NVGLBufferRec *dst,
+                                                 size_t dst_off,
+                                                 const void *src_data,
+                                                 size_t size) {
+    if (!dst || !dst->gpu_valid || !dst->sg || !dst->sg->dev || !src_data || size == 0u ||
+        dst_off + size > dst->capacity) {
+        return false;
+    }
+    NVGLDeviceRec *dev = dst->sg->dev;
+    ctx = find_active_gpu_ctx(ctx, dev);
+    if (!ctx) return false;
+
+    bool use_scratch = (size <= 4u * 1024u * 1024u);
+    if (use_scratch &&
+        (batch_needs_flush_for_draw(ctx) ||
+         (ctx->batch_active && ctx->batch_scratch_off + size + 512u > slot_scratch_end(ctx)))) {
+        nvgl_context_flush_batch_async(ctx);
+    } else if (!use_scratch && (batch_needs_flush_for_draw(ctx) || ctx->batch_retired_count >= 500u)) {
+        nvgl_context_flush_batch_async(ctx);
+    }
+    if (!batch_ensure_started(ctx)) {
+        return false;
+    }
+
+    uint64_t stg_va = 0u;
+    uint8_t *stg_ptr = nullptr;
+    NVGLBuffer temp_stg = {};
+    if (use_scratch) {
+        size_t off = (ctx->batch_scratch_off + 255u) & ~255ull;
+        if (off + size <= slot_scratch_end(ctx)) {
+            stg_va = ctx->scratch_vbo.gpu_va + off;
+            stg_ptr = (uint8_t *)ctx->scratch_vbo.cpu_ptr + off;
+            ctx->batch_scratch_off = (off + size + 255u) & ~255ull;
+        }
+    }
+    if (!stg_ptr) {
+        if (!nvgl_device_pool_alloc(dev, size, &temp_stg)) {
+            return false;
+        }
+        stg_va = temp_stg.gpu_va;
+        stg_ptr = (uint8_t *)temp_stg.cpu_ptr;
+        batch_add_read(ctx, &temp_stg);
+    }
+
+    memcpy(stg_ptr, src_data, size);
+
+    // If earlier 3D draws in THIS active batch read/wrote dst, wait for 3D before CE overwrites dst.
+    if (ctx->batch_active &&
+        (ht_contains(ctx->batch_read_ht_gen, ctx->batch_read_ht_rid, ctx->batch_ht_gen, dst->gpu_buf.resource_id) ||
+         ht_contains(ctx->batch_write_ht_gen, ctx->batch_write_ht_rid, ctx->batch_ht_gen, dst->gpu_buf.resource_id))) {
+        nvmtl_emit_barrier(&dev->hw_info, &ctx->batch_pb);
+    }
+    bool ok = nvmtl_emit_copy_buffer(&dev->hw_info, &ctx->batch_pb, stg_va, dst->gpu_buf.gpu_va + dst_off, size);
+    ctx->batch_pending_ce_barrier = true;
+    batch_add_write(ctx, &dst->gpu_buf);
+    batch_mark_dirty_write(ctx, dst->gpu_buf.resource_id);
+    ctx->batch_draw_count++;
+    if (temp_stg.ioaccel_res) {
+        if (ctx->batch_retired_count < 512u) {
+            ctx->batch_retired_bufs[ctx->batch_retired_count++] = temp_stg;
+        } else {
+            nvgl_context_flush_batch(ctx);
+            nvgl_device_pool_recycle(dev, temp_stg);
+        }
+    }
+    return ok;
+}
+
+// Pipelined GPU-to-GPU Copy Engine DMA for glCopyBufferSubData (Sodium staging -> region VBO & region resize!)
+extern "C" bool nvgl_batch_copy_buffer_subdata(NVGLContextRec *ctx,
+                                               NVGLBufferRec *src,
+                                               NVGLBufferRec *dst,
+                                               size_t src_off,
+                                               size_t dst_off,
+                                               size_t size) {
+    if (!src || !dst || !src->gpu_valid || !dst->gpu_valid || !dst->sg || !dst->sg->dev ||
+        size == 0u || src_off + size > src->capacity || dst_off + size > dst->capacity) {
+        return false;
+    }
+    // Forward overlapping self-copy (dst_off inside (src_off, src_off + size)) needs memmove semantics.
+    if (src->gpu_buf.resource_id == dst->gpu_buf.resource_id &&
+        dst_off > src_off && dst_off < src_off + size) {
+        return false;
+    }
+    NVGLDeviceRec *dev = dst->sg->dev;
+    ctx = find_active_gpu_ctx(ctx, dev);
+    if (!ctx) return false;
+
+    if (batch_needs_flush_for_draw(ctx)) {
+        nvgl_context_flush_batch_async(ctx);
+    }
+    if (!batch_ensure_started(ctx)) {
+        return false;
+    }
+
+    // If earlier Copy Engine DMA in this batch wrote src, drain CE before reading src.
+    if (ctx->batch_pending_ce_barrier && batch_has_dirty_write(ctx, src->gpu_buf.resource_id)) {
+        nvmtl_emit_copy_barrier(&dev->hw_info, &ctx->batch_pb);
+    }
+    // If earlier 3D draws in THIS active batch read dst, wait for 3D before CE overwrites dst.
+    if (ctx->batch_active &&
+        ht_contains(ctx->batch_read_ht_gen, ctx->batch_read_ht_rid, ctx->batch_ht_gen, dst->gpu_buf.resource_id)) {
+        nvmtl_emit_barrier(&dev->hw_info, &ctx->batch_pb);
+    }
+    bool ok = nvmtl_emit_copy_buffer(&dev->hw_info,
+                                     &ctx->batch_pb,
+                                     src->gpu_buf.gpu_va + src_off,
+                                     dst->gpu_buf.gpu_va + dst_off,
+                                     size);
+    ctx->batch_pending_ce_barrier = true;
+    batch_add_read(ctx, &src->gpu_buf);
+    batch_add_write(ctx, &dst->gpu_buf);
+    batch_mark_dirty_write(ctx, dst->gpu_buf.resource_id);
+    ctx->batch_draw_count++;
     return ok;
 }
 
@@ -1206,6 +1372,14 @@ static int nvgl_draw_core(NVGLContextRec *ctx,
     }
     if (!batch_ensure_started(ctx)) {
         return 1;
+    }
+
+    // Coalesced single Copy Engine barrier + L2/texture/vertex/const cache invalidate
+    // before the first 3D draw following any batched VBO/texture DMA uploads!
+    if (ctx->batch_pending_ce_barrier) {
+        nvmtl_emit_copy_barrier(&ctx->dev->hw_info, &ctx->batch_pb);
+        nvmtl_emit_cb_prologue(&ctx->dev->hw_info, &ctx->batch_pb, true, true, false, false, false, false);
+        ctx->batch_pending_ce_barrier = false;
     }
 
     batch_add_read(ctx, &vs_pp->code_buf);
@@ -2621,9 +2795,14 @@ extern "C" NVGL_EXPORT int gldBlitFramebufferData(void *ctx_raw,
         sx0 + sw <= (int32_t)src.width && sy0 + sh <= (int32_t)src.height &&
         dx0 + dw <= (int32_t)dst.width && dy0 + dh <= (int32_t)dst.height && ctx->gpu_ready) {
         if (batch_needs_flush_for_draw(ctx)) {
-            nvgl_context_flush_batch(ctx);
+            nvgl_context_flush_batch_async(ctx);
         }
         if (batch_ensure_started(ctx)) {
+            if (ctx->batch_pending_ce_barrier) {
+                nvmtl_emit_copy_barrier(&ctx->dev->hw_info, &ctx->batch_pb);
+                nvmtl_emit_cb_prologue(&ctx->dev->hw_info, &ctx->batch_pb, true, true, false, false, false, false);
+                ctx->batch_pending_ce_barrier = false;
+            }
             uint32_t cs_sy = src.is_default_window ? (uint32_t)((int32_t)src.height - (sy0 + sh)) : (uint32_t)sy0;
             uint32_t cs_dy = dst.is_default_window ? (uint32_t)((int32_t)dst.height - (dy0 + dh)) : (uint32_t)dy0;
 
@@ -2662,9 +2841,14 @@ extern "C" NVGL_EXPORT int gldBlitFramebufferData(void *ctx_raw,
     if (src.color_buf[0]->gpu_va != dst.color_buf[0]->gpu_va &&
         ctx->gpu_ready && nvgl_ensure_blit_shaders(ctx->dev)) {
         if (batch_needs_flush_for_draw(ctx)) {
-            nvgl_context_flush_batch(ctx);
+            nvgl_context_flush_batch_async(ctx);
         }
         if (batch_ensure_started(ctx)) {
+            if (ctx->batch_pending_ce_barrier) {
+                nvmtl_emit_copy_barrier(&ctx->dev->hw_info, &ctx->batch_pb);
+                nvmtl_emit_cb_prologue(&ctx->dev->hw_info, &ctx->batch_pb, true, true, false, false, false, false);
+                ctx->batch_pending_ce_barrier = false;
+            }
             NVMTLTextureViewDesc vd = {};
             vd.mtl_pixel_format = src.color_layout[0]->mtl_pixel_format;
             vd.view_type = NVMTL_VIEW_2D;
