@@ -506,6 +506,7 @@ NVPPShaderResult *nvpp_compile_ppstream(NVPPCompiler *compiler,
         ld->src[0] = nir_src_for_ssa(addr);
         ld->num_components = comps;
         nir_intrinsic_set_align(ld, align, 0);
+        nir_intrinsic_set_access(ld, static_cast<gl_access_qualifier>(ACCESS_CAN_REORDER | ACCESS_NON_WRITEABLE));
         nir_def_init(&ld->instr, &ld->def, comps, bits);
         nir_builder_instr_insert(&b, &ld->instr);
         return &ld->def;
@@ -734,7 +735,7 @@ NVPPShaderResult *nvpp_compile_ppstream(NVPPCompiler *compiler,
                 }
             }
         } else {
-            if (kind == 0x02u) {
+            if (kind == 0x02u || kind == 0x07u) {
                 v->data.location = FRAG_RESULT_DEPTH;
             } else {
                 const uint32_t color_idx = w1 & 0xFu;
@@ -1807,6 +1808,9 @@ NVPPShaderResult *nvpp_compile_ppstream(NVPPCompiler *compiler,
         nir_dump = dump_nir_to_string(nir);
     }
 
+    const bool fs_writes_depth =
+        (mesa_stage == MESA_SHADER_FRAGMENT) && ((nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_DEPTH)) != 0);
+
     struct nak_fs_key fs_key {};
     struct nak_shader_bin *bin = nak_compile_shader(nir,
                                                     dump_asm,
@@ -1827,6 +1831,7 @@ NVPPShaderResult *nvpp_compile_ppstream(NVPPCompiler *compiler,
     h->pub.num_gprs = bin->info.num_gprs;
     h->pub.num_instrs = bin->info.num_instrs;
     h->pub.slm_size = bin->info.slm_size;
+    h->pub.writes_depth = fs_writes_depth;
     std::memcpy(h->pub.sph, bin->info.hdr, sizeof(h->pub.sph));
     h->code.resize(bin->code_size);
     if (bin->code_size > 0u) {

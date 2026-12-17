@@ -34,6 +34,7 @@ typedef struct NVPPShaderResult {
     uint8_t num_gprs;
     uint32_t num_instrs;
     uint32_t slm_size;
+    bool writes_depth;
     uint32_t sph[32];
     const uint8_t *code;
     uint32_t code_size;

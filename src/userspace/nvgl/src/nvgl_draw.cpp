@@ -1110,6 +1110,7 @@ static int nvgl_draw_core(NVGLContextRec *ctx,
     pipe.fragment_shader.rodata_gpu_va = fs_pp->rodata_gpu_va;
     pipe.fragment_shader.total_size = fs_pp->total_code_size;
     pipe.fragment_shader.num_gprs = (uint8_t)std::min(fs_pp->num_gprs, 255u);
+    pipe.fragment_shader.writes_depth = fs_pp->writes_depth;
 
     // Blend + Color Write Mask from GLDStateRec
     uint8_t blend_en_mask = rd_u8(ctx->gl_state, 0x3bd0);

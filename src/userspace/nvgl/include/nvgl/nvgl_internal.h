@@ -247,6 +247,7 @@ struct NVGLPipelineProgramRec {
     uint64_t rodata_gpu_va;
     uint32_t num_gprs;
     uint32_t total_code_size;
+    bool writes_depth;
     uint32_t num_const_vec4;
     uint32_t const_vec4_offset;
 };

@@ -1362,6 +1362,7 @@ extern "C" bool nvgl_pipeline_ensure_compiled(NVGLPipelineProgramRec *pp, NVGLDe
     pp->rodata_gpu_va = 0;
     pp->num_gprs = res->num_gprs ? res->num_gprs : 32u;
     pp->total_code_size = (uint32_t)(hdr_size + code_size);
+    pp->writes_depth = res->writes_depth;
 
     if (res->nir_str) fprintf(stderr, "=== NIR stage=%d ===\n%s\n", (int)stage, res->nir_str);
     if (res->asm_str) fprintf(stderr, "=== SASS stage=%d ===\n%s\n", (int)stage, res->asm_str);

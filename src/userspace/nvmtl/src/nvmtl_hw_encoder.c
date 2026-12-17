@@ -177,10 +177,11 @@ bool nvmtl_push_validate(const NVMTLPushBuf *pb) {
     return cur == pb->cur;
 }
 
-/* Turing+ MME2 macros shared across SM75..SM120 for indirect draws. */
+/* Turing+ MME2 macros shared across SM75..SM120 for indirect draws and priv reg updates. */
 #define NVMTL_MME_DRAW_INDIRECT 0u
 #define NVMTL_MME_DRAW_INDEXED_INDIRECT 1u
 #define NVMTL_MME_DRAW_MESH_INDIRECT 2u
+#define NVMTL_MME_SET_PRIV_REG 3u
 
 static const uint32_t kMmeDrawIndirect[45] = {
     0x00000003u, 0x1d080000u, 0x31c00300u, 0x00140003u, 0x1d180455u, 0x31c10300u, 0x20200003u, 0x01c00000u, 0x300c0300u,
@@ -206,6 +207,28 @@ static const uint32_t kMmeDrawMeshIndirect[45] = {
     0x10d40003u, 0x18c00427u, 0x303c0300u, 0x00000003u, 0x18c00000u, 0x318c0301u, 0x00000003u, 0x18c00000u, 0x318c0300u,
 };
 
+/* Matches Mesa NVK nvk_mme_set_priv_reg (Turing+ MME2): RMW priv reg via FE Falcon04 + scratch[0..2]. */
+static const uint32_t kMmeSetPrivReg[36] = {
+    0x00000003u, 0x1d080000u, 0x31c00300u, 0x00d40003u, 0x18c00411u, 0x31c10300u, 0x10d40003u, 0x18c00740u, 0x300c0300u,
+    0x2a200003u, 0x02c00631u, 0x301c0300u, 0x00000003u, 0x18c00000u, 0x31818300u, 0x00000003u, 0x18c02000u, 0xf18c6300u,
+    0x00000003u, 0x18c00340u, 0x3191db00u, 0x00d40003u, 0x18c00410u, 0x318c0300u, 0x00000007u, 0x18c007ffu, 0xb43c7700u,
+    0x00000003u, 0x18c00000u, 0x318c0300u, 0x00000003u, 0x18c00000u, 0x318c0301u, 0x00000003u, 0x18c00000u, 0x318c0300u,
+};
+
+static uint32_t nvmtl_sm_disp_ctrl_reg(const NVMTLDeviceInfo *dev) {
+    if (dev->cls_eng3d >= NVMTL_CLS_HOPPER_3D) {
+        return 0x4243a4u;
+    }
+    return 0x419ba4u;
+}
+
+static uint32_t nvmtl_sms_hww_warp_esr_report_mask_reg(const NVMTLDeviceInfo *dev) {
+    if (dev->cls_eng3d >= NVMTL_CLS_HOPPER_3D) {
+        return 0x4246a8u;
+    }
+    return 0x419ea8u;
+}
+
 bool nvmtl_emit_channel_init(const NVMTLDeviceInfo *dev,
                              NVMTLPushBuf *pb,
                              uint64_t tic_pool_va,
@@ -222,7 +245,7 @@ bool nvmtl_emit_channel_init(const NVMTLDeviceInfo *dev,
 
     const struct nv_device_info *nvdev = get_nv_dev(dev);
     struct nv_push p;
-    if (!push_begin(pb, 720u, &p)) {
+    if (!push_begin(pb, 800u, &p)) {
         return false;
     }
 
@@ -330,9 +353,34 @@ bool nvmtl_emit_channel_init(const NVMTLDeviceInfo *dev,
         P_1INC(&p, NV9097, LOAD_MME_INSTRUCTION_RAM_POINTER);
         P_NV9097_LOAD_MME_INSTRUCTION_RAM_POINTER(&p, mme_pos);
         P_INLINE_ARRAY(&p, kMmeDrawMeshIndirect, (uint32_t)(sizeof(kMmeDrawMeshIndirect) / sizeof(uint32_t)));
+        mme_pos += (uint32_t)(sizeof(kMmeDrawMeshIndirect) / sizeof(uint32_t));
+
+        P_MTHD(&p, NV9097, LOAD_MME_START_ADDRESS_RAM_POINTER);
+        P_NV9097_LOAD_MME_START_ADDRESS_RAM_POINTER(&p, NVMTL_MME_SET_PRIV_REG);
+        P_NV9097_LOAD_MME_START_ADDRESS_RAM(&p, mme_pos);
+        P_1INC(&p, NV9097, LOAD_MME_INSTRUCTION_RAM_POINTER);
+        P_NV9097_LOAD_MME_INSTRUCTION_RAM_POINTER(&p, mme_pos);
+        P_INLINE_ARRAY(&p, kMmeSetPrivReg, (uint32_t)(sizeof(kMmeSetPrivReg) / sizeof(uint32_t)));
     }
     if (dev->cls_eng3d >= NVMTL_CLS_TURING_3D && dev->cls_eng3d < NVMTL_CLS_BLACKWELL_3D) {
         P_IMMD(&p, NVC597, SET_MME_DATA_FIFO_CONFIG, FIFO_SIZE_SIZE_4KB);
+    }
+    if (dev->cls_eng3d >= NVMTL_CLS_TURING_3D) {
+        /* Enable FP helper invocation memory loads (clear bit 3 of gr_gpcs_tpcs_sm_disp_ctrl).
+         * Without this, Turing suppresses ld.global on helper lanes along triangle edges, causing
+         * r2ur uniform promotion to broadcast 0/garbage to the entire 4x8 pixel shader warp
+         * (matches Mesa NVK nvk_cmd_draw.c:193-199). */
+        P_1INC(&p, NV9097, CALL_MME_MACRO(NVMTL_MME_SET_PRIV_REG));
+        P_INLINE_DATA(&p, 0u);
+        P_INLINE_DATA(&p, (1u << 3));
+        P_INLINE_DATA(&p, nvmtl_sm_disp_ctrl_reg(dev));
+
+        /* Disable Out Of Range Address exceptions (clear bit 14 of sms_hww_warp_esr_report_mask),
+         * preventing faults when VS writes outputs not consumed by FS (matches Mesa NVK nvk_cmd_draw.c:247-253). */
+        P_1INC(&p, NV9097, CALL_MME_MACRO(NVMTL_MME_SET_PRIV_REG));
+        P_INLINE_DATA(&p, 0u);
+        P_INLINE_DATA(&p, (1u << 14));
+        P_INLINE_DATA(&p, nvmtl_sms_hww_warp_esr_report_mask_reg(dev));
     }
     if (dev->cls_eng3d >= NVMTL_CLS_HOPPER_3D) {
         P_IMMD(&p, NVCB97, SET_TEXTURE_HEADER_VERSION, 1u);
