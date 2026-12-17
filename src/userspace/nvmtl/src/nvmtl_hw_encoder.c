@@ -177,10 +177,11 @@ bool nvmtl_push_validate(const NVMTLPushBuf *pb) {
     return cur == pb->cur;
 }
 
-/* Turing+ MME2 macros shared across SM75..SM120 for indirect draws. */
+/* Turing+ MME2 macros shared across SM75..SM120 for indirect draws and priv reg updates. */
 #define NVMTL_MME_DRAW_INDIRECT 0u
 #define NVMTL_MME_DRAW_INDEXED_INDIRECT 1u
 #define NVMTL_MME_DRAW_MESH_INDIRECT 2u
+#define NVMTL_MME_SET_PRIV_REG 3u
 
 static const uint32_t kMmeDrawIndirect[45] = {
     0x00000003u, 0x1d080000u, 0x31c00300u, 0x00140003u, 0x1d180455u, 0x31c10300u, 0x20200003u, 0x01c00000u, 0x300c0300u,
@@ -206,6 +207,28 @@ static const uint32_t kMmeDrawMeshIndirect[45] = {
     0x10d40003u, 0x18c00427u, 0x303c0300u, 0x00000003u, 0x18c00000u, 0x318c0301u, 0x00000003u, 0x18c00000u, 0x318c0300u,
 };
 
+/* Matches Mesa NVK nvk_mme_set_priv_reg (Turing+ MME2): RMW priv reg via FE Falcon04 + scratch[0..2]. */
+static const uint32_t kMmeSetPrivReg[36] = {
+    0x00000003u, 0x1d080000u, 0x31c00300u, 0x00d40003u, 0x18c00411u, 0x31c10300u, 0x10d40003u, 0x18c00740u, 0x300c0300u,
+    0x2a200003u, 0x02c00631u, 0x301c0300u, 0x00000003u, 0x18c00000u, 0x31818300u, 0x00000003u, 0x18c02000u, 0xf18c6300u,
+    0x00000003u, 0x18c00340u, 0x3191db00u, 0x00d40003u, 0x18c00410u, 0x318c0300u, 0x00000007u, 0x18c007ffu, 0xb43c7700u,
+    0x00000003u, 0x18c00000u, 0x318c0300u, 0x00000003u, 0x18c00000u, 0x318c0301u, 0x00000003u, 0x18c00000u, 0x318c0300u,
+};
+
+static uint32_t nvmtl_sm_disp_ctrl_reg(const NVMTLDeviceInfo *dev) {
+    if (dev->cls_eng3d >= NVMTL_CLS_HOPPER_3D) {
+        return 0x4243a4u;
+    }
+    return 0x419ba4u;
+}
+
+static uint32_t nvmtl_sms_hww_warp_esr_report_mask_reg(const NVMTLDeviceInfo *dev) {
+    if (dev->cls_eng3d >= NVMTL_CLS_HOPPER_3D) {
+        return 0x4246a8u;
+    }
+    return 0x419ea8u;
+}
+
 bool nvmtl_emit_channel_init(const NVMTLDeviceInfo *dev,
                              NVMTLPushBuf *pb,
                              uint64_t tic_pool_va,
@@ -222,7 +245,7 @@ bool nvmtl_emit_channel_init(const NVMTLDeviceInfo *dev,
 
     const struct nv_device_info *nvdev = get_nv_dev(dev);
     struct nv_push p;
-    if (!push_begin(pb, 720u, &p)) {
+    if (!push_begin(pb, 800u, &p)) {
         return false;
     }
 
@@ -330,9 +353,34 @@ bool nvmtl_emit_channel_init(const NVMTLDeviceInfo *dev,
         P_1INC(&p, NV9097, LOAD_MME_INSTRUCTION_RAM_POINTER);
         P_NV9097_LOAD_MME_INSTRUCTION_RAM_POINTER(&p, mme_pos);
         P_INLINE_ARRAY(&p, kMmeDrawMeshIndirect, (uint32_t)(sizeof(kMmeDrawMeshIndirect) / sizeof(uint32_t)));
+        mme_pos += (uint32_t)(sizeof(kMmeDrawMeshIndirect) / sizeof(uint32_t));
+
+        P_MTHD(&p, NV9097, LOAD_MME_START_ADDRESS_RAM_POINTER);
+        P_NV9097_LOAD_MME_START_ADDRESS_RAM_POINTER(&p, NVMTL_MME_SET_PRIV_REG);
+        P_NV9097_LOAD_MME_START_ADDRESS_RAM(&p, mme_pos);
+        P_1INC(&p, NV9097, LOAD_MME_INSTRUCTION_RAM_POINTER);
+        P_NV9097_LOAD_MME_INSTRUCTION_RAM_POINTER(&p, mme_pos);
+        P_INLINE_ARRAY(&p, kMmeSetPrivReg, (uint32_t)(sizeof(kMmeSetPrivReg) / sizeof(uint32_t)));
     }
     if (dev->cls_eng3d >= NVMTL_CLS_TURING_3D && dev->cls_eng3d < NVMTL_CLS_BLACKWELL_3D) {
         P_IMMD(&p, NVC597, SET_MME_DATA_FIFO_CONFIG, FIFO_SIZE_SIZE_4KB);
+    }
+    if (dev->cls_eng3d >= NVMTL_CLS_TURING_3D) {
+        /* Enable FP helper invocation memory loads (clear bit 3 of gr_gpcs_tpcs_sm_disp_ctrl).
+         * Without this, Turing suppresses ld.global on helper lanes along triangle edges, causing
+         * r2ur uniform promotion to broadcast 0/garbage to the entire 4x8 pixel shader warp
+         * (matches Mesa NVK nvk_cmd_draw.c:193-199). */
+        P_1INC(&p, NV9097, CALL_MME_MACRO(NVMTL_MME_SET_PRIV_REG));
+        P_INLINE_DATA(&p, 0u);
+        P_INLINE_DATA(&p, (1u << 3));
+        P_INLINE_DATA(&p, nvmtl_sm_disp_ctrl_reg(dev));
+
+        /* Disable Out Of Range Address exceptions (clear bit 14 of sms_hww_warp_esr_report_mask),
+         * preventing faults when VS writes outputs not consumed by FS (matches Mesa NVK nvk_cmd_draw.c:247-253). */
+        P_1INC(&p, NV9097, CALL_MME_MACRO(NVMTL_MME_SET_PRIV_REG));
+        P_INLINE_DATA(&p, 0u);
+        P_INLINE_DATA(&p, (1u << 14));
+        P_INLINE_DATA(&p, nvmtl_sms_hww_warp_esr_report_mask_reg(dev));
     }
     if (dev->cls_eng3d >= NVMTL_CLS_HOPPER_3D) {
         P_IMMD(&p, NVCB97, SET_TEXTURE_HEADER_VERSION, 1u);
@@ -353,6 +401,10 @@ bool nvmtl_emit_channel_init(const NVMTLDeviceInfo *dev,
     P_IMMD(&p, NV9097, SET_ALPHA_TEST, ENABLE_FALSE);
     P_IMMD(&p, NV9097, SET_TWO_SIDED_LIGHT, ENABLE_FALSE);
     P_IMMD(&p, NV9097, SET_COLOR_CLAMP, ENABLE_TRUE);
+    P_IMMD(&p, NV9097, SET_REDUCE_COLOR_THRESHOLDS_ENABLE, V_FALSE);
+    P_IMMD(&p, NV9097, SET_ANTI_ALIASED_POINT, ENABLE_FALSE);
+    P_IMMD(&p, NV9097, SET_ANTI_ALIASED_LINE, ENABLE_FALSE);
+    P_IMMD(&p, NV9097, SET_POLY_SMOOTH, ENABLE_FALSE);
     P_IMMD(&p,
            NV9097,
            SET_PS_SATURATE,
@@ -528,11 +580,15 @@ bool nvmtl_emit_channel_init(const NVMTLDeviceInfo *dev,
                .z_min_unbounded_enable = false,
                .z_max_unbounded_enable = false,
            });
+    // Deactivate hardware ZCULL until full ZCULL region/storage/subregion/format programming is implemented.
+    // Leaving SET_ZCULL.z_enable=true without SET_ACTIVE_ZCULL_REGION=0x3f causes Turing Z4x8_2x2 false tile
+    // rejections along shared triangle diagonals (matches Mesa NVK nvk_cmd_draw.c:1592 and nvc0_screen.c:1124).
+    P_IMMD(&p, NV9097, SET_ACTIVE_ZCULL_REGION, 0x3fu);
     P_IMMD(&p,
            NV9097,
            SET_ZCULL,
            {
-               .z_enable = true,
+               .z_enable = false,
                .stencil_enable = false,
            });
     P_IMMD(&p, NV9097, SET_OPPORTUNISTIC_EARLY_Z_HYSTERESIS, ACCUMULATED_PRIM_AREA_THRESHOLD__512);
@@ -1036,6 +1092,7 @@ bool nvmtl_emit_render_pass_begin(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, 
     } else {
         P_IMMD(&p, NV9097, SET_ZT_SELECT, 0u);
     }
+    P_IMMD(&p, NV9097, SET_ACTIVE_ZCULL_REGION, 0x3fu);
 
     bool any_clear = false;
     bool clear_z = (ds->has_depth && ds->depth_load_action == NVMTL_LOAD_CLEAR);
@@ -1058,16 +1115,23 @@ bool nvmtl_emit_render_pass_begin(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, 
                    .use_viewport_clip0 = USE_VIEWPORT_CLIP0_FALSE,
                });
 
+        uint32_t clr_x0 = rp->use_clear_rect ? rp->clear_x : 0u;
+        uint32_t clr_y0 = rp->use_clear_rect ? rp->clear_y : 0u;
+        uint32_t clr_x1 = rp->use_clear_rect ? (rp->clear_x + rp->clear_width) : rp->render_width;
+        uint32_t clr_y1 = rp->use_clear_rect ? (rp->clear_y + rp->clear_height) : rp->render_height;
+        if (clr_x1 > rp->render_width) clr_x1 = rp->render_width;
+        if (clr_y1 > rp->render_height) clr_y1 = rp->render_height;
+
         P_MTHD(&p, NV9097, SET_CLEAR_RECT_HORIZONTAL);
         P_NV9097_SET_CLEAR_RECT_HORIZONTAL(&p,
                                            {
-                                               .xmin = 0u,
-                                               .xmax = rp->render_width,
+                                               .xmin = clr_x0,
+                                               .xmax = clr_x1,
                                            });
         P_NV9097_SET_CLEAR_RECT_VERTICAL(&p,
                                          {
-                                             .ymin = 0u,
-                                             .ymax = rp->render_height,
+                                             .ymin = clr_y0,
+                                             .ymax = clr_y1,
                                          });
 
         if (clear_z) {
@@ -1265,6 +1329,8 @@ typedef struct VertexAttribFmt {
 } VertexAttribFmt;
 
 static VertexAttribFmt decode_mtl_vertex_format(uint32_t fmt) {
+    bool scaled = (fmt & 0x100u) != 0u;
+    fmt &= ~0x100u;
     VertexAttribFmt out = {
         NV9097_SET_VERTEX_ATTRIBUTE_A_COMPONENT_BIT_WIDTHS_R32_G32_B32_A32,
         NV9097_SET_VERTEX_ATTRIBUTE_A_NUMERICAL_TYPE_NUM_FLOAT,
@@ -1479,6 +1545,13 @@ static VertexAttribFmt decode_mtl_vertex_format(uint32_t fmt) {
         break;
     default:
         break;
+    }
+    if (scaled) {
+        if (out.num_type == NV9097_SET_VERTEX_ATTRIBUTE_A_NUMERICAL_TYPE_NUM_UINT) {
+            out.num_type = NV9097_SET_VERTEX_ATTRIBUTE_A_NUMERICAL_TYPE_NUM_USCALED;
+        } else if (out.num_type == NV9097_SET_VERTEX_ATTRIBUTE_A_NUMERICAL_TYPE_NUM_SINT) {
+            out.num_type = NV9097_SET_VERTEX_ATTRIBUTE_A_NUMERICAL_TYPE_NUM_SSCALED;
+        }
     }
     return out;
 }
@@ -3197,6 +3270,20 @@ bool nvmtl_emit_compute_barrier_scoped(
                });
     }
 
+    push_end(pb, &p);
+    return true;
+}
+
+bool nvmtl_emit_compute_wfi(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb) {
+    (void)dev;
+    if (!pb) {
+        return false;
+    }
+    struct nv_push p;
+    if (!push_begin(pb, 2u, &p)) {
+        return false;
+    }
+    P_IMMD(&p, NVA0C0, WAIT_FOR_IDLE, 0u);
     push_end(pb, &p);
     return true;
 }

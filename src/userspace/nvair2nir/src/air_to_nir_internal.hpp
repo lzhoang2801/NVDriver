@@ -208,6 +208,9 @@ struct AirToNirConverter {
     struct HwCbufPtr {
         uint8_t bank = 0;
         uint32_t max_bytes = 0;
+        uint32_t base_off = 0;
+        uint32_t packed_size = 0;
+        bool is_packed_scalar = false;
     };
 
     std::unordered_map<uint32_t, HwCbufPtr> hw_cbuf_ptrs;
@@ -598,6 +601,8 @@ struct AirToNirConverter {
         uint32_t slot = 0;
         uint64_t max_end = 0;
         bool disqualified = false;
+        uint32_t arg_index = 0;
+        uint32_t elem_size = 0;
     };
 
     struct HwCbufDerived {

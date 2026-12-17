@@ -18,8 +18,8 @@ coretypes=/System/Library/CoreServices/CoreTypes.bundle/Contents/Library
 bridge=AMDRadeonVADriver2
 encoder="$coretypes/NVVADriver.bundle/Contents/MacOS/NVVADriver"
 components=(/Library/Extensions/NVRMOpen.kext /Library/Extensions/NVGeForce.kext
-            "$coretypes/NVMTLDriver.bundle" "$coretypes/NVVADriver.bundle")
-paths=("${components[@]}" /Library/GPUBundles/NVMTLDriver.bundle /Library/GPUBundles/NVVADriver.bundle
+            "$coretypes/NVMTLDriver.bundle" "$coretypes/NVGLDriver.bundle" "$coretypes/NVVADriver.bundle")
+paths=("${components[@]}" /Library/GPUBundles/NVMTLDriver.bundle /Library/GPUBundles/NVGLDriver.bundle /Library/GPUBundles/NVVADriver.bundle
        "/Library/GPUBundles/$bridge.bundle")
 changed=()
 mounted=()
@@ -432,7 +432,7 @@ stage_driver() {
     (
         umask 022
         mkdir -p "$links/$bridge.bundle/Contents/MacOS"
-        ln -s "$coretypes/NVMTLDriver.bundle" "$coretypes/NVVADriver.bundle" "$links/"
+        ln -s "$coretypes/NVMTLDriver.bundle" "$coretypes/NVGLDriver.bundle" "$coretypes/NVVADriver.bundle" "$links/"
         ln -s "$encoder" "$links/$bridge.bundle/Contents/MacOS/$bridge"
     )
 }

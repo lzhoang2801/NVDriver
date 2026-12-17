@@ -249,14 +249,15 @@ void AirToNirConverter::populate_entry_args() {
         case ArgSemantic::Buffer:
         case ArgSemantic::IndirectBuffer: {
             const uint32_t slot = std::min<uint32_t>(loc, NV_ROOT_CBUF_MAX_BUFFERS - 1);
-            if (hw_cbuf_ptrs.count(vid)) {
-                arg_def = nir_imm_int(&b, 0);
+            auto hcit = hw_cbuf_ptrs.find(vid);
+            if (hcit != hw_cbuf_ptrs.end()) {
+                arg_def = nir_imm_int(&b, static_cast<int>(hcit->second.base_off));
             } else {
                 const uint32_t off = NV_ROOT_CBUF_BUFFERS_OFFSET + slot * 8u;
                 arg_def = emit_ldc(&b, 1, 64, NV_ROOT_CBUF_INDEX, nir_imm_int(&b, static_cast<int>(off)), 8);
             }
             ptr_addrspace[vid] = ad && ad->address_space ? ad->address_space : kAddrSpaceDevice;
-            if (hw_cbuf_ptrs.count(vid)) {
+            if (hcit != hw_cbuf_ptrs.end()) {
                 ptr_known_align[vid] = 16u;
             }
             const AirParamAttr pa = mod.get_param_attr(fn.param_attr_id, i + 1u);
@@ -266,13 +267,15 @@ void AirToNirConverter::populate_entry_args() {
             }
             // Allow ACCESS_CAN_REORDER / LDG.CONSTANT only for constant-space buffers, zero-write kernels,
             // explicit noalias+unwritten params, or unwritten params whose reads strictly precede all global writes.
-            bool is_ro_seed = (ptr_addrspace[vid] == kAddrSpaceConstant) || zero_global_writes;
-            if (!is_ro_seed) {
+            bool param_unwritten = (ptr_addrspace[vid] == kAddrSpaceConstant) || zero_global_writes;
+            if (!param_unwritten) {
                 std::unordered_set<uint64_t> active_pairs;
-                if (!fn_param_may_be_written_or_escape(fn, vid, active_pairs, 0) &&
-                    (pa.is_noalias || fn_param_reads_precede_all_global_writes(fn, vid, entry_aspaces))) {
-                    is_ro_seed = true;
-                }
+                param_unwritten = !fn_param_may_be_written_or_escape(fn, vid, active_pairs, 0);
+            }
+            bool is_ro_seed = (ptr_addrspace[vid] == kAddrSpaceConstant) || zero_global_writes;
+            if (!is_ro_seed && param_unwritten &&
+                (pa.is_noalias || fn_param_reads_precede_all_global_writes(fn, vid, entry_aspaces))) {
+                is_ro_seed = true;
             }
             if (is_ro_seed) {
                 readonly_ptrs.insert(vid);
@@ -281,10 +284,17 @@ void AirToNirConverter::populate_entry_args() {
                 NVAirBinding &rb = refl.bindings[refl.num_bindings++];
                 rb.kind = (sem == ArgSemantic::IndirectBuffer) ? NVAIR_BINDING_INDIRECT_BUFFER : NVAIR_BINDING_BUFFER;
                 rb.access = ad ? ad->access : NVAIR_ACCESS_READ_WRITE;
-                rb.slot = slot;
+                if (opts && opts->opencl_mode && param_unwritten && rb.access == NVAIR_ACCESS_READ_WRITE) {
+                    rb.access = NVAIR_ACCESS_READ;
+                }
+                rb.slot = (hcit != hw_cbuf_ptrs.end() && hcit->second.is_packed_scalar) ? NVAIR_CL_SCALARS_SLOT : slot;
                 rb.array_size = ad ? ad->array_size : 1;
                 rb.address_space = ptr_addrspace[vid];
                 rb.elem_size = ad ? ad->elem_size : 0;
+                if (hcit != hw_cbuf_ptrs.end() && hcit->second.is_packed_scalar) {
+                    rb.tex_data_type = static_cast<uint8_t>(hcit->second.base_off >> 4);
+                    rb.elem_size = std::max<uint32_t>(rb.elem_size, hcit->second.packed_size);
+                }
                 if (ad && opts && opts->opencl_mode) {
                     rb.alignment = ad->alignment;
                 }
