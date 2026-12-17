@@ -952,7 +952,7 @@ static int nvgl_draw_core(NVGLContextRec *ctx,
     }
 
     uint32_t base_instance = 0u;
-    if ((flags & 0x8000u) != 0u) {
+    if (!use_prim_buf && (flags & 0x8000u) != 0u) {
         // glDrawArraysIndirect / glDrawElementsIndirect:
         // Bound GL_DRAW_INDIRECT_BUFFER is stored at GLDPluginStateRec + 0xb90.
         NVGLBufferRec *ind_buf = (NVGLBufferRec *)rd_ptr(ctx->gl_plugin_state, 0xb90u);
