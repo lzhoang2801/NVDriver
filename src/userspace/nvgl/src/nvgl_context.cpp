@@ -363,11 +363,11 @@ extern "C" NVGL_EXPORT int gldCreateContext(void *sg_raw,
                     nvgl_buffer_alloc(dev->ioaccel_dev, 4096u * NVMTL_TIC_SIZE, false, false, &ctx->tic_pool) &&
                     nvgl_buffer_alloc(dev->ioaccel_dev, 2048u * NVMTL_TSC_SIZE, false, false, &ctx->tsc_pool) &&
                     nvgl_buffer_alloc(dev->ioaccel_dev, 4096u, false, false, &ctx->zero_page) &&
-                    nvgl_buffer_alloc(dev->ioaccel_dev, NVGL_FRAME_SLOTS * NVGL_CB0_SLOT_SIZE, false, true, &ctx->draw_cb0) &&
+                    nvgl_buffer_alloc(dev->ioaccel_dev, NVGL_FRAME_SLOTS * NVGL_CB0_SLOT_SIZE, false, false, &ctx->draw_cb0) &&
                     nvgl_buffer_alloc(dev->ioaccel_dev, slm_alloc_bytes, true, false, &ctx->slm_buf) &&
-                    nvgl_buffer_alloc(dev->ioaccel_dev, NVGL_FRAME_SLOTS * NVGL_PUSH_SLOT_SIZE, false, true, &ctx->push_buf) &&
+                    nvgl_buffer_alloc(dev->ioaccel_dev, NVGL_FRAME_SLOTS * NVGL_PUSH_SLOT_SIZE, false, false, &ctx->push_buf) &&
                     nvgl_buffer_alloc(dev->ioaccel_dev, NVGL_FRAME_SLOTS * NVGL_UNIFORM_SLOT_SIZE, false, false, &ctx->uniform_buf) &&
-                    nvgl_buffer_alloc(dev->ioaccel_dev, NVGL_FRAME_SLOTS * NVGL_SCRATCH_SLOT_SIZE, false, true, &ctx->scratch_vbo);
+                    nvgl_buffer_alloc(dev->ioaccel_dev, NVGL_FRAME_SLOTS * NVGL_SCRATCH_SLOT_SIZE, false, false, &ctx->scratch_vbo);
 
     if (!pools_ok) {
         NVGL_LOG("gldCreateContext FAILED: GPU pool/queue allocation failed");

@@ -301,48 +301,20 @@ extern "C" void nvgl_buffer_ensure_loaded(NVGLBufferRec *buf) {
         if (alloc_bytes < 256u) {
             alloc_bytes = 256u;
         }
-        // Promote large static VBOs/EBOs (>= 256 KB, e.g. Sodium 4-64MB chunk regions & shared quad EBO)
-        // directly to GDDR6 VRAM (336 GB/s vs 12 GB/s PCIe!) and feed them via hardware Copy Engine DMA!
-        uint32_t gl_usage = rd_u32(buf->gl_state, 0x18);
-        bool is_stream_or_read = (gl_usage == 0x88E0u || gl_usage == 0x88E1u || gl_usage == 0x88E2u ||
-                                  gl_usage == 0x88E5u || gl_usage == 0x88E9u); // GL_STREAM_* or GL_*_READ
-        bool want_vram = (alloc_bytes >= 256u * 1024u) && !is_stream_or_read;
-        bool alloc_ok = false;
-        if (want_vram) {
-            alloc_ok = nvgl_device_vram_pool_alloc(dev, alloc_bytes, &buf->gpu_buf);
-        }
-        if (!alloc_ok) {
-            alloc_ok = nvgl_device_pool_alloc(dev, alloc_bytes, &buf->gpu_buf);
-        }
-        if (alloc_ok) {
+        if (nvgl_device_pool_alloc(dev, alloc_bytes, &buf->gpu_buf)) {
             buf->gpu_valid = true;
             buf->capacity = buf->gpu_buf.size;
         }
     }
 
     buf->size = want_size;
-    if (buf->gpu_valid && src_data && (need_alloc || (dirty & 4u) || dirty != 0)) {
-        if (buf->gpu_buf.is_vram) {
-            // Upload initial / updated data into GDDR6 VRAM via asynchronous hardware Copy Engine DMA!
-            if (!nvgl_batch_upload_buffer_subdata(nullptr, buf, 0u, src_data, want_size)) {
-                // Early pre-context fallback: demote to coherent sysmem if no GPU context exists yet
-                NVGLBuffer sys_buf = {};
-                if (nvgl_device_pool_alloc(dev, buf->capacity, &sys_buf)) {
-                    nvgl_device_pool_recycle(dev, buf->gpu_buf);
-                    buf->gpu_buf = sys_buf;
-                    buf->capacity = sys_buf.size;
-                    memcpy(buf->gpu_buf.cpu_ptr, src_data, want_size);
-                    buf->gpu_written = false;
-                }
-            }
-        } else if (buf->gpu_buf.cpu_ptr) {
-            if (!need_alloc) {
-                nvgl_buffer_prepare_cpu_write(buf, false);
-            }
-            if (buf->gpu_buf.cpu_ptr && want_size <= buf->capacity) {
-                memcpy(buf->gpu_buf.cpu_ptr, src_data, want_size);
-                buf->gpu_written = false;
-            }
+    if (buf->gpu_valid && buf->gpu_buf.cpu_ptr && src_data && (need_alloc || (dirty & 4u) || dirty != 0)) {
+        if (!need_alloc) {
+            nvgl_buffer_prepare_cpu_write(buf, false);
+        }
+        if (buf->gpu_buf.cpu_ptr && want_size <= buf->capacity) {
+            memcpy(buf->gpu_buf.cpu_ptr, src_data, want_size);
+            buf->gpu_written = false;
         }
     }
 
@@ -581,20 +553,25 @@ extern "C" void nvgl_texture_ensure_loaded(NVGLTextureRec *tex) {
         return;
     }
 
+    uint32_t flags_target = rd_u32(tex->gl_state, 0x00);
     uint16_t internal_fmt = rd_u16(tex->gl_state, 0x68);
     uint16_t w = rd_u16(tex->gl_state, 0x6a);
     uint16_t h = rd_u16(tex->gl_state, 0x6c);
-    // Ultra-fast O(1) path for clean, already-loaded textures (99.9% of draw calls)
-    uint8_t tex_dirty = tex->gl_plugin_data ? rd_u8(tex->gl_plugin_data, 0x14) : 1u;
-    if (__builtin_expect(tex->gpu_valid && tex_dirty == 0u && !tex->is_iosurface && tex->target_kind != 7u &&
-                         w == tex->width && h == tex->height && internal_fmt == tex->gl_internal_format, 1)) {
-        return;
-    }
-
-    uint32_t flags_target = rd_u32(tex->gl_state, 0x00);
     uint16_t d = rd_u16(tex->gl_state, 0x6e);
     uint16_t fmt = rd_u16(tex->gl_state, 0x70);
     uint16_t type = rd_u16(tex->gl_state, 0x72);
+    // Ultra-fast O(1) path for clean, already-loaded regular textures (99.9% of draw calls)
+    uint8_t tex_dirty = tex->gl_plugin_data ? rd_u8(tex->gl_plugin_data, 0x14) : 1u;
+    uint8_t cur_mips = rd_u8(tex->gl_state, 0x79);
+    if (cur_mips == 0) cur_mips = 1u;
+    if (__builtin_expect(tex->gpu_valid && tex_dirty == 0u && !tex->is_iosurface &&
+                         (flags_target & 0xc00u) == 0u && rd_ptr(tex->gl_state, 0xa8) == nullptr &&
+                         (flags_target & 0xfu) == tex->target_kind &&
+                         tex->target_kind != 7u && w == tex->width && h == tex->height &&
+                         (d ? d : 1u) == tex->depth && cur_mips == tex->mip_levels &&
+                         internal_fmt == tex->gl_internal_format && fmt == tex->gl_format && type == tex->gl_type, 1)) {
+        return;
+    }
 
     // GL_TEXTURE_BUFFER (target_kind == 7): backed directly by attached NVGLBufferRec* at gl_plugin_data + 0x00
     if ((flags_target & 0xfu) == 7u) {

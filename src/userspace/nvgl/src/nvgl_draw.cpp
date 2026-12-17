@@ -1461,14 +1461,6 @@ static int nvgl_draw_core(NVGLContextRec *ctx,
         return 1;
     }
 
-    // Coalesced single Copy Engine barrier + L2/texture/vertex/const cache invalidate
-    // before the first 3D draw following any batched VBO/texture DMA uploads!
-    if (ctx->batch_pending_ce_barrier) {
-        nvmtl_emit_copy_barrier(&ctx->dev->hw_info, &ctx->batch_pb);
-        nvmtl_emit_cb_prologue(&ctx->dev->hw_info, &ctx->batch_pb, true, true, false, false, false, false);
-        ctx->batch_pending_ce_barrier = false;
-    }
-
     batch_add_read(ctx, &vs_pp->code_buf);
     batch_add_read(ctx, &fs_pp->code_buf);
 
@@ -2350,6 +2342,12 @@ static int nvgl_draw_core(NVGLContextRec *ctx,
     // 10. Append NVIDIA Turing+ 3D draw commands directly into the active context batch pushbuffer!
     NVMTLPushBuf *pb = &ctx->batch_pb;
     bool ok = true;
+    if (ctx->batch_pending_ce_barrier) {
+        ok = ok && nvmtl_emit_copy_barrier(&ctx->dev->hw_info, pb) &&
+             nvmtl_emit_cb_prologue(&ctx->dev->hw_info, pb, true, true, false, false, false, false);
+        ctx->batch_pending_ce_barrier = false;
+        need_tex_barrier = false;
+    }
     if (need_tex_barrier) {
         ok = ok && nvmtl_emit_barrier(&ctx->dev->hw_info, pb) &&
              nvmtl_emit_cb_prologue(&ctx->dev->hw_info, pb, true, true, false, false, false, false);
