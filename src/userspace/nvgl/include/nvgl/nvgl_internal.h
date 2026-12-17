@@ -517,6 +517,7 @@ uint64_t nvgl_cl_image_format_to_mtl(uint32_t cld_order,
                                      uint32_t cld_type,
                                      uint32_t *out_cl_order,
                                      uint32_t *out_cl_type);
+bool nvgl_cl_fence_is_complete(NVGLFenceRec *fence);
 uint32_t nvgl_gl_vertex_to_mtl_format(uint16_t gl_type, int8_t size, uint8_t normalized, bool is_integer);
 uint32_t nvgl_gl_type_bytes(uint16_t gl_type);
 

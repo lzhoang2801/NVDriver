@@ -109,6 +109,7 @@ uint64_t nvgl_queue_submit_async(NVGLCommandQueue *q,
 // Wait until the given sequence number (or all submitted work if seq == 0) has completed on the GPU.
 bool nvgl_queue_wait_seq(NVGLCommandQueue *q, uint64_t seq);
 bool nvgl_queue_wait_idle(NVGLCommandQueue *q);
+uint64_t nvgl_queue_get_completed_seq(NVGLCommandQueue *q);
 
 // Submit and wait synchronously for GPU completion.
 bool nvgl_queue_submit_and_wait(NVGLCommandQueue *q,

@@ -323,7 +323,7 @@ struct NVGLDrawable {
     IOAccelGLDrawableRef ioaccel_drawable;
 };
 
-#define NVGL_CQ_SHMEM_SLOTS 4u
+#define NVGL_CQ_SHMEM_SLOTS 16u
 
 typedef struct NVGLCommandQueueSlot {
     void *cmd_shmem_ptr;
@@ -920,6 +920,16 @@ bool nvgl_queue_wait_idle(NVGLCommandQueue *q) {
     uint64_t target = q->submitted_seq;
     pthread_mutex_unlock(&q->wait_lock);
     return nvgl_queue_wait_seq(q, target);
+}
+
+uint64_t nvgl_queue_get_completed_seq(NVGLCommandQueue *q) {
+    if (!q) {
+        return UINT64_MAX;
+    }
+    pthread_mutex_lock(&q->wait_lock);
+    uint64_t done = q->completed_seq;
+    pthread_mutex_unlock(&q->wait_lock);
+    return done;
 }
 
 uint64_t nvgl_queue_submit_async(NVGLCommandQueue *q,

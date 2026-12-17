@@ -103,6 +103,7 @@ NVAirStatus nvgl_cl_compile_kernel_to_sass(NVAirCompiler *nvair,
                                            const char *kernel_name,
                                            const uint16_t wg_override[3],
                                            bool nonuniform_dispatch,
+                                           bool disable_smem_scratch,
                                            NVAirShaderResult **out_result);
 
 void nvgl_cl_free(void *ptr);

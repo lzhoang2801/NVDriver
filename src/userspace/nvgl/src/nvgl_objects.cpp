@@ -2024,6 +2024,9 @@ extern "C" NVGL_EXPORT int gldGetFenceStatus(void *sg_raw, void *f_raw) {
     if (!f || f->signaled || f->status >= 3u) {
         return 3; // COMPLETE
     }
+    if (nvgl_cl_fence_is_complete(f)) {
+        return 3; // COMPLETE
+    }
     return (int)f->status;
 }
 

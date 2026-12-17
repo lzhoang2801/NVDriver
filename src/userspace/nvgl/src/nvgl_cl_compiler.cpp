@@ -1270,6 +1270,7 @@ NVAirStatus nvgl_cl_compile_kernel_to_sass(NVAirCompiler *nvair,
                                            const char *kernel_name,
                                            const uint16_t wg_override[3],
                                            bool nonuniform_dispatch,
+                                           bool disable_smem_scratch,
                                            NVAirShaderResult **out_result) {
     if (!nvair || !mtlb || mtlb_size < 88 || !kernel_name || !kernel_name[0] || !out_result) {
         return NVAIR_ERR_INVALID_ARG;
@@ -1283,6 +1284,7 @@ NVAirStatus nvgl_cl_compile_kernel_to_sass(NVAirCompiler *nvair,
     opts.entry_name = entry_name.c_str();
     opts.opencl_mode = true;
     opts.nonuniform_dispatch = nonuniform_dispatch;
+    opts.disable_smem_scratch = disable_smem_scratch;
     if (wg_override) {
         opts.workgroup_size_override[0] = wg_override[0];
         opts.workgroup_size_override[1] = wg_override[1];
