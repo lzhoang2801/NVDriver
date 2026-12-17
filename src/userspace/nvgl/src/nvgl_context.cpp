@@ -34,6 +34,7 @@ extern "C" bool nvgl_context_ensure_channel_init(NVGLContextRec *ctx) {
         return true;
     }
     if (ctx->channel_initialized && ctx->channel_reset_gen != cur_gen) {
+        nvgl_context_wait_all_inflight(ctx);
         for (uint32_t i = 0; i < ctx->batch_retired_count; ++i) {
             nvgl_device_pool_recycle(ctx->dev, ctx->batch_retired_bufs[i]);
         }
@@ -362,11 +363,11 @@ extern "C" NVGL_EXPORT int gldCreateContext(void *sg_raw,
                     nvgl_buffer_alloc(dev->ioaccel_dev, 4096u * NVMTL_TIC_SIZE, false, false, &ctx->tic_pool) &&
                     nvgl_buffer_alloc(dev->ioaccel_dev, 2048u * NVMTL_TSC_SIZE, false, false, &ctx->tsc_pool) &&
                     nvgl_buffer_alloc(dev->ioaccel_dev, 4096u, false, false, &ctx->zero_page) &&
-                    nvgl_buffer_alloc(dev->ioaccel_dev, 2u * 1024u * 1024u, false, false, &ctx->draw_cb0) &&
+                    nvgl_buffer_alloc(dev->ioaccel_dev, NVGL_FRAME_SLOTS * NVGL_CB0_SLOT_SIZE, false, false, &ctx->draw_cb0) &&
                     nvgl_buffer_alloc(dev->ioaccel_dev, slm_alloc_bytes, true, false, &ctx->slm_buf) &&
-                    nvgl_buffer_alloc(dev->ioaccel_dev, 4u * 1024u * 1024u, false, false, &ctx->push_buf) &&
-                    nvgl_buffer_alloc(dev->ioaccel_dev, 4u * 1024u * 1024u, false, false, &ctx->uniform_buf) &&
-                    nvgl_buffer_alloc(dev->ioaccel_dev, 16u * 1024u * 1024u, false, false, &ctx->scratch_vbo);
+                    nvgl_buffer_alloc(dev->ioaccel_dev, NVGL_FRAME_SLOTS * NVGL_PUSH_SLOT_SIZE, false, false, &ctx->push_buf) &&
+                    nvgl_buffer_alloc(dev->ioaccel_dev, NVGL_FRAME_SLOTS * NVGL_UNIFORM_SLOT_SIZE, false, false, &ctx->uniform_buf) &&
+                    nvgl_buffer_alloc(dev->ioaccel_dev, NVGL_FRAME_SLOTS * NVGL_SCRATCH_SLOT_SIZE, false, false, &ctx->scratch_vbo);
 
     if (!pools_ok) {
         NVGL_LOG("gldCreateContext FAILED: GPU pool/queue allocation failed");
@@ -613,17 +614,21 @@ extern "C" NVGL_EXPORT uint32_t gldGetError(void *ctx_raw) {
 }
 
 extern "C" NVGL_EXPORT int gldFlushContext(void *ctx_raw) {
-    nvgl_context_flush_batch((NVGLContextRec *)ctx_raw);
+    nvgl_context_flush_batch_async((NVGLContextRec *)ctx_raw);
     return NVGL_CGL_NO_ERROR;
 }
 
 extern "C" NVGL_EXPORT int gldFinishContext(void *ctx_raw) {
-    nvgl_context_flush_batch((NVGLContextRec *)ctx_raw);
+    NVGLContextRec *ctx = (NVGLContextRec *)ctx_raw;
+    nvgl_context_flush_batch(ctx);
+    nvgl_context_wait_all_inflight(ctx);
     return NVGL_CGL_NO_ERROR;
 }
 
 extern "C" NVGL_EXPORT int gldWaitForContext(void *ctx_raw) {
-    nvgl_context_flush_batch((NVGLContextRec *)ctx_raw);
+    NVGLContextRec *ctx = (NVGLContextRec *)ctx_raw;
+    nvgl_context_flush_batch(ctx);
+    nvgl_context_wait_all_inflight(ctx);
     return NVGL_CGL_NO_ERROR;
 }
 

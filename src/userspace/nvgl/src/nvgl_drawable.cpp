@@ -577,7 +577,8 @@ extern "C" NVGL_EXPORT int gldPresentFramebufferData(void *ctx_raw, uint32_t swa
                                                        &d->color_layout[presented_idx],
                                                        cw,
                                                        ch);
-        if (nvgl_debug_enabled() && d->color_iosurf[presented_idx]) {
+        if (__builtin_expect(g_nvgl_debug_cached > 0 && nvgl_debug_enabled() && d->color_iosurf[presented_idx], 0)) {
+            nvgl_context_wait_all_inflight(ctx);
             IOSurfaceLock(d->color_iosurf[presented_idx], kIOSurfaceLockReadOnly, nullptr);
             const uint8_t *p = (const uint8_t *)IOSurfaceGetBaseAddress(d->color_iosurf[presented_idx]);
             uint32_t bpr = (uint32_t)IOSurfaceGetBytesPerRow(d->color_iosurf[presented_idx]);
@@ -590,7 +591,7 @@ extern "C" NVGL_EXPORT int gldPresentFramebufferData(void *ctx_raw, uint32_t swa
                      copy_sub ? 1 : 0, presented_idx, px[0], px[1], px[2], px[3]);
         }
     } else {
-        nvgl_context_flush_batch(ctx);
+        nvgl_context_flush_batch_async(ctx);
     }
 
     if (d->double_buffered && d->color_valid[0] && d->color_valid[1]) {

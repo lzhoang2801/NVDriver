@@ -18,13 +18,14 @@ NVGLLibraryState g_nvgl_lib = {
     .set_surface_cb = nullptr,
 };
 
+int g_nvgl_debug_cached = -1;
+
 extern "C" bool nvgl_debug_enabled(void) {
-    static int cached = -1;
-    if (cached < 0) {
+    if (__builtin_expect(g_nvgl_debug_cached < 0, 0)) {
         const char *env = getenv("NVGL_DEBUG");
-        cached = (env && env[0] && env[0] != '0') ? 1 : 0;
+        g_nvgl_debug_cached = (env && env[0] && env[0] != '0') ? 1 : 0;
     }
-    return cached != 0;
+    return g_nvgl_debug_cached != 0;
 }
 
 static inline void wr_u8(uint8_t *p, size_t off, uint8_t v) {

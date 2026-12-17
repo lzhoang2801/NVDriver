@@ -265,14 +265,21 @@ static void nvgl_buffer_prepare_cpu_write(NVGLBufferRec *buf, bool preserve_old)
 }
 
 extern "C" void nvgl_buffer_ensure_loaded(NVGLBufferRec *buf) {
-    if (!buf || !buf->sg || !buf->sg->dev || !buf->gl_state) {
+    if (!buf || !buf->gl_state) {
+        return;
+    }
+    uint32_t dirty = buf->gl_plugin_data ? rd_u32(buf->gl_plugin_data, 0x00) : 0x5u;
+    uint64_t data_size = rd_u64(buf->gl_state, 0x10);
+    // Ultra-fast path for clean, already-loaded static VBO/EBO/UBO buffers (99%+ of draw calls)
+    if (__builtin_expect(buf->gpu_valid && dirty == 0u && data_size == buf->size && data_size > 0u, 1)) {
+        return;
+    }
+    if (!buf->sg || !buf->sg->dev) {
         return;
     }
     NVGLDeviceRec *dev = buf->sg->dev;
-    uint32_t dirty = buf->gl_plugin_data ? rd_u32(buf->gl_plugin_data, 0x00) : 0x5u;
     void *src_data = rd_ptr(buf->gl_state, 0x00);
     uint64_t alloc_size = rd_u64(buf->gl_state, 0x08);
-    uint64_t data_size = rd_u64(buf->gl_state, 0x10);
     size_t want_size = (size_t)(data_size ? data_size : alloc_size);
     if (want_size == 0) {
         if (buf->gl_plugin_data) {

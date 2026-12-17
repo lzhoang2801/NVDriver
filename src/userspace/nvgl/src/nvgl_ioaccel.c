@@ -6,6 +6,7 @@
 #include "nvgl/nvgl_ioaccel.h"
 #include "../../../NVGpuCapabilities.h"
 
+#include <Block.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
@@ -322,16 +323,25 @@ struct NVGLDrawable {
     IOAccelGLDrawableRef ioaccel_drawable;
 };
 
-struct NVGLCommandQueue {
-    NVGLDevice *dev;
-    IOAccelCommandQueueRef ioaccel_cq;
-    dispatch_queue_t dispatch_q;
+#define NVGL_CQ_SHMEM_SLOTS 4u
+
+typedef struct NVGLCommandQueueSlot {
     void *cmd_shmem_ptr;
     uint32_t cmd_shmem_size;
     uint32_t cmd_shmem_id;
     void *seg_shmem_ptr;
     uint32_t seg_shmem_size;
     uint32_t seg_shmem_id;
+    uint64_t pending_seq;
+    void (^notify_completed)(void);
+} NVGLCommandQueueSlot;
+
+struct NVGLCommandQueue {
+    NVGLDevice *dev;
+    IOAccelCommandQueueRef ioaccel_cq;
+    dispatch_queue_t dispatch_q;
+    NVGLCommandQueueSlot slots[NVGL_CQ_SHMEM_SLOTS];
+    uint32_t next_slot;
     pthread_mutex_t wait_lock;
     pthread_cond_t wait_cond;
     uint64_t submitted_seq;
@@ -804,17 +814,34 @@ NVGLCommandQueue *nvgl_queue_create(NVGLDevice *dev) {
     q->dispatch_q = dispatch_queue_create("com.nvdriver.nvgl.cq", DISPATCH_QUEUE_SERIAL);
     ioa->commandQueueSetDispatchQueue(q->ioaccel_cq, q->dispatch_q);
 
-    if (ioa->sharedCreateDeviceShmem(
-            dev->ioaccel_shared, 64u * 1024u, &q->cmd_shmem_ptr, &q->cmd_shmem_size, &q->cmd_shmem_id) !=
-        kIOReturnSuccess) {
-        nvgl_queue_destroy(q);
-        return NULL;
-    }
-    if (ioa->sharedCreateDeviceShmem(
-            dev->ioaccel_shared, 64u * 1024u, &q->seg_shmem_ptr, &q->seg_shmem_size, &q->seg_shmem_id) !=
-        kIOReturnSuccess) {
-        nvgl_queue_destroy(q);
-        return NULL;
+    for (uint32_t s = 0u; s < NVGL_CQ_SHMEM_SLOTS; ++s) {
+        if (ioa->sharedCreateDeviceShmem(dev->ioaccel_shared,
+                                         64u * 1024u,
+                                         &q->slots[s].cmd_shmem_ptr,
+                                         &q->slots[s].cmd_shmem_size,
+                                         &q->slots[s].cmd_shmem_id) != kIOReturnSuccess) {
+            nvgl_queue_destroy(q);
+            return NULL;
+        }
+        if (ioa->sharedCreateDeviceShmem(dev->ioaccel_shared,
+                                         64u * 1024u,
+                                         &q->slots[s].seg_shmem_ptr,
+                                         &q->slots[s].seg_shmem_size,
+                                         &q->slots[s].seg_shmem_id) != kIOReturnSuccess) {
+            nvgl_queue_destroy(q);
+            return NULL;
+        }
+        NVGLCommandQueue *q_ptr = q;
+        NVGLCommandQueueSlot *sl_ptr = &q->slots[s];
+        q->slots[s].notify_completed = Block_copy(^{
+            pthread_mutex_lock(&q_ptr->wait_lock);
+            uint64_t seq = sl_ptr->pending_seq;
+            if (seq > q_ptr->completed_seq) {
+                q_ptr->completed_seq = seq;
+            }
+            pthread_cond_broadcast(&q_ptr->wait_cond);
+            pthread_mutex_unlock(&q_ptr->wait_lock);
+        });
     }
     return q;
 }
@@ -823,13 +850,16 @@ void nvgl_queue_destroy(NVGLCommandQueue *q) {
     if (!q) {
         return;
     }
+    nvgl_queue_wait_idle(q);
     const NVGLIOAccelAPI *ioa = load_ioaccel_api();
     if (ioa && q->dev && q->dev->ioaccel_shared) {
-        if (q->seg_shmem_id) {
-            ioa->sharedDestroyDeviceShmem(q->dev->ioaccel_shared, q->seg_shmem_id);
-        }
-        if (q->cmd_shmem_id) {
-            ioa->sharedDestroyDeviceShmem(q->dev->ioaccel_shared, q->cmd_shmem_id);
+        for (uint32_t s = 0u; s < NVGL_CQ_SHMEM_SLOTS; ++s) {
+            if (q->slots[s].seg_shmem_id) {
+                ioa->sharedDestroyDeviceShmem(q->dev->ioaccel_shared, q->slots[s].seg_shmem_id);
+            }
+            if (q->slots[s].cmd_shmem_id) {
+                ioa->sharedDestroyDeviceShmem(q->dev->ioaccel_shared, q->slots[s].cmd_shmem_id);
+            }
         }
     }
     if (ioa && q->ioaccel_cq) {
@@ -839,36 +869,93 @@ void nvgl_queue_destroy(NVGLCommandQueue *q) {
         dispatch_sync(q->dispatch_q, ^{});
         dispatch_release(q->dispatch_q);
     }
+    for (uint32_t s = 0u; s < NVGL_CQ_SHMEM_SLOTS; ++s) {
+        if (q->slots[s].notify_completed) {
+            Block_release(q->slots[s].notify_completed);
+            q->slots[s].notify_completed = NULL;
+        }
+    }
     pthread_cond_destroy(&q->wait_cond);
     pthread_mutex_destroy(&q->wait_lock);
     free(q);
 }
 
-bool nvgl_queue_submit_and_wait(NVGLCommandQueue *q,
-                                const NVMTLGpfifoWireEntry *entries,
-                                uint32_t entry_count,
-                                const NVGLBuffer *const *read_bufs,
-                                uint32_t read_count,
-                                const NVGLBuffer *const *write_bufs,
-                                uint32_t write_count,
-                                uint32_t submit_flags) {
-    if (!q || !entries || entry_count == 0u) {
+bool nvgl_queue_wait_seq(NVGLCommandQueue *q, uint64_t seq) {
+    if (!q || seq == 0u) {
+        return true;
+    }
+    // Fast path: check under lock without allocating timeout if already completed
+    pthread_mutex_lock(&q->wait_lock);
+    if (q->completed_seq >= seq) {
+        pthread_mutex_unlock(&q->wait_lock);
+        return true;
+    }
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    struct timespec ts;
+    ts.tv_sec = tv.tv_sec + 5;
+    ts.tv_nsec = tv.tv_usec * 1000L;
+
+    bool timed_out = false;
+    while (q->completed_seq < seq) {
+        int wrc = pthread_cond_timedwait(&q->wait_cond, &q->wait_lock, &ts);
+        if (wrc == ETIMEDOUT) {
+            timed_out = (q->completed_seq < seq);
+            break;
+        }
+    }
+    pthread_mutex_unlock(&q->wait_lock);
+    if (timed_out) {
+        fprintf(stderr, "[nvgl_ioaccel] GPU completion timed out (seq=%llu)\n", (unsigned long long)seq);
         return false;
+    }
+    return true;
+}
+
+bool nvgl_queue_wait_idle(NVGLCommandQueue *q) {
+    if (!q) {
+        return true;
+    }
+    pthread_mutex_lock(&q->wait_lock);
+    uint64_t target = q->submitted_seq;
+    pthread_mutex_unlock(&q->wait_lock);
+    return nvgl_queue_wait_seq(q, target);
+}
+
+uint64_t nvgl_queue_submit_async(NVGLCommandQueue *q,
+                                 const NVMTLGpfifoWireEntry *entries,
+                                 uint32_t entry_count,
+                                 const NVGLBuffer *const *read_bufs,
+                                 uint32_t read_count,
+                                 const NVGLBuffer *const *write_bufs,
+                                 uint32_t write_count,
+                                 uint32_t submit_flags) {
+    if (!q || !entries || entry_count == 0u) {
+        return 0u;
     }
     const NVGLIOAccelAPI *ioa = load_ioaccel_api();
     if (!ioa) {
-        return false;
+        return 0u;
+    }
+
+    NVGLCommandQueueSlot *slot = &q->slots[q->next_slot];
+    q->next_slot = (q->next_slot + 1u) % NVGL_CQ_SHMEM_SLOTS;
+    if (slot->pending_seq != 0u) {
+        if (!nvgl_queue_wait_seq(q, slot->pending_seq)) {
+            return 0u;
+        }
+        slot->pending_seq = 0u;
     }
 
     // 1. Write NVKernelCmdGpfifoSubmit packet into command buffer shmem at offset 0.
     const size_t cmd_bytes = nvmtl_encode_gpfifo_kernel_cmd_flags(
-        q->cmd_shmem_ptr, q->cmd_shmem_size, entries, entry_count, submit_flags);
+        slot->cmd_shmem_ptr, slot->cmd_shmem_size, entries, entry_count, submit_flags);
     if (cmd_bytes == 0u) {
-        return false;
+        return 0u;
     }
 
     // 2. Build IOAccelSegmentListHeader + IOAccelSegmentResourceListHeader + ResourceGroups.
-    uint8_t *seg = (uint8_t *)q->seg_shmem_ptr;
+    uint8_t *seg = (uint8_t *)slot->seg_shmem_ptr;
     NVGLIOAccelSegmentListHeader *list_hdr = (NVGLIOAccelSegmentListHeader *)seg;
     NVGLIOAccelSegmentResourceListHeader *res_hdr =
         (NVGLIOAccelSegmentResourceListHeader *)(seg + sizeof(NVGLIOAccelSegmentListHeader));
@@ -876,10 +963,12 @@ bool nvgl_queue_submit_and_wait(NVGLCommandQueue *q,
         (NVGLIOAccelResourceGroup *)(seg + sizeof(NVGLIOAccelSegmentListHeader) +
                                       sizeof(NVGLIOAccelSegmentResourceListHeader));
 
-    // Deduplicate resources and combine read (0x2) / write (0x1) flags.
+    // O(N) hash-deduplicated resource list combining read (0x2) / write (0x3) flags.
     uint32_t ids[512];
     uint64_t sizes[512];
     uint16_t flags[512];
+    uint16_t ht[1024];
+    memset(ht, 0, sizeof(ht));
     uint32_t nres = 0u;
 
     for (uint32_t pass = 0; pass < 2u; ++pass) {
@@ -890,20 +979,29 @@ bool nvgl_queue_submit_and_wait(NVGLCommandQueue *q,
             if (!arr || !arr[i] || arr[i]->resource_id == 0u) {
                 continue;
             }
+            uint32_t rid = arr[i]->resource_id;
+            uint32_t h = (rid * 2654435761u) >> 22; // 10-bit hash (0..1023)
             bool found = false;
-            for (uint32_t j = 0; j < nres; ++j) {
-                if (ids[j] == arr[i]->resource_id) {
-                    flags[j] |= flag_bit;
+            for (uint32_t probe = 0; probe < 1024u; ++probe) {
+                uint32_t idx_h = (h + probe) & 1023u;
+                uint16_t entry_1 = ht[idx_h];
+                if (entry_1 == 0u) {
+                    if (nres < 512u) {
+                        ids[nres] = rid;
+                        sizes[nres] = arr[i]->size;
+                        flags[nres] = flag_bit;
+                        ++nres;
+                        ht[idx_h] = (uint16_t)nres;
+                    }
+                    break;
+                }
+                if (ids[entry_1 - 1u] == rid) {
+                    flags[entry_1 - 1u] |= flag_bit;
                     found = true;
                     break;
                 }
             }
-            if (!found && nres < 512u) {
-                ids[nres] = arr[i]->resource_id;
-                sizes[nres] = arr[i]->size;
-                flags[nres] = flag_bit;
-                ++nres;
-            }
+            (void)found;
         }
     }
 
@@ -938,56 +1036,52 @@ bool nvgl_queue_submit_and_wait(NVGLCommandQueue *q,
     list_hdr->segment_count = 1u;
     list_hdr->length = total_seg_bytes | 0x80000000u;
 
-    // 3. Submit via IOAccelCommandQueueSubmitCommandBuffers and wait for completion block.
-    // Capture only plain C values (q_ptr, target_seq) so Block_release never invokes objc_release.
+    // 3. Submit via IOAccelCommandQueueSubmitCommandBuffers asynchronously using permanent heap block.
     pthread_mutex_lock(&q->wait_lock);
     const uint64_t target_seq = ++q->submitted_seq;
+    slot->pending_seq = target_seq;
     pthread_mutex_unlock(&q->wait_lock);
 
-    NVGLCommandQueue *q_ptr = q;
     static void (^const empty_scheduled_block)(void) = ^{};
+    void (^completed_block)(void) = Block_copy(slot->notify_completed);
     NVGLIOAccelSubmitArgs submit;
     memset(&submit, 0, sizeof(submit));
     submit.version = 0u;
     submit.count = 1u;
-    submit.cmds[0].cmd_buf_shmem_id = q->cmd_shmem_id;
-    submit.cmds[0].seg_list_shmem_id = q->seg_shmem_id;
+    submit.cmds[0].cmd_buf_shmem_id = slot->cmd_shmem_id;
+    submit.cmds[0].seg_list_shmem_id = slot->seg_shmem_id;
     submit.cmds[0].notify_scheduled = empty_scheduled_block;
-    submit.cmds[0].notify_completed = ^{
-        pthread_mutex_lock(&q_ptr->wait_lock);
-        if (target_seq > q_ptr->completed_seq) {
-            q_ptr->completed_seq = target_seq;
-        }
-        pthread_cond_broadcast(&q_ptr->wait_cond);
-        pthread_mutex_unlock(&q_ptr->wait_lock);
-    };
+    submit.cmds[0].notify_completed = completed_block;
 
     IOReturn rc = ioa->commandQueueSubmitCommandBuffers(q->ioaccel_cq, &submit);
     if (rc != kIOReturnSuccess) {
+        Block_release(completed_block);
         fprintf(stderr, "[nvgl_ioaccel] IOAccelCommandQueueSubmitCommandBuffers failed: 0x%x\n", rc);
-        return false;
-    }
-
-    struct timeval tv;
-    gettimeofday(&tv, NULL);
-    struct timespec ts;
-    ts.tv_sec = tv.tv_sec + 5;
-    ts.tv_nsec = tv.tv_usec * 1000L;
-
-    bool timed_out = false;
-    pthread_mutex_lock(&q->wait_lock);
-    while (q->completed_seq < target_seq) {
-        int wrc = pthread_cond_timedwait(&q->wait_cond, &q->wait_lock, &ts);
-        if (wrc == ETIMEDOUT) {
-            timed_out = (q->completed_seq < target_seq);
-            break;
+        pthread_mutex_lock(&q->wait_lock);
+        slot->pending_seq = 0u;
+        if (target_seq > q->completed_seq) {
+            q->completed_seq = target_seq;
         }
+        pthread_cond_broadcast(&q->wait_cond);
+        pthread_mutex_unlock(&q->wait_lock);
+        return 0u;
     }
-    pthread_mutex_unlock(&q->wait_lock);
 
-    if (timed_out) {
-        fprintf(stderr, "[nvgl_ioaccel] GPU completion timed out\n");
+    return target_seq;
+}
+
+bool nvgl_queue_submit_and_wait(NVGLCommandQueue *q,
+                                const NVMTLGpfifoWireEntry *entries,
+                                uint32_t entry_count,
+                                const NVGLBuffer *const *read_bufs,
+                                uint32_t read_count,
+                                const NVGLBuffer *const *write_bufs,
+                                uint32_t write_count,
+                                uint32_t submit_flags) {
+    uint64_t seq = nvgl_queue_submit_async(
+        q, entries, entry_count, read_bufs, read_count, write_bufs, write_count, submit_flags);
+    if (seq == 0u) {
         return false;
     }
-    return true;
+    return nvgl_queue_wait_seq(q, seq);
 }

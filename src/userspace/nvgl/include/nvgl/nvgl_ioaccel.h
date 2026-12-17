@@ -96,7 +96,21 @@ NVGLCommandQueue *nvgl_queue_create(NVGLDevice *dev);
 void nvgl_queue_destroy(NVGLCommandQueue *q);
 
 // Submit one or more NVIDIA GPFIFO pushbuffer segments + referenced resources directly via
-// IOAccelCommandQueueSubmitCommandBuffers and wait synchronously for GPU completion.
+// IOAccelCommandQueueSubmitCommandBuffers asynchronously (returns monotonic sequence > 0, or 0 on error).
+uint64_t nvgl_queue_submit_async(NVGLCommandQueue *q,
+                                 const NVMTLGpfifoWireEntry *entries,
+                                 uint32_t entry_count,
+                                 const NVGLBuffer *const *read_bufs,
+                                 uint32_t read_count,
+                                 const NVGLBuffer *const *write_bufs,
+                                 uint32_t write_count,
+                                 uint32_t submit_flags);
+
+// Wait until the given sequence number (or all submitted work if seq == 0) has completed on the GPU.
+bool nvgl_queue_wait_seq(NVGLCommandQueue *q, uint64_t seq);
+bool nvgl_queue_wait_idle(NVGLCommandQueue *q);
+
+// Submit and wait synchronously for GPU completion.
 bool nvgl_queue_submit_and_wait(NVGLCommandQueue *q,
                                 const NVMTLGpfifoWireEntry *entries,
                                 uint32_t entry_count,

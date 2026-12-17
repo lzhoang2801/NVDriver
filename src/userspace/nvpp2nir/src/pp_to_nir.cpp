@@ -18,6 +18,7 @@
 #include "compiler/glsl_types.h"
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_builder.h"
+#include "compiler/nir/nir_builtin_builder.h"
 #include "nouveau/compiler/nak.h"
 #include "nouveau/compiler/nak_private.h"
 #include "nv_device_profile.h"
@@ -1338,9 +1339,15 @@ NVPPShaderResult *nvpp_compile_ppstream(NVPPCompiler *compiler,
                     ubo_slot = params[p_idx].ubo_slot;
                 }
             }
-            nir_def *base_va = ldc_cbuf_imm(NV_ROOT_CBUF_INDEX, 1u, 64u, NV_ROOT_CBUF_BUFFERS_OFFSET + ubo_slot * 8u);
-            nir_def *addr = nir_iadd(&b, base_va, nir_u2u64(&b, byte_off));
-            res = pad_to_vec4_raw(&b, load_global_raw(op_comps, 32u, addr, 4u), op_dt);
+            if (ubo_slot < 6u) {
+                // BindableUBO slots 0..5 map directly to hardware constant buffers c[2..7]
+                // (2-cycle Turing constant cache / ULDC / direct c[idx][off] instruction operands).
+                res = pad_to_vec4_raw(&b, ldc_cbuf_dyn(2u + ubo_slot, op_comps, 32u, byte_off, 4u, 0u), op_dt);
+            } else {
+                nir_def *base_va = ldc_cbuf_imm(NV_ROOT_CBUF_INDEX, 1u, 64u, NV_ROOT_CBUF_BUFFERS_OFFSET + ubo_slot * 8u);
+                nir_def *addr = nir_iadd(&b, base_va, nir_u2u64(&b, byte_off));
+                res = pad_to_vec4_raw(&b, load_global_raw(op_comps, 32u, addr, 4u), op_dt);
+            }
             break;
         }
 
@@ -1387,6 +1394,24 @@ NVPPShaderResult *nvpp_compile_ppstream(NVPPCompiler *compiler,
             res = nir_fdiv(&b, nir_fsin(&b, x), nir_fcos(&b, x));
             break;
         }
+        case kPPOpAsn: {
+            nir_def *x = nir_fmin(&b, nir_fmax(&b, s0(), nir_imm_float(&b, -1.0f)), nir_imm_float(&b, 1.0f));
+            res = nir_asin(&b, x);
+            break;
+        }
+        case kPPOpAcs: {
+            nir_def *x = nir_fmin(&b, nir_fmax(&b, s0(), nir_imm_float(&b, -1.0f)), nir_imm_float(&b, 1.0f));
+            res = nir_acos(&b, x);
+            break;
+        }
+        case kPPOpAtn: {
+            if (src_count >= 2u) {
+                res = nir_atan2(&b, s0(), s1());
+            } else {
+                res = nir_atan(&b, s0());
+            }
+            break;
+        }
         case kPPOpScs: {
             nir_def *a = nir_channel(&b, s0(), 0);
             res = nir_vec4(&b, nir_fcos(&b, a), nir_fsin(&b, a), nir_imm_float(&b, 0.0f), nir_imm_float(&b, 1.0f));
@@ -1426,9 +1451,26 @@ NVPPShaderResult *nvpp_compile_ppstream(NVPPCompiler *compiler,
             break;
         }
         case kPPOpTanh: {
+            res = nir_tanh_emulated(&b, s0());
+            break;
+        }
+        case kPPOpAsinh: {
             nir_def *x = s0();
-            nir_def *e2 = nir_fexp2(&b, nir_fmul_imm(&b, x, 2.8853900817779268f));
-            res = nir_fdiv(&b, nir_fadd_imm(&b, e2, -1.0f), nir_fadd_imm(&b, e2, 1.0f));
+            nir_def *ax = nir_fabs(&b, x);
+            nir_def *arg = nir_fadd(&b, ax, nir_fsqrt(&b, nir_ffma(&b, ax, ax, nir_imm_float(&b, 1.0f))));
+            res = nir_copysign(&b, nir_flog(&b, arg), x);
+            break;
+        }
+        case kPPOpAcosh: {
+            nir_def *x = nir_fmax(&b, s0(), nir_imm_float(&b, 1.0f));
+            nir_def *arg = nir_fadd(&b, x, nir_fsqrt(&b, nir_fmax(&b, nir_ffma(&b, x, x, nir_imm_float(&b, -1.0f)), nir_imm_float(&b, 0.0f))));
+            res = nir_flog(&b, arg);
+            break;
+        }
+        case kPPOpAtanh: {
+            nir_def *x = s0();
+            nir_def *ratio = nir_fdiv(&b, nir_fadd_imm(&b, x, 1.0f), nir_fsub(&b, nir_imm_float(&b, 1.0f), x));
+            res = nir_fmul_imm(&b, nir_flog(&b, ratio), 0.5f);
             break;
         }
         case kPPOpIsNan: {
@@ -1792,12 +1834,31 @@ NVPPShaderResult *nvpp_compile_ppstream(NVPPCompiler *compiler,
         nir_store_var(&b, ob.out_var, v, (1u << ob.comps) - 1u);
     }
 
-    // 8. Lower NIR -> optimize -> NAK compile to NVIDIA SASS + 128B SPH!
+    // 8. Lower NIR -> optimize -> fold constant ldc_nv offsets into base -> NAK compile!
     nir_lower_vars_to_ssa(nir);
     nir_opt_copy_prop(nir);
     nir_opt_constant_folding(nir);
     nir_opt_dce(nir);
     nir_remove_dead_variables(nir, nir_var_function_temp, nullptr);
+
+    // Fold constant byte offsets in nir_intrinsic_ldc_nv into nir_intrinsic_base + zero offset
+    // so NAK turns c[0..7] constant UBO/uniform reads into direct c[idx][off] operands / ULDC!
+    nir_foreach_block(blk, b.impl) {
+        nir_foreach_instr(instr, blk) {
+            if (instr->type != nir_instr_type_intrinsic) continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_ldc_nv) continue;
+            if (nir_src_is_const(intr->src[1])) {
+                uint32_t off = nir_src_as_uint(intr->src[1]);
+                uint32_t cur_base = (uint32_t)nir_intrinsic_base(intr);
+                if (off != 0u && cur_base + off < 0x10000u) {
+                    nir_builder cb = nir_builder_at(nir_before_instr(instr));
+                    nir_intrinsic_set_base(intr, (int)(cur_base + off));
+                    nir_src_rewrite(&intr->src[1], nir_imm_int(&cb, 0));
+                }
+            }
+        }
+    }
 
     nak_preprocess_nir(nir, compiler->nak);
     nak_lower_nir_before_linking(nir, compiler->nak);

@@ -28,14 +28,15 @@ extern "C" {
 
 #define NVGL_EXPORT __attribute__((visibility("default")))
 
-// Debug logging gated by NVGL_DEBUG=1 env var
+// Debug logging gated by NVGL_DEBUG=1 env var (fast inline cached check on hot path)
+extern int g_nvgl_debug_cached;
 bool nvgl_debug_enabled(void);
-#define NVGL_LOG(fmt, ...)                                           \
-    do {                                                             \
-        if (nvgl_debug_enabled()) {                                  \
-            fprintf(stderr, "[NVGL] " fmt "\n", ##__VA_ARGS__);      \
-            fflush(stderr);                                          \
-        }                                                            \
+#define NVGL_LOG(fmt, ...)                                                    \
+    do {                                                                      \
+        if (__builtin_expect(g_nvgl_debug_cached != 0 && nvgl_debug_enabled(), 0)) { \
+            fprintf(stderr, "[NVGL] " fmt "\n", ##__VA_ARGS__);               \
+            fflush(stderr);                                                   \
+        }                                                                     \
     } while (0)
 
 // CGL error codes returned by gld* entry points
@@ -350,6 +351,22 @@ typedef struct NVGLResolvedTarget {
     uint32_t ds_slice;
 } NVGLResolvedTarget;
 
+#define NVGL_FRAME_SLOTS 2u
+#define NVGL_PUSH_SLOT_SIZE (4u * 1024u * 1024u)
+#define NVGL_CB0_SLOT_SIZE (2u * 1024u * 1024u)
+#define NVGL_UNIFORM_SLOT_SIZE (4u * 1024u * 1024u)
+#define NVGL_SCRATCH_SLOT_SIZE (16u * 1024u * 1024u)
+#define NVGL_BATCH_HT_SIZE 1024u
+#define NVGL_BATCH_HT_MASK (NVGL_BATCH_HT_SIZE - 1u)
+
+typedef struct NVGLInflightSlot {
+    uint64_t seq;
+    uint32_t rids[512];
+    uint32_t rid_count;
+    NVGLBuffer retired_bufs[512];
+    uint32_t retired_count;
+} NVGLInflightSlot;
+
 // Context object (gldCreateContext)
 struct NVGLContextRec {
     NVGLShareGroupRec *sg;
@@ -431,6 +448,17 @@ struct NVGLContextRec {
     NVGLBuffer batch_retired_bufs[512];
     uint32_t batch_retired_count;
 
+    // 2-slot double-buffered async in-flight frame ring (overlaps CPU encoding with GPU execution)
+    NVGLInflightSlot inflight[NVGL_FRAME_SLOTS];
+    uint32_t cur_slot;
+
+    // O(1) generation-stamped hash tables for batch resource deduplication (zero-cost reset per batch)
+    uint32_t batch_ht_gen;
+    uint32_t batch_read_ht_gen[NVGL_BATCH_HT_SIZE];
+    uint32_t batch_read_ht_rid[NVGL_BATCH_HT_SIZE];
+    uint32_t batch_write_ht_gen[NVGL_BATCH_HT_SIZE];
+    uint32_t batch_write_ht_rid[NVGL_BATCH_HT_SIZE];
+
     // Redundant-state elimination cache within the active batch
     bool batch_state_valid;
     NVMTLRenderPipelineHW batch_pipe;
@@ -458,6 +486,10 @@ struct NVGLContextRec {
     uint64_t batch_fs_u_va;
     size_t batch_fs_u_off;
     uint32_t batch_fs_u_bytes;
+    uint64_t batch_vs_ubo_va[6];
+    uint32_t batch_vs_ubo_sz[6];
+    uint64_t batch_fs_ubo_va[6];
+    uint32_t batch_fs_ubo_sz[6];
 };
 
 // Format conversion helpers (nvgl_objects.cpp)
@@ -469,6 +501,8 @@ uint32_t nvgl_gl_type_bytes(uint16_t gl_type);
 bool nvgl_context_ensure_channel_init(NVGLContextRec *ctx);
 bool nvgl_context_ensure_slm(NVGLContextRec *ctx, uint32_t slm_bytes_per_lane, bool *out_need_emit);
 bool nvgl_context_flush_batch(NVGLContextRec *ctx);
+bool nvgl_context_flush_batch_async(NVGLContextRec *ctx);
+void nvgl_context_wait_all_inflight(NVGLContextRec *ctx);
 bool nvgl_context_batch_uses_resource(const NVGLContextRec *ctx, uint32_t resource_id);
 void nvgl_device_flush_resource(NVGLDeviceRec *dev, uint32_t resource_id);
 bool nvgl_device_pool_alloc(NVGLDeviceRec *dev, size_t min_bytes, NVGLBuffer *out);
