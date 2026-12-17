@@ -3,20 +3,18 @@ name: CI
 on:
   push:
     branches: [master]
-  pull_request:
-    branches: [master]
   workflow_dispatch:
+  release:
+    types: [published]
 
-env:
-  PROJECT_TYPE: KEXT
+permissions:
+  contents: write
 
 jobs:
   build:
     name: Build
-    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/master'
     runs-on: macos-latest
     env:
-      JOB_TYPE: BUILD
       SIGNING_IDENTITY: lzhoang2801 NVDriver Software Signing
     steps:
       - uses: actions/checkout@v7
@@ -59,13 +57,29 @@ jobs:
         with:
           p12-file-base64: ${{ secrets.CERTIFICATES_P12 }}
           p12-password: ${{ secrets.CERTIFICATES_P12_PASSWORD }}
-      - name: CI Bootstrap
-        run: |
-          src=$(/usr/bin/curl -Lfs https://raw.githubusercontent.com/acidanthera/ocbuild/master/ci-bootstrap.sh) && eval "$src" || exit 1
-
       - run: xcodebuild -jobs 1 -alltargets -configuration Debug SIGNING_IDENTITY="$SIGNING_IDENTITY"
       - run: xcodebuild -jobs 1 -alltargets -configuration Release SIGNING_IDENTITY="$SIGNING_IDENTITY"
+      - name: Package NVDriver
+        run: |
+          set -euo pipefail
+          for config in Debug Release; do
+            products="$PWD/build/$config"
+            set -- "$products"/NVRMOpen-*.zip
+            [[ $# == 1 && -f "$1" ]] || { echo "Expected one NVRMOpen archive in $products" >&2; exit 1; }
 
+            archive="$products/NVDriver-${1##*/NVRMOpen-}"
+            cp "$1" "$archive"
+            zip -qgj "$archive" NVDriver.command
+
+            for bundle in NVGeForce.kext NVMTLDriver.bundle NVVADriver.bundle; do
+              (cd "$products/${bundle%.*}" && zip -qgry "$archive" "$bundle")
+            done
+            for symbols in "$products"/{NVGeForce,NVMTLDriver,NVVADriver,NVAir2Nak}/*.dSYM; do
+              if [[ -d "$symbols" ]]; then
+                (cd "${symbols%/*}" && zip -qgry "$archive" "${symbols##*/}")
+              fi
+            done
+          done
       - name: Upload to Artifacts
         uses: actions/upload-artifact@v7
         with:

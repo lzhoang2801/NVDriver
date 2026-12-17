@@ -36,38 +36,34 @@ Supported GSP-RM NVIDIA GPU architectures:
 
 #### Installation
 
-1. Add kexts to OpenCore `EFI/OC/Kexts` (`Kernel -> Add`) in this exact order:
-   1. `Lilu.kext`
-   2. `AMFIAnchor.kext`
-   3. [`NVDriverAnchor.kext`](./assets/NVDriverAnchor.zip)
-2. From the extracted release folder, install the kexts and GPU bundles:
+Add these kexts to OpenCore `EFI/OC/Kexts` (`Kernel -> Add`) in this exact order.
+
+1. `Lilu.kext`
+2. `AMFIAnchor.kext`
+3. [`NVDriverAnchor.kext`](./assets/NVDriverAnchor.zip)
+
+- **Online** — Download [NVDriver.command](./NVDriver.command).
+- **Offline** — Extract the Release or Debug ZIP from [GitHub Releases](https://github.com/lzhoang2801/NVDriver/releases/latest). Choose **2 - Offline** when prompted.
+
+##### Fresh install from Recovery
+
+1. Prepare your USB installer and copy the script or the extracted files to the USB drive or EFI partition.
+2. Install macOS. When `macOS Installer` disappears from the OpenCore boot menu, boot into Recovery.
+3. Open **Utilities → Terminal**. Run `ls /Volumes` to find your USB volume or EFI partition (mount EFI first). For a volume named `Onn`, run
    ```sh
-   L=/System/Library/CoreServices/CoreTypes.bundle/Contents/Library
-   sudo rm -rf /Library/Extensions/{NVRMOpen,NVGeForce}.kext /Library/GPUBundles/{NVMTLDriver,NVVADriver,AMDRadeonVADriver2}.bundle "$L"/{NVMTLDriver,NVVADriver}.bundle
-   sudo ditto NVRMOpen.kext /Library/Extensions/NVRMOpen.kext
-   sudo ditto NVGeForce.kext /Library/Extensions/NVGeForce.kext
-   sudo ditto NVMTLDriver.bundle "$L/NVMTLDriver.bundle"
-   sudo ditto NVVADriver.bundle "$L/NVVADriver.bundle"
-   sudo mkdir -p /Library/GPUBundles/AMDRadeonVADriver2.bundle/Contents/MacOS
-   sudo ln -s "$L/NVMTLDriver.bundle" "$L/NVVADriver.bundle" /Library/GPUBundles/
-   sudo ln -s "$L/NVVADriver.bundle/Contents/MacOS/NVVADriver" /Library/GPUBundles/AMDRadeonVADriver2.bundle/Contents/MacOS/AMDRadeonVADriver2
-   sudo chown -R root:wheel /Library/Extensions/{NVRMOpen,NVGeForce}.kext "$L"/{NVMTLDriver,NVVADriver}.bundle
-   sudo chmod -R 755 /Library/Extensions/{NVRMOpen,NVGeForce}.kext "$L"/{NVMTLDriver,NVVADriver}.bundle
-   sudo xattr -cr /Library/Extensions/{NVRMOpen,NVGeForce}.kext "$L"/{NVMTLDriver,NVVADriver}.bundle
-   sudo kmutil load -p /Library/Extensions/NVRMOpen.kext -p /Library/Extensions/NVGeForce.kext
+   bash /Volumes/Onn/NVDriver.command
    ```
-   - GPU bundles are installed under `CoreTypes.bundle/Contents/Library` and linked into `/Library/GPUBundles` so sandboxed GPU processes (such as Safari) can load them.
-   - `/Library/GPUBundles/AMDRadeonVADriver2.bundle` links to `NVVADriver` to enable VideoToolbox HEVC hardware encoding.
-   - If macOS prompts for extension approval, open **System Settings -> Privacy & Security** and click **Allow** (or run `sudo kmutil rebuild` if already approved).
-3. Reboot.
+4. Select the macOS installation and confirm the target.
+5. Restart into the selected macOS installation and complete Setup Assistant.
 
-To uninstall, remove the installed bundles and rebuild the `AuxKC`:
+##### Install or update from macOS
 
-```sh
-L=/System/Library/CoreServices/CoreTypes.bundle/Contents/Library
-sudo rm -rf /Library/Extensions/{NVRMOpen,NVGeForce}.kext /Library/GPUBundles/{NVMTLDriver,NVVADriver,AMDRadeonVADriver2}.bundle "$L"/{NVMTLDriver,NVVADriver}.bundle
-sudo kmutil rebuild
-```
+In Terminal, run `bash ~/Downloads/NVDriver.command` or use the path where you saved the script. Enter your administrator password when prompted.
+If macOS prompts for extension approval, open **System Settings -> Privacy & Security** and click **Allow**.
+
+##### Uninstall
+
+Run `bash NVDriver.command --uninstall` from macOS or Recovery. Confirm the target and restart when finished.
 
 #### Credits
 
