@@ -8,6 +8,7 @@
 #import "nvmtl_internal.hpp"
 
 #include <cstring>
+#include <dlfcn.h>
 #include <memory>
 
 static constexpr size_t kCmdBufPushBytes = 64u * 1024u;
@@ -15,6 +16,32 @@ static constexpr size_t kCmdBufPushBytesMid = 128u * 1024u;
 static constexpr size_t kCmdBufPushBytesLarge = 256u * 1024u;
 static constexpr size_t kTransientSlabMid = 512u * 1024u;
 static constexpr size_t kTransientSlabLarge = 1024u * 1024u;
+
+// MTLIOAccelCommandBufferStorageEndSegment writes through storage->currentSegment without a null
+// check. WindowServer crashed there (SIGSEGV at 0x10) when our _segmentActive outlived Metal's segment.
+// Read the field offset from the function prologue (mov rax, [rdi+imm8]) instead of hardcoding it.
+static int storageCurrentSegmentOffset() {
+    static int offset = -2;
+    if (offset == -2) {
+        offset = -1;
+        const auto *p = static_cast<const uint8_t *>(
+            dlsym(RTLD_DEFAULT, "MTLIOAccelCommandBufferStorageEndSegment"));
+        static const uint8_t prologue[] = {0x55, 0x48, 0x89, 0xe5, 0x48, 0x8b, 0x47};
+        if (p && memcmp(p, prologue, sizeof(prologue)) == 0) {
+            offset = p[sizeof(prologue)];
+        }
+    }
+    return offset;
+}
+
+static bool storageHasOpenSegment(MTLIOAccelCommandBufferStorage *storage) {
+    const int offset = storageCurrentSegmentOffset();
+    if (offset < 0) {
+        return true;
+    }
+    const auto *raw = reinterpret_cast<const uint8_t *>(storage);
+    return *reinterpret_cast<void *const *>(raw + offset) != nullptr;
+}
 
 static MTLIOAccelCommandBufferStorage *resolveCmdBufStorage(MTLIOAccelCommandBuffer *cb) {
     const NVMTLDynamicABI *abi = nvmtl_get_abi();
@@ -978,6 +1005,11 @@ static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
 
 - (void)finishActiveSegmentWithStorage:(MTLIOAccelCommandBufferStorage *)storage {
     if (!_segmentActive || !storage) {
+        return;
+    }
+    if (!storageHasOpenSegment(storage)) {
+        _segmentActive = NO;
+        memset(_trackedResCache, 0, sizeof(_trackedResCache));
         return;
     }
     if ([self respondsToSelector:@selector(endCurrentSegment)]) {
