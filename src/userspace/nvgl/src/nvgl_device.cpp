@@ -266,6 +266,10 @@ extern "C" NVGL_EXPORT int gldDestroyDevice(void *dev_raw) {
         nvgl_buffer_free(&dev->buf_pool[i]);
     }
     dev->buf_pool_count = 0;
+    for (uint32_t i = 0; i < dev->vram_buf_pool_count; ++i) {
+        nvgl_buffer_free(&dev->vram_buf_pool[i]);
+    }
+    dev->vram_buf_pool_count = 0;
     pthread_mutex_unlock(&dev->buf_pool_lock);
     if (dev->ioaccel_dev) {
         nvgl_device_destroy(dev->ioaccel_dev);

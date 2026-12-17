@@ -301,20 +301,48 @@ extern "C" void nvgl_buffer_ensure_loaded(NVGLBufferRec *buf) {
         if (alloc_bytes < 256u) {
             alloc_bytes = 256u;
         }
-        if (nvgl_device_pool_alloc(dev, alloc_bytes, &buf->gpu_buf)) {
+        // Promote large static VBOs/EBOs (>= 256 KB, e.g. Sodium 4-64MB chunk regions & shared quad EBO)
+        // directly to GDDR6 VRAM (336 GB/s vs 12 GB/s PCIe!) and feed them via hardware Copy Engine DMA!
+        uint32_t gl_usage = rd_u32(buf->gl_state, 0x18);
+        bool is_stream_or_read = (gl_usage == 0x88E0u || gl_usage == 0x88E1u || gl_usage == 0x88E2u ||
+                                  gl_usage == 0x88E5u || gl_usage == 0x88E9u); // GL_STREAM_* or GL_*_READ
+        bool want_vram = (alloc_bytes >= 256u * 1024u) && !is_stream_or_read;
+        bool alloc_ok = false;
+        if (want_vram) {
+            alloc_ok = nvgl_device_vram_pool_alloc(dev, alloc_bytes, &buf->gpu_buf);
+        }
+        if (!alloc_ok) {
+            alloc_ok = nvgl_device_pool_alloc(dev, alloc_bytes, &buf->gpu_buf);
+        }
+        if (alloc_ok) {
             buf->gpu_valid = true;
             buf->capacity = buf->gpu_buf.size;
         }
     }
 
     buf->size = want_size;
-    if (buf->gpu_valid && buf->gpu_buf.cpu_ptr && src_data && (need_alloc || (dirty & 4u) || dirty != 0)) {
-        if (!need_alloc) {
-            nvgl_buffer_prepare_cpu_write(buf, false);
-        }
-        if (buf->gpu_buf.cpu_ptr && want_size <= buf->capacity) {
-            memcpy(buf->gpu_buf.cpu_ptr, src_data, want_size);
-            buf->gpu_written = false;
+    if (buf->gpu_valid && src_data && (need_alloc || (dirty & 4u) || dirty != 0)) {
+        if (buf->gpu_buf.is_vram) {
+            // Upload initial / updated data into GDDR6 VRAM via asynchronous hardware Copy Engine DMA!
+            if (!nvgl_batch_upload_buffer_subdata(nullptr, buf, 0u, src_data, want_size)) {
+                // Early pre-context fallback: demote to coherent sysmem if no GPU context exists yet
+                NVGLBuffer sys_buf = {};
+                if (nvgl_device_pool_alloc(dev, buf->capacity, &sys_buf)) {
+                    nvgl_device_pool_recycle(dev, buf->gpu_buf);
+                    buf->gpu_buf = sys_buf;
+                    buf->capacity = sys_buf.size;
+                    memcpy(buf->gpu_buf.cpu_ptr, src_data, want_size);
+                    buf->gpu_written = false;
+                }
+            }
+        } else if (buf->gpu_buf.cpu_ptr) {
+            if (!need_alloc) {
+                nvgl_buffer_prepare_cpu_write(buf, false);
+            }
+            if (buf->gpu_buf.cpu_ptr && want_size <= buf->capacity) {
+                memcpy(buf->gpu_buf.cpu_ptr, src_data, want_size);
+                buf->gpu_written = false;
+            }
         }
     }
 
@@ -360,8 +388,9 @@ extern "C" NVGL_EXPORT int gldBufferSubData(void *ctx_raw,
         // For partial updates into a large in-use buffer (> 64 KB, e.g. Sodium 16-64MB chunk region VBOs),
         // stage ONLY the delta bytes via hardware Copy Engine DMA instead of copying the entire VBO!
         // Small dynamic buffers (<= 64 KB, e.g. UBOs / BufferUploader) use O(1) pool renaming with zero 3D/CE barrier.
-        if (preserve && (buf->size > 65536u || buf->gpu_written) && buf->sg && buf->sg->dev &&
-            nvgl_device_resource_is_busy(buf->sg->dev, buf->gpu_buf.resource_id)) {
+        if (buf->gpu_buf.is_vram ||
+            (preserve && (buf->size > 65536u || buf->gpu_written) && buf->sg && buf->sg->dev &&
+             nvgl_device_resource_is_busy(buf->sg->dev, buf->gpu_buf.resource_id))) {
             used_dma = nvgl_batch_upload_buffer_subdata((NVGLContextRec *)ctx_raw,
                                                         buf,
                                                         (size_t)offset,
@@ -440,22 +469,25 @@ extern "C" NVGL_EXPORT int gldCopyBufferSubData(void *ctx_raw,
 }
 
 extern "C" NVGL_EXPORT int gldRestoreBufferData(void *ctx_raw, void *buf_raw) {
-    (void)ctx_raw;
     NVGLBufferRec *buf = (NVGLBufferRec *)buf_raw;
-    if (!buf || !buf->gpu_valid || !buf->gpu_buf.cpu_ptr || !buf->gl_state) {
+    if (!buf || !buf->gpu_valid || !buf->gl_state) {
         return NVGL_CGL_NO_ERROR;
     }
     if (!buf->gpu_written) {
         // CPU shadow in gl_state is already authoritative; avoid pointless GPU sync wait + full buffer memcpy!
         return NVGL_CGL_NO_ERROR;
     }
-    if (buf->sg && buf->sg->dev) {
-        nvgl_device_flush_resource(buf->sg->dev, buf->gpu_buf.resource_id);
-    }
     void *shadow = rd_ptr(buf->gl_state, 0x00);
     uint64_t sz = rd_u64(buf->gl_state, 0x10);
     if (shadow && sz > 0 && sz <= buf->capacity) {
-        memcpy(shadow, buf->gpu_buf.cpu_ptr, (size_t)sz);
+        if (buf->gpu_buf.is_vram || !buf->gpu_buf.cpu_ptr) {
+            nvgl_download_vram_buffer((NVGLContextRec *)ctx_raw, buf, shadow, (size_t)sz);
+        } else {
+            if (buf->sg && buf->sg->dev) {
+                nvgl_device_flush_resource(buf->sg->dev, buf->gpu_buf.resource_id);
+            }
+            memcpy(shadow, buf->gpu_buf.cpu_ptr, (size_t)sz);
+        }
     }
     buf->gpu_written = false;
     return NVGL_CGL_NO_ERROR;
@@ -482,8 +514,9 @@ extern "C" NVGL_EXPORT void gldFinishBufferCPUAccess(void *ctx_raw, void *buf_ra
     if ((size_t)(off + sz) <= buf->capacity && (uint64_t)(off + sz) <= total) {
         bool preserve = !(off == 0 && (size_t)sz >= buf->size);
         bool used_dma = false;
-        if (preserve && (buf->size > 65536u || buf->gpu_written) && buf->sg && buf->sg->dev &&
-            nvgl_device_resource_is_busy(buf->sg->dev, buf->gpu_buf.resource_id)) {
+        if (buf->gpu_buf.is_vram ||
+            (preserve && (buf->size > 65536u || buf->gpu_written) && buf->sg && buf->sg->dev &&
+             nvgl_device_resource_is_busy(buf->sg->dev, buf->gpu_buf.resource_id))) {
             used_dma = nvgl_batch_upload_buffer_subdata((NVGLContextRec *)ctx_raw,
                                                         buf,
                                                         (size_t)off,
@@ -548,10 +581,17 @@ extern "C" void nvgl_texture_ensure_loaded(NVGLTextureRec *tex) {
         return;
     }
 
-    uint32_t flags_target = rd_u32(tex->gl_state, 0x00);
     uint16_t internal_fmt = rd_u16(tex->gl_state, 0x68);
     uint16_t w = rd_u16(tex->gl_state, 0x6a);
     uint16_t h = rd_u16(tex->gl_state, 0x6c);
+    // Ultra-fast O(1) path for clean, already-loaded textures (99.9% of draw calls)
+    uint8_t tex_dirty = tex->gl_plugin_data ? rd_u8(tex->gl_plugin_data, 0x14) : 1u;
+    if (__builtin_expect(tex->gpu_valid && tex_dirty == 0u && !tex->is_iosurface && tex->target_kind != 7u &&
+                         w == tex->width && h == tex->height && internal_fmt == tex->gl_internal_format, 1)) {
+        return;
+    }
+
+    uint32_t flags_target = rd_u32(tex->gl_state, 0x00);
     uint16_t d = rd_u16(tex->gl_state, 0x6e);
     uint16_t fmt = rd_u16(tex->gl_state, 0x70);
     uint16_t type = rd_u16(tex->gl_state, 0x72);
@@ -838,7 +878,10 @@ extern "C" NVGL_EXPORT int gldModifyTexSubImage(void *ctx_raw,
     if (pbo_raw) {
         NVGLBufferRec *pbo = (NVGLBufferRec *)pbo_raw;
         nvgl_buffer_ensure_loaded(pbo);
-        if (pbo->gpu_valid && pbo->gpu_buf.cpu_ptr) {
+        const uint8_t *pbo_base = (pbo->gpu_valid && pbo->gpu_buf.cpu_ptr)
+                                      ? (const uint8_t *)pbo->gpu_buf.cpu_ptr
+                                      : (pbo->gl_state ? (const uint8_t *)rd_ptr(pbo->gl_state, 0x00) : nullptr);
+        if (pbo_base) {
             uintptr_t off = (uintptr_t)pixels;
             if (pbo->gl_state) {
                 uintptr_t sbase = (uintptr_t)rd_ptr(pbo->gl_state, 0x00);
@@ -847,7 +890,7 @@ extern "C" NVGL_EXPORT int gldModifyTexSubImage(void *ctx_raw,
                 }
             }
             if (off < pbo->capacity) {
-                src = (const uint8_t *)pbo->gpu_buf.cpu_ptr + off;
+                src = pbo_base + off;
             }
         }
     }

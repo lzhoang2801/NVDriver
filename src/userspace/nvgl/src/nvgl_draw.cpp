@@ -238,10 +238,10 @@ static inline size_t slot_uniform_base(const NVGLContextRec *ctx) { return (size
 static inline size_t slot_uniform_end(const NVGLContextRec *ctx) { return slot_uniform_base(ctx) + NVGL_UNIFORM_SLOT_SIZE; }
 static inline size_t slot_scratch_base(const NVGLContextRec *ctx) { return (size_t)ctx->cur_slot * NVGL_SCRATCH_SLOT_SIZE; }
 static inline size_t slot_scratch_end(const NVGLContextRec *ctx) { return slot_scratch_base(ctx) + NVGL_SCRATCH_SLOT_SIZE; }
-static inline uint32_t slot_tic_start(const NVGLContextRec *ctx) { return (ctx->cur_slot == 0u) ? 1u : 2048u; }
-static inline uint32_t slot_tic_end(const NVGLContextRec *ctx) { return (ctx->cur_slot == 0u) ? 2048u : 4096u; }
-static inline uint32_t slot_tsc_start(const NVGLContextRec *ctx) { return (ctx->cur_slot == 0u) ? 1u : 1024u; }
-static inline uint32_t slot_tsc_end(const NVGLContextRec *ctx) { return (ctx->cur_slot == 0u) ? 1024u : 2048u; }
+static inline uint32_t slot_tic_start(const NVGLContextRec *ctx) { return 1u + ctx->cur_slot * 1364u; }
+static inline uint32_t slot_tic_end(const NVGLContextRec *ctx) { return 1u + (ctx->cur_slot + 1u) * 1364u; }
+static inline uint32_t slot_tsc_start(const NVGLContextRec *ctx) { return 1u + ctx->cur_slot * 682u; }
+static inline uint32_t slot_tsc_end(const NVGLContextRec *ctx) { return 1u + (ctx->cur_slot + 1u) * 682u; }
 
 static inline uint32_t rid_hash(uint32_t rid) {
     return (rid * 2654435761u) >> 22; // 10 bits -> 0..1023
@@ -378,20 +378,61 @@ extern "C" bool nvgl_device_pool_alloc(NVGLDeviceRec *dev, size_t min_bytes, NVG
     return nvgl_buffer_alloc(dev->ioaccel_dev, aligned, false, false, out);
 }
 
+extern "C" bool nvgl_device_vram_pool_alloc(NVGLDeviceRec *dev, size_t min_bytes, NVGLBuffer *out) {
+    if (!dev || !dev->ioaccel_dev || !out) return false;
+    size_t aligned = (min_bytes + 4095u) & ~4095ull;
+    if (aligned < 4096u) aligned = 4096u;
+    size_t max_acceptable = aligned * 2u + 4096u;
+
+    pthread_mutex_lock(&dev->buf_pool_lock);
+    int best_idx = -1;
+    size_t best_sz = SIZE_MAX;
+    for (uint32_t i = 0; i < dev->vram_buf_pool_count; ++i) {
+        size_t sz = dev->vram_buf_pool[i].size;
+        if (sz >= aligned && sz <= max_acceptable && sz < best_sz) {
+            best_sz = sz;
+            best_idx = (int)i;
+            if (sz == aligned) break;
+        }
+    }
+    if (best_idx >= 0) {
+        *out = dev->vram_buf_pool[best_idx];
+        dev->vram_buf_pool[best_idx] = dev->vram_buf_pool[--dev->vram_buf_pool_count];
+        pthread_mutex_unlock(&dev->buf_pool_lock);
+        return true;
+    }
+    pthread_mutex_unlock(&dev->buf_pool_lock);
+    return nvgl_buffer_alloc(dev->ioaccel_dev, aligned, true, false, out);
+}
+
 extern "C" void nvgl_device_pool_recycle(NVGLDeviceRec *dev, NVGLBuffer buf) {
     if (!buf.ioaccel_res) return;
-    if (dev && !buf.is_vram && !buf.is_iosurface && buf.size <= 16u * 1024u * 1024u) {
-        pthread_mutex_lock(&dev->buf_pool_lock);
-        size_t total_pooled = buf.size;
-        for (uint32_t i = 0; i < dev->buf_pool_count; ++i) {
-            total_pooled += dev->buf_pool[i].size;
-        }
-        if (dev->buf_pool_count < 256u && total_pooled <= 128u * 1024u * 1024u) {
-            dev->buf_pool[dev->buf_pool_count++] = buf;
+    if (dev && !buf.is_iosurface) {
+        if (!buf.is_vram && buf.size <= 16u * 1024u * 1024u) {
+            pthread_mutex_lock(&dev->buf_pool_lock);
+            size_t total_pooled = buf.size;
+            for (uint32_t i = 0; i < dev->buf_pool_count; ++i) {
+                total_pooled += dev->buf_pool[i].size;
+            }
+            if (dev->buf_pool_count < 256u && total_pooled <= 128u * 1024u * 1024u) {
+                dev->buf_pool[dev->buf_pool_count++] = buf;
+                pthread_mutex_unlock(&dev->buf_pool_lock);
+                return;
+            }
             pthread_mutex_unlock(&dev->buf_pool_lock);
-            return;
+        } else if (buf.is_vram && !buf.is_block_linear && buf.size <= 64u * 1024u * 1024u) {
+            pthread_mutex_lock(&dev->buf_pool_lock);
+            size_t total_vram = buf.size;
+            for (uint32_t i = 0; i < dev->vram_buf_pool_count; ++i) {
+                total_vram += dev->vram_buf_pool[i].size;
+            }
+            if (dev->vram_buf_pool_count < 128u && total_vram <= 384u * 1024u * 1024u) {
+                dev->vram_buf_pool[dev->vram_buf_pool_count++] = buf;
+                pthread_mutex_unlock(&dev->buf_pool_lock);
+                return;
+            }
+            pthread_mutex_unlock(&dev->buf_pool_lock);
         }
-        pthread_mutex_unlock(&dev->buf_pool_lock);
     }
     nvgl_buffer_free(&buf);
 }
@@ -930,6 +971,50 @@ extern "C" bool nvgl_batch_copy_buffer_subdata(NVGLContextRec *ctx,
     batch_add_write(ctx, &dst->gpu_buf);
     batch_mark_dirty_write(ctx, dst->gpu_buf.resource_id);
     ctx->batch_draw_count++;
+    return ok;
+}
+
+extern "C" bool nvgl_download_vram_buffer(NVGLContextRec *ctx,
+                                          NVGLBufferRec *src,
+                                          void *dst_ptr,
+                                          size_t size) {
+    if (!src || !src->gpu_valid || !src->sg || !src->sg->dev || !dst_ptr || size == 0u || size > src->capacity) {
+        return false;
+    }
+    NVGLDeviceRec *dev = src->sg->dev;
+    ctx = find_active_gpu_ctx(ctx, dev);
+    if (!ctx) return false;
+    nvgl_device_flush_resource(dev, src->gpu_buf.resource_id);
+    if (!nvgl_context_ensure_channel_init(ctx)) {
+        return false;
+    }
+    nvgl_context_flush_batch(ctx);
+
+    NVGLBuffer stg = {};
+    if (!nvgl_device_pool_alloc(dev, size, &stg)) {
+        return false;
+    }
+    NVMTLPushBuf pb = {};
+    nvmtl_push_init(&pb,
+                    (uint32_t *)ctx->push_buf.cpu_ptr,
+                    NVGL_PUSH_SLOT_SIZE / sizeof(uint32_t),
+                    ctx->push_buf.gpu_va);
+    bool ok = false;
+    if (nvmtl_emit_copy_buffer(&dev->hw_info, &pb, src->gpu_buf.gpu_va, stg.gpu_va, size) &&
+        nvmtl_emit_copy_barrier(&dev->hw_info, &pb)) {
+        NVMTLGpfifoWireEntry entry = {};
+        entry.gpu_va = ctx->push_buf.gpu_va;
+        entry.dword_count = (uint32_t)nvmtl_push_dwords(&pb);
+        entry.flags = NVMTL_GPFIFO_FLAG_SYNC;
+        const NVGLBuffer *reads[] = {&ctx->push_buf, &src->gpu_buf};
+        const NVGLBuffer *writes[] = {&stg};
+        if (nvgl_queue_submit_and_wait(ctx->queue, &entry, 1u, reads, 2u, writes, 1u,
+                                       NVMTL_SUBMIT_FLAG_SYSMEM_READ | NVMTL_SUBMIT_FLAG_SYSMEM_WRITE)) {
+            memcpy(dst_ptr, stg.cpu_ptr, size);
+            ok = true;
+        }
+    }
+    nvgl_device_pool_recycle(dev, stg);
     return ok;
 }
 
@@ -2221,7 +2306,11 @@ static int nvgl_draw_core(NVGLContextRec *ctx,
                 off = 0;
             }
             if (index_type == GL_UNSIGNED_BYTE) {
-                src_idx = (const uint8_t *)ebo->gpu_buf.cpu_ptr + off;
+                const uint8_t *base_ptr = ebo->gpu_buf.cpu_ptr
+                                              ? (const uint8_t *)ebo->gpu_buf.cpu_ptr
+                                              : (ebo->gl_state ? (const uint8_t *)rd_ptr(ebo->gl_state, 0x00) : nullptr);
+                if (!base_ptr) return 1;
+                src_idx = base_ptr + off;
             } else if (ebo->dynamic_writes >= 4u && ebo->size > 0 && ebo->size <= 65536u && ebo->gpu_buf.cpu_ptr != nullptr &&
                        (size_t)count * ib_elem <= 65536u && off + (size_t)count * ib_elem <= ebo->capacity) {
                 src_idx = (const uint8_t *)ebo->gpu_buf.cpu_ptr + off;
@@ -2339,26 +2428,25 @@ static int nvgl_draw_core(NVGLContextRec *ctx,
         ctx->batch_cb0_off += cb0_step;
         return nvmtl_emit_bind_root_cbuf_graphics(&ctx->dev->hw_info, pb, cb0_va, stage_mask);
     };
-    bool same_vs_fs_cb = (memcmp(&vs_root_cb, &fs_root_cb, sizeof(vs_root_cb)) == 0);
-    if (same_vs_fs_cb) {
-        if (!sv || !ctx->batch_fs_root_cb_valid ||
-            memcmp(&vs_root_cb, &ctx->batch_root_cb, sizeof(vs_root_cb)) != 0 ||
-            memcmp(&fs_root_cb, &ctx->batch_fs_root_cb, sizeof(fs_root_cb)) != 0) {
+    bool vs_cb_chg = !sv || memcmp(&vs_root_cb, &ctx->batch_root_cb, sizeof(vs_root_cb)) != 0;
+    bool fs_cb_chg = !sv || !ctx->batch_fs_root_cb_valid ||
+                     memcmp(&fs_root_cb, &ctx->batch_fs_root_cb, sizeof(fs_root_cb)) != 0;
+    if (vs_cb_chg || fs_cb_chg) {
+        if (vs_cb_chg && fs_cb_chg && memcmp(&vs_root_cb, &fs_root_cb, sizeof(vs_root_cb)) == 0) {
             ok = ok && bind_root_cb_direct(vs_root_cb, NVMTL_STAGE_BIT_VERTEX | NVMTL_STAGE_BIT_FRAGMENT);
             ctx->batch_root_cb = vs_root_cb;
             ctx->batch_fs_root_cb = fs_root_cb;
             ctx->batch_fs_root_cb_valid = true;
-        }
-    } else {
-        if (!sv || memcmp(&vs_root_cb, &ctx->batch_root_cb, sizeof(vs_root_cb)) != 0) {
-            ok = ok && bind_root_cb_direct(vs_root_cb, NVMTL_STAGE_BIT_VERTEX);
-            ctx->batch_root_cb = vs_root_cb;
-        }
-        if (!sv || !ctx->batch_fs_root_cb_valid ||
-            memcmp(&fs_root_cb, &ctx->batch_fs_root_cb, sizeof(fs_root_cb)) != 0) {
-            ok = ok && bind_root_cb_direct(fs_root_cb, NVMTL_STAGE_BIT_FRAGMENT);
-            ctx->batch_fs_root_cb = fs_root_cb;
-            ctx->batch_fs_root_cb_valid = true;
+        } else {
+            if (vs_cb_chg) {
+                ok = ok && bind_root_cb_direct(vs_root_cb, NVMTL_STAGE_BIT_VERTEX);
+                ctx->batch_root_cb = vs_root_cb;
+            }
+            if (fs_cb_chg) {
+                ok = ok && bind_root_cb_direct(fs_root_cb, NVMTL_STAGE_BIT_FRAGMENT);
+                ctx->batch_fs_root_cb = fs_root_cb;
+                ctx->batch_fs_root_cb_valid = true;
+            }
         }
     }
     // Bind hardware constant buffers c[2..7] for UBO slots 0..5 (used directly by pp_to_nir ldc_nv)

@@ -166,10 +166,12 @@ struct NVGLDeviceRec {
     pthread_mutex_t ctx_lock;
     NVGLContextRec *active_ctxs[32];
 
-    // Per-device sysmem buffer recycle pool for zero-stall dynamic VBO/EBO/UBO streaming
+    // Per-device sysmem + GDDR6 VRAM buffer recycle pools for zero-stall streaming & region resizes
     pthread_mutex_t buf_pool_lock;
     NVGLBuffer buf_pool[256];
     uint32_t buf_pool_count;
+    NVGLBuffer vram_buf_pool[128];
+    uint32_t vram_buf_pool_count;
 
     // Cached GPU hardware blit shaders (fullscreen triangle VS + textured FS, zero Metal)
     pthread_mutex_t blit_lock;
@@ -352,7 +354,7 @@ typedef struct NVGLResolvedTarget {
     uint32_t ds_slice;
 } NVGLResolvedTarget;
 
-#define NVGL_FRAME_SLOTS 2u
+#define NVGL_FRAME_SLOTS 3u
 #define NVGL_PUSH_SLOT_SIZE (4u * 1024u * 1024u)
 #define NVGL_CB0_SLOT_SIZE (2u * 1024u * 1024u)
 #define NVGL_UNIFORM_SLOT_SIZE (4u * 1024u * 1024u)
@@ -509,6 +511,7 @@ bool nvgl_context_batch_uses_resource(const NVGLContextRec *ctx, uint32_t resour
 bool nvgl_device_resource_is_busy(NVGLDeviceRec *dev, uint32_t resource_id);
 void nvgl_device_flush_resource(NVGLDeviceRec *dev, uint32_t resource_id);
 bool nvgl_device_pool_alloc(NVGLDeviceRec *dev, size_t min_bytes, NVGLBuffer *out);
+bool nvgl_device_vram_pool_alloc(NVGLDeviceRec *dev, size_t min_bytes, NVGLBuffer *out);
 void nvgl_device_pool_recycle(NVGLDeviceRec *dev, NVGLBuffer buf);
 bool nvgl_device_try_retire_resource(NVGLDeviceRec *dev, NVGLBuffer old_buf);
 bool nvgl_batch_upload_buffer_subdata(NVGLContextRec *ctx,
@@ -522,6 +525,10 @@ bool nvgl_batch_copy_buffer_subdata(NVGLContextRec *ctx,
                                     size_t src_off,
                                     size_t dst_off,
                                     size_t size);
+bool nvgl_download_vram_buffer(NVGLContextRec *ctx,
+                               NVGLBufferRec *src,
+                               void *dst_ptr,
+                               size_t size);
 bool nvgl_batch_upload_vram_tex_subimage(NVGLContextRec *ctx,
                                          NVGLTextureRec *tex,
                                          uint32_t level,
