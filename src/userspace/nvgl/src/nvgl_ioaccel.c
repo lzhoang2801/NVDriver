@@ -323,7 +323,7 @@ struct NVGLDrawable {
     IOAccelGLDrawableRef ioaccel_drawable;
 };
 
-#define NVGL_CQ_SHMEM_SLOTS 16u
+#define NVGL_CQ_SHMEM_SLOTS 64u
 
 typedef struct NVGLCommandQueueSlot {
     void *cmd_shmem_ptr;
@@ -893,7 +893,7 @@ bool nvgl_queue_wait_seq(NVGLCommandQueue *q, uint64_t seq) {
     struct timeval tv;
     gettimeofday(&tv, NULL);
     struct timespec ts;
-    ts.tv_sec = tv.tv_sec + 5;
+    ts.tv_sec = tv.tv_sec + 30;
     ts.tv_nsec = tv.tv_usec * 1000L;
 
     bool timed_out = false;
@@ -920,6 +920,16 @@ bool nvgl_queue_wait_idle(NVGLCommandQueue *q) {
     uint64_t target = q->submitted_seq;
     pthread_mutex_unlock(&q->wait_lock);
     return nvgl_queue_wait_seq(q, target);
+}
+
+uint64_t nvgl_queue_get_submitted_seq(NVGLCommandQueue *q) {
+    if (!q) {
+        return 0u;
+    }
+    pthread_mutex_lock(&q->wait_lock);
+    uint64_t sub = q->submitted_seq;
+    pthread_mutex_unlock(&q->wait_lock);
+    return sub;
 }
 
 uint64_t nvgl_queue_get_completed_seq(NVGLCommandQueue *q) {

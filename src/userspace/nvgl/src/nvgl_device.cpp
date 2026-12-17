@@ -7,7 +7,9 @@
 #include "nvgl/nvgl_internal.h"
 
 #include <atomic>
+#include <cerrno>
 #include <cstring>
+#include <sys/stat.h>
 
 NVGLLibraryState g_nvgl_lib = {
     .lock = PTHREAD_MUTEX_INITIALIZER,
@@ -206,6 +208,7 @@ extern "C" NVGL_EXPORT int gldCreateDevice(void **out_dev, uint32_t display_mask
     pthread_mutex_init(&dev->drawable_lock, nullptr);
     pthread_mutex_init(&dev->ctx_lock, nullptr);
     pthread_mutex_init(&dev->buf_pool_lock, nullptr);
+    pthread_mutex_init(&dev->cl_slab_lock, nullptr);
     pthread_mutex_init(&dev->blit_lock, nullptr);
     dev->hw_info = *nvgl_device_get_hw_info(io_dev);
     dev->air_desc = *nvgl_device_get_air_desc(io_dev);
@@ -239,6 +242,18 @@ extern "C" NVGL_EXPORT int gldCreateDevice(void **out_dev, uint32_t display_mask
              "cl_khr_global_int32_base_atomics cl_khr_global_int32_extended_atomics "
              "cl_khr_local_int32_base_atomics cl_khr_local_int32_extended_atomics "
              "cl_khr_byte_addressable_store cl_khr_image2d_from_buffer");
+
+    // Disk .nvsass shader cache directory (skip sandbox/system /var/empty)
+    const char *home = getenv("HOME");
+    if (home && home[0] == '/' && strcmp(home, "/var/empty") != 0) {
+        char base_caches[256];
+        snprintf(base_caches, sizeof(base_caches), "%s/Library/Caches", home);
+        (void)mkdir(base_caches, 0755);
+        snprintf(dev->shader_cache_dir, sizeof(dev->shader_cache_dir), "%s/com.lzhoang2801.NVGLDriver", base_caches);
+        if (mkdir(dev->shader_cache_dir, 0755) != 0 && errno != EEXIST) {
+            dev->shader_cache_dir[0] = '\0';
+        }
+    }
 
     *out_dev = dev;
 
@@ -357,11 +372,19 @@ extern "C" NVGL_EXPORT int gldDestroyDevice(void *dev_raw) {
     }
     dev->vram_buf_pool_count = 0;
     pthread_mutex_unlock(&dev->buf_pool_lock);
+    pthread_mutex_lock(&dev->cl_slab_lock);
+    for (uint32_t i = 0; i < dev->cl_shader_slab_count; ++i) {
+        nvgl_buffer_free(&dev->cl_shader_slabs[i]);
+    }
+    dev->cl_shader_slab_count = 0;
+    dev->cl_shader_slab_off = 0;
+    pthread_mutex_unlock(&dev->cl_slab_lock);
     if (dev->ioaccel_dev) {
         nvgl_device_destroy(dev->ioaccel_dev);
         dev->ioaccel_dev = nullptr;
     }
     pthread_mutex_destroy(&dev->blit_lock);
+    pthread_mutex_destroy(&dev->cl_slab_lock);
     pthread_mutex_destroy(&dev->buf_pool_lock);
     pthread_mutex_destroy(&dev->ctx_lock);
     pthread_mutex_destroy(&dev->drawable_lock);

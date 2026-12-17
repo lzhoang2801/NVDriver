@@ -115,14 +115,18 @@ static_assert(sizeof(GLDKernelConfigRec) == 0x68, "GLDKernelConfigRec must be 0x
 constexpr int kGLDErrBuildFail = 0x271e;
 constexpr int kGLDErrInvalidBin = 0x2718;
 
-constexpr size_t kPushBufBytes = 2u * 1024u * 1024u;
-constexpr size_t kQmdBufBytes = 256u * 1024u;
-constexpr size_t kCbufBufBytes = 1024u * 1024u;
+constexpr size_t kPushBufBytes = 4u * 1024u * 1024u;
+constexpr size_t kQmdBufBytes = 512u * 1024u;
+constexpr size_t kCbufBufBytes = 2u * 1024u * 1024u;
 constexpr uint32_t kTicPoolCount = 1024u;
 constexpr uint32_t kTscPoolCount = 256u;
 constexpr size_t kZeroPageBytes = 4096u;
-constexpr uint32_t kMaxKernelVariants = 8u;
-constexpr uint32_t kSubmitFlagsCompute = NVMTL_SUBMIT_FLAG_SYSMEM_READ | NVMTL_SUBMIT_FLAG_SYSMEM_WRITE;
+constexpr size_t kClStageBufBytes = 8u * 1024u * 1024u;
+constexpr size_t kClShaderSlabBytes = 4u * 1024u * 1024u;
+constexpr uint32_t kMaxBatchOps = 64u;
+constexpr uint32_t kSubmitFlagsComputeBase = NVMTL_SUBMIT_FLAG_EXPLICIT_COH | NVMTL_SUBMIT_FLAG_COMPUTE_ONLY;
+constexpr uint32_t kSubmitFlagsCompute =
+    kSubmitFlagsComputeBase | NVMTL_SUBMIT_FLAG_SYSMEM_READ | NVMTL_SUBMIT_FLAG_SYSMEM_WRITE;
 
 inline uint8_t rd_u8(const void *p, size_t off) {
     return *(reinterpret_cast<const uint8_t *>(p) + off);
@@ -178,6 +182,88 @@ struct ScopedMutex {
 };
 
 // ============================================================================
+// Resource Tracking & VA-Range Compute Hazard State
+// ============================================================================
+
+struct BufTrackList {
+    const NVGLBuffer *bufs[384] {};
+    uint32_t count = 0;
+    bool has_sysmem = false;
+
+    void clear() {
+        count = 0;
+        has_sysmem = false;
+    }
+
+    void add(const NVGLBuffer *b) {
+        if (!b || !b->ioaccel_res || count >= 384u) return;
+        if (!b->is_vram) {
+            has_sysmem = true;
+        }
+        for (uint32_t i = 0; i < count; ++i) {
+            if (bufs[i]->resource_id == b->resource_id) return;
+        }
+        bufs[count++] = b;
+    }
+};
+
+struct CLVaRange {
+    uint64_t start;
+    uint64_t end;
+};
+
+struct CLComputeHazardState {
+    std::vector<CLVaRange> written_ranges;
+    std::vector<CLVaRange> read_ranges;
+    std::vector<CLVaRange> dirty_const_ranges;
+    bool has_dispatched = false;
+    bool wrote_any_tex = false;
+    bool last_was_copy = false;
+
+    static bool overlaps_any(const std::vector<CLVaRange> &set, const CLVaRange &r) {
+        if (r.start >= r.end) return false;
+        for (const CLVaRange &x : set) {
+            if (r.start < x.end && x.start < r.end) return true;
+        }
+        return false;
+    }
+
+    static bool sets_overlap(const std::vector<CLVaRange> &a, const std::vector<CLVaRange> &b) {
+        for (const CLVaRange &r : a) {
+            if (overlaps_any(b, r)) return true;
+        }
+        return false;
+    }
+
+    static void add_range(std::vector<CLVaRange> &set, uint64_t va, uint64_t len) {
+        if (va == 0ull || len == 0ull) return;
+        const uint64_t end = (UINT64_MAX - va < len) ? UINT64_MAX : (va + len);
+        if (set.size() < 256u) {
+            set.push_back({va, end});
+        } else {
+            // Merge into catch-all range to keep O(1) bounded memory
+            set[0].start = std::min(set[0].start, va);
+            set[0].end = std::max(set[0].end, end);
+        }
+    }
+
+    void reset_after_barrier(bool inv_const) {
+        written_ranges.clear();
+        read_ranges.clear();
+        has_dispatched = false;
+        wrote_any_tex = false;
+        last_was_copy = false;
+        if (inv_const) {
+            dirty_const_ranges.clear();
+        }
+    }
+
+    void reset_all() {
+        reset_after_barrier(true);
+    }
+};
+
+// ============================================================================
 // Internal Driver Objects (Queues, Modules, Programs, Kernels)
 // ============================================================================
 
@@ -197,10 +283,17 @@ struct NVGLCLQueueRec {
     NVGLBuffer slm_buf {};
     NVGLBuffer zero_page {};
 
+    // Persistent 2-slot 8 MiB ping-pong sysmem staging buffers for pipelined VRAM host transfers
+    NVGLBuffer stage_buf[2] {};
+    uint64_t stage_seq[2] = {0ull, 0ull};
+    uint32_t stage_next = 0u;
+
     bool channel_initialized = false;
     uint32_t channel_reset_gen = 0;
     uint64_t slm_per_warp = 0;
     uint64_t slm_per_tpc = 0;
+    uint64_t emitted_slm_va = 0;
+    uint64_t emitted_slm_per_tpc = 0;
     uint64_t last_seq = 0;
 
     size_t push_off = 0;
@@ -213,9 +306,67 @@ struct NVGLCLQueueRec {
     bool need_tic_inval = true;
     bool need_tsc_inval = true;
     uint64_t last_code_gen = 0;
+
+    // Open compute/copy command batch state
+    bool batch_active = false;
+    std::atomic<bool> batch_active_atomic {false};
+    NVMTLPushBuf batch_pb {};
+    size_t batch_push_start = 0;
+    uint32_t batch_ops = 0;
+    bool batch_has_compute = false;
+    BufTrackList batch_reads {};
+    BufTrackList batch_writes {};
+    CLComputeHazardState hazards {};
+
+    // Deferred retirement list for transient staging buffers
+    std::vector<std::pair<uint64_t, NVGLBuffer>> retired_bufs;
 };
 
 std::atomic<uint64_t> g_cl_code_gen {1u};
+
+struct NVGLCLCompiledVariant {
+    std::string kernel_name;
+    uint16_t wg_ov[3] = {0, 0, 0};
+    bool nonuniform = false;
+    bool disable_smem_scratch = false;
+    uint16_t max_threads_override = 0;
+
+    NVAirShaderResult *res = nullptr;
+
+    pthread_mutex_t upload_lock = PTHREAD_MUTEX_INITIALIZER;
+    std::atomic<bool> uploaded {false};
+    bool is_slab_backed = false;
+    NVGLBuffer code_buf {};
+    uint64_t code_va = 0;
+    NVGLBuffer rodata_buf {};
+    uint64_t rodata_va = 0;
+
+    ~NVGLCLCompiledVariant() {
+        if (!is_slab_backed) {
+            if (code_buf.ioaccel_res) {
+                nvgl_buffer_free(&code_buf);
+            }
+            if (rodata_buf.ioaccel_res) {
+                nvgl_buffer_free(&rodata_buf);
+            }
+        }
+        if (res) {
+            nvair_result_destroy(res);
+            res = nullptr;
+        }
+        pthread_mutex_destroy(&upload_lock);
+    }
+};
+
+struct NVGLCLProgramVariantCache {
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    std::vector<std::shared_ptr<NVGLCLCompiledVariant>> variants;
+
+    ~NVGLCLProgramVariantCache() {
+        variants.clear();
+        pthread_mutex_destroy(&lock);
+    }
+};
 
 struct NVGLCLModuleRec {
     NVGLShareGroupRec *sg = nullptr;
@@ -230,6 +381,7 @@ struct NVGLCLProgramRec {
     NVGLShareGroupRec *sg = nullptr;
     GLDComputeProgramConfigRec *cfg = nullptr;
     std::shared_ptr<std::vector<uint8_t>> mtlb;
+    std::shared_ptr<NVGLCLProgramVariantCache> var_cache;
     NVGLCLKernelInfo *kernels = nullptr;
     uint32_t num_kernels = 0;
     GLDProgramKernelInfoRec *gld_kernels = nullptr;
@@ -246,20 +398,12 @@ constexpr int kCLErrOutOfHostMem = -6;
 constexpr int kCLErrInvalidValue = -30;
 constexpr int kCLErrInvalidWorkGroupSize = -54;
 
-struct NVGLCLKernelVariant {
-    bool valid = false;
-    uint16_t wg[3] = {0, 0, 0};
-    bool nonuniform = false;
-    bool disable_smem_scratch = false;
-    NVAirShaderResult *res = nullptr;
-    NVGLBuffer code_buf {};
-    NVGLBuffer rodata_buf {};
-};
-
 struct NVGLCLKernelRec {
     NVGLShareGroupRec *sg = nullptr;
     NVGLCLProgramRec *prog = nullptr;
     std::shared_ptr<std::vector<uint8_t>> mtlb;
+    std::shared_ptr<NVGLCLProgramVariantCache> var_cache;
+    std::shared_ptr<NVGLCLCompiledVariant> default_var;
     NVGLCLKernelInfo info {};
     GLDKernelConfigRec *cfg = nullptr;
 
@@ -268,14 +412,13 @@ struct NVGLCLKernelRec {
     CFArrayRef owned_arg_names = nullptr;
     CFArrayRef owned_arg_type_names = nullptr;
     size_t max_wg_size = 1024u;
+    bool has_local_args = false;
 
-    NVGLCLKernelVariant variants[kMaxKernelVariants] {};
-    uint32_t next_evict = 1u;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 };
 
 // ============================================================================
-// Queue Hardware Ring, Channel Init & SLM Helpers
+// Queue Hardware Ring, Batching, Channel Init, SLM & Pipelined Staging Helpers
 // ============================================================================
 
 void cl_queue_reset_cursors_locked(NVGLCLQueueRec *q) {
@@ -288,13 +431,77 @@ void cl_queue_reset_cursors_locked(NVGLCLQueueRec *q) {
     q->need_tsc_inval = true;
 }
 
-void cl_queue_wait_idle_locked(NVGLCLQueueRec *q) {
-    if (q && q->ioq) {
-        nvgl_queue_wait_idle(q->ioq);
+void cl_queue_reclaim_retired_locked(NVGLCLQueueRec *q, bool force_all) {
+    if (!q || !q->dev || q->retired_bufs.empty()) return;
+    const uint64_t done = force_all ? UINT64_MAX : nvgl_queue_get_completed_seq(q->ioq);
+    size_t dst = 0;
+    for (size_t i = 0; i < q->retired_bufs.size(); ++i) {
+        if (q->retired_bufs[i].first <= done) {
+            nvgl_device_pool_recycle(q->dev, q->retired_bufs[i].second);
+        } else {
+            if (dst != i) q->retired_bufs[dst] = q->retired_bufs[i];
+            ++dst;
+        }
     }
-    if (q) {
+    q->retired_bufs.resize(dst);
+}
+
+bool cl_queue_flush_batch_locked(NVGLCLQueueRec *q) {
+    if (!q || !q->batch_active) return true;
+    if (q->batch_has_compute) {
+        nvmtl_emit_compute_barrier(&q->dev->hw_info, &q->batch_pb);
+    } else if (q->hazards.last_was_copy) {
+        nvmtl_emit_copy_barrier(&q->dev->hw_info, &q->batch_pb);
+    }
+    const size_t dw = nvmtl_push_dwords(&q->batch_pb);
+    bool ok = true;
+    if (dw > 0u) {
+        uint32_t sflags = kSubmitFlagsComputeBase;
+        if (q->batch_reads.has_sysmem) sflags |= NVMTL_SUBMIT_FLAG_SYSMEM_READ;
+        if (q->batch_writes.has_sysmem) sflags |= NVMTL_SUBMIT_FLAG_SYSMEM_WRITE;
+        NVMTLGpfifoWireEntry entry {q->batch_pb.gpu_va, static_cast<uint32_t>(dw), NVMTL_GPFIFO_FLAG_SYNC};
+        const uint64_t seq = nvgl_queue_submit_async(q->ioq,
+                                                     &entry,
+                                                     1u,
+                                                     q->batch_reads.bufs,
+                                                     q->batch_reads.count,
+                                                     q->batch_writes.bufs,
+                                                     q->batch_writes.count,
+                                                     sflags);
+        if (seq != 0ull) {
+            q->last_seq = seq;
+        } else {
+            // Even on failure nvgl_queue_submit_async incremented submitted_seq and marked it complete
+            q->last_seq = q->last_seq + 1ull;
+            ok = false;
+        }
+        q->push_off = q->batch_push_start + align_up(dw * sizeof(uint32_t), 64u);
+    }
+    q->batch_active = false;
+    q->batch_active_atomic.store(false, std::memory_order_release);
+    q->batch_ops = 0u;
+    q->batch_has_compute = false;
+    q->batch_reads.clear();
+    q->batch_writes.clear();
+    q->hazards.reset_all();
+    cl_queue_reclaim_retired_locked(q, false);
+    return ok;
+}
+
+bool cl_queue_wait_idle_locked(NVGLCLQueueRec *q) {
+    if (!q) return true;
+    cl_queue_flush_batch_locked(q);
+    bool ok = true;
+    if (q->ioq) {
+        ok = nvgl_queue_wait_idle(q->ioq);
+    }
+    if (ok) {
         cl_queue_reset_cursors_locked(q);
+        q->stage_seq[0] = 0ull;
+        q->stage_seq[1] = 0ull;
+        cl_queue_reclaim_retired_locked(q, true);
     }
+    return ok;
 }
 
 void cl_queue_ensure_space_locked(NVGLCLQueueRec *q,
@@ -306,11 +513,34 @@ void cl_queue_ensure_space_locked(NVGLCLQueueRec *q,
     const size_t push_need = align_up(push_bytes, 64u);
     const size_t qmd_need = align_up(qmd_bytes, 256u);
     const size_t cbuf_need = align_up(cbuf_bytes, 256u);
-    if (q->push_off + push_need > q->push_buf.size ||
-        q->qmd_off + qmd_need > q->qmd_buf.size ||
-        q->cbuf_off + cbuf_need > q->cbuf_buf.size ||
-        q->tic_next + tic_slots > kTicPoolCount ||
-        q->tsc_next + tsc_slots > kTscPoolCount) {
+
+    if (q->batch_active) {
+        const size_t cur_pb_bytes = nvmtl_push_dwords(&q->batch_pb) * sizeof(uint32_t);
+        const size_t rem_pb_bytes =
+            (q->batch_pb.limit > q->batch_pb.cur)
+                ? static_cast<size_t>(q->batch_pb.limit - q->batch_pb.cur) * sizeof(uint32_t)
+                : 0u;
+        const bool need_flush =
+            (q->batch_ops >= kMaxBatchOps) ||
+            (q->batch_reads.count >= 300u) ||
+            (q->batch_writes.count >= 300u) ||
+            (rem_pb_bytes < push_need + 256u) ||
+            (q->batch_push_start + cur_pb_bytes + push_need + 256u > q->push_buf.size) ||
+            (q->qmd_off + qmd_need > q->qmd_buf.size) ||
+            (q->cbuf_off + cbuf_need > q->cbuf_buf.size) ||
+            (q->tic_next + tic_slots > kTicPoolCount) ||
+            (q->tsc_next + tsc_slots > kTscPoolCount);
+        if (need_flush) {
+            cl_queue_flush_batch_locked(q);
+        }
+    }
+
+    if (!q->batch_active &&
+        (q->push_off + push_need + 256u > q->push_buf.size ||
+         q->qmd_off + qmd_need > q->qmd_buf.size ||
+         q->cbuf_off + cbuf_need > q->cbuf_buf.size ||
+         q->tic_next + tic_slots > kTicPoolCount ||
+         q->tsc_next + tsc_slots > kTscPoolCount)) {
         cl_queue_wait_idle_locked(q);
     }
 }
@@ -324,6 +554,8 @@ bool cl_queue_alloc_slm_locked(NVGLCLQueueRec *q, size_t total_bytes) {
         cl_queue_wait_idle_locked(q);
         nvgl_buffer_free(&q->slm_buf);
         std::memset(&q->slm_buf, 0, sizeof(q->slm_buf));
+        q->emitted_slm_va = 0ull;
+        q->emitted_slm_per_tpc = 0ull;
     }
     if (!nvgl_buffer_alloc(q->dev->ioaccel_dev, total_bytes, true, false, &q->slm_buf)) {
         if (!nvgl_buffer_alloc(q->dev->ioaccel_dev, total_bytes, false, false, &q->slm_buf)) {
@@ -339,7 +571,7 @@ bool cl_queue_ensure_channel_init_locked(NVGLCLQueueRec *q) {
     if (q->channel_initialized && cur_gen == q->channel_reset_gen) {
         return true;
     }
-    if (q->push_off > 0) {
+    if (q->batch_active || q->push_off > 0) {
         cl_queue_wait_idle_locked(q);
     }
 
@@ -376,7 +608,9 @@ bool cl_queue_ensure_channel_init_locked(NVGLCLQueueRec *q) {
 
     const NVGLBuffer *reads[] = {&q->push_buf, &q->tic_pool, &q->tsc_pool, &q->zero_page};
     const NVGLBuffer *writes[] = {&q->slm_buf};
-    if (!nvgl_queue_submit_and_wait(q->ioq, &entry, 1u, reads, 4u, writes, 1u, kSubmitFlagsCompute)) {
+    const uint32_t init_flags = kSubmitFlagsComputeBase | NVMTL_SUBMIT_FLAG_SYSMEM_READ |
+                                (q->slm_buf.is_vram ? 0u : NVMTL_SUBMIT_FLAG_SYSMEM_WRITE);
+    if (!nvgl_queue_submit_and_wait(q->ioq, &entry, 1u, reads, 4u, writes, 1u, init_flags)) {
         NVGL_LOG("CL compute channel_init GPU submit FAILED");
         return false;
     }
@@ -385,6 +619,8 @@ bool cl_queue_ensure_channel_init_locked(NVGLCLQueueRec *q) {
     q->channel_reset_gen = cur_gen;
     q->slm_per_warp = per_warp;
     q->slm_per_tpc = per_tpc;
+    q->emitted_slm_va = q->slm_buf.gpu_va;
+    q->emitted_slm_per_tpc = per_tpc;
     cl_queue_reset_cursors_locked(q);
     q->need_icache_inval = true;
     NVGL_LOG("CL compute channel initialized (compute=0x%04x, copy=0x%04x, reset_gen=%u)",
@@ -404,15 +640,28 @@ bool cl_queue_ensure_slm_locked(NVGLCLQueueRec *q,
                                   &per_warp, &per_tpc, &total)) {
         return false;
     }
-    if (total > q->slm_buf.size || per_warp > q->slm_per_warp || per_tpc > q->slm_per_tpc) {
-        if (total > q->slm_buf.size) {
-            if (!cl_queue_alloc_slm_locked(q, static_cast<size_t>(total))) {
+    if (total > q->slm_buf.size) {
+        if (!cl_queue_alloc_slm_locked(q, static_cast<size_t>(total))) {
+            return false;
+        }
+    }
+    if (per_warp > q->slm_per_warp) q->slm_per_warp = per_warp;
+    if (per_tpc > q->slm_per_tpc) q->slm_per_tpc = per_tpc;
+    if (q->slm_buf.gpu_va != q->emitted_slm_va || q->slm_per_tpc > q->emitted_slm_per_tpc) {
+        if (out_need_emit) *out_need_emit = true;
+    }
+    return true;
+}
+
+bool cl_queue_ensure_stage_bufs_locked(NVGLCLQueueRec *q) {
+    if (!q || !q->dev) return false;
+    for (int i = 0; i < 2; ++i) {
+        if (!q->stage_buf[i].ioaccel_res) {
+            if (!nvgl_buffer_alloc(q->dev->ioaccel_dev, kClStageBufBytes, false, false, &q->stage_buf[i])) {
                 return false;
             }
+            q->stage_seq[i] = 0ull;
         }
-        q->slm_per_warp = per_warp;
-        q->slm_per_tpc = per_tpc;
-        if (out_need_emit) *out_need_emit = true;
     }
     return true;
 }
@@ -467,7 +716,14 @@ void cl_queue_attach_fence_locked(NVGLCLQueueRec *q, NVGLFenceRec *fence, bool a
     if (!fence) return;
     const uint64_t now = mach_absolute_time();
     fence->cl_queue = q;
-    fence->seq = already_complete ? 0ull : q->last_seq;
+    const uint64_t cur_sub = q->ioq ? nvgl_queue_get_submitted_seq(q->ioq) : q->last_seq;
+    if (already_complete) {
+        fence->seq = 0ull;
+    } else if (q->batch_active) {
+        fence->seq = cur_sub + 1ull;
+    } else {
+        fence->seq = cur_sub;
+    }
     fence->timestamps[2] = now;  // QUEUED
     fence->timestamps[3] = now;  // SUBMIT
     fence->timestamps[0] = now;  // START
@@ -476,7 +732,7 @@ void cl_queue_attach_fence_locked(NVGLCLQueueRec *q, NVGLFenceRec *fence, bool a
         fence->status = 3u;
         fence->signaled = true;
     } else {
-        fence->status = 1u;
+        fence->status = q->batch_active ? 0u : 1u;
         fence->signaled = false;
     }
 }
@@ -524,103 +780,156 @@ bool ensure_cl_buffer_gpu(NVGLBufferRec *b) {
 }
 
 // Download a contiguous range [offset, offset + len) from a GPU buffer (sysmem or VRAM) to CPU pointer.
+// Uses persistent 2-slot 8 MiB ping-pong staging buffers so PCIe DMA overlaps CPU memcpy with zero kernel allocs.
 bool cl_download_gpu_buf_range_locked(NVGLCLQueueRec *q,
                                       const NVGLBuffer *gpu_buf,
                                       size_t offset,
                                       void *dst_cpu,
                                       size_t len) {
     if (!q || !gpu_buf || !dst_cpu || len == 0) return true;
-    cl_queue_wait_idle_locked(q);
+    cl_queue_flush_batch_locked(q);
     if (gpu_buf->cpu_ptr && !gpu_buf->is_vram) {
+        cl_queue_wait_idle_locked(q);
         std::memcpy(dst_cpu, reinterpret_cast<const uint8_t *>(gpu_buf->cpu_ptr) + offset, len);
         return true;
     }
-    if (!cl_queue_ensure_channel_init_locked(q)) return false;
-
-    NVGLBuffer stage {};
-    const size_t alloc_sz = align_up(len < 256u ? 256u : len, 256u);
-    if (!nvgl_device_pool_alloc(q->dev, alloc_sz, &stage)) {
+    if (!cl_queue_ensure_channel_init_locked(q) || !cl_queue_ensure_stage_bufs_locked(q)) {
         return false;
     }
-    cl_queue_ensure_space_locked(q, 256u, 0, 0, 0, 0);
 
-    NVMTLPushBuf pb {};
-    nvmtl_push_init(&pb,
-                    reinterpret_cast<uint32_t *>(reinterpret_cast<uint8_t *>(q->push_buf.cpu_ptr) + q->push_off),
-                    (q->push_buf.size - q->push_off) / sizeof(uint32_t),
-                    q->push_buf.gpu_va + q->push_off);
+    auto *dst = static_cast<uint8_t *>(dst_cpu);
+    const size_t nchunks = (len + kClStageBufBytes - 1u) / kClStageBufBytes;
 
-    bool ok = nvmtl_emit_copy_buffer(&q->dev->hw_info, &pb, gpu_buf->gpu_va + offset, stage.gpu_va, len) &&
-              nvmtl_emit_copy_barrier(&q->dev->hw_info, &pb);
-    if (ok) {
-        NVMTLGpfifoWireEntry entry {};
-        entry.gpu_va = pb.gpu_va;
-        entry.dword_count = static_cast<uint32_t>(nvmtl_push_dwords(&pb));
-        entry.flags = NVMTL_GPFIFO_FLAG_SYNC;
+    auto issue_chunk = [&](size_t ci, uint32_t slot) -> uint64_t {
+        if (q->stage_seq[slot] != 0ull) {
+            if (!nvgl_queue_wait_seq(q->ioq, q->stage_seq[slot])) return 0ull;
+            q->stage_seq[slot] = 0ull;
+        }
+        cl_queue_ensure_space_locked(q, 512u, 0, 0, 0, 0);
+        const size_t pos = ci * kClStageBufBytes;
+        const size_t clen = std::min<size_t>(kClStageBufBytes, len - pos);
+        NVMTLPushBuf pb {};
+        nvmtl_push_init(&pb,
+                        reinterpret_cast<uint32_t *>(reinterpret_cast<uint8_t *>(q->push_buf.cpu_ptr) + q->push_off),
+                        (q->push_buf.size - q->push_off) / sizeof(uint32_t),
+                        q->push_buf.gpu_va + q->push_off);
+        if (!nvmtl_emit_copy_buffer(&q->dev->hw_info, &pb, gpu_buf->gpu_va + offset + pos, q->stage_buf[slot].gpu_va, clen) ||
+            !nvmtl_emit_copy_barrier(&q->dev->hw_info, &pb)) {
+            return 0ull;
+        }
+        const size_t dw = nvmtl_push_dwords(&pb);
+        NVMTLGpfifoWireEntry entry {pb.gpu_va, static_cast<uint32_t>(dw), NVMTL_GPFIFO_FLAG_SYNC};
         const NVGLBuffer *reads[] = {&q->push_buf, gpu_buf};
-        const NVGLBuffer *writes[] = {&stage};
-        ok = nvgl_queue_submit_and_wait(q->ioq, &entry, 1u, reads, 2u, writes, 1u, kSubmitFlagsCompute);
-        cl_queue_reset_cursors_locked(q);
+        const NVGLBuffer *writes[] = {&q->stage_buf[slot]};
+        const uint64_t seq = nvgl_queue_submit_async(q->ioq, &entry, 1u, reads, 2u, writes, 1u, kSubmitFlagsCompute);
+        if (seq == 0ull) return 0ull;
+        q->last_seq = seq;
+        q->stage_seq[slot] = seq;
+        q->push_off += align_up(dw * sizeof(uint32_t), 64u);
+        return seq;
+    };
+
+    uint32_t slot0 = q->stage_next;
+    q->stage_next ^= 1u;
+    uint64_t cur_seq = issue_chunk(0u, slot0);
+    if (cur_seq == 0ull) return false;
+    uint32_t cur_slot = slot0;
+
+    for (size_t ci = 0; ci < nchunks; ++ci) {
+        uint32_t next_slot = 0u;
+        uint64_t next_seq = 0ull;
+        if (ci + 1u < nchunks) {
+            next_slot = q->stage_next;
+            q->stage_next ^= 1u;
+            // Avoid cl_queue_wait_idle_locked inside issue_chunk while cur_slot is in flight unless needed
+            next_seq = issue_chunk(ci + 1u, next_slot);
+            if (next_seq == 0ull) return false;
+        }
+        if (q->stage_seq[cur_slot] != 0ull) {
+            if (!nvgl_queue_wait_seq(q->ioq, cur_seq)) return false;
+            q->stage_seq[cur_slot] = 0ull;
+        }
+        const size_t pos = ci * kClStageBufBytes;
+        const size_t clen = std::min<size_t>(kClStageBufBytes, len - pos);
+        std::memcpy(dst + pos, q->stage_buf[cur_slot].cpu_ptr, clen);
+        cur_slot = next_slot;
+        cur_seq = next_seq;
     }
-    if (ok && stage.cpu_ptr) {
-        std::memcpy(dst_cpu, stage.cpu_ptr, len);
-    }
-    nvgl_device_pool_recycle(q->dev, stage);
-    return ok;
+    return true;
 }
 
 // Upload a contiguous range from CPU pointer to a GPU buffer (sysmem or VRAM) at [offset, offset + len).
+// Uses persistent 2-slot 8 MiB ping-pong staging buffers so CPU memcpy overlaps PCIe Copy Engine DMA.
 bool cl_upload_gpu_buf_range_locked(NVGLCLQueueRec *q,
                                     const NVGLBuffer *gpu_buf,
                                     size_t offset,
                                     const void *src_cpu,
-                                    size_t len) {
+                                    size_t len,
+                                    bool async_ok = false) {
     if (!q || !gpu_buf || !src_cpu || len == 0) return true;
-    cl_queue_wait_idle_locked(q);
+    cl_queue_flush_batch_locked(q);
     if (gpu_buf->cpu_ptr && !gpu_buf->is_vram) {
+        cl_queue_wait_idle_locked(q);
         std::memcpy(reinterpret_cast<uint8_t *>(gpu_buf->cpu_ptr) + offset, src_cpu, len);
         return true;
     }
-    if (!cl_queue_ensure_channel_init_locked(q)) return false;
-
-    NVGLBuffer stage {};
-    const size_t alloc_sz = align_up(len < 256u ? 256u : len, 256u);
-    if (!nvgl_device_pool_alloc(q->dev, alloc_sz, &stage)) {
+    if (!cl_queue_ensure_channel_init_locked(q) || !cl_queue_ensure_stage_bufs_locked(q)) {
         return false;
     }
-    std::memcpy(stage.cpu_ptr, src_cpu, len);
-    cl_queue_ensure_space_locked(q, 256u, 0, 0, 0, 0);
 
-    NVMTLPushBuf pb {};
-    nvmtl_push_init(&pb,
-                    reinterpret_cast<uint32_t *>(reinterpret_cast<uint8_t *>(q->push_buf.cpu_ptr) + q->push_off),
-                    (q->push_buf.size - q->push_off) / sizeof(uint32_t),
-                    q->push_buf.gpu_va + q->push_off);
+    const auto *src = static_cast<const uint8_t *>(src_cpu);
+    const uint32_t up_flags = kSubmitFlagsComputeBase | NVMTL_SUBMIT_FLAG_SYSMEM_READ;
+    uint64_t final_seq = 0ull;
 
-    bool ok = nvmtl_emit_copy_buffer(&q->dev->hw_info, &pb, stage.gpu_va, gpu_buf->gpu_va + offset, len) &&
-              nvmtl_emit_copy_barrier(&q->dev->hw_info, &pb);
-    if (ok) {
-        NVMTLGpfifoWireEntry entry {};
-        entry.gpu_va = pb.gpu_va;
-        entry.dword_count = static_cast<uint32_t>(nvmtl_push_dwords(&pb));
-        entry.flags = NVMTL_GPFIFO_FLAG_SYNC;
-        const NVGLBuffer *reads[] = {&q->push_buf, &stage};
+    for (size_t pos = 0; pos < len; pos += kClStageBufBytes) {
+        const size_t clen = std::min<size_t>(kClStageBufBytes, len - pos);
+        const uint32_t slot = q->stage_next;
+        q->stage_next ^= 1u;
+        if (q->stage_seq[slot] != 0ull) {
+            if (!nvgl_queue_wait_seq(q->ioq, q->stage_seq[slot])) return false;
+            q->stage_seq[slot] = 0ull;
+        }
+        std::memcpy(q->stage_buf[slot].cpu_ptr, src + pos, clen);
+
+        cl_queue_ensure_space_locked(q, 512u, 0, 0, 0, 0);
+        NVMTLPushBuf pb {};
+        nvmtl_push_init(&pb,
+                        reinterpret_cast<uint32_t *>(reinterpret_cast<uint8_t *>(q->push_buf.cpu_ptr) + q->push_off),
+                        (q->push_buf.size - q->push_off) / sizeof(uint32_t),
+                        q->push_buf.gpu_va + q->push_off);
+        if (!nvmtl_emit_copy_buffer(&q->dev->hw_info, &pb, q->stage_buf[slot].gpu_va, gpu_buf->gpu_va + offset + pos, clen) ||
+            !nvmtl_emit_copy_barrier(&q->dev->hw_info, &pb)) {
+            return false;
+        }
+        const size_t dw = nvmtl_push_dwords(&pb);
+        NVMTLGpfifoWireEntry entry {pb.gpu_va, static_cast<uint32_t>(dw), NVMTL_GPFIFO_FLAG_SYNC};
+        const NVGLBuffer *reads[] = {&q->push_buf, &q->stage_buf[slot]};
         const NVGLBuffer *writes[] = {gpu_buf};
-        ok = nvgl_queue_submit_and_wait(q->ioq, &entry, 1u, reads, 2u, writes, 1u, kSubmitFlagsCompute);
-        cl_queue_reset_cursors_locked(q);
+        const uint64_t seq = nvgl_queue_submit_async(q->ioq, &entry, 1u, reads, 2u, writes, 1u, up_flags);
+        if (seq == 0ull) return false;
+        q->last_seq = seq;
+        q->stage_seq[slot] = seq;
+        q->push_off += align_up(dw * sizeof(uint32_t), 64u);
+        final_seq = seq;
     }
-    nvgl_device_pool_recycle(q->dev, stage);
-    return ok;
+
+    if (!async_ok && final_seq != 0ull) {
+        if (!nvgl_queue_wait_seq(q->ioq, final_seq)) return false;
+        q->stage_seq[0] = 0ull;
+        q->stage_seq[1] = 0ull;
+    }
+    return true;
 }
 
-// Allocate or promote large OpenCL device buffers (>= 64 KiB) into RTX GDDR6 VRAM (336 GB/s vs ~12 GB/s PCIe).
+// Allocate or promote ALL non-host-transfer OpenCL device buffers (including < 64 KiB atomic counters,
+// histograms, and material tables) into RTX GDDR6 VRAM + L2 cache (336 GB/s vs uncached PCIe sysmem).
 bool ensure_cl_buffer_gpu_on_queue_locked(NVGLCLQueueRec *q, NVGLBufferRec *b) {
     if (!b) return false;
     if (!q || !q->dev) {
         return ensure_cl_buffer_gpu(b);
     }
     NVGLDeviceRec *dev = q->dev;
-    constexpr size_t kClVramThreshold = 65536u;
+    constexpr size_t kClVramThreshold = 1u;
 
     if (!b->gpu_valid && b->gl_state && rd_u8(b->gl_state, 0x1F) == 0u) {
         const uint64_t ds = rd_u64(b->gl_state, 0x10);
@@ -637,7 +946,7 @@ bool ensure_cl_buffer_gpu_on_queue_locked(NVGLCLQueueRec *q, NVGLBufferRec *b) {
                 const uint32_t dirty = b->gl_plugin_data ? rd_u32(b->gl_plugin_data, 0x00) : 0x5u;
                 void *src_data = rd_ptr(b->gl_state, 0x00);
                 if (src_data && dirty != 0u) {
-                    cl_upload_gpu_buf_range_locked(q, &b->gpu_buf, 0u, src_data, want_size);
+                    cl_upload_gpu_buf_range_locked(q, &b->gpu_buf, 0u, src_data, want_size, false);
                 }
                 if (b->gl_plugin_data) {
                     const uint32_t zero = 0u;
@@ -652,7 +961,7 @@ bool ensure_cl_buffer_gpu_on_queue_locked(NVGLCLQueueRec *q, NVGLBufferRec *b) {
         return false;
     }
 
-    // Promote large sysmem CL buffers (e.g. created via CL_MEM_COPY_HOST_PTR -> gldLoadBuffer) into GDDR6 VRAM once.
+    // Promote sysmem CL device buffers (e.g. created via CL_MEM_COPY_HOST_PTR -> gldLoadBuffer) into GDDR6 VRAM once.
     if (!b->gpu_buf.is_vram && b->size >= kClVramThreshold && b->dynamic_writes == 0u &&
         (!b->gl_state || rd_u8(b->gl_state, 0x1F) == 0u) &&
         !nvgl_device_resource_is_busy(dev, b->gpu_buf.resource_id)) {
@@ -674,8 +983,11 @@ bool ensure_cl_buffer_gpu_on_queue_locked(NVGLCLQueueRec *q, NVGLBufferRec *b) {
                                                 NVMTL_GPFIFO_FLAG_SYNC};
                     const NVGLBuffer *reads[] = {&q->push_buf, &b->gpu_buf};
                     const NVGLBuffer *writes[] = {&vbuf};
-                    copied = nvgl_queue_submit_and_wait(q->ioq, &entry, 1u, reads, 2u, writes, 1u, kSubmitFlagsCompute);
-                    cl_queue_reset_cursors_locked(q);
+                    const uint32_t promo_flags = kSubmitFlagsComputeBase | NVMTL_SUBMIT_FLAG_SYSMEM_READ;
+                    copied = nvgl_queue_submit_and_wait(q->ioq, &entry, 1u, reads, 2u, writes, 1u, promo_flags);
+                    if (copied) {
+                        cl_queue_reset_cursors_locked(q);
+                    }
                 }
                 if (copied) {
                     NVGLBuffer old_buf = b->gpu_buf;
@@ -876,7 +1188,7 @@ void ensure_cl_texture_loaded(NVGLTextureRec *tex) {
         }
         size_t bytes = static_cast<size_t>(new_layout.size_bytes);
         if (bytes < 4096u) bytes = 4096u;
-        const bool try_vram = (bytes >= 65536u);
+        const bool try_vram = true;
         tex->gpu_valid = nvgl_buffer_alloc(dev->ioaccel_dev, bytes, try_vram, false, &tex->gpu_buf);
         if (!tex->gpu_valid && try_vram) {
             tex->gpu_valid = nvgl_buffer_alloc(dev->ioaccel_dev, bytes, false, false, &tex->gpu_buf);
@@ -1251,6 +1563,7 @@ void clear_program_state_locked(NVGLCLProgramRec *prog) {
         prog->build_log = nullptr;
     }
     prog->mtlb.reset();
+    prog->var_cache.reset();
     if (prog->cfg) {
         prog->cfg->binary_data = nullptr;
         prog->cfg->kernels = nullptr;
@@ -1283,6 +1596,7 @@ bool populate_program_from_metallib_locked(NVGLCLProgramRec *prog,
 
     auto blob = std::make_shared<std::vector<uint8_t>>(mtlb_bytes, mtlb_bytes + mtlb_size);
     prog->mtlb = std::move(blob);
+    prog->var_cache = std::make_shared<NVGLCLProgramVariantCache>();
     prog->kernels = kernels;
     prog->num_kernels = num_kernels;
 
@@ -1392,6 +1706,7 @@ struct CLDispatchPlan {
 void choose_default_local_size(uint32_t work_dim,
                                const size_t gsize[3],
                                size_t max_wg,
+                               bool allow_nonuniform,
                                size_t out_lsize[3]) {
     out_lsize[0] = 1;
     out_lsize[1] = 1;
@@ -1408,8 +1723,9 @@ void choose_default_local_size(uint32_t work_dim,
 
     if (work_dim == 1u) {
         size_t l0 = largest_divisor(gsize[0], cap);
-        if (l0 < 32u && gsize[0] > cap) {
-            l0 = std::min<size_t>(cap, 64u);
+        if ((l0 < 32u || (allow_nonuniform && (l0 & 31u) != 0u)) && gsize[0] > 32u) {
+            l0 = std::min<size_t>(cap & ~31ull, gsize[0] >= 256u ? 256u : ((gsize[0] + 31u) & ~31ull));
+            if (l0 < 32u) l0 = std::min<size_t>(cap, 32u);
         }
         out_lsize[0] = l0;
         return;
@@ -1417,21 +1733,94 @@ void choose_default_local_size(uint32_t work_dim,
     if (work_dim == 2u) {
         size_t target_x = (cap >= 256u) ? 16u : 8u;
         size_t l0 = largest_divisor(gsize[0], std::min<size_t>(cap, target_x * 2u));
-        if (l0 == 1u && gsize[0] > 16u) l0 = 16u;
+        if ((l0 < 8u || (allow_nonuniform && l0 < target_x)) && gsize[0] >= target_x) {
+            l0 = target_x;
+        }
         size_t rem = cap / l0;
         size_t l1 = largest_divisor(gsize[1], rem);
-        if (l1 == 1u && gsize[1] > 16u && rem >= 16u) l1 = 16u;
+        if ((l1 < 4u || (allow_nonuniform && l0 * l1 < 64u)) && gsize[1] >= 8u && rem >= 8u) {
+            l1 = std::min<size_t>(rem, (l0 >= 16u) ? 16u : 8u);
+        }
         out_lsize[0] = l0;
         out_lsize[1] = l1;
         return;
     }
     // 3D
     size_t l0 = largest_divisor(gsize[0], std::min<size_t>(cap, 8u));
+    if (allow_nonuniform && l0 < 8u && gsize[0] >= 8u && cap >= 8u) l0 = 8u;
     size_t l1 = largest_divisor(gsize[1], std::min<size_t>(cap / l0, 8u));
+    if (allow_nonuniform && l1 < 4u && gsize[1] >= 4u && (cap / l0) >= 4u) l1 = std::min<size_t>(cap / l0, 8u);
     size_t l2 = largest_divisor(gsize[2], std::min<size_t>(cap / (l0 * l1), 4u));
+    if (allow_nonuniform && l2 < 2u && gsize[2] >= 2u && (cap / (l0 * l1)) >= 2u) l2 = std::min<size_t>(cap / (l0 * l1), 4u);
     out_lsize[0] = l0;
     out_lsize[1] = l1;
     out_lsize[2] = std::min<size_t>(l2, 64u);
+}
+
+// Exact port of NVMTLEncoders.mm combineThreadgroups (2x-3x SM occupancy when compiler proves global-ID-only)
+void combine_cl_threadgroups(size_t groups[3],
+                             size_t threads[3],
+                             const size_t grid[3],
+                             const NVAirShaderResult *res,
+                             uint32_t tpcs,
+                             size_t max_threads) {
+    if (!res ||
+        !res->reflection.can_pair_threadgroups ||
+        res->reflection.has_fixed_workgroup_size ||
+        res->smem_size ||
+        res->smem_scratch_per_thread ||
+        res->num_control_barriers ||
+        !tpcs ||
+        !res->max_warps_per_sm ||
+        grid[0] < threads[0] ||
+        grid[1] < threads[1]) {
+        return;
+    }
+    const size_t lanes = threads[0] * threads[1];
+    const uint64_t wave = 2ull * tpcs * res->max_warps_per_sm;
+    if (lanes < 32u) {
+        if ((grid[0] % threads[0]) != 0u ||
+            (grid[1] % threads[1]) != 0u ||
+            (32u % lanes) != 0u ||
+            (grid[0] * grid[1]) / 32u < wave ||
+            max_threads < 32u) {
+            return;
+        }
+        if (res->reflection.num_bindings > NVAIR_MAX_BINDINGS) return;
+        for (uint32_t i = 0; i < res->reflection.num_bindings; ++i) {
+            if (res->reflection.bindings[i].kind == NVAIR_BINDING_THREADGROUP) return;
+        }
+        const size_t target =
+            (max_threads >= 64u && res->local_size[0] >= 64u && res->max_warps_per_sm >= 2u) ? 64u : 32u;
+        size_t x = 1u, y = 1u;
+        while (x * lanes < target && (groups[0] % (2u * x)) == 0u) x *= 2u;
+        while (x * y * lanes < target && (groups[1] % (2u * y)) == 0u) y *= 2u;
+        if (x * y * lanes >= 32u && x * y * lanes <= res->local_size[0]) {
+            groups[0] /= x;
+            groups[1] /= y;
+            threads[0] *= x;
+            threads[1] *= y;
+        }
+        return;
+    }
+    if (lanes != 32u || threads[2] != 1u || groups[0] * groups[1] < wave) return;
+    for (unsigned factor : {2u, 3u}) {
+        const size_t new_lanes = lanes * factor;
+        if (factor > res->max_warps_per_sm || new_lanes > max_threads || new_lanes > res->local_size[0] ||
+            new_lanes > 1024u) {
+            return;
+        }
+        if (threads[1] == 1u && (grid[0] % (factor * threads[0])) == 0u) {
+            groups[0] /= factor;
+            threads[0] *= factor;
+            return;
+        }
+        if ((grid[1] % (factor * threads[1])) == 0u) {
+            groups[1] /= factor;
+            threads[1] *= factor;
+            return;
+        }
+    }
 }
 
 // ============================================================================
@@ -1505,98 +1894,120 @@ NVMTLSamplerDesc sampler_desc_from_cl_mask(uint32_t mask) {
 }
 
 // ============================================================================
-// Kernel Variant Compilation & Code Upload
+// Device GDDR6 VRAM Shader Slab & Program-Level Variant Cache
 // ============================================================================
 
-void destroy_kernel_variant(NVGLCLKernelVariant &v) {
-    if (v.code_buf.ioaccel_res) {
-        nvgl_buffer_free(&v.code_buf);
-        std::memset(&v.code_buf, 0, sizeof(v.code_buf));
-    }
-    if (v.rodata_buf.ioaccel_res) {
-        nvgl_buffer_free(&v.rodata_buf);
-        std::memset(&v.rodata_buf, 0, sizeof(v.rodata_buf));
-    }
-    if (v.res) {
-        nvair_result_destroy(v.res);
-        v.res = nullptr;
-    }
-    v.valid = false;
-}
-
-bool upload_variant_code(NVGLDeviceRec *dev, NVGLCLKernelVariant &v) {
-    if (!dev || !v.res || !v.res->code || v.res->code_size == 0u) {
+bool dev_alloc_cl_shader_slab(NVGLDeviceRec *dev,
+                              size_t bytes,
+                              size_t align,
+                              NVGLBuffer *out_slab,
+                              uint64_t *out_va,
+                              size_t *out_off) {
+    if (!dev || !dev->ioaccel_dev || !out_slab || !out_va || !out_off || bytes == 0u) {
         return false;
     }
-    // Turing+ SM I-cache hardware prefetcher fetches up to 2 KiB past EXIT; add a mapped 4 KiB guard tail
-    // (matching nvgl_objects.cpp and Mesa NVK) to prevent async MMU prefetch page faults (RC 31).
-    const size_t code_alloc = align_up(v.res->code_size + 4096u, 4096u);
-    if (!nvgl_buffer_alloc(dev->ioaccel_dev, code_alloc, false, false, &v.code_buf)) {
-        return false;
-    }
-    std::memset(v.code_buf.cpu_ptr, 0, code_alloc);
-    std::memcpy(v.code_buf.cpu_ptr, v.res->code, v.res->code_size);
-    g_cl_code_gen.fetch_add(1u, std::memory_order_release);
-
-    if (v.res->rodata && v.res->rodata_size > 0u) {
-        const size_t ro_alloc = align_up(std::max<size_t>(v.res->rodata_size, 256u), 256u);
-        if (!nvgl_buffer_alloc(dev->ioaccel_dev, ro_alloc, false, false, &v.rodata_buf)) {
-            nvgl_buffer_free(&v.code_buf);
-            std::memset(&v.code_buf, 0, sizeof(v.code_buf));
+    ScopedMutex guard(&dev->cl_slab_lock);
+    size_t off = align_up(dev->cl_shader_slab_off, align ? align : 256u);
+    if (dev->cl_shader_slab_count == 0u ||
+        off + bytes > dev->cl_shader_slabs[dev->cl_shader_slab_count - 1u].size) {
+        if (dev->cl_shader_slab_count >= 32u) {
             return false;
         }
-        std::memset(v.rodata_buf.cpu_ptr, 0, ro_alloc);
-        std::memcpy(v.rodata_buf.cpu_ptr, v.res->rodata, v.res->rodata_size);
+        const size_t slab_sz = std::max<size_t>(kClShaderSlabBytes, align_up(bytes, 4096u));
+        NVGLBuffer slab {};
+        if (!nvgl_buffer_alloc(dev->ioaccel_dev, slab_sz, true, false, &slab)) {
+            return false;
+        }
+        dev->cl_shader_slabs[dev->cl_shader_slab_count++] = slab;
+        dev->cl_shader_slab_off = 0u;
+        off = 0u;
     }
+    const NVGLBuffer &cur = dev->cl_shader_slabs[dev->cl_shader_slab_count - 1u];
+    *out_slab = cur;
+    *out_va = cur.gpu_va + off;
+    *out_off = off;
+    dev->cl_shader_slab_off = off + bytes;
     return true;
 }
 
-NVGLCLKernelVariant *get_or_compile_variant_locked(NVGLCLKernelRec *kern,
-                                                   const uint16_t req_wg[3],
-                                                   bool nonuniform,
-                                                   bool disable_smem_scratch,
-                                                   bool *out_compiled_new) {
+bool ensure_variant_uploaded_on_queue_locked(NVGLCLQueueRec *q, const std::shared_ptr<NVGLCLCompiledVariant> &v) {
+    if (!q || !q->dev || !v || !v->res || !v->res->code || v->res->code_size == 0u) {
+        return false;
+    }
+    if (v->uploaded.load(std::memory_order_acquire)) {
+        return v->code_va != 0ull;
+    }
+    ScopedMutex uguard(&v->upload_lock);
+    if (v->uploaded.load(std::memory_order_acquire)) {
+        return v->code_va != 0ull;
+    }
+
+    NVGLDeviceRec *dev = q->dev;
+    // Turing+ SM I-cache hardware prefetcher fetches up to 2 KiB past EXIT; add a mapped 4 KiB zero guard tail.
+    const size_t code_alloc = align_up(v->res->code_size + 4096u, 4096u);
+    const size_t ro_alloc =
+        (v->res->rodata && v->res->rodata_size > 0u) ? align_up(std::max<size_t>(v->res->rodata_size, 256u), 256u) : 0u;
+
+    NVGLBuffer code_slab {}, ro_slab {};
+    uint64_t code_va = 0ull, ro_va = 0ull;
+    size_t code_off = 0u, ro_off = 0u;
+    bool slab_ok = dev_alloc_cl_shader_slab(dev, code_alloc, 4096u, &code_slab, &code_va, &code_off);
+    if (slab_ok && ro_alloc > 0u) {
+        slab_ok = dev_alloc_cl_shader_slab(dev, ro_alloc, 256u, &ro_slab, &ro_va, &ro_off);
+    }
+
+    if (slab_ok) {
+        std::vector<uint8_t> code_padded(code_alloc, 0u);
+        std::memcpy(code_padded.data(), v->res->code, v->res->code_size);
+        bool up_ok = cl_upload_gpu_buf_range_locked(q, &code_slab, code_off, code_padded.data(), code_alloc, false);
+        if (up_ok && ro_alloc > 0u) {
+            std::vector<uint8_t> ro_padded(ro_alloc, 0u);
+            std::memcpy(ro_padded.data(), v->res->rodata, v->res->rodata_size);
+            up_ok = cl_upload_gpu_buf_range_locked(q, &ro_slab, ro_off, ro_padded.data(), ro_alloc, false);
+        }
+        if (up_ok) {
+            v->is_slab_backed = true;
+            v->code_buf = code_slab;
+            v->code_va = code_va;
+            v->rodata_buf = ro_slab;
+            v->rodata_va = ro_va;
+            g_cl_code_gen.fetch_add(1u, std::memory_order_release);
+            v->uploaded.store(true, std::memory_order_release);
+            return true;
+        }
+    }
+
+    // Fallback to dedicated sysmem allocation if VRAM shader slab is exhausted
+    if (!nvgl_buffer_alloc(dev->ioaccel_dev, code_alloc, false, false, &v->code_buf)) {
+        return false;
+    }
+    std::memset(v->code_buf.cpu_ptr, 0, code_alloc);
+    std::memcpy(v->code_buf.cpu_ptr, v->res->code, v->res->code_size);
+    v->code_va = v->code_buf.gpu_va;
+    if (ro_alloc > 0u) {
+        if (!nvgl_buffer_alloc(dev->ioaccel_dev, ro_alloc, false, false, &v->rodata_buf)) {
+            nvgl_buffer_free(&v->code_buf);
+            std::memset(&v->code_buf, 0, sizeof(v->code_buf));
+            v->code_va = 0ull;
+            return false;
+        }
+        std::memset(v->rodata_buf.cpu_ptr, 0, ro_alloc);
+        std::memcpy(v->rodata_buf.cpu_ptr, v->res->rodata, v->res->rodata_size);
+        v->rodata_va = v->rodata_buf.gpu_va;
+    }
+    v->is_slab_backed = false;
+    g_cl_code_gen.fetch_add(1u, std::memory_order_release);
+    v->uploaded.store(true, std::memory_order_release);
+    return true;
+}
+
+std::shared_ptr<NVGLCLCompiledVariant> get_or_compile_variant(NVGLCLKernelRec *kern,
+                                                              bool nonuniform,
+                                                              bool disable_smem_scratch,
+                                                              uint16_t max_threads_override,
+                                                              bool *out_compiled_new) {
     if (out_compiled_new) *out_compiled_new = false;
-    if (!kern || !kern->sg || !kern->sg->dev || !kern->mtlb || kern->mtlb->empty()) {
-        return nullptr;
-    }
-
-    // 1. Check cache for an existing compatible variant.
-    for (uint32_t i = 0; i < kMaxKernelVariants; ++i) {
-        NVGLCLKernelVariant &v = kern->variants[i];
-        if (!v.valid || !v.res || v.nonuniform != nonuniform ||
-            v.disable_smem_scratch != disable_smem_scratch) continue;
-        if (!v.res->reflection.has_fixed_workgroup_size) {
-            if (nvair_workgroup_fits(&v.res->reflection, req_wg[0], req_wg[1], req_wg[2])) {
-                const uint32_t warps = (nvair_workgroup_threads(req_wg[0], req_wg[1], req_wg[2]) + 31u) / 32u;
-                if (v.res->max_warps_per_sm >= warps) {
-                    return &v;
-                }
-            }
-        } else if (v.res->reflection.workgroup_size[0] == req_wg[0] &&
-                   v.res->reflection.workgroup_size[1] == req_wg[1] &&
-                   v.res->reflection.workgroup_size[2] == req_wg[2]) {
-            return &v;
-        }
-    }
-
-    // 2. Pick a cache slot (prefer empty slot; otherwise evict slots 1..7, keeping slot 0).
-    uint32_t slot = kMaxKernelVariants;
-    for (uint32_t i = 0; i < kMaxKernelVariants; ++i) {
-        if (!kern->variants[i].valid) {
-            slot = i;
-            break;
-        }
-    }
-    if (slot == kMaxKernelVariants) {
-        slot = kern->next_evict;
-        kern->next_evict = (kern->next_evict + 1u >= kMaxKernelVariants) ? 1u : (kern->next_evict + 1u);
-        destroy_kernel_variant(kern->variants[slot]);
-    }
-
-    NVGLDeviceRec *dev = kern->sg->dev;
-    NVAirCompiler *air = nvgl_device_get_air_compiler(dev);
-    if (!air) {
+    if (!kern || !kern->sg || !kern->sg->dev || !kern->mtlb || kern->mtlb->empty() || !kern->var_cache) {
         return nullptr;
     }
 
@@ -1605,6 +2016,27 @@ NVGLCLKernelVariant *get_or_compile_variant_locked(NVGLCLKernelRec *kern,
         wg_ov[0] = static_cast<uint16_t>(kern->info.reqd_work_group_size[0]);
         wg_ov[1] = static_cast<uint16_t>(kern->info.reqd_work_group_size[1]);
         wg_ov[2] = static_cast<uint16_t>(kern->info.reqd_work_group_size[2]);
+    }
+
+    // 1. Check program-level in-memory SASS cache by exact compile key (zero recompile & zero eviction).
+    {
+        ScopedMutex cguard(&kern->var_cache->lock);
+        for (const auto &v : kern->var_cache->variants) {
+            if (v && v->res &&
+                v->nonuniform == nonuniform &&
+                v->disable_smem_scratch == disable_smem_scratch &&
+                v->max_threads_override == max_threads_override &&
+                v->wg_ov[0] == wg_ov[0] && v->wg_ov[1] == wg_ov[1] && v->wg_ov[2] == wg_ov[2] &&
+                v->kernel_name == kern->info.name) {
+                return v;
+            }
+        }
+    }
+
+    NVGLDeviceRec *dev = kern->sg->dev;
+    NVAirCompiler *air = nvgl_device_get_air_compiler(dev);
+    if (!air) {
+        return nullptr;
     }
 
     NVAirShaderResult *res = nullptr;
@@ -1618,51 +2050,51 @@ NVGLCLKernelVariant *get_or_compile_variant_locked(NVGLCLKernelRec *kern,
                                             wg_ov,
                                             nonuniform,
                                             disable_smem_scratch,
+                                            max_threads_override,
+                                            dev->shader_cache_dir,
                                             &res);
     }
     if (st != NVAIR_OK || !res) {
-        NVGL_LOG("CL kernel '%s' compile FAILED (st=%d, nonuniform=%d, no_smem=%d): %s",
+        NVGL_LOG("CL kernel '%s' compile FAILED (st=%d, nonuniform=%d, no_smem=%d, max_t=%u): %s",
                  kern->info.name,
                  static_cast<int>(st),
                  nonuniform ? 1 : 0,
                  disable_smem_scratch ? 1 : 0,
+                 static_cast<unsigned>(max_threads_override),
                  res ? res->error_msg : "no result");
         if (res) nvair_result_destroy(res);
         return nullptr;
     }
 
-    NVGLCLKernelVariant &dst = kern->variants[slot];
-    dst.res = res;
-    dst.wg[0] = wg_ov[0];
-    dst.wg[1] = wg_ov[1];
-    dst.wg[2] = wg_ov[2];
-    dst.nonuniform = nonuniform;
-    dst.disable_smem_scratch = disable_smem_scratch;
-    if (!upload_variant_code(dev, dst)) {
-        destroy_kernel_variant(dst);
-        return nullptr;
-    }
-    dst.valid = true;
-    if (out_compiled_new) *out_compiled_new = true;
-    return &dst;
-}
+    auto v = std::make_shared<NVGLCLCompiledVariant>();
+    v->kernel_name = kern->info.name;
+    v->wg_ov[0] = wg_ov[0];
+    v->wg_ov[1] = wg_ov[1];
+    v->wg_ov[2] = wg_ov[2];
+    v->nonuniform = nonuniform;
+    v->disable_smem_scratch = disable_smem_scratch;
+    v->max_threads_override = max_threads_override;
+    v->res = res;
 
-// ============================================================================
-// Resource Tracking List for Async GPU Submissions
-// ============================================================================
-
-struct BufTrackList {
-    const NVGLBuffer *bufs[256] {};
-    uint32_t count = 0;
-
-    void add(const NVGLBuffer *b) {
-        if (!b || !b->ioaccel_res || count >= 256u) return;
-        for (uint32_t i = 0; i < count; ++i) {
-            if (bufs[i]->resource_id == b->resource_id) return;
+    {
+        ScopedMutex cguard(&kern->var_cache->lock);
+        // Re-check in case another thread raced on the same key
+        for (const auto &existing : kern->var_cache->variants) {
+            if (existing && existing->res &&
+                existing->nonuniform == nonuniform &&
+                existing->disable_smem_scratch == disable_smem_scratch &&
+                existing->max_threads_override == max_threads_override &&
+                existing->wg_ov[0] == wg_ov[0] && existing->wg_ov[1] == wg_ov[1] && existing->wg_ov[2] == wg_ov[2] &&
+                existing->kernel_name == kern->info.name) {
+                return existing;
+            }
         }
-        bufs[count++] = b;
+        kern->var_cache->variants.push_back(v);
     }
-};
+
+    if (out_compiled_new) *out_compiled_new = true;
+    return v;
+}
 
 }  // namespace
 
@@ -1722,6 +2154,11 @@ extern "C" NVGL_EXPORT int gldCreateQueue(void *sg_raw,
     }
 
     std::memset(q->zero_page.cpu_ptr, 0, kZeroPageBytes);
+    // Pre-populate static zero-offset dispatch metadata slots {0, 0, 0, work_dim} at +256/+512/+768.
+    for (uint32_t dim = 1u; dim <= 3u; ++dim) {
+        uint32_t dm[4] = {0u, 0u, 0u, dim};
+        std::memcpy(reinterpret_cast<uint8_t *>(q->zero_page.cpu_ptr) + static_cast<size_t>(dim) * 256u, dm, sizeof(dm));
+    }
     std::memset(q->tic_pool.cpu_ptr, 0, static_cast<size_t>(kTicPoolCount) * NVMTL_TIC_SIZE);
     std::memset(q->tsc_pool.cpu_ptr, 0, static_cast<size_t>(kTscPoolCount) * NVMTL_TSC_SIZE);
 
@@ -1752,6 +2189,8 @@ extern "C" NVGL_EXPORT int gldDestroyQueue(void *q_raw) {
         ScopedMutex guard(&q->lock);
         cl_queue_wait_idle_locked(q);
     }
+    if (q->stage_buf[0].ioaccel_res) nvgl_buffer_free(&q->stage_buf[0]);
+    if (q->stage_buf[1].ioaccel_res) nvgl_buffer_free(&q->stage_buf[1]);
     if (q->slm_buf.ioaccel_res) nvgl_buffer_free(&q->slm_buf);
     if (q->zero_page.ioaccel_res) nvgl_buffer_free(&q->zero_page);
     if (q->tsc_pool.ioaccel_res) nvgl_buffer_free(&q->tsc_pool);
@@ -1766,7 +2205,12 @@ extern "C" NVGL_EXPORT int gldDestroyQueue(void *q_raw) {
 }
 
 extern "C" NVGL_EXPORT void gldFlushQueue(void *q_raw) {
-    (void)q_raw;  // Every command submits immediately to NVGeForce.kext.
+    auto *q = static_cast<NVGLCLQueueRec *>(q_raw);
+    if (!q) return;
+    if (q->batch_active_atomic.load(std::memory_order_acquire)) {
+        ScopedMutex guard(&q->lock);
+        cl_queue_flush_batch_locked(q);
+    }
 }
 
 extern "C" NVGL_EXPORT int gldFinishQueue(void *q_raw) {
@@ -1791,6 +2235,10 @@ extern "C" bool nvgl_cl_fence_is_complete(NVGLFenceRec *f) {
         f->signaled = true;
         return true;
     }
+    if (fq->batch_active_atomic.load(std::memory_order_acquire)) {
+        ScopedMutex guard(&fq->lock);
+        cl_queue_flush_batch_locked(fq);
+    }
     if (nvgl_queue_get_completed_seq(fq->ioq) >= f->seq) {
         f->status = 3u;
         f->signaled = true;
@@ -1805,7 +2253,7 @@ extern "C" NVGL_EXPORT void gldSetFenceOnQueue(void *q_raw, void *fence_raw) {
     auto *f = static_cast<NVGLFenceRec *>(fence_raw);
     if (!q || !f) return;
     ScopedMutex guard(&q->lock);
-    cl_queue_attach_fence_locked(q, f, q->last_seq == 0ull);
+    cl_queue_attach_fence_locked(q, f, !q->batch_active && q->last_seq == 0ull);
 }
 
 extern "C" NVGL_EXPORT void gldWaitForFenceOnQueue(void *q_raw, void *fence_raw) {
@@ -1814,6 +2262,10 @@ extern "C" NVGL_EXPORT void gldWaitForFenceOnQueue(void *q_raw, void *fence_raw)
     if (!f || !f->cl_queue || f->seq == 0ull) return;
     auto *fq = static_cast<NVGLCLQueueRec *>(f->cl_queue);
     if (fq != q && fq->ioq) {
+        if (fq->batch_active_atomic.load(std::memory_order_acquire)) {
+            ScopedMutex guard(&fq->lock);
+            cl_queue_flush_batch_locked(fq);
+        }
         nvgl_queue_wait_seq(fq->ioq, f->seq);
         f->status = 3u;
         f->signaled = true;
@@ -1822,8 +2274,13 @@ extern "C" NVGL_EXPORT void gldWaitForFenceOnQueue(void *q_raw, void *fence_raw)
 }
 
 extern "C" NVGL_EXPORT void gldFlushFenceOnQueue(void *q_raw, void *fence_raw) {
-    (void)q_raw;
+    auto *q = static_cast<NVGLCLQueueRec *>(q_raw);
     auto *f = static_cast<NVGLFenceRec *>(fence_raw);
+    auto *fq = (f && f->cl_queue) ? static_cast<NVGLCLQueueRec *>(f->cl_queue) : q;
+    if (fq && fq->batch_active_atomic.load(std::memory_order_acquire)) {
+        ScopedMutex guard(&fq->lock);
+        cl_queue_flush_batch_locked(fq);
+    }
     if (f && f->status == 0u) {
         f->status = 1u;
     }
@@ -1834,6 +2291,10 @@ extern "C" NVGL_EXPORT int gldFinishFenceOnQueue(void *q_raw, void *fence_raw) {
     auto *f = static_cast<NVGLFenceRec *>(fence_raw);
     auto *fq = (f && f->cl_queue) ? static_cast<NVGLCLQueueRec *>(f->cl_queue) : q;
     if (fq && fq->ioq) {
+        if (fq->batch_active_atomic.load(std::memory_order_acquire)) {
+            ScopedMutex guard(&fq->lock);
+            cl_queue_flush_batch_locked(fq);
+        }
         if (f && f->seq != 0ull) {
             nvgl_queue_wait_seq(fq->ioq, f->seq);
         } else {
@@ -1892,57 +2353,173 @@ extern "C" NVGL_EXPORT int gldCopyBufferDataWithQueue(void *q_raw,
     // ---- clEnqueueFillBuffer ----
     if (is_fill != 0u) {
         size_t pat_sz = src_reg->width ? src_reg->width : (src_reg->elem_size ? src_reg->elem_size : 1u);
-        std::vector<uint8_t> pat(pat_sz, 0u);
+        uint8_t pat_stack[128] {};
+        std::vector<uint8_t> pat_heap;
+        uint8_t *pat_ptr = pat_stack;
+        if (pat_sz > sizeof(pat_stack)) {
+            pat_heap.assign(pat_sz, 0u);
+            pat_ptr = pat_heap.data();
+        }
         if (src_host && get_buf_host_ptr(src_buf)) {
-            std::memcpy(pat.data(), get_buf_host_ptr(src_buf) + src_off, pat_sz);
+            std::memcpy(pat_ptr, get_buf_host_ptr(src_buf) + src_off, pat_sz);
         } else if (ensure_cl_buffer_gpu(src_buf)) {
-            cl_download_gpu_buf_range_locked(q, &src_buf->gpu_buf, src_off, pat.data(), pat_sz);
+            cl_download_gpu_buf_range_locked(q, &src_buf->gpu_buf, src_off, pat_ptr, pat_sz);
         } else if (get_buf_host_ptr(src_buf)) {
-            std::memcpy(pat.data(), get_buf_host_ptr(src_buf) + src_off, pat_sz);
+            std::memcpy(pat_ptr, get_buf_host_ptr(src_buf) + src_off, pat_sz);
         }
 
+        bool fill_async = false;
         if (dst_host && get_buf_host_ptr(dst_buf)) {
-            fill_pattern_rect_cpu(get_buf_host_ptr(dst_buf), dst_off, dst_rp, dst_sp, pat.data(), pat_sz, row_bytes, h, d);
+            fill_pattern_rect_cpu(get_buf_host_ptr(dst_buf), dst_off, dst_rp, dst_sp, pat_ptr, pat_sz, row_bytes, h, d);
         } else if (ensure_cl_buffer_gpu_on_queue_locked(q, dst_buf)) {
-            cl_queue_wait_idle_locked(q);
-            if (dst_buf->gpu_buf.cpu_ptr && !dst_buf->gpu_buf.is_vram) {
+            const bool contig_dst = (h == 1u && d == 1u) ||
+                                    (dst_rp == row_bytes && (d == 1u || dst_sp == row_bytes * h));
+            const size_t total = row_bytes * h * d;
+            bool uniform_byte = (pat_sz >= 1u);
+            for (size_t pi = 1u; pi < pat_sz && uniform_byte; ++pi) {
+                if (pat_ptr[pi] != pat_ptr[0]) uniform_byte = false;
+            }
+
+            if (dst_buf->gpu_buf.is_vram && contig_dst && uniform_byte &&
+                cl_queue_ensure_channel_init_locked(q)) {
+                // Fast hardware GPU Copy Engine fill directly in GDDR6 VRAM (0 CPU staging, 0 PCIe traffic!)
+                cl_queue_flush_batch_locked(q);
+                cl_queue_ensure_space_locked(q, 512u, 0, 0, 0, 0);
+                NVMTLPushBuf pb {};
+                nvmtl_push_init(&pb,
+                                reinterpret_cast<uint32_t *>(reinterpret_cast<uint8_t *>(q->push_buf.cpu_ptr) + q->push_off),
+                                (q->push_buf.size - q->push_off) / sizeof(uint32_t),
+                                q->push_buf.gpu_va + q->push_off);
+                if (nvmtl_emit_fill_buffer(&q->dev->hw_info, &pb, dst_buf->gpu_buf.gpu_va + dst_off, total, pat_ptr[0]) &&
+                    nvmtl_emit_copy_barrier(&q->dev->hw_info, &pb)) {
+                    const size_t dw = nvmtl_push_dwords(&pb);
+                    NVMTLGpfifoWireEntry entry {pb.gpu_va, static_cast<uint32_t>(dw), NVMTL_GPFIFO_FLAG_SYNC};
+                    const NVGLBuffer *reads[] = {&q->push_buf};
+                    const NVGLBuffer *writes[] = {&dst_buf->gpu_buf};
+                    const uint32_t fill_flags = kSubmitFlagsComputeBase | NVMTL_SUBMIT_FLAG_SYSMEM_READ;
+                    const uint64_t seq = nvgl_queue_submit_async(q->ioq, &entry, 1u, reads, 1u, writes, 1u, fill_flags);
+                    if (seq) q->last_seq = seq;
+                    q->push_off += align_up(dw * sizeof(uint32_t), 64u);
+                    fill_async = true;
+                }
+            } else if (dst_buf->gpu_buf.cpu_ptr && !dst_buf->gpu_buf.is_vram) {
+                cl_queue_wait_idle_locked(q);
                 fill_pattern_rect_cpu(static_cast<uint8_t *>(dst_buf->gpu_buf.cpu_ptr),
-                                      dst_off, dst_rp, dst_sp, pat.data(), pat_sz, row_bytes, h, d);
+                                      dst_off, dst_rp, dst_sp, pat_ptr, pat_sz, row_bytes, h, d);
+            } else if (contig_dst && cl_queue_ensure_channel_init_locked(q) && cl_queue_ensure_stage_bufs_locked(q)) {
+                // Stream multi-byte fill pattern directly through ping-pong staging buffers (no std::vector copy!)
+                cl_queue_flush_batch_locked(q);
+                const uint32_t up_flags = kSubmitFlagsComputeBase | NVMTL_SUBMIT_FLAG_SYSMEM_READ;
+                for (size_t pos = 0; pos < total; ) {
+                    size_t clen = std::min<size_t>(kClStageBufBytes, total - pos);
+                    if (pat_sz > 1u && clen < total - pos && clen >= pat_sz) {
+                        clen -= (clen % pat_sz);
+                    }
+                    const uint32_t slot = q->stage_next;
+                    q->stage_next ^= 1u;
+                    if (q->stage_seq[slot] != 0ull) {
+                        nvgl_queue_wait_seq(q->ioq, q->stage_seq[slot]);
+                        q->stage_seq[slot] = 0ull;
+                    }
+                    fill_pattern_rect_cpu(static_cast<uint8_t *>(q->stage_buf[slot].cpu_ptr),
+                                          0u, clen, clen, pat_ptr, pat_sz, clen, 1u, 1u);
+                    cl_queue_ensure_space_locked(q, 512u, 0, 0, 0, 0);
+                    NVMTLPushBuf pb {};
+                    nvmtl_push_init(&pb,
+                                    reinterpret_cast<uint32_t *>(reinterpret_cast<uint8_t *>(q->push_buf.cpu_ptr) + q->push_off),
+                                    (q->push_buf.size - q->push_off) / sizeof(uint32_t),
+                                    q->push_buf.gpu_va + q->push_off);
+                    if (nvmtl_emit_copy_buffer(&q->dev->hw_info, &pb, q->stage_buf[slot].gpu_va,
+                                               dst_buf->gpu_buf.gpu_va + dst_off + pos, clen) &&
+                        nvmtl_emit_copy_barrier(&q->dev->hw_info, &pb)) {
+                        const size_t dw = nvmtl_push_dwords(&pb);
+                        NVMTLGpfifoWireEntry entry {pb.gpu_va, static_cast<uint32_t>(dw), NVMTL_GPFIFO_FLAG_SYNC};
+                        const NVGLBuffer *reads[] = {&q->push_buf, &q->stage_buf[slot]};
+                        const NVGLBuffer *writes[] = {&dst_buf->gpu_buf};
+                        const uint64_t seq = nvgl_queue_submit_async(q->ioq, &entry, 1u, reads, 2u, writes, 1u, up_flags);
+                        if (seq) {
+                            q->last_seq = seq;
+                            q->stage_seq[slot] = seq;
+                        }
+                        q->push_off += align_up(dw * sizeof(uint32_t), 64u);
+                        fill_async = true;
+                    }
+                    pos += clen;
+                }
             } else {
                 const size_t span = (h == 1u && d == 1u) ? row_bytes : (dst_sp * (d - 1u) + dst_rp * (h - 1u) + row_bytes);
                 std::vector<uint8_t> tmp(span, 0u);
                 if (h > 1u || d > 1u) {
                     cl_download_gpu_buf_range_locked(q, &dst_buf->gpu_buf, dst_off, tmp.data(), span);
                 }
-                fill_pattern_rect_cpu(tmp.data(), 0u, dst_rp, dst_sp, pat.data(), pat_sz, row_bytes, h, d);
-                cl_upload_gpu_buf_range_locked(q, &dst_buf->gpu_buf, dst_off, tmp.data(), span);
+                fill_pattern_rect_cpu(tmp.data(), 0u, dst_rp, dst_sp, pat_ptr, pat_sz, row_bytes, h, d);
+                cl_upload_gpu_buf_range_locked(q, &dst_buf->gpu_buf, dst_off, tmp.data(), span, false);
             }
             dst_buf->gpu_written = true;
-            if (buf_wants_host_sync(dst_buf) && get_buf_host_ptr(dst_buf)) {
-                fill_pattern_rect_cpu(get_buf_host_ptr(dst_buf), dst_off, dst_rp, dst_sp, pat.data(), pat_sz, row_bytes, h, d);
-            }
         }
-        cl_queue_attach_fence_locked(q, fence, true);
+        cl_queue_attach_fence_locked(q, fence, !fill_async);
         return NVGL_CGL_NO_ERROR;
     }
 
     // ---- Case 1: Host -> GPU (clEnqueueWriteBuffer / Rect) ----
     if (src_host && !dst_host) {
         const uint8_t *sh = get_buf_host_ptr(src_buf);
+        bool write_async = false;
         if (sh && ensure_cl_buffer_gpu_on_queue_locked(q, dst_buf)) {
-            cl_queue_wait_idle_locked(q);
             if (dst_buf->gpu_buf.cpu_ptr && !dst_buf->gpu_buf.is_vram) {
+                cl_queue_wait_idle_locked(q);
                 copy_rect_cpu(static_cast<uint8_t *>(dst_buf->gpu_buf.cpu_ptr), dst_off, dst_rp, dst_sp,
                               sh, src_off, src_rp, src_sp, row_bytes, h, d);
             } else {
                 const size_t total = row_bytes * h * d;
+                const bool contig_src = (h == 1u && d == 1u) ||
+                                        (src_rp == row_bytes && (d == 1u || src_sp == row_bytes * h));
                 const bool contig_dst = (h == 1u && d == 1u) ||
                                         (dst_rp == row_bytes && (d == 1u || dst_sp == row_bytes * h));
-                if (contig_dst) {
+                if (contig_src && contig_dst) {
+                    // Direct zero-vector pipelined ping-pong DMA directly from host_ptr!
+                    if (cl_upload_gpu_buf_range_locked(q, &dst_buf->gpu_buf, dst_off, sh + src_off, total, true)) {
+                        write_async = true;
+                    }
+                } else if (contig_dst && total <= kClStageBufBytes &&
+                           cl_queue_ensure_channel_init_locked(q) && cl_queue_ensure_stage_bufs_locked(q)) {
+                    cl_queue_flush_batch_locked(q);
+                    const uint32_t slot = q->stage_next;
+                    q->stage_next ^= 1u;
+                    if (q->stage_seq[slot] != 0ull) {
+                        nvgl_queue_wait_seq(q->ioq, q->stage_seq[slot]);
+                        q->stage_seq[slot] = 0ull;
+                    }
+                    copy_rect_cpu(static_cast<uint8_t *>(q->stage_buf[slot].cpu_ptr), 0u, row_bytes, row_bytes * h,
+                                  sh, src_off, src_rp, src_sp, row_bytes, h, d);
+                    cl_queue_ensure_space_locked(q, 512u, 0, 0, 0, 0);
+                    NVMTLPushBuf pb {};
+                    nvmtl_push_init(&pb,
+                                    reinterpret_cast<uint32_t *>(reinterpret_cast<uint8_t *>(q->push_buf.cpu_ptr) + q->push_off),
+                                    (q->push_buf.size - q->push_off) / sizeof(uint32_t),
+                                    q->push_buf.gpu_va + q->push_off);
+                    if (nvmtl_emit_copy_buffer(&q->dev->hw_info, &pb, q->stage_buf[slot].gpu_va,
+                                               dst_buf->gpu_buf.gpu_va + dst_off, total) &&
+                        nvmtl_emit_copy_barrier(&q->dev->hw_info, &pb)) {
+                        const size_t dw = nvmtl_push_dwords(&pb);
+                        NVMTLGpfifoWireEntry entry {pb.gpu_va, static_cast<uint32_t>(dw), NVMTL_GPFIFO_FLAG_SYNC};
+                        const NVGLBuffer *reads[] = {&q->push_buf, &q->stage_buf[slot]};
+                        const NVGLBuffer *writes[] = {&dst_buf->gpu_buf};
+                        const uint32_t up_flags = kSubmitFlagsComputeBase | NVMTL_SUBMIT_FLAG_SYSMEM_READ;
+                        const uint64_t seq = nvgl_queue_submit_async(q->ioq, &entry, 1u, reads, 2u, writes, 1u, up_flags);
+                        if (seq) {
+                            q->last_seq = seq;
+                            q->stage_seq[slot] = seq;
+                            write_async = true;
+                        }
+                        q->push_off += align_up(dw * sizeof(uint32_t), 64u);
+                    }
+                } else if (contig_dst) {
                     std::vector<uint8_t> packed(total);
                     copy_rect_cpu(packed.data(), 0u, row_bytes, row_bytes * h,
                                   sh, src_off, src_rp, src_sp, row_bytes, h, d);
-                    cl_upload_gpu_buf_range_locked(q, &dst_buf->gpu_buf, dst_off, packed.data(), total);
+                    cl_upload_gpu_buf_range_locked(q, &dst_buf->gpu_buf, dst_off, packed.data(), total, true);
+                    write_async = true;
                 } else {
                     for (size_t z = 0; z < d; ++z) {
                         for (size_t y = 0; y < h; ++y) {
@@ -1950,18 +2527,16 @@ extern "C" NVGL_EXPORT int gldCopyBufferDataWithQueue(void *q_raw,
                                                            &dst_buf->gpu_buf,
                                                            dst_off + z * dst_sp + y * dst_rp,
                                                            sh + src_off + z * src_sp + y * src_rp,
-                                                           row_bytes);
+                                                           row_bytes,
+                                                           true);
                         }
                     }
+                    write_async = true;
                 }
             }
             dst_buf->gpu_written = true;
-            if (buf_wants_host_sync(dst_buf) && get_buf_host_ptr(dst_buf)) {
-                copy_rect_cpu(get_buf_host_ptr(dst_buf), dst_off, dst_rp, dst_sp,
-                              sh, src_off, src_rp, src_sp, row_bytes, h, d);
-            }
         }
-        cl_queue_attach_fence_locked(q, fence, true);
+        cl_queue_attach_fence_locked(q, fence, !write_async);
         return NVGL_CGL_NO_ERROR;
     }
 
@@ -1969,16 +2544,22 @@ extern "C" NVGL_EXPORT int gldCopyBufferDataWithQueue(void *q_raw,
     if (!src_host && dst_host) {
         uint8_t *dh = get_buf_host_ptr(dst_buf);
         if (dh && ensure_cl_buffer_gpu_on_queue_locked(q, src_buf)) {
-            cl_queue_wait_idle_locked(q);
             if (src_buf->gpu_buf.cpu_ptr && !src_buf->gpu_buf.is_vram) {
+                cl_queue_wait_idle_locked(q);
                 copy_rect_cpu(dh, dst_off, dst_rp, dst_sp,
                               static_cast<const uint8_t *>(src_buf->gpu_buf.cpu_ptr), src_off, src_rp, src_sp,
                               row_bytes, h, d);
             } else {
+                const size_t total = row_bytes * h * d;
                 const bool contig_src = (h == 1u && d == 1u) ||
                                         (src_rp == row_bytes && (d == 1u || src_sp == row_bytes * h));
-                if (contig_src) {
-                    std::vector<uint8_t> tmp(row_bytes * h * d);
+                const bool contig_dst = (h == 1u && d == 1u) ||
+                                        (dst_rp == row_bytes && (d == 1u || dst_sp == row_bytes * h));
+                if (contig_src && contig_dst) {
+                    // Direct zero-vector pipelined ping-pong DMA directly into host_ptr!
+                    cl_download_gpu_buf_range_locked(q, &src_buf->gpu_buf, src_off, dh + dst_off, total);
+                } else if (contig_src) {
+                    std::vector<uint8_t> tmp(total);
                     cl_download_gpu_buf_range_locked(q, &src_buf->gpu_buf, src_off, tmp.data(), tmp.size());
                     copy_rect_cpu(dh, dst_off, dst_rp, dst_sp,
                                   tmp.data(), 0u, row_bytes, row_bytes * h, row_bytes, h, d);
@@ -2022,6 +2603,33 @@ extern "C" NVGL_EXPORT int gldCopyBufferDataWithQueue(void *q_raw,
     const bool contig = (h == 1u && d == 1u) ||
                         (src_rp == row_bytes && dst_rp == row_bytes &&
                          (d == 1u || (src_sp == row_bytes * h && dst_sp == row_bytes * h)));
+    const uint32_t copy_flags = kSubmitFlagsComputeBase | NVMTL_SUBMIT_FLAG_SYSMEM_READ |
+                                (dst_buf->gpu_buf.is_vram ? 0u : NVMTL_SUBMIT_FLAG_SYSMEM_WRITE);
+
+    if (contig && q->batch_active && q->batch_ops < kMaxBatchOps &&
+        q->batch_reads.count < 350u && q->batch_writes.count < 350u &&
+        static_cast<size_t>(q->batch_pb.limit - q->batch_pb.cur) >= 64u) {
+        // Inline GPU->GPU copy directly inside the active compute batch (0 extra kernel submit!)
+        if (q->batch_has_compute) {
+            nvmtl_emit_compute_barrier(&q->dev->hw_info, &q->batch_pb);
+        }
+        nvmtl_emit_copy_buffer(&q->dev->hw_info,
+                               &q->batch_pb,
+                               src_buf->gpu_buf.gpu_va + src_off,
+                               dst_buf->gpu_buf.gpu_va + dst_off,
+                               row_bytes * h * d);
+        q->batch_reads.add(&src_buf->gpu_buf);
+        q->batch_writes.add(&dst_buf->gpu_buf);
+        q->hazards.reset_after_barrier(false);
+        q->hazards.last_was_copy = true;
+        CLComputeHazardState::add_range(q->hazards.dirty_const_ranges, dst_buf->gpu_buf.gpu_va + dst_off, row_bytes * h * d);
+        q->batch_ops++;
+        dst_buf->gpu_written = true;
+        cl_queue_attach_fence_locked(q, fence, false);
+        return NVGL_CGL_NO_ERROR;
+    }
+
+    cl_queue_flush_batch_locked(q);
 
     auto submit_ce_chunk = [&](NVMTLPushBuf &pb, bool async) {
         nvmtl_emit_copy_barrier(&q->dev->hw_info, &pb);
@@ -2033,12 +2641,13 @@ extern "C" NVGL_EXPORT int gldCopyBufferDataWithQueue(void *q_raw,
         const NVGLBuffer *reads[] = {&q->push_buf, &src_buf->gpu_buf};
         const NVGLBuffer *writes[] = {&dst_buf->gpu_buf};
         if (async) {
-            const uint64_t seq = nvgl_queue_submit_async(q->ioq, &entry, 1u, reads, 2u, writes, 1u, kSubmitFlagsCompute);
+            const uint64_t seq = nvgl_queue_submit_async(q->ioq, &entry, 1u, reads, 2u, writes, 1u, copy_flags);
             if (seq) q->last_seq = seq;
             q->push_off += align_up(dw * sizeof(uint32_t), 64u);
         } else {
-            nvgl_queue_submit_and_wait(q->ioq, &entry, 1u, reads, 2u, writes, 1u, kSubmitFlagsCompute);
-            cl_queue_reset_cursors_locked(q);
+            if (nvgl_queue_submit_and_wait(q->ioq, &entry, 1u, reads, 2u, writes, 1u, copy_flags)) {
+                cl_queue_reset_cursors_locked(q);
+            }
         }
     };
 
@@ -2082,19 +2691,7 @@ extern "C" NVGL_EXPORT int gldCopyBufferDataWithQueue(void *q_raw,
     }
 
     dst_buf->gpu_written = true;
-    bool synced = false;
-    if (buf_wants_host_sync(dst_buf) && get_buf_host_ptr(dst_buf)) {
-        cl_queue_wait_idle_locked(q);
-        if (dst_buf->gpu_buf.cpu_ptr && !dst_buf->gpu_buf.is_vram) {
-            const size_t copy_len = get_buf_byte_size(dst_buf);
-            if (copy_len > 0) {
-                std::memcpy(get_buf_host_ptr(dst_buf), dst_buf->gpu_buf.cpu_ptr, copy_len);
-            }
-        }
-        synced = true;
-    }
-
-    cl_queue_attach_fence_locked(q, fence, synced);
+    cl_queue_attach_fence_locked(q, fence, false);
     return NVGL_CGL_NO_ERROR;
 }
 
@@ -2150,7 +2747,8 @@ extern "C" NVGL_EXPORT int gldCopyBufferDataToTextureWithQueue(void *q_raw,
             } else if (is_host_transfer_buf(src_buf) && get_buf_host_ptr(src_buf)) {
                 cl_upload_gpu_buf_range_locked(q, &tbo->gpu_buf, dst_off,
                                                get_buf_host_ptr(src_buf) + src_reg->byte_offset, total_bytes);
-            } else if (ensure_cl_buffer_gpu(src_buf) && cl_queue_ensure_channel_init_locked(q)) {
+            } else if (ensure_cl_buffer_gpu_on_queue_locked(q, src_buf) && cl_queue_ensure_channel_init_locked(q)) {
+                cl_queue_flush_batch_locked(q);
                 cl_queue_ensure_space_locked(q, 512u, 0, 0, 0, 0);
                 NVMTLPushBuf pb {};
                 nvmtl_push_init(&pb,
@@ -2183,6 +2781,7 @@ extern "C" NVGL_EXPORT int gldCopyBufferDataToTextureWithQueue(void *q_raw,
     if (!cl_queue_ensure_channel_init_locked(q)) {
         return kCLErrOutOfResources;
     }
+    cl_queue_flush_batch_locked(q);
 
     const size_t src_rp = cc.is_1d_array ? row_bytes : (src_reg->row_pitch ? src_reg->row_pitch : row_bytes);
     const size_t src_sp = cc.is_1d_array ? (src_reg->row_pitch ? src_reg->row_pitch : row_bytes)
@@ -2197,7 +2796,7 @@ extern "C" NVGL_EXPORT int gldCopyBufferDataToTextureWithQueue(void *q_raw,
 
     if (use_staging) {
         const size_t alloc_sz = align_up(total_bytes < 256u ? 256u : total_bytes, 256u);
-        if (!nvgl_buffer_alloc(q->dev->ioaccel_dev, alloc_sz, false, false, &stage)) {
+        if (!nvgl_device_pool_alloc(q->dev, alloc_sz, &stage)) {
             return kCLErrOutOfHostMem;
         }
         if (is_fill != 0u) {
@@ -2223,7 +2822,7 @@ extern "C" NVGL_EXPORT int gldCopyBufferDataToTextureWithQueue(void *q_raw,
         ce_src_rp = static_cast<uint32_t>(row_bytes);
         ce_src_sp = static_cast<uint32_t>(row_bytes * cc.h);
     } else {
-        if (!ensure_cl_buffer_gpu(src_buf)) {
+        if (!ensure_cl_buffer_gpu_on_queue_locked(q, src_buf)) {
             cl_queue_attach_fence_locked(q, fence, true);
             return NVGL_CGL_NO_ERROR;
         }
@@ -2268,20 +2867,24 @@ extern "C" NVGL_EXPORT int gldCopyBufferDataToTextureWithQueue(void *q_raw,
         NVMTLGpfifoWireEntry entry {pb.gpu_va, static_cast<uint32_t>(dw), NVMTL_GPFIFO_FLAG_SYNC};
         const NVGLBuffer *reads[] = {&q->push_buf, ce_src_buf};
         const NVGLBuffer *writes[] = {&tex->gpu_buf};
+        const uint32_t up_flags = kSubmitFlagsComputeBase | NVMTL_SUBMIT_FLAG_SYSMEM_READ |
+                                  (tex->gpu_buf.is_vram ? 0u : NVMTL_SUBMIT_FLAG_SYSMEM_WRITE);
+        const uint64_t seq = nvgl_queue_submit_async(q->ioq, &entry, 1u, reads, 2u, writes, 1u, up_flags);
+        if (seq) q->last_seq = seq;
+        q->push_off += align_up(dw * sizeof(uint32_t), 64u);
         if (use_staging) {
-            nvgl_queue_submit_and_wait(q->ioq, &entry, 1u, reads, 2u, writes, 1u, kSubmitFlagsCompute);
-            cl_queue_reset_cursors_locked(q);
-        } else {
-            const uint64_t seq = nvgl_queue_submit_async(q->ioq, &entry, 1u, reads, 2u, writes, 1u, kSubmitFlagsCompute);
-            if (seq) q->last_seq = seq;
-            q->push_off += align_up(dw * sizeof(uint32_t), 64u);
+            if (seq) {
+                q->retired_bufs.push_back({seq, stage});
+                cl_queue_reclaim_retired_locked(q, false);
+            } else {
+                nvgl_device_pool_recycle(q->dev, stage);
+            }
         }
-    }
-    if (use_staging) {
-        nvgl_buffer_free(&stage);
+    } else if (use_staging) {
+        nvgl_device_pool_recycle(q->dev, stage);
     }
 
-    cl_queue_attach_fence_locked(q, fence, use_staging);
+    cl_queue_attach_fence_locked(q, fence, !ok);
     return NVGL_CGL_NO_ERROR;
 }
 
@@ -2328,7 +2931,8 @@ extern "C" NVGL_EXPORT int gldCopyTextureDataToBufferWithQueue(void *q_raw,
             if (is_host_transfer_buf(dst_buf) && get_buf_host_ptr(dst_buf)) {
                 cl_download_gpu_buf_range_locked(q, &tbo->gpu_buf, src_off,
                                                  get_buf_host_ptr(dst_buf) + dst_reg->byte_offset, total_bytes);
-            } else if (ensure_cl_buffer_gpu(dst_buf) && cl_queue_ensure_channel_init_locked(q)) {
+            } else if (ensure_cl_buffer_gpu_on_queue_locked(q, dst_buf) && cl_queue_ensure_channel_init_locked(q)) {
+                cl_queue_flush_batch_locked(q);
                 cl_queue_ensure_space_locked(q, 512u, 0, 0, 0, 0);
                 NVMTLPushBuf pb {};
                 nvmtl_push_init(&pb,
@@ -2361,6 +2965,7 @@ extern "C" NVGL_EXPORT int gldCopyTextureDataToBufferWithQueue(void *q_raw,
     if (!cl_queue_ensure_channel_init_locked(q)) {
         return kCLErrOutOfResources;
     }
+    cl_queue_flush_batch_locked(q);
 
     const size_t dst_rp = cc.is_1d_array ? row_bytes : (dst_reg->row_pitch ? dst_reg->row_pitch : row_bytes);
     const size_t dst_sp = cc.is_1d_array ? (dst_reg->row_pitch ? dst_reg->row_pitch : row_bytes)
@@ -2375,7 +2980,7 @@ extern "C" NVGL_EXPORT int gldCopyTextureDataToBufferWithQueue(void *q_raw,
 
     if (dst_host) {
         const size_t alloc_sz = align_up(total_bytes < 256u ? 256u : total_bytes, 256u);
-        if (!nvgl_buffer_alloc(q->dev->ioaccel_dev, alloc_sz, false, false, &stage)) {
+        if (!nvgl_device_pool_alloc(q->dev, alloc_sz, &stage)) {
             return kCLErrOutOfHostMem;
         }
         ce_dst_buf = &stage;
@@ -2383,7 +2988,7 @@ extern "C" NVGL_EXPORT int gldCopyTextureDataToBufferWithQueue(void *q_raw,
         ce_dst_rp = static_cast<uint32_t>(row_bytes);
         ce_dst_sp = static_cast<uint32_t>(row_bytes * cc.h);
     } else {
-        if (!ensure_cl_buffer_gpu(dst_buf)) {
+        if (!ensure_cl_buffer_gpu_on_queue_locked(q, dst_buf)) {
             cl_queue_attach_fence_locked(q, fence, true);
             return NVGL_CGL_NO_ERROR;
         }
@@ -2429,8 +3034,9 @@ extern "C" NVGL_EXPORT int gldCopyTextureDataToBufferWithQueue(void *q_raw,
         const NVGLBuffer *reads[] = {&q->push_buf, &tex->gpu_buf};
         const NVGLBuffer *writes[] = {ce_dst_buf};
         if (dst_host) {
-            nvgl_queue_submit_and_wait(q->ioq, &entry, 1u, reads, 2u, writes, 1u, kSubmitFlagsCompute);
-            cl_queue_reset_cursors_locked(q);
+            if (nvgl_queue_submit_and_wait(q->ioq, &entry, 1u, reads, 2u, writes, 1u, kSubmitFlagsCompute)) {
+                cl_queue_reset_cursors_locked(q);
+            }
             uint8_t *dh = get_buf_host_ptr(dst_buf);
             if (dh && stage.cpu_ptr) {
                 copy_rect_cpu(dh, dst_reg->byte_offset, dst_rp, dst_sp,
@@ -2438,14 +3044,16 @@ extern "C" NVGL_EXPORT int gldCopyTextureDataToBufferWithQueue(void *q_raw,
                               row_bytes, cc.h, cc.depth_or_layers);
             }
         } else {
-            const uint64_t seq = nvgl_queue_submit_async(q->ioq, &entry, 1u, reads, 2u, writes, 1u, kSubmitFlagsCompute);
+            const uint32_t d_flags = kSubmitFlagsComputeBase | NVMTL_SUBMIT_FLAG_SYSMEM_READ |
+                                     (ce_dst_buf->is_vram ? 0u : NVMTL_SUBMIT_FLAG_SYSMEM_WRITE);
+            const uint64_t seq = nvgl_queue_submit_async(q->ioq, &entry, 1u, reads, 2u, writes, 1u, d_flags);
             if (seq) q->last_seq = seq;
             q->push_off += align_up(dw * sizeof(uint32_t), 64u);
             dst_buf->gpu_written = true;
         }
     }
     if (dst_host) {
-        nvgl_buffer_free(&stage);
+        nvgl_device_pool_recycle(q->dev, stage);
     }
 
     cl_queue_attach_fence_locked(q, fence, dst_host);
@@ -2485,6 +3093,7 @@ extern "C" NVGL_EXPORT int gldCopyTextureDataWithQueue(void *q_raw,
     if (!cl_queue_ensure_channel_init_locked(q)) {
         return kCLErrOutOfResources;
     }
+    cl_queue_flush_batch_locked(q);
 
     const CLImageFormatResolved sfmt = resolve_cl_image_format(&q->dev->hw_info, src_tex);
     const CLImageFormatResolved dfmt = resolve_cl_image_format(&q->dev->hw_info, dst_tex);
@@ -2942,10 +3551,12 @@ extern "C" NVGL_EXPORT int gldCreateKernel(void *sg_raw,
 
     NVGLCLKernelInfo matched {};
     std::shared_ptr<std::vector<uint8_t>> mtlb;
+    std::shared_ptr<NVGLCLProgramVariantCache> var_cache;
     bool found = false;
     {
         ScopedMutex pguard(&prog->lock);
         mtlb = prog->mtlb;
+        var_cache = prog->var_cache;
         for (uint32_t i = 0; i < prog->num_kernels; ++i) {
             if (std::strcmp(prog->kernels[i].name, state->kernel_name) == 0 ||
                 std::strcmp(prog->kernels[i].air_entry_name, state->kernel_name) == 0) {
@@ -2959,6 +3570,9 @@ extern "C" NVGL_EXPORT int gldCreateKernel(void *sg_raw,
         NVGL_LOG("gldCreateKernel: kernel '%s' not found", state->kernel_name);
         return kGLDErrBuildFail;
     }
+    if (!var_cache) {
+        var_cache = std::make_shared<NVGLCLProgramVariantCache>();
+    }
 
     auto *kern = new (std::nothrow) NVGLCLKernelRec();
     if (!kern) {
@@ -2967,22 +3581,25 @@ extern "C" NVGL_EXPORT int gldCreateKernel(void *sg_raw,
     kern->sg = sg;
     kern->prog = prog;
     kern->mtlb = std::move(mtlb);
+    kern->var_cache = std::move(var_cache);
     kern->info = matched;
     kern->cfg = cfg;
+    for (uint32_t a = 0; a < matched.num_args; ++a) {
+        if (matched.args[a].kind == NVGL_CL_ARG_LOCAL) {
+            kern->has_local_args = true;
+            break;
+        }
+    }
     pthread_mutex_init(&kern->lock, nullptr);
 
-    // Pre-compile default SASS variant to get exact register, SMEM, SLM, and workgroup limits.
-    const uint16_t init_wg[3] = {
-        matched.has_reqd_work_group_size ? static_cast<uint16_t>(matched.reqd_work_group_size[0]) : static_cast<uint16_t>(1u),
-        matched.has_reqd_work_group_size ? static_cast<uint16_t>(matched.reqd_work_group_size[1]) : static_cast<uint16_t>(1u),
-        matched.has_reqd_work_group_size ? static_cast<uint16_t>(matched.reqd_work_group_size[2]) : static_cast<uint16_t>(1u),
-    };
-    NVGLCLKernelVariant *v0 = get_or_compile_variant_locked(kern, init_wg, false, false, nullptr);
+    // Pre-compile (or hit program/disk cache) default SASS variant to get exact register, SMEM, SLM, and workgroup limits.
+    std::shared_ptr<NVGLCLCompiledVariant> v0 = get_or_compile_variant(kern, false, false, 0u, nullptr);
     if (!v0 || !v0->res) {
         pthread_mutex_destroy(&kern->lock);
         delete kern;
         return kGLDErrBuildFail;
     }
+    kern->default_var = v0;
 
     const NVAirShaderResult *res = v0->res;
     size_t max_wg = res->reflection.max_threads_per_threadgroup ? res->reflection.max_threads_per_threadgroup : 1024u;
@@ -3036,7 +3653,7 @@ extern "C" NVGL_EXPORT int gldCreateKernel(void *sg_raw,
         cfg->arg_sizes = kern->owned_arg_sizes;
         cfg->arg_flags = kern->owned_arg_flags;
         cfg->max_work_group_size = kern->max_wg_size;
-        cfg->local_mem_size = res->smem_size;
+        cfg->local_mem_size = res->smem_scratch_per_thread ? 0u : res->smem_size;
         cfg->reserved_28 = 0u;
         cfg->private_mem_size = res->slm_size;
         cfg->preferred_wg_multiple = 32u;
@@ -3067,9 +3684,8 @@ extern "C" NVGL_EXPORT int gldDestroyKernel(void *sg_raw, void *prog_raw, void *
     if (!kern) return NVGL_CGL_NO_ERROR;
     {
         ScopedMutex guard(&kern->lock);
-        for (uint32_t i = 0; i < kMaxKernelVariants; ++i) {
-            destroy_kernel_variant(kern->variants[i]);
-        }
+        kern->default_var.reset();
+        kern->var_cache.reset();
         std::free(kern->owned_arg_sizes);
         std::free(kern->owned_arg_flags);
         if (kern->owned_arg_names) CFRelease(kern->owned_arg_names);
@@ -3113,6 +3729,7 @@ extern "C" NVGL_EXPORT int gldExecuteKernel(void *q_raw,
 
     NVGLDeviceRec *dev = q->dev;
     const uint32_t smem_limit = dev->hw_info.metal_shared_bytes ? dev->hw_info.metal_shared_bytes : 49152u;
+    const NVAirShaderResult *def_res = (kern->default_var && kern->default_var->res) ? kern->default_var->res : nullptr;
 
     size_t lsize[3] = {1u, 1u, 1u};
     if (local_size) {
@@ -3125,14 +3742,14 @@ extern "C" NVGL_EXPORT int gldExecuteKernel(void *q_raw,
         lsize[2] = kern->info.reqd_work_group_size[2];
     } else {
         size_t auto_cap = kern->max_wg_size;
-        if (kern->variants[0].valid && kern->variants[0].res &&
-            kern->variants[0].res->smem_scratch_per_thread > 0u) {
-            const size_t scratch_cap = (smem_limit / kern->variants[0].res->smem_scratch_per_thread) & ~31ull;
+        if (def_res && def_res->smem_scratch_per_thread > 0u) {
+            const size_t scratch_cap = (smem_limit / def_res->smem_scratch_per_thread) & ~31ull;
             if (scratch_cap >= 32u && scratch_cap < auto_cap) {
                 auto_cap = scratch_cap;
             }
         }
-        choose_default_local_size(wd, gsize, auto_cap, lsize);
+        const bool allow_nonuniform = def_res && def_res->num_control_barriers == 0u && !kern->has_local_args;
+        choose_default_local_size(wd, gsize, auto_cap, allow_nonuniform, lsize);
     }
 
     if (nvair_workgroup_threads(lsize[0], lsize[1], lsize[2]) == 0u) {
@@ -3141,24 +3758,25 @@ extern "C" NVGL_EXPORT int gldExecuteKernel(void *q_raw,
         return kCLErrInvalidWorkGroupSize;
     }
 
-    const size_t groups[3] = {
+    size_t groups[3] = {
         (gsize[0] + lsize[0] - 1u) / lsize[0],
         (gsize[1] + lsize[1] - 1u) / lsize[1],
         (gsize[2] + lsize[2] - 1u) / lsize[2],
     };
+    if (def_res) {
+        combine_cl_threadgroups(groups, lsize, gsize, def_res, dev->hw_info.tpc_count, kern->max_wg_size);
+    }
+
     const CLDispatchPlan plan(gsize, lsize, groups);
     const bool needs_nonuniform = plan.needs_origin();
-    const uint16_t req_wg[3] = {
-        static_cast<uint16_t>(lsize[0]),
-        static_cast<uint16_t>(lsize[1]),
-        static_cast<uint16_t>(lsize[2]),
-    };
+    const size_t total_tg_threads_init = lsize[0] * lsize[1] * lsize[2];
+    const uint16_t max_threads_ov =
+        (def_res && def_res->prefer_unsplit_single_warp && total_tg_threads_init <= 32u) ? 32u : 0u;
 
-    // Hold kernel lock while selecting/compiling SASS variant, then queue lock for encoding & submit.
-    ScopedMutex kguard(&kern->lock);
     bool compiled_new = false;
-    NVGLCLKernelVariant *var = get_or_compile_variant_locked(kern, req_wg, needs_nonuniform, false, &compiled_new);
-    if (!var || !var->res || !var->code_buf.gpu_va) {
+    std::shared_ptr<NVGLCLCompiledVariant> var =
+        get_or_compile_variant(kern, needs_nonuniform, false, max_threads_ov, &compiled_new);
+    if (!var || !var->res) {
         return kCLErrOutOfResources;
     }
     const NVAirShaderResult *res = var->res;
@@ -3166,8 +3784,7 @@ extern "C" NVGL_EXPORT int gldExecuteKernel(void *q_raw,
     // If per-thread SMEM scratch pushes total SMEM over hardware limit (e.g. 32x32=1024 threads * 64B > 48 KiB
     // in Geekbench fast_corners), transparently compile & cache a fallback variant using SLM instead of SMEM scratch.
     {
-        const size_t total_tg_threads_check = lsize[0] * lsize[1] * lsize[2];
-        const uint64_t scratch_check = ((total_tg_threads_check + 31u) & ~31ull) * res->smem_scratch_per_thread;
+        const uint64_t scratch_check = ((total_tg_threads_init + 31u) & ~31ull) * res->smem_scratch_per_thread;
         uint64_t smem_check = (std::max<uint64_t>(scratch_check, res->smem_size) + 15u) & ~15ull;
         for (uint32_t bi = 0; bi < res->reflection.num_bindings; ++bi) {
             const NVAirBinding &b = res->reflection.bindings[bi];
@@ -3177,11 +3794,10 @@ extern "C" NVGL_EXPORT int gldExecuteKernel(void *q_raw,
         }
         if (smem_check > smem_limit && res->smem_scratch_per_thread > 0u) {
             bool compiled_fallback = false;
-            NVGLCLKernelVariant *fb =
-                get_or_compile_variant_locked(kern, req_wg, needs_nonuniform, true, &compiled_fallback);
-            if (fb && fb->res && fb->code_buf.gpu_va) {
-                var = fb;
-                res = fb->res;
+            auto fb = get_or_compile_variant(kern, needs_nonuniform, true, max_threads_ov, &compiled_fallback);
+            if (fb && fb->res) {
+                var = std::move(fb);
+                res = var->res;
                 compiled_new = compiled_new || compiled_fallback;
             }
         }
@@ -3200,10 +3816,45 @@ extern "C" NVGL_EXPORT int gldExecuteKernel(void *q_raw,
     if (!cl_queue_ensure_channel_init_locked(q)) {
         return kCLErrOutOfResources;
     }
+
+    // ---- PRE-PASS (BEFORE any bump allocation / batch open!) ----
+    // 1. Ensure shader code + rodata are uploaded to GDDR6 VRAM slab (may do one-time CE DMA).
+    if (!ensure_variant_uploaded_on_queue_locked(q, var)) {
+        return kCLErrOutOfResources;
+    }
     if (compiled_new) {
         q->need_icache_inval = true;
     }
 
+    // 2. Pre-ensure/promote ALL buffer & texture arguments BEFORE allocating dm_va / scalars / img_meta / QMD!
+    //    This guarantees cl_queue_reset_cursors_locked() can NEVER fire mid-dispatch!
+    for (uint32_t bi = 0; bi < res->reflection.num_bindings; ++bi) {
+        const NVAirBinding &b = res->reflection.bindings[bi];
+        if (b.arg_index >= num_args) continue;
+        const uint32_t ai = b.arg_index;
+        const uint32_t aflag = arg_flags ? arg_flags[ai] : 0u;
+        void *aval = arg_values ? arg_values[ai] : nullptr;
+        if (b.kind == NVAIR_BINDING_BUFFER) {
+            const bool is_mem_obj = ((aflag & 0x0au) != 0u) && ((aflag & 0x100000u) == 0u);
+            if (is_mem_obj && aval) {
+                ensure_cl_buffer_gpu_on_queue_locked(q, static_cast<NVGLBufferRec *>(aval));
+            }
+        } else if (b.kind == NVAIR_BINDING_TEXTURE && aval) {
+            auto *view = static_cast<GLDTextureComputeViewRec *>(aval);
+            if (view->texture) {
+                ensure_cl_texture_loaded(view->texture);
+                if (view->texture->target_kind == 7u) {
+                    if (NVGLBufferRec *tbo = get_tex_backing_tbo(view->texture)) {
+                        ensure_cl_buffer_gpu_on_queue_locked(q, tbo);
+                    }
+                } else if (view->texture->gpu_buf.resource_id != 0u) {
+                    nvgl_device_flush_resource(dev, view->texture->gpu_buf.resource_id);
+                }
+            }
+        }
+    }
+
+    // 3. Ensure SLM buffer capacity BEFORE bump allocation.
     bool need_emit_slm = false;
     if (!cl_queue_ensure_slm_locked(q, res->slm_size, res->crs_size, &need_emit_slm)) {
         NVGL_LOG("gldExecuteKernel '%s': SLM allocation failed (slm=%u)", kern->info.name, res->slm_size);
@@ -3219,7 +3870,6 @@ extern "C" NVGL_EXPORT int gldExecuteKernel(void *q_raw,
             est_cbuf += align_up(sz, 256u);
         }
     }
-    // Space for potential HW cbuf staging copies (capped to actual required bytes).
     for (uint32_t k = 0; k < res->reflection.num_hw_cbufs && k < NV_MAX_HW_CBUFS; ++k) {
         const uint32_t req = res->reflection.hw_cbuf_max_bytes[k];
         est_cbuf += align_up(std::min<uint32_t>(req ? req : 256u, NV_HW_CBUF_MAX_BYTES), 256u);
@@ -3230,16 +3880,56 @@ extern "C" NVGL_EXPORT int gldExecuteKernel(void *q_raw,
     const uint32_t est_tscs = 32u;
     cl_queue_ensure_space_locked(q, est_push, est_qmd, est_cbuf, est_tics, est_tscs);
 
+    // Open compute batch if not already active.
+    const uint64_t cur_code_gen = g_cl_code_gen.load(std::memory_order_acquire);
+    const bool inval_icache = q->need_icache_inval || (q->last_code_gen != cur_code_gen);
+    if (!q->batch_active) {
+        q->batch_push_start = q->push_off;
+        nvmtl_push_init(&q->batch_pb,
+                        reinterpret_cast<uint32_t *>(reinterpret_cast<uint8_t *>(q->push_buf.cpu_ptr) + q->push_off),
+                        (q->push_buf.size - q->push_off) / sizeof(uint32_t),
+                        q->push_buf.gpu_va + q->push_off);
+        q->batch_active = true;
+        q->batch_active_atomic.store(true, std::memory_order_release);
+        q->batch_ops = 0u;
+        q->batch_has_compute = false;
+        q->batch_reads.clear();
+        q->batch_writes.clear();
+        q->hazards.reset_all();
+        q->batch_reads.add(&q->push_buf);
+        q->batch_reads.add(&q->qmd_buf);
+        q->batch_reads.add(&q->cbuf_buf);
+        q->batch_reads.add(&q->tic_pool);
+        q->batch_reads.add(&q->tsc_pool);
+        q->batch_reads.add(&q->zero_page);
+        if (q->slm_buf.ioaccel_res) q->batch_writes.add(&q->slm_buf);
+        nvmtl_emit_cb_prologue_compute(&dev->hw_info,
+                                       &q->batch_pb,
+                                       true,
+                                       true,
+                                       true,
+                                       inval_icache,
+                                       q->need_tic_inval,
+                                       q->need_tsc_inval);
+        q->need_icache_inval = false;
+        q->last_code_gen = cur_code_gen;
+        q->need_tic_inval = false;
+        q->need_tsc_inval = false;
+    }
+
     // Build root constant buffer in cached stack memory.
     NVMTLRootCbuf root {};
     for (uint32_t i = 0; i < NV_ROOT_CBUF_MAX_BUFFERS; ++i) {
         root.buffers[i] = q->zero_page.gpu_va;
         root.buffer_sizes[i] = 0u;
     }
-    root.rodata_va = var->rodata_buf.gpu_va;
+    root.rodata_va = var->rodata_va;
 
     // 1. Dispatch metadata at NVAIR_CL_DISPATCH_SLOT (slot 0): { global_offset[0..2], work_dim }
-    {
+    if (goff[0] == 0u && goff[1] == 0u && goff[2] == 0u) {
+        root.buffers[NVAIR_CL_DISPATCH_SLOT] = q->zero_page.gpu_va + static_cast<uint64_t>(wd) * 256ull;
+        root.buffer_sizes[NVAIR_CL_DISPATCH_SLOT] = 16u;
+    } else {
         void *dm_cpu = nullptr;
         uint64_t dm_va = 0;
         if (!cl_queue_alloc_cbuf_locked(q, 256u, &dm_cpu, &dm_va)) {
@@ -3285,21 +3975,19 @@ extern "C" NVGL_EXPORT int gldExecuteKernel(void *q_raw,
         root.buffer_sizes[NVAIR_CL_IMAGES_SLOT] = NV_ROOT_CBUF_MAX_TEXTURES * 8u;
     }
 
-    // 4. Bind all kernel arguments strictly according to res->reflection.bindings.
-    BufTrackList reads, writes;
-    reads.add(&q->push_buf);
-    reads.add(&q->qmd_buf);
-    reads.add(&q->cbuf_buf);
-    reads.add(&q->tic_pool);
-    reads.add(&q->tsc_pool);
-    reads.add(&q->zero_page);
-    reads.add(&var->code_buf);
-    if (var->rodata_buf.ioaccel_res) reads.add(&var->rodata_buf);
-    if (q->slm_buf.ioaccel_res) writes.add(&q->slm_buf);
+    // 4. Bind all kernel arguments strictly according to res->reflection.bindings + collect VA hazard ranges.
+    q->batch_reads.add(&var->code_buf);
+    if (var->rodata_buf.ioaccel_res) q->batch_reads.add(&var->rodata_buf);
+
+    std::vector<CLVaRange> disp_reads;
+    std::vector<CLVaRange> disp_writes;
+    disp_reads.reserve(16);
+    disp_writes.reserve(8);
+    bool disp_reads_tex = false;
+    bool disp_writes_tex = false;
 
     size_t tg_lengths[NV_ROOT_CBUF_MAX_TG_BUFFERS] {};
     uint32_t tg_mask = 0u;
-    std::vector<NVGLBufferRec *> host_sync_written_bufs;
 
     for (uint32_t bi = 0; bi < res->reflection.num_bindings; ++bi) {
         const NVAirBinding &b = res->reflection.bindings[bi];
@@ -3317,16 +4005,18 @@ extern "C" NVGL_EXPORT int gldExecuteKernel(void *q_raw,
             const bool is_mem_obj = ((aflag & 0x0au) != 0u) && ((aflag & 0x100000u) == 0u);
             if (is_mem_obj) {
                 auto *buf = static_cast<NVGLBufferRec *>(aval);
-                if (buf && ensure_cl_buffer_gpu_on_queue_locked(q, buf)) {
+                if (buf && buf->gpu_valid && buf->gpu_buf.gpu_va != 0ull) {
                     root.buffers[b.slot] = buf->gpu_buf.gpu_va;
                     const uint64_t blen = buf->size ? buf->size : buf->gpu_buf.size;
                     root.buffer_sizes[b.slot] = static_cast<uint32_t>(blen > 0xffffffffull ? 0xffffffffu : blen);
                     if (b.access != NVAIR_ACCESS_WRITE) {
-                        reads.add(&buf->gpu_buf);
+                        q->batch_reads.add(&buf->gpu_buf);
+                        CLComputeHazardState::add_range(disp_reads, buf->gpu_buf.gpu_va, blen);
                     }
                     if (b.access == NVAIR_ACCESS_WRITE || b.access == NVAIR_ACCESS_READ_WRITE ||
                         (aflag & 0x2000u) != 0u) {
-                        writes.add(&buf->gpu_buf);
+                        q->batch_writes.add(&buf->gpu_buf);
+                        CLComputeHazardState::add_range(disp_writes, buf->gpu_buf.gpu_va, blen);
                         buf->gpu_written = true;
                     }
                 } else {
@@ -3369,7 +4059,6 @@ extern "C" NVGL_EXPORT int gldExecuteKernel(void *q_raw,
                 break;
             }
             NVGLTextureRec *tex = view->texture;
-            ensure_cl_texture_loaded(tex);
             if (!tex->gpu_valid) {
                 root.textures[b.slot] = 0u;
                 break;
@@ -3381,15 +4070,12 @@ extern "C" NVGL_EXPORT int gldExecuteKernel(void *q_raw,
 
             if (tex->target_kind == 7u) {
                 NVGLBufferRec *tbo = get_tex_backing_tbo(tex);
-                if (tbo && ensure_cl_buffer_gpu(tbo)) {
+                if (tbo && tbo->gpu_valid && tbo->gpu_buf.gpu_va != 0ull) {
                     const uint32_t num_el = fmt.bpp ? static_cast<uint32_t>(tbo->size / fmt.bpp) : 0u;
                     packed = nvmtl_buffer_pack_tic(&dev->hw_info, tbo->gpu_buf.gpu_va, fmt.mtl_fmt, num_el, &tic);
                     track_buf = &tbo->gpu_buf;
                 }
             } else {
-                if (tex->gpu_buf.resource_id != 0u) {
-                    nvgl_device_flush_resource(dev, tex->gpu_buf.resource_id);
-                }
                 NVMTLTextureViewDesc vd {};
                 vd.mtl_pixel_format = fmt.mtl_fmt;
                 vd.storage_access = (b.access == NVAIR_ACCESS_WRITE || b.access == NVAIR_ACCESS_READ_WRITE);
@@ -3454,8 +4140,16 @@ extern "C" NVGL_EXPORT int gldExecuteKernel(void *q_raw,
                 img_meta_cpu[b.slot * 2u + 1u] = fmt.cl_order;
             }
             if (track_buf) {
-                if (b.access != NVAIR_ACCESS_WRITE) reads.add(track_buf);
-                if (b.access == NVAIR_ACCESS_WRITE || b.access == NVAIR_ACCESS_READ_WRITE) writes.add(track_buf);
+                if (b.access != NVAIR_ACCESS_WRITE) {
+                    q->batch_reads.add(track_buf);
+                    CLComputeHazardState::add_range(disp_reads, track_buf->gpu_va, track_buf->size);
+                    disp_reads_tex = true;
+                }
+                if (b.access == NVAIR_ACCESS_WRITE || b.access == NVAIR_ACCESS_READ_WRITE) {
+                    q->batch_writes.add(track_buf);
+                    CLComputeHazardState::add_range(disp_writes, track_buf->gpu_va, track_buf->size);
+                    disp_writes_tex = true;
+                }
             }
             break;
         }
@@ -3495,41 +4189,76 @@ extern "C" NVGL_EXPORT int gldExecuteKernel(void *q_raw,
         return kCLErrInvalidValue;
     }
 
-    // 6. Prepare pushbuffer, prologue, SLM, and promoted HW cbufs (cbufs[1..7]).
-    NVMTLPushBuf pb {};
-    nvmtl_push_init(&pb,
-                    reinterpret_cast<uint32_t *>(reinterpret_cast<uint8_t *>(q->push_buf.cpu_ptr) + q->push_off),
-                    (q->push_buf.size - q->push_off) / sizeof(uint32_t),
-                    q->push_buf.gpu_va + q->push_off);
+    // 6. Emit lightweight mid-batch cache invalidations, scoped VA-range hazard barriers, SLM, and promoted HW cbufs.
+    NVMTLPushBuf &pb = q->batch_pb;
+    const bool mid_icache = q->need_icache_inval || (q->last_code_gen != cur_code_gen);
+    if (mid_icache || q->need_tic_inval || q->need_tsc_inval) {
+        nvmtl_emit_cb_prologue_compute(&dev->hw_info,
+                                       &pb,
+                                       false,
+                                       false,
+                                       false,
+                                       mid_icache,
+                                       q->need_tic_inval,
+                                       q->need_tsc_inval);
+        q->need_icache_inval = false;
+        q->last_code_gen = cur_code_gen;
+        q->need_tic_inval = false;
+        q->need_tsc_inval = false;
+    }
 
-    const uint64_t cur_code_gen = g_cl_code_gen.load(std::memory_order_acquire);
-    const bool inval_icache = q->need_icache_inval || (q->last_code_gen != cur_code_gen);
-    nvmtl_emit_cb_prologue_compute(&dev->hw_info,
-                                   &pb,
-                                   true,
-                                   true,
-                                   true,
-                                   inval_icache,
-                                   q->need_tic_inval,
-                                   q->need_tsc_inval);
-    q->need_icache_inval = false;
-    q->last_code_gen = cur_code_gen;
-    q->need_tic_inval = false;
-    q->need_tsc_inval = false;
+    // Check promoted HW cbuf overlap with dirty_const_ranges before emitting barrier
+    bool need_const_inval = false;
+    const uint32_t n_hw_cbufs = std::min<uint32_t>(res->reflection.num_hw_cbufs, NV_MAX_HW_CBUFS);
+    if (!q->hazards.dirty_const_ranges.empty()) {
+        for (uint32_t k = 0; k < n_hw_cbufs; ++k) {
+            const uint32_t slot = res->reflection.hw_cbuf_slots[k];
+            const uint64_t va = (slot < NV_ROOT_CBUF_MAX_BUFFERS) ? root.buffers[slot] : 0ull;
+            const uint32_t len = (slot < NV_ROOT_CBUF_MAX_BUFFERS) ? root.buffer_sizes[slot] : 0u;
+            if (va && len && CLComputeHazardState::overlaps_any(q->hazards.dirty_const_ranges, {va, va + len})) {
+                need_const_inval = true;
+                break;
+            }
+        }
+    }
+
+    if (q->hazards.last_was_copy) {
+        nvmtl_emit_copy_barrier(&dev->hw_info, &pb);
+        nvmtl_emit_compute_barrier_scoped(&dev->hw_info, &pb, false, true, true, true);
+        q->hazards.reset_all();
+    } else if (q->hazards.has_dispatched) {
+        const bool raw_or_waw =
+            CLComputeHazardState::sets_overlap(disp_reads, q->hazards.written_ranges) ||
+            CLComputeHazardState::sets_overlap(disp_writes, q->hazards.written_ranges);
+        const bool war = CLComputeHazardState::sets_overlap(disp_writes, q->hazards.read_ranges);
+        const bool tex_hz = q->hazards.wrote_any_tex && (disp_reads_tex || disp_writes_tex);
+        if (raw_or_waw || war || tex_hz) {
+            const bool inv_tex = q->hazards.wrote_any_tex || disp_reads_tex;
+            nvmtl_emit_compute_barrier_scoped(&dev->hw_info, &pb, true, true, inv_tex, need_const_inval);
+            q->hazards.reset_after_barrier(need_const_inval);
+        } else if (need_const_inval) {
+            nvmtl_emit_compute_barrier_scoped(&dev->hw_info, &pb, false, false, false, true);
+            q->hazards.dirty_const_ranges.clear();
+        }
+    } else if (need_const_inval) {
+        nvmtl_emit_compute_barrier_scoped(&dev->hw_info, &pb, false, false, false, true);
+        q->hazards.dirty_const_ranges.clear();
+    }
 
     if (need_emit_slm) {
         nvmtl_emit_slm_state_compute(&dev->hw_info, &pb, q->slm_buf.gpu_va, q->slm_buf.size, q->slm_per_tpc);
+        q->emitted_slm_va = q->slm_buf.gpu_va;
+        q->emitted_slm_per_tpc = q->slm_per_tpc;
     }
 
     NVAirQmdDesc qd {};
-    qd.program_addr = var->code_buf.gpu_va;
+    qd.program_addr = var->code_va;
     qd.smem_size = static_cast<uint32_t>(smem_cursor);
     qd.num_cbufs = 1u;
     qd.cbufs[0].index = NV_ROOT_CBUF_INDEX;
     qd.cbufs[0].size = NV_ROOT_CBUF_TOTAL_SIZE;
 
     bool did_hw_cbuf_copy = false;
-    const uint32_t n_hw_cbufs = std::min<uint32_t>(res->reflection.num_hw_cbufs, NV_MAX_HW_CBUFS);
     for (uint32_t k = 0; k < n_hw_cbufs && qd.num_cbufs < 8u; ++k) {
         const uint32_t slot = res->reflection.hw_cbuf_slots[k];
         const uint32_t req = res->reflection.hw_cbuf_max_bytes[k];
@@ -3569,13 +4298,19 @@ extern "C" NVGL_EXPORT int gldExecuteKernel(void *q_raw,
         qd.cbufs[dst_idx].addr = bind_va;
     }
     if (did_hw_cbuf_copy) {
+        q->batch_writes.add(&q->cbuf_buf);
         nvmtl_emit_copy_barrier(&dev->hw_info, &pb);
         nvmtl_emit_compute_barrier_scoped(&dev->hw_info, &pb, false, false, false, true);
     }
 
-    // 7. Fill and emit all QMDs for the dispatch plan.
-    std::vector<uint64_t> qmd_vas;
-    qmd_vas.reserve(plan.count);
+    // 7. Fill and emit all QMDs for the dispatch plan (stack array for fast <=8 common path).
+    uint64_t qmd_vas_stack[8] {};
+    std::vector<uint64_t> qmd_vas_heap;
+    uint64_t *qmd_vas_ptr = qmd_vas_stack;
+    if (plan.count > 8u) {
+        qmd_vas_heap.resize(plan.count);
+        qmd_vas_ptr = qmd_vas_heap.data();
+    }
     for (size_t i = 0; i < plan.count; ++i) {
         plan.select(i, root, qd);
 
@@ -3598,41 +4333,32 @@ extern "C" NVGL_EXPORT int gldExecuteKernel(void *q_raw,
                      qd.local_size[0], qd.local_size[1], qd.local_size[2], qd.smem_size);
             return kCLErrInvalidValue;
         }
-        qmd_vas.push_back(qmd_va);
+        qmd_vas_ptr[i] = qmd_va;
     }
 
-    for (uint64_t qmd_va : qmd_vas) {
-        if (!nvmtl_emit_compute_dispatch(&dev->hw_info, &pb, qmd_va)) {
+    for (size_t i = 0; i < plan.count; ++i) {
+        if (!nvmtl_emit_compute_dispatch(&dev->hw_info, &pb, qmd_vas_ptr[i])) {
             return kCLErrOutOfResources;
         }
     }
-    nvmtl_emit_compute_barrier(&dev->hw_info, &pb);
 
-    const size_t dw = nvmtl_push_dwords(&pb);
-    NVMTLGpfifoWireEntry entry {pb.gpu_va, static_cast<uint32_t>(dw), NVMTL_GPFIFO_FLAG_SYNC};
-    const uint64_t seq = nvgl_queue_submit_async(q->ioq, &entry, 1u, reads.bufs, reads.count,
-                                                 writes.bufs, writes.count, kSubmitFlagsCompute);
-    if (seq == 0ull) {
-        NVGL_LOG("gldExecuteKernel '%s': nvgl_queue_submit_async FAILED", kern->info.name);
-        return kCLErrOutOfResources;
+    // Record this dispatch's VA hazard ranges into the active batch
+    for (const CLVaRange &r : disp_reads) {
+        CLComputeHazardState::add_range(q->hazards.read_ranges, r.start, r.end - r.start);
     }
-    q->last_seq = seq;
-    q->push_off += align_up(dw * sizeof(uint32_t), 64u);
-
-    bool synced = false;
-    if (!host_sync_written_bufs.empty()) {
-        cl_queue_wait_idle_locked(q);
-        for (NVGLBufferRec *wb : host_sync_written_bufs) {
-            uint8_t *hp = get_buf_host_ptr(wb);
-            const size_t sz = get_buf_byte_size(wb);
-            if (hp && sz > 0u) {
-                cl_download_gpu_buf_range_locked(q, &wb->gpu_buf, 0u, hp, sz);
-            }
-        }
-        synced = true;
+    for (const CLVaRange &r : disp_writes) {
+        CLComputeHazardState::add_range(q->hazards.written_ranges, r.start, r.end - r.start);
+        CLComputeHazardState::add_range(q->hazards.dirty_const_ranges, r.start, r.end - r.start);
     }
+    if (disp_writes_tex) q->hazards.wrote_any_tex = true;
+    q->hazards.has_dispatched = true;
+    q->batch_has_compute = true;
+    q->batch_ops++;
 
-    cl_queue_attach_fence_locked(q, fence, synced);
+    cl_queue_attach_fence_locked(q, fence, false);
+    if (q->batch_ops >= kMaxBatchOps) {
+        cl_queue_flush_batch_locked(q);
+    }
     return NVGL_CGL_NO_ERROR;
 }
 

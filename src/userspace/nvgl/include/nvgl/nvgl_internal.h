@@ -167,6 +167,7 @@ struct NVGLDeviceRec {
     char cl_device_version[64];
     char cl_opencl_c_version[64];
     char cl_extensions[512];
+    char shader_cache_dir[256];
     pthread_mutex_t drawable_lock;
     NVGLRegDrawable reg_drawables[NVGL_MAX_REG_DRAWABLES];
 
@@ -180,6 +181,12 @@ struct NVGLDeviceRec {
     uint32_t buf_pool_count;
     NVGLBuffer vram_buf_pool[128];
     uint32_t vram_buf_pool_count;
+
+    // Device-wide append-only GDDR6 VRAM shader + rodata slabs for OpenCL
+    pthread_mutex_t cl_slab_lock;
+    NVGLBuffer cl_shader_slabs[32];
+    uint32_t cl_shader_slab_count;
+    size_t cl_shader_slab_off;
 
     // Cached GPU hardware blit shaders (fullscreen triangle VS + textured FS, zero Metal)
     pthread_mutex_t blit_lock;
