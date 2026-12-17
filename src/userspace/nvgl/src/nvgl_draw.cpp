@@ -404,6 +404,7 @@ extern "C" bool nvgl_context_flush_batch(NVGLContextRec *ctx) {
     ctx->batch_fs_u_bytes = 0;
     memset(ctx->batch_bound_tex, 0, sizeof(ctx->batch_bound_tex));
     memset(ctx->batch_bound_tex_rid, 0, sizeof(ctx->batch_bound_tex_rid));
+    memset(ctx->batch_bound_tex_mip, 0, sizeof(ctx->batch_bound_tex_mip));
     memset(ctx->batch_bound_samp, 0, sizeof(ctx->batch_bound_samp));
     memset(ctx->batch_stream_active, 0, sizeof(ctx->batch_stream_active));
     return sub;
@@ -461,6 +462,7 @@ static bool batch_ensure_started(NVGLContextRec *ctx) {
     ctx->batch_fs_u_bytes = 0;
     memset(ctx->batch_bound_tex, 0, sizeof(ctx->batch_bound_tex));
     memset(ctx->batch_bound_tex_rid, 0, sizeof(ctx->batch_bound_tex_rid));
+    memset(ctx->batch_bound_tex_mip, 0, sizeof(ctx->batch_bound_tex_mip));
     memset(ctx->batch_bound_samp, 0, sizeof(ctx->batch_bound_samp));
     memset(ctx->batch_stream_active, 0, sizeof(ctx->batch_stream_active));
     batch_add_read(ctx, &ctx->push_buf);
@@ -481,7 +483,7 @@ static inline bool batch_needs_flush_for_draw(const NVGLContextRec *ctx) {
     const size_t cb0_step = (NV_ROOT_CBUF_TOTAL_SIZE + 255u) & ~255ull;
     if (used_dw + 2048u > max_dw) return true;
     if (ctx->batch_cb0_off + 2u * cb0_step > ctx->draw_cb0.size) return true;
-    if (ctx->batch_uniform_off + 131072u > ctx->uniform_buf.size) return true;
+    if (ctx->batch_uniform_off + 262144u > ctx->uniform_buf.size) return true;
     if (ctx->batch_tic_next + 18u >= 4096u) return true;
     if (ctx->batch_tsc_next + 18u >= 2048u) return true;
     if (ctx->batch_read_count + 48u >= 480u) return true;
@@ -1450,7 +1452,23 @@ static int nvgl_draw_core(NVGLContextRec *ctx,
     //   2) Otherwise (core GLSL 3.30+ where PPStream uses program block indices directly in program.bindable[blk_idx]),
     //      map blk_idx = 0..num_blocks-1 (num_blocks at prog->gl_state + 0x3c) -> bind_pt = prog->gl_state[0x40 + blk_idx*4].
     //   3) Final fallback: direct binding point 0..15.
-    auto bind_stage_ubos = [&](NVGLPipelineProgramRec *pp, NVGLProgramRec *prog, NVMTLRootCbuf *dst_cb) {
+    // Small UBO slices (<= 4 KB) are staged inline into ctx->uniform_buf (with content dedup against the
+    // previous draw's staged slice & within-draw VS/FS sharing) so dynamic UBO ring buffers (e.g. Minecraft
+    // 26.3 DynamicUniformStorage) never trigger buffer retirement/copies or mid-frame GPU flushes.
+    size_t u_off = ctx->batch_uniform_off;
+    struct StagedUboEntry {
+        NVGLBufferRec *ubo;
+        uint64_t boff;
+        uint64_t bsz;
+        uint64_t gpu_va;
+    };
+    StagedUboEntry staged_ubos[16];
+    uint32_t staged_ubo_count = 0u;
+    auto bind_stage_ubos = [&](NVGLPipelineProgramRec *pp,
+                               NVGLProgramRec *prog,
+                               NVMTLRootCbuf *dst_cb,
+                               const NVMTLRootCbuf *prev_cb,
+                               bool prev_valid) {
         auto bind_slot = [&](uint32_t slot, uint32_t bind_pt) {
             if (slot >= NV_ROOT_CBUF_MAX_BUFFERS || bind_pt >= 64u) return;
             NVGLBufferRec *ubo = (NVGLBufferRec *)rd_ptr(ctx->gl_plugin_state, 0x510u + (size_t)bind_pt * 8u);
@@ -1461,9 +1479,43 @@ static int nvgl_draw_core(NVGLContextRec *ctx,
             uint64_t bsz = rd_u64(ctx->gl_state, 0x49c8u + (size_t)bind_pt * 16u);
             if (boff >= ubo->capacity) boff = 0;
             if (bsz == 0 || boff + bsz > ubo->capacity) bsz = ubo->capacity - boff;
-            dst_cb->buffers[slot] = ubo->gpu_buf.gpu_va + boff;
-            dst_cb->buffer_sizes[slot] = (uint32_t)bsz;
-            batch_add_read(ctx, &ubo->gpu_buf);
+            uint64_t bound_va = 0u;
+            if (bsz > 0 && bsz <= 4096u && ubo->gpu_buf.cpu_ptr != nullptr && ctx->uniform_buf.cpu_ptr != nullptr) {
+                const uint8_t *src_u = (const uint8_t *)ubo->gpu_buf.cpu_ptr + boff;
+                // 1) Reuse exact same staged VA if another stage in this draw already staged this slice
+                for (uint32_t k = 0; k < staged_ubo_count; ++k) {
+                    if (staged_ubos[k].ubo == ubo && staged_ubos[k].boff == boff && staged_ubos[k].bsz == bsz) {
+                        bound_va = staged_ubos[k].gpu_va;
+                        break;
+                    }
+                }
+                // 2) Reuse previous draw's staged VA if contents are byte-identical (keeps batch_root_cb unchanged!)
+                if (bound_va == 0u && prev_valid && prev_cb && prev_cb->buffer_sizes[slot] == (uint32_t)bsz &&
+                    prev_cb->buffers[slot] >= ctx->uniform_buf.gpu_va &&
+                    prev_cb->buffers[slot] + bsz <= ctx->uniform_buf.gpu_va + ctx->uniform_buf.size) {
+                    size_t prev_off = (size_t)(prev_cb->buffers[slot] - ctx->uniform_buf.gpu_va);
+                    if (memcmp((const uint8_t *)ctx->uniform_buf.cpu_ptr + prev_off, src_u, (size_t)bsz) == 0) {
+                        bound_va = prev_cb->buffers[slot];
+                    }
+                }
+                // 3) Otherwise copy slice inline into ctx->uniform_buf
+                if (bound_va == 0u && u_off + (size_t)bsz <= ctx->uniform_buf.size) {
+                    memcpy((uint8_t *)ctx->uniform_buf.cpu_ptr + u_off, src_u, (size_t)bsz);
+                    bound_va = ctx->uniform_buf.gpu_va + u_off;
+                    u_off = (u_off + (size_t)bsz + 255u) & ~255ull;
+                }
+                if (bound_va != 0u && staged_ubo_count < 16u) {
+                    staged_ubos[staged_ubo_count++] = {ubo, boff, bsz, bound_va};
+                }
+            }
+            if (bound_va != 0u) {
+                dst_cb->buffers[slot] = bound_va;
+                dst_cb->buffer_sizes[slot] = (uint32_t)bsz;
+            } else {
+                dst_cb->buffers[slot] = ubo->gpu_buf.gpu_va + boff;
+                dst_cb->buffer_sizes[slot] = (uint32_t)bsz;
+                batch_add_read(ctx, &ubo->gpu_buf);
+            }
             NVGL_LOG("  UBO bound slot=%u pt=%u va=0x%llx sz=%llu",
                      slot, bind_pt, (unsigned long long)dst_cb->buffers[slot], (unsigned long long)bsz);
         };
@@ -1495,8 +1547,9 @@ static int nvgl_draw_core(NVGLContextRec *ctx,
     };
     NVGLProgramRec *vs_prog = resolve_stage_program(ctx, 0);
     NVGLProgramRec *fs_prog = resolve_stage_program(ctx, 4);
-    bind_stage_ubos(vs_pp, vs_prog, &vs_root_cb);
-    bind_stage_ubos(fs_pp, fs_prog, &fs_root_cb);
+    bind_stage_ubos(vs_pp, vs_prog, &vs_root_cb, &ctx->batch_root_cb, ctx->batch_state_valid);
+    bind_stage_ubos(fs_pp, fs_prog, &fs_root_cb, &ctx->batch_fs_root_cb,
+                    ctx->batch_state_valid && ctx->batch_fs_root_cb_valid);
 
     // Pack TIC & TSC descriptors for bound textures (plugin_state + 0x000) & samplers (plugin_state + 0x790)
     // Reuse already-packed TIC/TSC slots within the batch when texture & sampler bindings haven't changed!
@@ -1518,6 +1571,20 @@ static int nvgl_draw_core(NVGLContextRec *ctx,
                     uint64_t num_elems = tbo->size / elem_bytes;
                     if (num_elems == 0) num_elems = 1;
                     if (num_elems > 0x08000000ull) num_elems = 0x08000000ull;
+                    uint32_t tbo_key = (uint32_t)num_elems ^ ((uint32_t)tex->mtl_pixel_format << 24);
+                    if (ctx->batch_state_valid &&
+                        ctx->batch_bound_tex[t] == tex &&
+                        ctx->batch_bound_tex_rid[t] == tbo->gpu_buf.resource_id &&
+                        ctx->batch_bound_tex_mip[t] == tbo_key &&
+                        ctx->batch_bound_samp[t] == nullptr &&
+                        ctx->batch_root_cb.textures[t] != 0u) {
+                        vs_root_cb.textures[t] = ctx->batch_root_cb.textures[t];
+                        vs_root_cb.samplers[t] = 0u;
+                        fs_root_cb.textures[t] = ctx->batch_root_cb.textures[t];
+                        fs_root_cb.samplers[t] = 0u;
+                        batch_add_read(ctx, &tbo->gpu_buf);
+                        continue;
+                    }
                     uint32_t tic_slot = (ctx->batch_tic_next < 4096u) ? ctx->batch_tic_next++ : (1u + t);
                     NVMTLTicDesc tic = {};
                     if (nvmtl_buffer_pack_tic(&ctx->dev->hw_info,
@@ -1530,8 +1597,9 @@ static int nvgl_draw_core(NVGLContextRec *ctx,
                         vs_root_cb.samplers[t] = 0u;
                         fs_root_cb.textures[t] = tic_slot;
                         fs_root_cb.samplers[t] = 0u;
-                        ctx->batch_bound_tex[t] = nullptr;
-                        ctx->batch_bound_tex_rid[t] = 0u;
+                        ctx->batch_bound_tex[t] = tex;
+                        ctx->batch_bound_tex_rid[t] = tbo->gpu_buf.resource_id;
+                        ctx->batch_bound_tex_mip[t] = tbo_key;
                         ctx->batch_bound_samp[t] = nullptr;
                         batch_add_read(ctx, &tbo->gpu_buf);
                     }
@@ -1541,9 +1609,26 @@ static int nvgl_draw_core(NVGLContextRec *ctx,
                     need_tex_barrier = true;
                 }
                 NVGLSamplerRec *samp = (NVGLSamplerRec *)rd_ptr(ctx->gl_plugin_state, 0x790u + (size_t)t * 8u);
+                // Decode GL_TEXTURE_BASE_LEVEL / GL_TEXTURE_MAX_LEVEL & SWIZZLE from GLDTextureStateRec
+                uint32_t total_mips = tex->mip_levels ? tex->mip_levels : 1u;
+                uint32_t base_lvl = 0u;
+                uint32_t max_lvl = total_mips - 1u;
+                uint16_t swz = 0x2000u;
+                if (tex->gl_state && !tex->is_iosurface) {
+                    uint8_t b7e = rd_u8(tex->gl_state, 0x7eu);
+                    base_lvl = b7e & 0x0fu;
+                    max_lvl = (rd_u8(tex->gl_state, 0x2au) & 1u) ? rd_u8(tex->gl_state, 0x7au) : ((b7e >> 4) & 0x0fu);
+                    if (base_lvl >= total_mips) base_lvl = total_mips - 1u;
+                    if (max_lvl >= total_mips) max_lvl = total_mips - 1u;
+                    if (max_lvl < base_lvl) max_lvl = base_lvl;
+                    swz = rd_u16(tex->gl_state, 0x28u);
+                }
+                uint32_t num_lvls = max_lvl - base_lvl + 1u;
+                uint32_t tex_view_key = (base_lvl & 0xffu) | ((num_lvls & 0xffu) << 8) | ((uint32_t)swz << 16);
                 if (ctx->batch_state_valid &&
                     ctx->batch_bound_tex[t] == tex &&
                     ctx->batch_bound_tex_rid[t] == tex->gpu_buf.resource_id &&
+                    ctx->batch_bound_tex_mip[t] == tex_view_key &&
                     ctx->batch_bound_samp[t] == samp &&
                     ctx->batch_root_cb.textures[t] != 0u) {
                     vs_root_cb.textures[t] = ctx->batch_root_cb.textures[t];
@@ -1572,8 +1657,8 @@ static int nvgl_draw_core(NVGLContextRec *ctx,
                     vd.view_type = NVMTL_VIEW_2D;
                     vd.array_len = 1u;
                 }
-                vd.base_level = 0;
-                vd.num_levels = tex->mip_levels ? tex->mip_levels : 1;
+                vd.base_level = base_lvl;
+                vd.num_levels = num_lvls;
                 vd.base_array_layer = 0;
                 vd.swizzle[0] = NVMTL_SWIZZLE_R;
                 vd.swizzle[1] = NVMTL_SWIZZLE_G;
@@ -1585,7 +1670,6 @@ static int nvgl_draw_core(NVGLContextRec *ctx,
                         NVMTL_SWIZZLE_R, NVMTL_SWIZZLE_G, NVMTL_SWIZZLE_B, NVMTL_SWIZZLE_A,
                         NVMTL_SWIZZLE_ZERO, NVMTL_SWIZZLE_ONE, NVMTL_SWIZZLE_R, NVMTL_SWIZZLE_A
                     };
-                    uint16_t swz = rd_u16(tex->gl_state, 0x28u);
                     if ((swz & 0x2000u) == 0u) {
                         for (int c = 0; c < 4; ++c) {
                             vd.swizzle[c] = kSwzMap[(swz >> (c * 3)) & 7u];
@@ -1611,7 +1695,7 @@ static int nvgl_draw_core(NVGLContextRec *ctx,
                     if (samp_state || is_unnorm) {
                         NVMTLSamplerDesc sd = {};
                         gl_to_sampler_desc(samp_state, is_unnorm, &sd);
-                        if (tex->mip_levels <= 1u) {
+                        if (num_lvls <= 1u) {
                             sd.mip_filter = NVMTL_MIP_FILTER_NONE;
                         }
                         NVGL_LOG("  TEX[%u] tic=%u samp=%p unnorm=%d min=%d mag=%d mip=%d wrap=(%d,%d)",
@@ -1626,6 +1710,7 @@ static int nvgl_draw_core(NVGLContextRec *ctx,
                     fs_root_cb.samplers[t] = (tsc_slot << 20);
                     ctx->batch_bound_tex[t] = tex;
                     ctx->batch_bound_tex_rid[t] = tex->gpu_buf.resource_id;
+                    ctx->batch_bound_tex_mip[t] = tex_view_key;
                     ctx->batch_bound_samp[t] = samp;
                     batch_add_read(ctx, &tex->gpu_buf);
                 }
@@ -1633,6 +1718,7 @@ static int nvgl_draw_core(NVGLContextRec *ctx,
         } else {
             ctx->batch_bound_tex[t] = nullptr;
             ctx->batch_bound_tex_rid[t] = 0u;
+            ctx->batch_bound_tex_mip[t] = 0u;
             ctx->batch_bound_samp[t] = nullptr;
         }
     }
@@ -1641,7 +1727,6 @@ static int nvgl_draw_core(NVGLContextRec *ctx,
     uint64_t vs_u_va = 0, fs_u_va = 0;
     uint32_t vs_u_sz = 0, fs_u_sz = 0;
     bool vs_u_unchanged = false, fs_u_unchanged = false;
-    size_t u_off = ctx->batch_uniform_off;
     if (vs_prog && vs_prog->gl_state) {
         void *udata = rd_ptr(vs_prog->gl_state, 0x20u);
         uint32_t vec4s = rd_u32(vs_prog->gl_state, 0x28u);

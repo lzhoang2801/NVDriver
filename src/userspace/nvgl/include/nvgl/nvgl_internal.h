@@ -444,6 +444,7 @@ struct NVGLContextRec {
     bool batch_fs_root_cb_valid;
     const void *batch_bound_tex[16];
     uint32_t batch_bound_tex_rid[16];
+    uint32_t batch_bound_tex_mip[16];
     const void *batch_bound_samp[16];
     uint64_t batch_stream_va[16];
     uint64_t batch_stream_sz[16];

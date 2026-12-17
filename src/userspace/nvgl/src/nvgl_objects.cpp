@@ -518,7 +518,8 @@ extern "C" void nvgl_texture_ensure_loaded(NVGLTextureRec *tex) {
         }
         return;
     }
-    uint8_t mips = rd_u8(tex->gl_state, 0x78);
+    // Apple GLDTextureStateRec: +0x78 is first_level (usually 0), +0x79 is total allocated mip_levels!
+    uint8_t mips = rd_u8(tex->gl_state, 0x79);
     uint8_t samples = rd_u8(tex->gl_state, 0x7c);
     uint16_t iosurf_plane = rd_u16(tex->gl_state, 0xa0);
     IOSurfaceRef iosurf = nullptr;
@@ -551,7 +552,17 @@ extern "C" void nvgl_texture_ensure_loaded(NVGLTextureRec *tex) {
     if (w == 0) w = 1;
     if (h == 0) h = 1;
     if (d == 0) d = 1;
-    if (mips == 0) mips = 1;
+    if (iosurf != nullptr) {
+        mips = 1;
+    } else {
+        uint32_t max_dim = std::max<uint32_t>(w, std::max<uint32_t>(h, ((flags_target & 0xfu) == 1u) ? d : 1u));
+        uint8_t max_mips = 1u;
+        while ((max_dim >> max_mips) > 0u && max_mips < 16u) {
+            max_mips++;
+        }
+        if (mips == 0) mips = 1;
+        if (mips > max_mips) mips = max_mips;
+    }
     if (samples == 0) samples = 1;
 
     uint64_t mtl_fmt = forced_mtl_fmt ? forced_mtl_fmt : nvgl_gl_to_mtl_format(internal_fmt, fmt, type);
@@ -762,11 +773,20 @@ extern "C" NVGL_EXPORT int gldModifyTexSubImage(void *ctx_raw,
     }
 
     const void *src = pixels;
-    if (is_pbo && pbo_raw) {
+    if (pbo_raw) {
         NVGLBufferRec *pbo = (NVGLBufferRec *)pbo_raw;
         nvgl_buffer_ensure_loaded(pbo);
         if (pbo->gpu_valid && pbo->gpu_buf.cpu_ptr) {
-            src = (const uint8_t *)pbo->gpu_buf.cpu_ptr + (uintptr_t)pixels;
+            uintptr_t off = (uintptr_t)pixels;
+            if (pbo->gl_state) {
+                uintptr_t sbase = (uintptr_t)rd_ptr(pbo->gl_state, 0x00);
+                if (sbase != 0 && off >= sbase && off < sbase + pbo->capacity) {
+                    off -= sbase;
+                }
+            }
+            if (off < pbo->capacity) {
+                src = (const uint8_t *)pbo->gpu_buf.cpu_ptr + off;
+            }
         }
     }
     if (!src) {
@@ -968,7 +988,7 @@ extern "C" NVGL_EXPORT int gldModifyTexSubImage(void *ctx_raw,
                                      src_img_bytes);
         }
     }
-    return NVGL_CGL_NO_ERROR;
+    return 1;
 }
 
 extern "C" NVGL_EXPORT int gldCopyTexSubImage(void *ctx_raw,
