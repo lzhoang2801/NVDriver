@@ -1418,8 +1418,18 @@ static int nvgl_draw_core(NVGLContextRec *ctx,
     uint32_t pr_idx = rd_u32(ctx->gl_state, 0x4868);
     rs.primitive_restart_enable = (pr_en == 1u && pr_idx != 0u);
     rs.primitive_restart_index = pr_idx;
-    rs.depth_slope_scale = rd_f32(ctx->gl_state, 0x3d5c);
-    rs.depth_bias = rd_f32(ctx->gl_state, 0x3d60);
+    // Check GL_POLYGON_OFFSET_{POINT,LINE,FILL} enable bits (GLDStateRec +0x3d6f/+0x3d70/+0x3d71)
+    // so glDisable(GL_POLYGON_OFFSET_*) clears depth bias even when glPolygonOffset factors remain non-zero.
+    bool poly_offset_en = false;
+    if (rs.fill_mode == NVMTL_FILL_LINES) {
+        poly_offset_en = (rd_u8(ctx->gl_state, 0x3d70) != 0);
+    } else if (rs.fill_mode == NVMTL_FILL_POINTS) {
+        poly_offset_en = (rd_u8(ctx->gl_state, 0x3d6f) != 0);
+    } else {
+        poly_offset_en = (rd_u8(ctx->gl_state, 0x3d71) != 0);
+    }
+    rs.depth_slope_scale = poly_offset_en ? rd_f32(ctx->gl_state, 0x3d5c) : 0.0f;
+    rs.depth_bias = poly_offset_en ? rd_f32(ctx->gl_state, 0x3d60) : 0.0f;
     for (int c = 0; c < 4; ++c) {
         rs.blend_color[c] = rd_f32(ctx->gl_state, 0x3bc0u + (size_t)c * 4u);
     }

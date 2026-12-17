@@ -353,6 +353,10 @@ bool nvmtl_emit_channel_init(const NVMTLDeviceInfo *dev,
     P_IMMD(&p, NV9097, SET_ALPHA_TEST, ENABLE_FALSE);
     P_IMMD(&p, NV9097, SET_TWO_SIDED_LIGHT, ENABLE_FALSE);
     P_IMMD(&p, NV9097, SET_COLOR_CLAMP, ENABLE_TRUE);
+    P_IMMD(&p, NV9097, SET_REDUCE_COLOR_THRESHOLDS_ENABLE, V_FALSE);
+    P_IMMD(&p, NV9097, SET_ANTI_ALIASED_POINT, ENABLE_FALSE);
+    P_IMMD(&p, NV9097, SET_ANTI_ALIASED_LINE, ENABLE_FALSE);
+    P_IMMD(&p, NV9097, SET_POLY_SMOOTH, ENABLE_FALSE);
     P_IMMD(&p,
            NV9097,
            SET_PS_SATURATE,
@@ -528,11 +532,15 @@ bool nvmtl_emit_channel_init(const NVMTLDeviceInfo *dev,
                .z_min_unbounded_enable = false,
                .z_max_unbounded_enable = false,
            });
+    // Deactivate hardware ZCULL until full ZCULL region/storage/subregion/format programming is implemented.
+    // Leaving SET_ZCULL.z_enable=true without SET_ACTIVE_ZCULL_REGION=0x3f causes Turing Z4x8_2x2 false tile
+    // rejections along shared triangle diagonals (matches Mesa NVK nvk_cmd_draw.c:1592 and nvc0_screen.c:1124).
+    P_IMMD(&p, NV9097, SET_ACTIVE_ZCULL_REGION, 0x3fu);
     P_IMMD(&p,
            NV9097,
            SET_ZCULL,
            {
-               .z_enable = true,
+               .z_enable = false,
                .stencil_enable = false,
            });
     P_IMMD(&p, NV9097, SET_OPPORTUNISTIC_EARLY_Z_HYSTERESIS, ACCUMULATED_PRIM_AREA_THRESHOLD__512);
@@ -1036,6 +1044,7 @@ bool nvmtl_emit_render_pass_begin(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, 
     } else {
         P_IMMD(&p, NV9097, SET_ZT_SELECT, 0u);
     }
+    P_IMMD(&p, NV9097, SET_ACTIVE_ZCULL_REGION, 0x3fu);
 
     bool any_clear = false;
     bool clear_z = (ds->has_depth && ds->depth_load_action == NVMTL_LOAD_CLEAR);
