@@ -24,6 +24,8 @@
 	<array>
 		<string>NVMTLDriver.bundle</string>
 		<string>NVGLDriver.bundle</string>
+		<string>NVVADriver.bundle</string>
+		<string>AMDRadeonVADriver2.bundle</string>
 	</array>
 	<key>IOKitPersonalities</key>
 	<dict>

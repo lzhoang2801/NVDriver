@@ -605,10 +605,12 @@ IOReturn rmQueryTelemetry(NVRMOpenAdapter *adapter, NVRMGpuTelemetry *outTelemet
                 }
                 if (bestIdx < NV2080_CTRL_PERF_GPUMON_SAMPLE_COUNT_PERFMON_UTIL) {
                     // GPUMON engine util is reported in units of pct * 100.
-                    const uint32_t grPct = util->samples[bestIdx].gr.util / 100U;
-                    const uint32_t fbPct = util->samples[bestIdx].fb.util / 100U;
-                    outTelemetry->gpuUtilPct = (grPct <= 100U) ? grPct : 100U;
-                    outTelemetry->memUtilPct = (fbPct <= 100U) ? fbPct : 100U;
+                    const auto percent = [](uint32_t raw) { return raw >= 10000U ? 100U : raw / 100U; };
+                    const auto &sample = util->samples[bestIdx];
+                    outTelemetry->gpuUtilPct = percent(sample.gr.util);
+                    outTelemetry->memUtilPct = percent(sample.fb.util);
+                    outTelemetry->nvdecUtilPct = percent(sample.nvdec.util);
+                    outTelemetry->nvencUtilPct = percent(sample.nvenc.util);
                     outTelemetry->validMask |= NVRM_TELEMETRY_VALID_UTIL;
                 }
             }

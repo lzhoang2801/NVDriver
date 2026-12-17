@@ -128,6 +128,8 @@ struct NVPagingLinearCopyRange {
     uint64_t length;
 };
 
+static constexpr uint32_t kClsCopyBlackwellB = 0xCAB5U;
+
 struct NVPagingTexBlitDesc {
     uint64_t linearOffsetBytes;
     uint64_t tiledOffsetBytes;
@@ -195,7 +197,8 @@ private:
     bool _stopUnconfirmed = false;
     bool _offline = false;
     bool resetLocked();
-    bool _shutdownDone = false;
+    enum Shutdown : uint32_t { Active, Draining, Stopped };
+    uint32_t _shutdownState = Shutdown::Active;
     IOAccelEvent _pendingEvent {};
 
     void sweepRetiredPushbufLocked();
@@ -219,7 +222,7 @@ public:
                                       bool allowReserveStamp = false,
                                       uint64_t tsPoolBaseGpuVa = 0);
 
-    void shutdown();
+    bool shutdown();
     void lockSharedSubmit();
     void unlockSharedSubmit();
 

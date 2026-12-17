@@ -16,6 +16,8 @@
 
 #include "../../../NVGpuCapabilities.h"
 #include "NVGeForce/NVAccelerator.hpp"
+#include "NVGeForce/NVVideoCapabilities.hpp"
+#include "NVGeForce/NVVideoRegistry.hpp"
 #include "NVGeForce/NVCommandQueue.hpp"
 #include "NVGeForce/NVEventMachine.hpp"
 #include "NVGeForce/NVDisplayAndMemory.hpp"
@@ -387,6 +389,21 @@ void NVAccelerator::destroyPagingStageRing() {
     _pagingStageRetiredTotal = 0;
 }
 
+bool NVAccelerator::compareName(OSString *name, OSString **matched) const {
+    // The HEVC encoder compares the matched port with Metal's acceleratorPort.
+    if (!name ||
+        !name->isEqualTo("AMDRadeonX6000_AMDNavi23GraphicsAccelerator") ||
+        !_gpuInfo.nvencEngineCount ||
+        !_gpuInfo.classes.clsCopy ||
+        !nvVideoEncodeSupported(_gpuInfo.arch, _gpuInfo.classes.clsNvenc, kNVVideoCodecHEVC))
+        return super::compareName(name, matched);
+    if (matched) {
+        name->retain();
+        *matched = name;
+    }
+    return true;
+}
+
 bool NVAccelerator::start(IOService *provider) {
     _pciDevice = OSDynamicCast(IOPCIDevice, provider);
     if (_pciDevice == nullptr) {
@@ -452,6 +469,7 @@ bool NVAccelerator::start(IOService *provider) {
     _sysPagingCacheLock = IOLockAlloc();
     _pmLock = IOLockAlloc();
     _statusLock = IOLockAlloc();
+    _propertyLock = IOLockAlloc();
     _mappingLock = IOLockAlloc();
     _vramSlabLock = IOLockAlloc();
     _vramSlabs = static_cast<NVVramSlab *>(IOMallocZero(sizeof(NVVramSlab) * kMaxVramSlabs));
@@ -460,6 +478,7 @@ bool NVAccelerator::start(IOService *provider) {
         _sysPagingCacheLock == nullptr ||
         _pmLock == nullptr ||
         _statusLock == nullptr ||
+        _propertyLock == nullptr ||
         _mappingLock == nullptr ||
         _vramSlabLock == nullptr ||
         _vramSlabs == nullptr) {
@@ -529,7 +548,13 @@ bool NVAccelerator::start(IOService *provider) {
     }
     (void)initTsPoolMemory();
 
+    if (nvrm_kpi_register_event_cb(_rmAdapter, &NVAccelerator::rmCompletionCallback, this) != kIOReturnSuccess) {
+        NVGFX_LOG("Failed to register RM completion callback");
+        _gpuInfo.nvdecEngineCount = 0;
+        _gpuInfo.nvencEngineCount = 0;
+    }
     if (!super::start(provider)) {
+        nvrm_kpi_unregister_event_cb(_rmAdapter, &NVAccelerator::rmCompletionCallback, this);
         NVGFX_LOG("IOGraphicsAccelerator2::start() returned false");
         destroyTsPoolMemory();
         unmapStampMemoryFromGpu();
@@ -583,11 +608,6 @@ bool NVAccelerator::start(IOService *provider) {
     (void)initPagingStageRing();
     setPtimerActive(true);
 
-    if (nvrm_kpi_register_event_cb(_rmAdapter, &NVAccelerator::rmCompletionCallback, this) != kIOReturnSuccess) {
-        NVGFX_LOG("Failed to register RM completion callback");
-        _gpuInfo.nvdecEngineCount = 0;
-        _gpuInfo.nvencEngineCount = 0;
-    }
     applyAcceleratorProperties();
     nvrm_kpi_register_pm_hooks(
         _rmAdapter, &NVAccelerator::pmPreSuspendCallback, &NVAccelerator::pmPostResumeCallback, this);
@@ -623,7 +643,7 @@ void NVAccelerator::stop(IOService *provider) {
 
     super::stop(provider);
 
-    if (!drainAllPagingOps()) {
+    if (!drainVideoSessions() || !drainAllPagingOps()) {
         NVGFX_LOG("NVAccelerator: cannot dismantle live DMA mappings");
         return;
     }
@@ -666,6 +686,10 @@ void NVAccelerator::stop(IOService *provider) {
 }
 
 void NVAccelerator::free() {
+    if (_propertyLock) {
+        IOLockFree(_propertyLock);
+        _propertyLock = nullptr;
+    }
     if (_mappingLock) {
         IOLockFree(_mappingLock);
         _mappingLock = nullptr;
@@ -849,14 +873,20 @@ void NVAccelerator::recordChannelReset(int stampIndex) {
     }
 }
 
+bool NVAccelerator::publishResetGenerationLocked() {
+    const auto *base = static_cast<const uint8_t *>(getStampCpuPtr());
+    if (!base || kNVGlobalResetGenOff + sizeof(uint32_t) > _stampMemSize)
+        return false;
+    const auto *reset = reinterpret_cast<const uint32_t *>(base + kNVGlobalResetGenOff);
+    return setProperty("NVChannelResetGen", static_cast<uint64_t>(__atomic_load_n(reset, __ATOMIC_ACQUIRE)), 32);
+}
+
 void NVAccelerator::notifyChannelReset() {
-    auto *base = static_cast<volatile uint8_t *>(getStampCpuPtr());
-    if (!base || kNVGlobalResetGenOff + sizeof(uint32_t) > _stampMemSize) {
+    NVScopedLock properties(_propertyLock);
+    if (!publishResetGenerationLocked())
         return;
-    }
-    const uint32_t globalGen =
-        __atomic_load_n(reinterpret_cast<volatile uint32_t *>(base + kNVGlobalResetGenOff), __ATOMIC_ACQUIRE);
-    setProperty("NVChannelResetGen", static_cast<uint64_t>(globalGen), 32);
+    publishPropertyMirror();
+    properties.unlock();
     messageClients(kIOMessageServicePropertyChange);
     NVScopedLock guard(_statusLock);
     publishPtimerLocked(0, 0);
@@ -869,6 +899,7 @@ void NVAccelerator::writeTelemetryStats(OSDictionary *dict) {
     if (dict == nullptr || _rmAdapter == nullptr) {
         return;
     }
+    static_assert(sizeof(NVRMGpuTelemetry) == 64);
     NVRMGpuTelemetry tel {};
     if (nvrm_kpi_get_live_telemetry(_rmAdapter, &tel) != kIOReturnSuccess) {
         return;
@@ -877,6 +908,8 @@ void NVAccelerator::writeTelemetryStats(OSDictionary *dict) {
     if ((tel.validMask & NVRM_TELEMETRY_VALID_UTIL) != 0) {
         setDictNumber32(dict, "Device Utilization %", tel.gpuUtilPct);
         setDictNumber32(dict, "Memory Utilization %", tel.memUtilPct);
+        setDictNumber32(dict, "NVDEC Utilization %", tel.nvdecUtilPct);
+        setDictNumber32(dict, "NVENC Utilization %", tel.nvencUtilPct);
     }
     if ((tel.validMask & NVRM_TELEMETRY_VALID_CLOCKS) != 0) {
         if (tel.gpcClkKHz != 0) {
@@ -3097,6 +3130,7 @@ __attribute__((noinline)) void NVAccelerator::drainStampChannelRegistry() {
 
 void NVAccelerator::handleRcError() {
     forEachActiveChannel([](NVChannel *ch) { ch->recoverIfFaulted(); });
+    drainVideoSessions();
     if (_eventMachine != nullptr) {
         _eventMachine->signalWaitingStamps();
     }
@@ -3110,8 +3144,52 @@ void NVAccelerator::rmCompletionCallback(void *context, uint32_t engineMask) {
     }
 }
 
+void NVAccelerator::publishPropertyMirror() {
+    static const char *const keys[] {
+        "NVChipName",
+        "NVArch",
+        "NVSMVersion",
+        "NVPMCBoot0",
+        "NVHasTensorCores",
+        "NVWcSysmemUncached",
+        "NVBar1Length",
+        "NVBar1WcRingCap",
+        "NVCompressionSupported",
+        "NVChannelResetGen",
+        "NVClassGpfifo",
+        "NVClassEng3D",
+        "NVClassCompute",
+        "NVClassCopy",
+        "NVTPCCount",
+        "NVClassNvdec",
+        "NVNvdecEngineCount",
+        "NVClassNvenc",
+        "NVNvencEngineCount",
+        "NVChipset",
+        "NVVideoDecodeMask",
+        "NVVideoEncodeMask",
+    };
+    OSDictionary *mirror = OSDictionary::withCapacity(sizeof(keys) / sizeof(keys[0]) + 1);
+    if (!mirror)
+        return;
+    auto copyKey = [mirror](IORegistryEntry *entry, const char *key) {
+        OSObject *value = entry->copyProperty(key);
+        const bool ok = !value || mirror->setObject(key, value);
+        OSSafeReleaseNULL(value);
+        return ok;
+    };
+    bool ok = true;
+    for (const char *key : keys)
+        ok = ok && copyKey(this, key);
+    if (ok && (!_pciDevice || copyKey(_pciDevice, "NVBar1StaticBytes")))
+        setProperty("NVCLASS", mirror);
+    mirror->release();
+}
+
 void NVAccelerator::updateDisplayProperties() {
+    NVScopedLock properties(_propertyLock);
     const bool hasDisplay = _gpuInfo.displayCapability == NVRM_DISPLAY_CAPABLE;
+    publishPropertyMirror();
     setProperty("GPUDCCDisplayable", hasDisplay ? kOSBooleanTrue : kOSBooleanFalse);
     if (OSDictionary *pipeCaps = OSDictionary::withCapacity(2)) {
         pipeCaps->setObject("DisplayPipeSupported", hasDisplay ? kOSBooleanTrue : kOSBooleanFalse);
@@ -3161,7 +3239,7 @@ void NVAccelerator::applyAcceleratorProperties() {
         setProperty("VRAM,totalsize", vramData);
         vramData->release();
     }
-    updateDisplayProperties();
+    setProperty("NVArch", static_cast<uint64_t>(_gpuInfo.arch), 32);
     setProperty("NVSMVersion", static_cast<uint64_t>(_gpuInfo.smVersion), 32);
     setProperty("NVPMCBoot0", static_cast<uint64_t>(_gpuInfo.pmcBoot0), 32);
     const uint16_t chipset = _gpuInfo.chipset;
@@ -3172,27 +3250,38 @@ void NVAccelerator::applyAcceleratorProperties() {
     setProperty("NVBar1Length", static_cast<uint64_t>(_gpuInfo.bar1Length), 64);
     setProperty("NVBar1WcRingCap", static_cast<uint64_t>(_gpuInfo.bar1WcBudgetBytes), 64);
     setProperty("NVCompressionSupported", (_gpuInfo.compressionSupported != 0) ? kOSBooleanTrue : kOSBooleanFalse);
-    setProperty("NVChannelResetGen", 0ULL, 32);
+    {
+        NVScopedLock properties(_propertyLock);
+        publishResetGenerationLocked();
+    }
     setProperty("NVClassGpfifo", static_cast<uint64_t>(_gpuInfo.classes.clsGpfifo), 32);
     setProperty("NVClassEng3D", static_cast<uint64_t>(_gpuInfo.classes.clsEng3D), 32);
     setProperty("NVClassCompute", static_cast<uint64_t>(_gpuInfo.classes.clsCompute), 32);
     setProperty("NVClassCopy", static_cast<uint64_t>(_gpuInfo.classes.clsCopy), 32);
-    if (_gpuInfo.nvdecEngineCount) {
-        setProperty("NVClassNvdec", static_cast<uint64_t>(_gpuInfo.classes.clsNvdec), 32);
-        setProperty("NVNvdecEngineCount", static_cast<uint64_t>(_gpuInfo.nvdecEngineCount), 32);
-        if (_gpuInfo.classes.clsNvdec && _gpuInfo.classes.clsCopy) {
-            // AppleGVA selects NVIDIA's VP4 compatibility route before querying the driver's codec list.
-            setProperty("IOVARendererID", 0x1040008ULL, 32);
-            setProperty("IODVDBundleName", "NVVADriver");
-            setProperty("IOGVACodec", "NVDEC");
-        }
+    const auto decodeClass = _gpuInfo.nvdecEngineCount && _gpuInfo.classes.clsCopy ? _gpuInfo.classes.clsNvdec : 0U;
+    setProperty("NVClassNvdec", static_cast<uint64_t>(decodeClass), 32);
+    setProperty("NVNvdecEngineCount", static_cast<uint64_t>(_gpuInfo.nvdecEngineCount), 32);
+    nvVideoPublishDecodeProperties(this, _gpuInfo.arch, decodeClass);
+    const auto encodeClass = _gpuInfo.nvencEngineCount && _gpuInfo.classes.clsCopy ? _gpuInfo.classes.clsNvenc : 0U;
+    if (nvVideoImplementedDecodeMask(_gpuInfo.arch, decodeClass) ||
+        nvVideoImplementedEncodeMask(_gpuInfo.arch, encodeClass)) {
+        setProperty("IOVARendererID", 0x1040008ULL, 32);
+        setProperty("IODVDBundleName", "NVVADriver");
+        setProperty("IOGVACodec", "NVDEC");
+    }
+    nvVideoPublishEncodeProperties(this, _gpuInfo.arch, encodeClass);
+    if (_gpuInfo.nvencEngineCount) {
+        setProperty("NVClassNvenc", static_cast<uint64_t>(_gpuInfo.classes.clsNvenc), 32);
+        setProperty("NVNvencEngineCount", static_cast<uint64_t>(_gpuInfo.nvencEngineCount), 32);
     }
     if (_pciDevice != nullptr) {
         publishPcieSlot(this, _pciDevice);
-        if (OSNumber *tpcNum = OSDynamicCast(OSNumber, _pciDevice->getProperty("NVTPCCount"))) {
-            setProperty("NVTPCCount", tpcNum);
-        }
+        OSObject *count = _pciDevice->copyProperty("NVTPCCount");
+        if (OSDynamicCast(OSNumber, count))
+            setProperty("NVTPCCount", count);
+        OSSafeReleaseNULL(count);
     }
+    updateDisplayProperties();
 
     int disableMetal = (_pciDevice != nullptr && _pciDevice->getProperty("disable-metal") != nullptr) ? 1 : 0;
     PE_parse_boot_argn("-nvnomtl", &disableMetal, sizeof(disableMetal));

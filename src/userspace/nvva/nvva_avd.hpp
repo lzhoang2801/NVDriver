@@ -10,6 +10,8 @@
 
 #include "nvva_avd_abi.hpp"
 #include "nvva_device.hpp"
+#include "nvva_encode.hpp"
+#include "nvva_hevc.hpp"
 
 #include <cstdlib>
 #include <memory>
@@ -21,25 +23,86 @@ namespace nvva::avd {
 enum Status { Success = 0, Failed = 1, Invalid = 5, NoMemory = 7, UnsupportedContext = 10 };
 static constexpr uint32_t renderer = 0x1040008;
 static constexpr uint32_t engineID = 0;
-static constexpr Format raw {'rawb', 1}, nv12 {'NV12', 5};
+static constexpr Format raw {'rawb', 1}, nv12 {'NV12', 5}, x420 {'x420', 5}, f420 {'420f', 5}, xf20 {'xf20', 5};
+static constexpr uint32_t hevcSelector = 0x800;
+static constexpr uint32_t vp9Selector = 0x1000;
 
-static bool matches(Format a, Format b) { return a.code == b.code && a.layout == b.layout; }
+static constexpr uint32_t avcSelector = 0x200;
+static constexpr uint32_t avcStreamPool = 0x16;
+static constexpr uint32_t macroblockPool = 14;
+static constexpr uint32_t hevcQpPool = 27;
 
-static bool direct(uint32_t kind, uint64_t selector, uint32_t engine) {
-    return kind == 1 && selector == 0x200 && engine == engineID;
+inline uint32_t streamStride(uint32_t bytes) { return (bytes + 4095U) & ~4095U; }
+
+inline bool matches(Format a, Format b) { return a.code == b.code && a.layout == b.layout; }
+
+inline uint32_t decodeCodec(const Function &function) {
+    if (function.kind != 1 || function.engine != engineID)
+        return 0;
+    switch (function.selector) {
+    case avcSelector:
+        return kNVVideoCodecH264;
+    case hevcSelector:
+        return kNVVideoCodecHEVC;
+    case vp9Selector:
+        return kNVVideoCodecVP9;
+    default:
+        return 0;
+    }
+}
+
+inline uint32_t pixelDepth(Format format) {
+    if (format.layout != nv12.layout)
+        return 0;
+    if (format.code == nv12.code || format.code == f420.code || format.code == '420v')
+        return 8;
+    if (format.code == x420.code || format.code == xf20.code)
+        return 10;
+    return 0;
+}
+
+inline bool validHevcSize(uint32_t width, uint32_t height) {
+    return width >= 48 &&
+           width <= kNVHEVCMaxDimension &&
+           height >= 16 &&
+           height <= kNVHEVCMaxDimension &&
+           !((width | height) & 1U);
 }
 
 struct Catalog {
     Engine engine {engineID, "NVDEC"};
     const Engine *engines[1] {&engine};
     FunctionCaps output {{0x10, 1, engineID}, {UINT64_MAX, UINT64_MAX}, 1, {nv12}, 1, {nv12}, nullptr};
-    FunctionCaps decode {{1, 0x200, engineID}, {}, 1, {raw}, 1, {nv12}, &output};
+    FunctionCaps decode {{1, avcSelector, engineID}, {}, 1, {raw}, 1, {nv12}, &output};
     // QT0 negotiates NV12 output separately even when the decode command already supplies the surface.
     FunctionCaps transfer {{2, 0x10, engineID}, {UINT64_MAX, UINT64_MAX}, 1, {nv12}, 1, {nv12}, nullptr};
-    const FunctionCaps *roots[2] {&decode, &transfer};
-    Capabilities caps {{1, engines}, {2, roots}};
+    FunctionCaps hevc {
+        {1, hevcSelector, engineID}, {0x2d000000, 0x2d000000}, 1, {raw}, 4, {nv12, x420, f420, xf20}, nullptr};
+    FunctionCaps vp9 {
+        {1, vp9Selector, engineID}, {0x2d000000, 0x2d000000}, 1, {raw}, 4, {nv12, x420, f420, xf20}, nullptr};
+    FunctionCaps encodeAvc {
+        {0x20, avcEncodeSelector, engineID}, {UINT64_MAX, UINT64_MAX}, 1, {nv12}, 1, {raw}, nullptr};
+    FunctionCaps encodeHevc {
+        {0x20, hevcEncodeSelector, engineID}, {UINT64_MAX, UINT64_MAX}, 2, {nv12, x420}, 1, {raw}, nullptr};
+    const FunctionCaps *roots[6] {};
+    Capabilities caps {{1, engines}, {0, roots}};
 
-    Catalog() = default;
+    explicit Catalog(uint32_t mask, uint32_t encodeMask = 0) {
+        uint32_t n = 0;
+        if (mask & kNVVideoCodecH264) {
+            roots[n++] = &decode;
+            roots[n++] = &transfer;
+        }
+        if (mask & kNVVideoCodecHEVC)
+            roots[n++] = &hevc;
+        if (mask & kNVVideoCodecVP9)
+            roots[n++] = &vp9;
+        if (encodeMask & kNVVideoCodecH264)
+            roots[n++] = &encodeAvc;
+        if (encodeMask & kNVVideoCodecHEVC)
+            roots[n++] = &encodeHevc;
+        caps.functions.count = n;
+    }
     Catalog(const Catalog &) = delete;
     Catalog &operator=(const Catalog &) = delete;
 };
@@ -47,7 +110,16 @@ struct Catalog {
 struct Accelerator {
     Table table {};
     io_service_t service = 0;
+    uint32_t mask = 0;
     Catalog catalog;
+
+    uint32_t encodeMask, encodeClass, vp9Minimum;
+    explicit Accelerator(uint32_t decodeMask, uint32_t enc, uint32_t cls, uint32_t decodeClass)
+        : mask(decodeMask),
+          catalog(decodeMask, enc),
+          encodeMask(enc),
+          encodeClass(cls),
+          vp9Minimum(nvVp9MinDimension(decodeClass)) {}
 
     ~Accelerator() {
         if (service)
@@ -55,7 +127,70 @@ struct Accelerator {
     }
 };
 
+template <typename T> class Scratch {
+    std::unique_ptr<T[]> storage;
+    size_t capacity = 0;
+
+public:
+    bool reserve(size_t n) {
+        if (n <= capacity)
+            return true;
+        if (n > SIZE_MAX / sizeof(T))
+            return false;
+        std::unique_ptr<T[]> next(new (std::nothrow) T[n]);
+        if (!next)
+            return false;
+        storage = std::move(next);
+        capacity = n;
+        return true;
+    }
+
+    void reset() {
+        storage.reset();
+        capacity = 0;
+    }
+    T *data() { return storage.get(); }
+    size_t size() const { return capacity; }
+};
+
+class LastHevc {
+    IOSurfaceID input = 0, recon = 0;
+    int32_t poc = 0;
+    uint32_t read = 0, write = 0, cost = 0;
+    uint64_t ticket = 0;
+
+public:
+    void reset() { *this = LastHevc {}; }
+    void remember(const HevcEncodePayload &p, uint32_t start, uint32_t frameCost, uint64_t id) {
+        input = IOSurfaceGetID(p.surface);
+        recon = p.recon ? IOSurfaceGetID(p.recon) : 0;
+        poc = p.poc;
+        read = start;
+        write = static_cast<uint32_t>(p.write);
+        cost = frameCost;
+        ticket = id;
+    }
+    bool retry(HevcEncodePayload &p, uint64_t &id) const {
+        if (!input ||
+            !recon ||
+            !p.recon ||
+            p.poc != poc ||
+            p.read != write ||
+            IOSurfaceGetID(p.surface) != input ||
+            IOSurfaceGetID(p.recon) != recon)
+            return false;
+        p.read = read;
+        p.stats[0] = 0;
+        p.stats[15] = cost;
+        id = ticket;
+        return true;
+    }
+};
+
 struct Completion {
+    Completion() = default;
+    Completion(const Completion &) = delete;
+    Completion &operator=(const Completion &) = delete;
     uint64_t token = 0, ticket = 0;
     IOSurfaceRef surface = nullptr;
 
@@ -68,364 +203,67 @@ struct Completion {
     ~Completion() { release(); }
 };
 
-struct Driver {
+class Driver {
     Catalog catalog;
+    uint32_t mask = 0;
     io_service_t service = 0;
     std::mutex lock;
     std::mutex queryLock;
     std::unique_ptr<NVVADevice> device;
     NVVAH264 parser;
+    NVVAHEVC hevc;
+    std::unique_ptr<NVHEVCPicture> hevcPicture;
+    Scratch<uint8_t> hevcStream;
+    Scratch<NVVAHevcSlice> hevcSlices;
+    uint32_t codec = 0;
+    uint32_t decodeWidth = 0, decodeHeight = 0, decodeDepth = 0;
+    std::unique_ptr<NVVP9Picture> vp9Picture;
     uint32_t contextCount = 0;
     uint8_t *stream = nullptr;
     uint32_t bytes = 0;
     uint32_t width = 0, height = 0, count = 0;
+    void *mbData[32] {};
     Completion pending[32];
     uint64_t serial = 0;
 
-    ~Driver() {
-        device.reset();
-        free(stream);
-        if (service)
-            IOObjectRelease(service);
-    }
+    uint32_t encodeMask, encodeClass, encodeDepth = 0, streamPool = 0, streamCount = 0;
+    bool encoding = false;
+    bool gvaHevc = false;
+    std::unique_ptr<uint32_t[]> qpMap;
+    LastHevc lastHevc;
+    uint32_t vp9Minimum = 0;
 
-    static int create(Driver **out, const DriverCreate *in) {
-        if (!out)
-            return Invalid;
-        *out = nullptr;
-        if (!in || in->index || !in->table || in->table->create != create || !in->table->owner)
-            return Invalid;
-        auto *owner = static_cast<Accelerator *>(in->table->owner);
-        if (&owner->table != in->table || !owner->service)
-            return Invalid;
-        std::unique_ptr<Driver> driver(new (std::nothrow) Driver);
-        if (!driver)
-            return NoMemory;
-        if (IOObjectRetain(owner->service) != KERN_SUCCESS)
-            return Failed;
-        driver->service = owner->service;
-        *out = driver.release();
-        return Success;
-    }
+public:
+    explicit Driver(uint32_t m, uint32_t enc, uint32_t cls, uint32_t minimum)
+        : catalog(m, enc), mask(m), encodeMask(enc), encodeClass(cls), vp9Minimum(minimum) {}
 
-    static int destroy(Driver *d) {
-        if (!d)
-            return Invalid;
-        {
-            std::lock_guard queries(d->queryLock);
-            std::lock_guard guard(d->lock);
-            d->device.reset();
-        }
-        delete d;
-        return Success;
-    }
+    ~Driver();
 
-    static int createContexts(Driver *d, ContextInit *init) {
-        if (!d || !init || !init->contexts)
-            return Invalid;
-        const auto &c = *init->contexts;
-        if (!c.handles ||
-            (c.functions.count != 1 && c.functions.count != 2) ||
-            !c.functions.items ||
-            !c.functions.items[0])
-            return UnsupportedContext;
-        const auto &f = *c.functions.items[0];
-        if (!direct(f.kind, f.selector, f.engine))
-            return UnsupportedContext;
-        if (c.functions.count == 2) {
-            const auto *transfer = c.functions.items[1];
-            if (!transfer || transfer->kind != 2 || transfer->selector != 0x10 || transfer->engine != engineID)
-                return UnsupportedContext;
-        }
-        std::lock_guard guard(d->lock);
-        if (d->device || !d->stream)
-            return Invalid;
-        std::unique_ptr<NVVADevice> device(new (std::nothrow) NVVADevice);
-        if (!device)
-            return NoMemory;
-        if (!device->open(d->service))
-            return Failed;
-        d->device = std::move(device);
-        d->contextCount = c.functions.count;
-        c.handles[0] = d->device.get();
-        if (d->contextCount == 2)
-            c.handles[1] = &d->catalog.transfer;
-        init->caps = &d->catalog.caps;
-        return Success;
-    }
+    static int create(Driver **out, const DriverCreate *in);
+    static int destroy(Driver *d);
+    static int createContexts(Driver *d, ContextInit *init);
+    static int deleteContexts(Driver *d, const List<void *> *contexts);
+    static int streamInfo(Driver *d, StreamInfo *info);
+    static int allocateStream(Driver *d, StreamPool *pool);
+    static int freeStream(Driver *d, uint32_t pool);
+    static int pixelInfo(Driver *d, PixelInfo *info);
+    static int allocatePixels(Driver *d, PixelPool *pool);
+    static int freePixels(Driver *d, uint32_t pool);
+    static int schedule(Driver *d, const List<const Command *> *commands, List<uint64_t> *tokens);
+    static int query(Driver *d, List<Query> *queries);
+    static int setContext(Driver *d, void *arg);
+    static int unsupported(Driver *, void *);
+    static int setDriver(Driver *d, const List<Parameter> *params);
+    static int getDriver(Driver *d, List<Parameter> *params);
 
-    static int deleteContexts(Driver *d, const List<void *> *contexts) {
-        if (!d || !contexts || !contexts->items)
-            return Invalid;
-        std::lock_guard queries(d->queryLock);
-        std::lock_guard guard(d->lock);
-        if (!d->device ||
-            contexts->count != d->contextCount ||
-            contexts->items[0] != d->device.get() ||
-            (d->contextCount == 2 && contexts->items[1] != &d->catalog.transfer))
-            return Invalid;
-        d->contextCount = 0;
-        d->device.reset();
-        d->parser = NVVAH264 {};
-        for (auto &entry : d->pending)
-            entry.release();
-        d->count = 0;
-        return Success;
-    }
-
-    static int streamInfo(Driver *d, StreamInfo *info) {
-        if (!d ||
-            !info ||
-            !direct(info->request.kind, info->request.selector, info->request.engine) ||
-            info->request.output ||
-            !matches(info->format, raw) ||
-            !info->size ||
-            info->size > kNVVideoMaxStream)
-            return Invalid;
-        info->alignment = info->granularity = 4096;
-        for (auto &n : info->padding)
-            n = 0;
-        return Success;
-    }
-
-    static int allocateStream(Driver *d, StreamPool *pool) {
-        if (!d ||
-            !pool ||
-            pool->pool ||
-            !matches(pool->format, raw) ||
-            pool->count != 1 ||
-            !pool->buffers ||
-            !pool->size ||
-            pool->size > kNVVideoMaxStream)
-            return Invalid;
-        std::lock_guard guard(d->lock);
-        if (d->stream)
-            return Invalid;
-        void *storage = nullptr;
-        if (posix_memalign(&storage, 4096, pool->size))
-            return NoMemory;
-        d->bytes = pool->size;
-        d->stream = static_cast<uint8_t *>(storage);
-        memset(d->stream, 0, d->bytes);
-        pool->buffers[0] = d->stream;
-        return Success;
-    }
-
-    static int freeStream(Driver *d, uint32_t pool) {
-        if (!d || pool)
-            return Invalid;
-        std::lock_guard guard(d->lock);
-        if (d->device || !d->stream)
-            return Invalid;
-        free(d->stream);
-        d->stream = nullptr;
-        d->bytes = 0;
-        return Success;
-    }
-
-    static bool validSize(uint32_t w, uint32_t h) {
-        return w >= 48 && w <= 4096 && h >= 16 && h <= 4096 && !((w | h) & 15U);
-    }
-
-    static int pixelInfo(Driver *d, PixelInfo *info) {
-        if (!d ||
-            !info ||
-            !direct(info->request.kind, info->request.selector, info->request.engine) ||
-            info->request.output != 1 ||
-            !matches(info->format, nv12) ||
-            info->planes != 2 ||
-            !validSize(info->width, info->height))
-            return Invalid;
-        const auto &g = info->geometry;
-        if (!g.width || !g.height || !g.pitch || !g.alignment)
-            return Invalid;
-        for (unsigned i = 0; i < 2; ++i) {
-            g.width[i] = info->width >> i;
-            g.height[i] = info->height >> i;
-            g.pitch[i] = (info->width + 127U) & ~127U;
-            g.alignment[i] = 128;
-        }
-        return Success;
-    }
-
-    static int allocatePixels(Driver *d, PixelPool *pool) {
-        if (!d ||
-            !pool ||
-            pool->pool != 1 ||
-            !validSize(pool->width, pool->height) ||
-            !pool->records ||
-            !pool->count ||
-            pool->count > 32)
-            return Invalid;
-        std::lock_guard guard(d->lock);
-        if (!d->device || d->count)
-            return Invalid;
-        for (uint32_t i = 0; i < pool->count; ++i) {
-            const auto &p = pool->records[i];
-            if (!matches(p.format, nv12) || p.planes != 2)
-                return Invalid;
-        }
-        // NVDEC owns the tiled DPB. QT0 supplies the linear output in the linked command.
-        d->width = pool->width;
-        d->height = pool->height;
-        d->count = pool->count;
-        return Success;
-    }
-
-    static int freePixels(Driver *d, uint32_t pool) {
-        if (!d || pool != 1)
-            return Invalid;
-        std::lock_guard guard(d->lock);
-        if (!d->count)
-            return Invalid;
-        d->count = 0;
-        return Success;
-    }
-
-    int submit(const Picture &pic, const Output &out, uint64_t &token) {
-        if (pic.pool != 1 ||
-            pic.index >= count ||
-            pic.secondary != UINT64_MAX ||
-            pic.field ||
-            out.pool != pic.pool ||
-            out.index != pic.index ||
-            out.width != width ||
-            out.height != height ||
-            !out.surface ||
-            pic.streamPool ||
-            pic.streamIndex ||
-            !pic.count ||
-            pic.count > 255 ||
-            !pic.headers ||
-            !pic.headers[0] ||
-            !pic.slices ||
-            !pic.slices[0])
-            return Invalid;
-        const uint32_t start = pic.slices[0]->offset;
-        uint32_t end = start;
-        for (uint32_t i = 0; i < pic.count; ++i) {
-            const auto *s = pic.slices[i];
-            if (!s ||
-                s->offset != end ||
-                s->length <= 4 ||
-                end > bytes ||
-                s->length > bytes - end ||
-                memcmp(stream + end, "\0\0\0\1", 4))
-                return Invalid;
-            const uint8_t type = stream[end + 4] & 31;
-            if (type != 1 && type != 5)
-                return Invalid;
-            end += s->length;
-        }
-        auto &entry = pending[pic.index];
-        if (entry.token || serial == UINT64_MAX)
-            return Invalid;
-        auto next = parser;
-        if (!next.configureAVD(pic.sps, pic.pps) ||
-            next.format().widthMB * 16U != width ||
-            next.format().heightMB * 16U != height)
-            return Invalid;
-
-        const NVVAFrame expected {pic.headers[0][4], pic.count, pic.top, pic.bottom};
-        CFRetain(out.surface);
-        if (!device->decodeSurface(next, stream + start, end - start, out.surface, expected, entry.ticket)) {
-            CFRelease(out.surface);
-            return Failed;
-        }
-        parser = next;
-        entry.surface = out.surface;
-        token = entry.token = ++serial;
-        return Success;
-    }
-
-    static int schedule(Driver *d, const List<const Command *> *commands, List<uint64_t> *tokens) {
-        if (!d ||
-            !commands ||
-            commands->count != 1 ||
-            !commands->items ||
-            !commands->items[0] ||
-            !tokens ||
-            tokens->count != 1 ||
-            !tokens->items)
-            return Invalid;
-        tokens->items[0] = 0;
-        std::lock_guard guard(d->lock);
-        const auto &c = *commands->items[0];
-        const auto *tail = c.next;
-        if (!d->device ||
-            !d->count ||
-            !direct(c.function.kind, c.function.selector, c.function.engine) ||
-            c.context != d->device.get() ||
-            !c.payload ||
-            c.dependency ||
-            !tail ||
-            tail->next ||
-            tail->dependency ||
-            tail->function.kind != 0x10 ||
-            tail->function.selector != 1 ||
-            tail->function.engine != engineID ||
-            tail->context != c.context ||
-            !tail->payload)
-            return Invalid;
-        return d->submit(
-            *static_cast<const Picture *>(c.payload), *static_cast<const Output *>(tail->payload), tokens->items[0]);
-    }
-
-    static int query(Driver *d, List<Query> *queries) {
-        if (!d || !queries || queries->count != 1 || !queries->items)
-            return Invalid;
-        std::lock_guard session(d->queryLock);
-        std::unique_lock guard(d->lock);
-        auto &q = queries->items[0];
-        q.status = 3;
-        q.detail = 4;
-        if (!q.token || q.engine != engineID || q.wait > 1)
-            return Invalid;
-        for (auto &entry : d->pending) {
-            if (entry.token == q.token) {
-                if (!d->device)
-                    return Invalid;
-                if (d->device->pending(entry.ticket)) {
-                    if (!q.wait)
-                        return Invalid;
-                    // Keep the context alive while allowing schedule to enqueue the next picture.
-                    guard.unlock();
-                    const bool done = d->device->wait(entry.ticket);
-                    guard.lock();
-                    if (!done)
-                        return Failed;
-                }
-                if (!d->device->retire(entry.ticket))
-                    return Failed;
-                entry.release();
-                q.status = 1;
-                q.detail = 0;
-                return Success;
-            }
-        }
-        return Invalid;
-    }
-
-    static int unsupported(Driver *, void *) { return Invalid; }
-
-    static int setDriver(Driver *d, const List<Parameter> *params) {
-        if (!d ||
-            !params ||
-            params->count != 1 ||
-            !params->items ||
-            params->items[0].key != 6 ||
-            !params->items[0].value)
-            return Invalid;
-        // QT0's frame-rate hint does not control NVDEC clocks.
-        return Success;
-    }
-
-    static int getDriver(Driver *d, List<Parameter> *params) {
-        if (!d || !params || params->count != 1 || !params->items || params->items[0].key != 14)
-            return Invalid;
-        params->items[0].value = &d->catalog.caps;
-        return Success;
-    }
+private:
+    int submitEncode(const Command &c, uint64_t &token);
+    static int allocateHevcPixels(Driver *d, PixelPool *pool);
+    Completion *availableCompletion();
+    void releaseMbData();
+    int submit(const Picture &pic, const Output &out, uint64_t &token);
+    int submitHevc(const HevcPicture &pic, uint64_t &token);
+    int submitVp9(const Vp9Picture &pic, uint64_t &token);
 };
 
 }

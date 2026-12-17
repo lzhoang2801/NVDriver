@@ -58,11 +58,24 @@ static void publishDescriptor(std::atomic<uint64_t> &generation) {
     generation.fetch_add(1u, std::memory_order_release);
 }
 
+static CFTypeRef copyIORegProperty(io_service_t port, CFStringRef key) {
+    CFTypeRef mirror = IORegistryEntryCreateCFProperty(port, CFSTR("NVCLASS"), kCFAllocatorDefault, 0);
+    CFTypeRef val = nullptr;
+    if (mirror && CFGetTypeID(mirror) == CFDictionaryGetTypeID()) {
+        val = CFDictionaryGetValue(static_cast<CFDictionaryRef>(mirror), key);
+        if (val)
+            CFRetain(val);
+    }
+    if (mirror)
+        CFRelease(mirror);
+    return val ? val : IORegistryEntryCreateCFProperty(port, key, kCFAllocatorDefault, 0);
+}
+
 static uint64_t readIORegU64(io_service_t port, CFStringRef key, uint64_t fallback) {
     if (port == IO_OBJECT_NULL) {
         return fallback;
     }
-    CFTypeRef val = IORegistryEntryCreateCFProperty(port, key, kCFAllocatorDefault, 0);
+    CFTypeRef val = copyIORegProperty(port, key);
     if (!val) {
         return fallback;
     }
@@ -90,7 +103,7 @@ static BOOL readIORegBool(io_service_t port, CFStringRef key, BOOL fallback) {
     if (port == IO_OBJECT_NULL) {
         return fallback;
     }
-    CFTypeRef val = IORegistryEntryCreateCFProperty(port, key, kCFAllocatorDefault, 0);
+    CFTypeRef val = copyIORegProperty(port, key);
     if (!val) {
         return fallback;
     }
@@ -106,7 +119,7 @@ static uint32_t readIORegU32(io_service_t port, CFStringRef key, uint32_t fallba
     if (port == IO_OBJECT_NULL) {
         return fallback;
     }
-    CFTypeRef val = IORegistryEntryCreateCFProperty(port, key, kCFAllocatorDefault, 0);
+    CFTypeRef val = copyIORegProperty(port, key);
     if (!val) {
         return fallback;
     }
@@ -130,7 +143,7 @@ static std::string readIORegString(io_service_t port, CFStringRef key, const cha
     if (port == IO_OBJECT_NULL) {
         return fallback;
     }
-    CFTypeRef val = IORegistryEntryCreateCFProperty(port, key, kCFAllocatorDefault, 0);
+    CFTypeRef val = copyIORegProperty(port, key);
     if (!val) {
         return fallback;
     }
@@ -347,12 +360,7 @@ struct NVMTLComputeUpload {
     if (acceleratorPort != IO_OBJECT_NULL) {
         IOObjectRetain(acceleratorPort);
         _acceleratorPort = acceleratorPort;
-        io_service_t parent = IO_OBJECT_NULL;
-        if (IORegistryEntryGetParentEntry(acceleratorPort, kIOServicePlane, &parent) == KERN_SUCCESS &&
-            parent != IO_OBJECT_NULL) {
-            _staticBar1 = readIORegU64(parent, CFSTR("NVBar1StaticBytes"), 0u) != 0u;
-            IOObjectRelease(parent);
-        }
+        _staticBar1 = readIORegU64(acceleratorPort, CFSTR("NVBar1StaticBytes"), 0u) != 0u;
     }
     _bar1WcRingCap = readIORegU64(_acceleratorPort, CFSTR("NVBar1WcRingCap"), 0u);
     _internalBar1Bytes.store(0u, std::memory_order_relaxed);

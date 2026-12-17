@@ -226,7 +226,6 @@ static constexpr uint32_t kMemOpDOpL2FlushDirty = (0x10U << 27);
 
 static constexpr uint32_t kClsGpfifoHopperA = 0xC86FU;
 static constexpr uint32_t kClsGpfifoBlackwellA = 0xC96FU;
-static constexpr uint32_t kClsCopyBlackwellB = 0xCAB5U;
 
 static constexpr uint32_t kCopySubch = 4U;
 static constexpr uint32_t kCopyMethodLaunchDma = 0x0300U;
@@ -354,10 +353,11 @@ NVChannel *NVChannel::withAccelerator(NVAccelerator *accel,
     return ch;
 }
 
-void NVChannel::shutdown() {
-    if (__atomic_exchange_n(&_shutdownDone, true, __ATOMIC_ACQ_REL)) {
-        return;
-    }
+bool NVChannel::shutdown() {
+    uint32_t state = Shutdown::Active;
+    if (!__atomic_compare_exchange_n(
+            &_shutdownState, &state, Shutdown::Draining, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return state == Shutdown::Stopped;
     if (_accel != nullptr && _stampIndex >= 0) {
         // Drain in-flight work and retire allocated stamps before destroying the HW channel.
         if (_ringLock != nullptr) {
@@ -373,11 +373,11 @@ void NVChannel::shutdown() {
                 notify = true;
                 if (!resetLocked()) {
                     // The registry retains this channel and its stamp until a confirmed stop.
-                    __atomic_store_n(&_shutdownDone, false, __ATOMIC_RELEASE);
+                    __atomic_store_n(&_shutdownState, Shutdown::Active, __ATOMIC_RELEASE);
                     IOLockUnlock(_ringLock);
                     _accel->notifyChannelReset();
                     _accel->wakeAllChannels();
-                    return;
+                    return false;
                 }
             }
             uint32_t targetStamp = _lastSubmittedStamp;
@@ -405,6 +405,8 @@ void NVChannel::shutdown() {
     if (_accel) {
         _accel->wakeAllChannels();
     }
+    __atomic_store_n(&_shutdownState, Shutdown::Stopped, __ATOMIC_RELEASE);
+    return true;
 }
 
 void NVChannel::free() {
