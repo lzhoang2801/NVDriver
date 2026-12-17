@@ -383,6 +383,59 @@ static void decode_tex_target(uint32_t target_code, glsl_sampler_dim *dim, bool 
     }
 }
 
+static nir_def *emit_atan_poly_factor(nir_builder *b, nir_def *u2) {
+    // Remez minimax degree-7 odd polynomial factor P(u^2) on [0, 1] (max error < 8.2e-5 rad).
+    nir_def *p = nir_ffma(b, u2, nir_imm_float(b, -0.0389929f), nir_imm_float(b, 0.1462766f));
+    p = nir_ffma(b, p, u2, nir_imm_float(b, -0.3211819f));
+    return nir_ffma(b, p, u2, nir_imm_float(b, 0.9992150f));
+}
+
+static nir_def *emit_atan1_fast(nir_builder *b, nir_def *x) {
+    nir_def *ax = nir_fabs(b, x);
+    nir_def *gt1 = nir_fgt_imm(b, ax, 1.0f);
+    nir_def *u = nir_bcsel(b, gt1, nir_frcp(b, ax), ax);
+    nir_def *p = emit_atan_poly_factor(b, nir_fmul(b, u, u));
+    nir_def *us = nir_bcsel(b, gt1, nir_fneg(b, u), u);
+    nir_def *bias = nir_bcsel(b, gt1, nir_imm_float(b, 1.5707963267948966f), nir_imm_float(b, 0.0f));
+    return nir_copysign(b, nir_ffma(b, us, p, bias), x);
+}
+
+static nir_def *emit_atan2_fast(nir_builder *b, nir_def *y, nir_def *x) {
+    // Single-reciprocal GPU-native atan2(y, x):
+    // Reduce to u = min(|x|,|y|)/max(|x|,|y|) in [0,1], then fuse quadrant sign + bias into final FFMA.
+    nir_def *ax = nir_fabs(b, x);
+    nir_def *ay = nir_fabs(b, y);
+    nir_def *mn = nir_fmin(b, ax, ay);
+    nir_def *mx = nir_fmax(b, ax, ay);
+    nir_def *u = nir_fmul(b, mn, nir_frcp(b, nir_fmax(b, mx, nir_imm_float(b, 1e-30f))));
+    nir_def *p = emit_atan_poly_factor(b, nir_fmul(b, u, u));
+    nir_def *swap = nir_flt(b, ax, ay);
+    nir_def *xneg = nir_flt_imm(b, x, 0.0f);
+    nir_def *bias = nir_bcsel(b, swap, nir_imm_float(b, 1.5707963267948966f),
+                              nir_bcsel(b, xneg, nir_imm_float(b, 3.1415926535897932f), nir_imm_float(b, 0.0f)));
+    nir_def *us = nir_bcsel(b, nir_ixor(b, swap, xneg), nir_fneg(b, u), u);
+    return nir_copysign(b, nir_ffma(b, us, p, bias), y);
+}
+
+static nir_def *emit_acos_fast(nir_builder *b, nir_def *x) {
+    // Direct Abramowitz & Stegun 4.4.45 without fsign overhead (max error < 6.8e-5 rad).
+    // Negate polynomial and pick PI/0 bias in parallel with mufu.sqrt, then fuse into final FFMA.
+    nir_def *ax = nir_fmin(b, nir_fabs(b, x), nir_imm_float(b, 1.0f));
+    nir_def *sq = nir_fsqrt(b, nir_fsub(b, nir_imm_float(b, 1.0f), ax));
+    nir_def *p = nir_ffma(b, ax, nir_imm_float(b, -0.0187293f), nir_imm_float(b, 0.0742610f));
+    p = nir_ffma(b, p, ax, nir_imm_float(b, -0.2121144f));
+    p = nir_ffma(b, p, ax, nir_imm_float(b, 1.5707288f));
+    nir_def *xneg = nir_flt_imm(b, x, 0.0f);
+    nir_def *ps = nir_bcsel(b, xneg, nir_fneg(b, p), p);
+    nir_def *bias = nir_bcsel(b, xneg, nir_imm_float(b, 3.1415926535897932f), nir_imm_float(b, 0.0f));
+    return nir_ffma(b, sq, ps, bias);
+}
+
+static nir_def *emit_asin_fast(nir_builder *b, nir_def *x) {
+    // asin(x) = PI/2 - acos(x)
+    return nir_fsub(b, nir_imm_float(b, 1.5707963267948966f), emit_acos_fast(b, x));
+}
+
 } // namespace
 
 extern "C" {
@@ -1395,20 +1448,18 @@ NVPPShaderResult *nvpp_compile_ppstream(NVPPCompiler *compiler,
             break;
         }
         case kPPOpAsn: {
-            nir_def *x = nir_fmin(&b, nir_fmax(&b, s0(), nir_imm_float(&b, -1.0f)), nir_imm_float(&b, 1.0f));
-            res = nir_asin(&b, x);
+            res = emit_asin_fast(&b, s0());
             break;
         }
         case kPPOpAcs: {
-            nir_def *x = nir_fmin(&b, nir_fmax(&b, s0(), nir_imm_float(&b, -1.0f)), nir_imm_float(&b, 1.0f));
-            res = nir_acos(&b, x);
+            res = emit_acos_fast(&b, s0());
             break;
         }
         case kPPOpAtn: {
             if (src_count >= 2u) {
-                res = nir_atan2(&b, s0(), s1());
+                res = emit_atan2_fast(&b, s0(), s1());
             } else {
-                res = nir_atan(&b, s0());
+                res = emit_atan1_fast(&b, s0());
             }
             break;
         }
