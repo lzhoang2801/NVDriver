@@ -346,6 +346,7 @@ struct NVGLCommandQueue {
     pthread_cond_t wait_cond;
     uint64_t submitted_seq;
     uint64_t completed_seq;
+    uint64_t inflight_mask;
 };
 
 NVGLDevice *nvgl_device_create(io_service_t accelerator_port_or_null) {
@@ -811,7 +812,9 @@ NVGLCommandQueue *nvgl_queue_create(NVGLDevice *dev) {
         free(q);
         return NULL;
     }
-    q->dispatch_q = dispatch_queue_create("com.nvdriver.nvgl.cq", DISPATCH_QUEUE_SERIAL);
+    dispatch_queue_attr_t qattr =
+        dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
+    q->dispatch_q = dispatch_queue_create("com.nvdriver.nvgl.cq", qattr);
     ioa->commandQueueSetDispatchQueue(q->ioaccel_cq, q->dispatch_q);
 
     for (uint32_t s = 0u; s < NVGL_CQ_SHMEM_SLOTS; ++s) {
@@ -832,12 +835,22 @@ NVGLCommandQueue *nvgl_queue_create(NVGLDevice *dev) {
             return NULL;
         }
         NVGLCommandQueue *q_ptr = q;
-        NVGLCommandQueueSlot *sl_ptr = &q->slots[s];
+        const uint32_t slot_idx = s;
         q->slots[s].notify_completed = Block_copy(^{
             pthread_mutex_lock(&q_ptr->wait_lock);
-            uint64_t seq = sl_ptr->pending_seq;
-            if (seq > q_ptr->completed_seq) {
-                q_ptr->completed_seq = seq;
+            q_ptr->inflight_mask &= ~(1ull << slot_idx);
+            uint64_t new_done = q_ptr->submitted_seq;
+            uint64_t mask = q_ptr->inflight_mask;
+            while (mask != 0ull) {
+                const unsigned idx = (unsigned)__builtin_ctzll(mask);
+                mask &= mask - 1ull;
+                const uint64_t pseq = q_ptr->slots[idx].pending_seq;
+                if (pseq > 0ull && pseq - 1ull < new_done) {
+                    new_done = pseq - 1ull;
+                }
+            }
+            if (new_done > q_ptr->completed_seq) {
+                __atomic_store_n(&q_ptr->completed_seq, new_done, __ATOMIC_RELEASE);
             }
             pthread_cond_broadcast(&q_ptr->wait_cond);
             pthread_mutex_unlock(&q_ptr->wait_lock);
@@ -884,9 +897,21 @@ bool nvgl_queue_wait_seq(NVGLCommandQueue *q, uint64_t seq) {
     if (!q || seq == 0u) {
         return true;
     }
-    // Fast path: check under lock without allocating timeout if already completed
+    // Lock-free fast path when GPU already completed this sequence.
+    if (__builtin_expect(__atomic_load_n(&q->completed_seq, __ATOMIC_ACQUIRE) >= seq, 1)) {
+        return true;
+    }
+    // Brief adaptive spin (~95 us) to catch fast compute/copy completions without kernel thread sleep/wakeup latency.
+    for (uint32_t spin = 0u; spin < 6144u; ++spin) {
+#if defined(__x86_64__) || defined(__i386__)
+        __builtin_ia32_pause();
+#endif
+        if (__atomic_load_n(&q->completed_seq, __ATOMIC_ACQUIRE) >= seq) {
+            return true;
+        }
+    }
     pthread_mutex_lock(&q->wait_lock);
-    if (q->completed_seq >= seq) {
+    if (__atomic_load_n(&q->completed_seq, __ATOMIC_ACQUIRE) >= seq) {
         pthread_mutex_unlock(&q->wait_lock);
         return true;
     }
@@ -897,10 +922,10 @@ bool nvgl_queue_wait_seq(NVGLCommandQueue *q, uint64_t seq) {
     ts.tv_nsec = tv.tv_usec * 1000L;
 
     bool timed_out = false;
-    while (q->completed_seq < seq) {
+    while (__atomic_load_n(&q->completed_seq, __ATOMIC_ACQUIRE) < seq) {
         int wrc = pthread_cond_timedwait(&q->wait_cond, &q->wait_lock, &ts);
         if (wrc == ETIMEDOUT) {
-            timed_out = (q->completed_seq < seq);
+            timed_out = (__atomic_load_n(&q->completed_seq, __ATOMIC_ACQUIRE) < seq);
             break;
         }
     }
@@ -916,9 +941,7 @@ bool nvgl_queue_wait_idle(NVGLCommandQueue *q) {
     if (!q) {
         return true;
     }
-    pthread_mutex_lock(&q->wait_lock);
-    uint64_t target = q->submitted_seq;
-    pthread_mutex_unlock(&q->wait_lock);
+    uint64_t target = __atomic_load_n(&q->submitted_seq, __ATOMIC_ACQUIRE);
     return nvgl_queue_wait_seq(q, target);
 }
 
@@ -926,20 +949,14 @@ uint64_t nvgl_queue_get_submitted_seq(NVGLCommandQueue *q) {
     if (!q) {
         return 0u;
     }
-    pthread_mutex_lock(&q->wait_lock);
-    uint64_t sub = q->submitted_seq;
-    pthread_mutex_unlock(&q->wait_lock);
-    return sub;
+    return __atomic_load_n(&q->submitted_seq, __ATOMIC_ACQUIRE);
 }
 
 uint64_t nvgl_queue_get_completed_seq(NVGLCommandQueue *q) {
     if (!q) {
         return UINT64_MAX;
     }
-    pthread_mutex_lock(&q->wait_lock);
-    uint64_t done = q->completed_seq;
-    pthread_mutex_unlock(&q->wait_lock);
-    return done;
+    return __atomic_load_n(&q->completed_seq, __ATOMIC_ACQUIRE);
 }
 
 uint64_t nvgl_queue_submit_async(NVGLCommandQueue *q,
@@ -958,7 +975,8 @@ uint64_t nvgl_queue_submit_async(NVGLCommandQueue *q,
         return 0u;
     }
 
-    NVGLCommandQueueSlot *slot = &q->slots[q->next_slot];
+    const uint32_t slot_idx = q->next_slot;
+    NVGLCommandQueueSlot *slot = &q->slots[slot_idx];
     q->next_slot = (q->next_slot + 1u) % NVGL_CQ_SHMEM_SLOTS;
     if (slot->pending_seq != 0u) {
         if (!nvgl_queue_wait_seq(q, slot->pending_seq)) {
@@ -983,45 +1001,70 @@ uint64_t nvgl_queue_submit_async(NVGLCommandQueue *q,
         (NVGLIOAccelResourceGroup *)(seg + sizeof(NVGLIOAccelSegmentListHeader) +
                                       sizeof(NVGLIOAccelSegmentResourceListHeader));
 
-    // O(N) hash-deduplicated resource list combining read (0x2) / write (0x3) flags.
+    // Deduplicated resource list combining read (0x2) / write (0x3) flags (linear fast-path for small submits).
     uint32_t ids[512];
     uint64_t sizes[512];
     uint16_t flags[512];
-    uint16_t ht[1024];
-    memset(ht, 0, sizeof(ht));
     uint32_t nres = 0u;
 
-    for (uint32_t pass = 0; pass < 2u; ++pass) {
-        const NVGLBuffer *const *arr = (pass == 0u) ? read_bufs : write_bufs;
-        const uint32_t cnt = (pass == 0u) ? read_count : write_count;
-        const uint16_t flag_bit = (pass == 0u) ? 0x2u : 0x3u;
-        for (uint32_t i = 0; i < cnt; ++i) {
-            if (!arr || !arr[i] || arr[i]->resource_id == 0u) {
-                continue;
-            }
-            uint32_t rid = arr[i]->resource_id;
-            uint32_t h = (rid * 2654435761u) >> 22; // 10-bit hash (0..1023)
-            bool found = false;
-            for (uint32_t probe = 0; probe < 1024u; ++probe) {
-                uint32_t idx_h = (h + probe) & 1023u;
-                uint16_t entry_1 = ht[idx_h];
-                if (entry_1 == 0u) {
-                    if (nres < 512u) {
-                        ids[nres] = rid;
-                        sizes[nres] = arr[i]->size;
-                        flags[nres] = flag_bit;
-                        ++nres;
-                        ht[idx_h] = (uint16_t)nres;
+    if (read_count + write_count <= 24u) {
+        for (uint32_t pass = 0; pass < 2u; ++pass) {
+            const NVGLBuffer *const *arr = (pass == 0u) ? read_bufs : write_bufs;
+            const uint32_t cnt = (pass == 0u) ? read_count : write_count;
+            const uint16_t flag_bit = (pass == 0u) ? 0x2u : 0x3u;
+            for (uint32_t i = 0; i < cnt; ++i) {
+                if (!arr || !arr[i] || arr[i]->resource_id == 0u) {
+                    continue;
+                }
+                const uint32_t rid = arr[i]->resource_id;
+                bool found = false;
+                for (uint32_t j = 0; j < nres; ++j) {
+                    if (ids[j] == rid) {
+                        flags[j] |= flag_bit;
+                        found = true;
+                        break;
                     }
-                    break;
                 }
-                if (ids[entry_1 - 1u] == rid) {
-                    flags[entry_1 - 1u] |= flag_bit;
-                    found = true;
-                    break;
+                if (!found && nres < 512u) {
+                    ids[nres] = rid;
+                    sizes[nres] = arr[i]->size;
+                    flags[nres] = flag_bit;
+                    ++nres;
                 }
             }
-            (void)found;
+        }
+    } else {
+        uint16_t ht[1024];
+        memset(ht, 0, sizeof(ht));
+        for (uint32_t pass = 0; pass < 2u; ++pass) {
+            const NVGLBuffer *const *arr = (pass == 0u) ? read_bufs : write_bufs;
+            const uint32_t cnt = (pass == 0u) ? read_count : write_count;
+            const uint16_t flag_bit = (pass == 0u) ? 0x2u : 0x3u;
+            for (uint32_t i = 0; i < cnt; ++i) {
+                if (!arr || !arr[i] || arr[i]->resource_id == 0u) {
+                    continue;
+                }
+                uint32_t rid = arr[i]->resource_id;
+                uint32_t h = (rid * 2654435761u) >> 22; // 10-bit hash (0..1023)
+                for (uint32_t probe = 0; probe < 1024u; ++probe) {
+                    uint32_t idx_h = (h + probe) & 1023u;
+                    uint16_t entry_1 = ht[idx_h];
+                    if (entry_1 == 0u) {
+                        if (nres < 512u) {
+                            ids[nres] = rid;
+                            sizes[nres] = arr[i]->size;
+                            flags[nres] = flag_bit;
+                            ++nres;
+                            ht[idx_h] = (uint16_t)nres;
+                        }
+                        break;
+                    }
+                    if (ids[entry_1 - 1u] == rid) {
+                        flags[entry_1 - 1u] |= flag_bit;
+                        break;
+                    }
+                }
+            }
         }
     }
 
@@ -1058,8 +1101,10 @@ uint64_t nvgl_queue_submit_async(NVGLCommandQueue *q,
 
     // 3. Submit via IOAccelCommandQueueSubmitCommandBuffers asynchronously using permanent heap block.
     pthread_mutex_lock(&q->wait_lock);
-    const uint64_t target_seq = ++q->submitted_seq;
+    const uint64_t target_seq = q->submitted_seq + 1u;
+    __atomic_store_n(&q->submitted_seq, target_seq, __ATOMIC_RELEASE);
     slot->pending_seq = target_seq;
+    q->inflight_mask |= (1ull << slot_idx);
     pthread_mutex_unlock(&q->wait_lock);
 
     static void (^const empty_scheduled_block)(void) = ^{};
@@ -1079,8 +1124,19 @@ uint64_t nvgl_queue_submit_async(NVGLCommandQueue *q,
         fprintf(stderr, "[nvgl_ioaccel] IOAccelCommandQueueSubmitCommandBuffers failed: 0x%x\n", rc);
         pthread_mutex_lock(&q->wait_lock);
         slot->pending_seq = 0u;
-        if (target_seq > q->completed_seq) {
-            q->completed_seq = target_seq;
+        q->inflight_mask &= ~(1ull << slot_idx);
+        uint64_t new_done = q->submitted_seq;
+        uint64_t mask = q->inflight_mask;
+        while (mask != 0ull) {
+            const unsigned idx = (unsigned)__builtin_ctzll(mask);
+            mask &= mask - 1ull;
+            const uint64_t pseq = q->slots[idx].pending_seq;
+            if (pseq > 0ull && pseq - 1ull < new_done) {
+                new_done = pseq - 1ull;
+            }
+        }
+        if (new_done > q->completed_seq) {
+            __atomic_store_n(&q->completed_seq, new_done, __ATOMIC_RELEASE);
         }
         pthread_cond_broadcast(&q->wait_cond);
         pthread_mutex_unlock(&q->wait_lock);

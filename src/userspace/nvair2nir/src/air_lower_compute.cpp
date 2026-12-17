@@ -1324,19 +1324,23 @@ bool AirToNirConverter::lower_opencl_call(const AirInst &inst, const std::string
     }
     nir_def *v = nullptr;
     if (work_dim || offset || global) {
-        nir_def *base = opencl_buffer(&b, NVAIR_CL_DISPATCH_SLOT);
-        if (work_dim) {
-            bind_val(inst.result_val, emit_load_global(&b, 1, 32, nir_iadd_imm(&b, base, 12), 4, true));
-            return true;
-        }
-        // Each word is independently aligned and eligible for fixed constant-buffer reads.
-        nir_def *offsets[3];
-        for (unsigned i = 0; i < 3; ++i) {
-            offsets[i] = emit_load_global(&b, 1, 32, i ? nir_iadd_imm(&b, base, 4 * i) : base, 4, true);
-        }
-        v = nir_vec(&b, offsets, 3);
-        if (global) {
-            v = nir_iadd(&b, v, global_position());
+        if (opts && opts->opencl_zero_global_offset && !work_dim) {
+            v = global ? global_position() : nir_imm_ivec3(&b, 0, 0, 0);
+        } else {
+            nir_def *base = opencl_buffer(&b, NVAIR_CL_DISPATCH_SLOT);
+            if (work_dim) {
+                bind_val(inst.result_val, emit_load_global(&b, 1, 32, nir_iadd_imm(&b, base, 12), 4, true));
+                return true;
+            }
+            // Each word is independently aligned and eligible for fixed constant-buffer reads.
+            nir_def *offsets[3];
+            for (unsigned i = 0; i < 3; ++i) {
+                offsets[i] = emit_load_global(&b, 1, 32, i ? nir_iadd_imm(&b, base, 4 * i) : base, 4, true);
+            }
+            v = nir_vec(&b, offsets, 3);
+            if (global) {
+                v = nir_iadd(&b, v, global_position());
+            }
         }
     } else if (size) {
         v = emit_ldc(&b, 3, 32, NV_ROOT_CBUF_INDEX, nir_imm_int(&b, NV_ROOT_CBUF_GRID_THREADS_OFFSET), 4);

@@ -427,6 +427,15 @@ void compute_compile_cache_key(uint8_t sm,
                               (opts->nonuniform_dispatch ? 64u : 0u) |
                               (opts->opencl_mode ? 128u : 0u);
         sha256_update(ctx, &flags, sizeof(flags));
+        if (opts->opencl_zero_global_offset) {
+            const uint8_t zgo = 0xA6u;
+            sha256_update(ctx, &zgo, sizeof(zgo));
+        }
+        if (opts->opencl_scalar_arg_mask != 0ull) {
+            const uint8_t tag = 0x5Bu;
+            sha256_update(ctx, &tag, sizeof(tag));
+            sha256_update(ctx, &opts->opencl_scalar_arg_mask, sizeof(opts->opencl_scalar_arg_mask));
+        }
         auto hash_fconsts = [&](const NVAirFunctionConstant *fcs, uint32_t count) {
             if (!fcs || count == 0u) {
                 return;

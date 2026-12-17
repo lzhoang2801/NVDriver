@@ -174,6 +174,7 @@ struct NVGLDeviceRec {
     // Active contexts registered on this device (for safe batch flush on buffer/texture mutation or destroy)
     pthread_mutex_t ctx_lock;
     NVGLContextRec *active_ctxs[32];
+    uint32_t active_ctx_count;
 
     // Per-device sysmem + GDDR6 VRAM buffer recycle pools for zero-stall streaming & region resizes
     pthread_mutex_t buf_pool_lock;

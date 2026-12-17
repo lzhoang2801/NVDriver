@@ -1272,6 +1272,8 @@ NVAirStatus nvgl_cl_compile_kernel_to_sass(NVAirCompiler *nvair,
                                            bool nonuniform_dispatch,
                                            bool disable_smem_scratch,
                                            uint16_t max_threads_override,
+                                           bool zero_global_offset,
+                                           uint64_t scalar_arg_mask,
                                            const char *cache_dir,
                                            NVAirShaderResult **out_result) {
     if (!nvair || !mtlb || mtlb_size < 88 || !kernel_name || !kernel_name[0] || !out_result) {
@@ -1285,6 +1287,8 @@ NVAirStatus nvgl_cl_compile_kernel_to_sass(NVAirCompiler *nvair,
     NVAirCompileOptions opts {};
     opts.entry_name = entry_name.c_str();
     opts.opencl_mode = true;
+    opts.opencl_zero_global_offset = zero_global_offset;
+    opts.opencl_scalar_arg_mask = scalar_arg_mask;
     opts.nonuniform_dispatch = nonuniform_dispatch;
     opts.disable_smem_scratch = disable_smem_scratch;
     opts.max_total_threads_per_threadgroup = max_threads_override;

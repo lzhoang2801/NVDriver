@@ -3274,6 +3274,20 @@ bool nvmtl_emit_compute_barrier_scoped(
     return true;
 }
 
+bool nvmtl_emit_compute_wfi(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb) {
+    (void)dev;
+    if (!pb) {
+        return false;
+    }
+    struct nv_push p;
+    if (!push_begin(pb, 2u, &p)) {
+        return false;
+    }
+    P_IMMD(&p, NVA0C0, WAIT_FOR_IDLE, 0u);
+    push_end(pb, &p);
+    return true;
+}
+
 bool nvmtl_emit_compute_barrier(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb) {
     return nvmtl_emit_compute_barrier_scoped(dev, pb, true, true, true, true);
 }

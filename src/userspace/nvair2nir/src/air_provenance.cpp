@@ -1501,7 +1501,7 @@ void AirToNirConverter::analyze_hw_cbuf_args(const std::unordered_map<uint32_t, 
         if (!used_slots.insert(slot).second) {
             continue;
         }
-        cands.push_back({vid, slot, 0ULL, false});
+        cands.push_back({vid, slot, 0ULL, false, i, ad ? ad->elem_size : 0u});
     }
     if (cands.empty()) {
         return;
@@ -1515,7 +1515,48 @@ void AirToNirConverter::analyze_hw_cbuf_args(const std::unordered_map<uint32_t, 
     std::unordered_map<uint64_t, uint64_t> visited_max_off;
     analyze_hw_cbuf_fn(fn, ptrs, cands, active_stack, visited_max_off, 0);
 
-    for (const auto &c : cands) {
+    std::vector<bool> packed(cands.size(), false);
+    if (opts && opts->opencl_mode && opts->opencl_scalar_arg_mask != 0ull && refl.num_hw_cbufs < NV_MAX_HW_CBUFS) {
+        std::vector<size_t> pack_indices;
+        uint32_t pack_off = 0u;
+        for (size_t ci = 0; ci < cands.size(); ++ci) {
+            const auto &c = cands[ci];
+            if (c.disqualified || c.max_end == 0u || c.max_end > 256u || c.arg_index >= 64u) {
+                continue;
+            }
+            if (((opts->opencl_scalar_arg_mask >> c.arg_index) & 1ull) == 0ull) {
+                continue;
+            }
+            const uint32_t span = std::max<uint32_t>(static_cast<uint32_t>(c.max_end), c.elem_size);
+            const uint32_t stride = (span + 15u) & ~15u;
+            if (stride == 0u || pack_off > 4080u || pack_off + stride > 4096u) {
+                continue;
+            }
+            pack_indices.push_back(ci);
+            pack_off += stride;
+        }
+        if (!pack_indices.empty()) {
+            const uint8_t idx = refl.num_hw_cbufs++;
+            const uint8_t bank = static_cast<uint8_t>(1u + idx);
+            refl.hw_cbuf_slots[idx] = static_cast<uint8_t>(NVAIR_CL_SCALARS_SLOT);
+            refl.hw_cbuf_max_bytes[idx] = pack_off;
+            uint32_t cur_off = 0u;
+            for (size_t ci : pack_indices) {
+                const auto &c = cands[ci];
+                const uint32_t span = std::max<uint32_t>(static_cast<uint32_t>(c.max_end), c.elem_size);
+                const uint32_t stride = (span + 15u) & ~15u;
+                hw_cbuf_ptrs[c.arg_vid] = HwCbufPtr {bank, pack_off, cur_off, span, true};
+                packed[ci] = true;
+                cur_off += stride;
+            }
+        }
+    }
+
+    for (size_t ci = 0; ci < cands.size(); ++ci) {
+        if (packed[ci]) {
+            continue;
+        }
+        const auto &c = cands[ci];
         if (c.disqualified || c.max_end == 0u || refl.num_hw_cbufs >= NV_MAX_HW_CBUFS) {
             continue;
         }
@@ -1523,7 +1564,7 @@ void AirToNirConverter::analyze_hw_cbuf_args(const std::unordered_map<uint32_t, 
         const uint8_t bank = static_cast<uint8_t>(1u + idx);
         refl.hw_cbuf_slots[idx] = static_cast<uint8_t>(c.slot);
         refl.hw_cbuf_max_bytes[idx] = static_cast<uint32_t>(c.max_end);
-        hw_cbuf_ptrs[c.arg_vid] = HwCbufPtr {bank, static_cast<uint32_t>(c.max_end)};
+        hw_cbuf_ptrs[c.arg_vid] = HwCbufPtr {bank, static_cast<uint32_t>(c.max_end), 0u, 0u, false};
     }
 }
 

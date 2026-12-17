@@ -418,6 +418,7 @@ extern "C" NVGL_EXPORT int gldCreateContext(void *sg_raw,
     for (int i = 0; i < 32; ++i) {
         if (dev->active_ctxs[i] == nullptr) {
             dev->active_ctxs[i] = ctx;
+            __atomic_fetch_add(&dev->active_ctx_count, 1u, __ATOMIC_RELEASE);
             break;
         }
     }
@@ -442,6 +443,7 @@ extern "C" NVGL_EXPORT int gldDestroyContext(void *ctx_raw) {
         for (int i = 0; i < 32; ++i) {
             if (ctx->dev->active_ctxs[i] == ctx) {
                 ctx->dev->active_ctxs[i] = nullptr;
+                __atomic_fetch_sub(&ctx->dev->active_ctx_count, 1u, __ATOMIC_RELEASE);
                 break;
             }
         }

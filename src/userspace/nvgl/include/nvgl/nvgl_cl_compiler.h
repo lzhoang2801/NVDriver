@@ -105,6 +105,8 @@ NVAirStatus nvgl_cl_compile_kernel_to_sass(NVAirCompiler *nvair,
                                            bool nonuniform_dispatch,
                                            bool disable_smem_scratch,
                                            uint16_t max_threads_override,
+                                           bool zero_global_offset,
+                                           uint64_t scalar_arg_mask,
                                            const char *cache_dir,
                                            NVAirShaderResult **out_result);
 

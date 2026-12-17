@@ -438,7 +438,7 @@ extern "C" void nvgl_device_pool_recycle(NVGLDeviceRec *dev, NVGLBuffer buf) {
 }
 
 extern "C" bool nvgl_device_resource_is_busy(NVGLDeviceRec *dev, uint32_t resource_id) {
-    if (!dev || resource_id == 0) return false;
+    if (!dev || resource_id == 0 || __atomic_load_n(&dev->active_ctx_count, __ATOMIC_ACQUIRE) == 0u) return false;
     bool busy = false;
     pthread_mutex_lock(&dev->ctx_lock);
     for (int i = 0; i < 32; ++i) {
@@ -618,7 +618,7 @@ extern "C" bool nvgl_context_flush_batch_async(NVGLContextRec *ctx) {
 }
 
 extern "C" void nvgl_device_flush_resource(NVGLDeviceRec *dev, uint32_t resource_id) {
-    if (!dev || resource_id == 0) return;
+    if (!dev || resource_id == 0 || __atomic_load_n(&dev->active_ctx_count, __ATOMIC_ACQUIRE) == 0u) return;
     NVGLContextRec *to_flush[32];
     int n = 0;
     pthread_mutex_lock(&dev->ctx_lock);

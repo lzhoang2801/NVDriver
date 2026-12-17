@@ -60,6 +60,7 @@ extern "C" {
 
 #define NVAIR_MAX_BINDINGS 64u
 #define NVAIR_CL_DISPATCH_SLOT 0u
+#define NVAIR_CL_SCALARS_SLOT 1u
 #define NVAIR_CL_IMAGES_SLOT 2u
 #define NVAIR_CL_USER_BUFFER_BASE 3u
 #define NVAIR_MAX_STAGE_IOS 32u
@@ -268,6 +269,8 @@ typedef struct NVAirCompileOptions {
     bool skip_cache;
     bool nonuniform_dispatch;
     bool opencl_mode;
+    bool opencl_zero_global_offset;
+    uint64_t opencl_scalar_arg_mask;
     const char *cache_dir;
 } NVAirCompileOptions;
 
