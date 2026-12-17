@@ -104,6 +104,9 @@ extern "C" bool nvgl_context_ensure_channel_init(NVGLContextRec *ctx) {
     ctx->channel_initialized = true;
     ctx->channel_reset_gen = cur_gen;
     ctx->slm_bound = false;
+    ctx->last_shader_gen = 0u;
+    ctx->batch_need_tic_inval = true;
+    ctx->batch_need_tsc_inval = true;
     NVGL_LOG("NVIDIA 3D hardware channel initialized (3D class 0x%04x, sm_%u, reset_gen=%u)",
              ctx->dev->hw_info.cls_eng3d,
              ctx->dev->hw_info.sm,
@@ -412,8 +415,15 @@ extern "C" NVGL_EXPORT int gldCreateContext(void *sg_raw,
     memcpy(ctx->tsc_pool.cpu_ptr, &def_tsc, sizeof(def_tsc));
 
     ctx->gpu_ready = true;
-    ctx->batch_tic_next = 1u;
-    ctx->batch_tsc_next = 1u;
+    ctx->tic_pool_next = 1u;
+    ctx->tsc_pool_next = 1u;
+    ctx->batch_need_tic_inval = true;
+    ctx->batch_need_tsc_inval = true;
+    memset(&ctx->root_cb_template, 0, sizeof(ctx->root_cb_template));
+    for (uint32_t u = 0; u < NV_ROOT_CBUF_MAX_BUFFERS; ++u) {
+        ctx->root_cb_template.buffers[u] = ctx->zero_page.gpu_va;
+        ctx->root_cb_template.buffer_sizes[u] = (uint32_t)ctx->zero_page.size;
+    }
     pthread_mutex_lock(&dev->ctx_lock);
     for (int i = 0; i < 32; ++i) {
         if (dev->active_ctxs[i] == nullptr) {

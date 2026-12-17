@@ -792,8 +792,10 @@ NVPPShaderResult *nvpp_compile_ppstream(NVPPCompiler *compiler,
             if (kind == 0x02u || kind == 0x07u) {
                 v->data.location = FRAG_RESULT_DEPTH;
             } else {
-                const uint32_t color_idx = w1 & 0xFu;
-                const uint32_t dual_idx = (color_idx == 0u) ? ((w1 >> 4) & 0x1u) : 0u;
+                // Apple PPStream encodes fragment output color attachment index in (w1 >> 1) & 0x7
+                // and dual-source blend index (index=0/1) in bit 0 (w1 & 1).
+                const uint32_t color_idx = (w1 >> 1) & 0x7u;
+                const uint32_t dual_idx = w1 & 0x1u;
                 v->data.location = FRAG_RESULT_DATA0 + static_cast<int>(color_idx);
                 v->data.index = static_cast<int>(dual_idx);
             }

@@ -238,10 +238,134 @@ static inline size_t slot_uniform_base(const NVGLContextRec *ctx) { return (size
 static inline size_t slot_uniform_end(const NVGLContextRec *ctx) { return slot_uniform_base(ctx) + NVGL_UNIFORM_SLOT_SIZE; }
 static inline size_t slot_scratch_base(const NVGLContextRec *ctx) { return (size_t)ctx->cur_slot * NVGL_SCRATCH_SLOT_SIZE; }
 static inline size_t slot_scratch_end(const NVGLContextRec *ctx) { return slot_scratch_base(ctx) + NVGL_SCRATCH_SLOT_SIZE; }
-static inline uint32_t slot_tic_start(const NVGLContextRec *ctx) { return 1u + ctx->cur_slot * 1364u; }
-static inline uint32_t slot_tic_end(const NVGLContextRec *ctx) { return 1u + (ctx->cur_slot + 1u) * 1364u; }
-static inline uint32_t slot_tsc_start(const NVGLContextRec *ctx) { return 1u + ctx->cur_slot * 682u; }
-static inline uint32_t slot_tsc_end(const NVGLContextRec *ctx) { return 1u + (ctx->cur_slot + 1u) * 682u; }
+
+static inline uint32_t fnv1a_bytes(const void *ptr, size_t n) {
+    const uint8_t *p = (const uint8_t *)ptr;
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < n; ++i) {
+        h ^= p[i];
+        h *= 16777619u;
+    }
+    return h ? h : 1u;
+}
+
+static inline uint32_t hash_tic_key(const NVGLTicCacheEntry &k) {
+    uint64_t h = k.gpu_va ^ ((uint64_t)k.resource_id << 32) ^ ((uint64_t)k.view_key * 0x9e3779b97f4a7c15ull);
+    h ^= ((uint64_t)k.mtl_pixel_format << 17) ^ ((uint64_t)k.width << 3) ^ ((uint64_t)k.height << 19);
+    h ^= ((uint64_t)k.depth_or_layers << 7) ^ ((uint64_t)k.row_stride_bytes << 11) ^ ((uint64_t)k.flags_mip_slice << 23);
+    h ^= h >> 33;
+    h *= 0xff51afd7ed558ccdull;
+    h ^= h >> 33;
+    return (uint32_t)h;
+}
+
+static inline bool tic_key_eq(const NVGLTicCacheEntry &a, const NVGLTicCacheEntry &b) {
+    return a.gpu_va == b.gpu_va &&
+           a.resource_id == b.resource_id &&
+           a.view_key == b.view_key &&
+           a.mtl_pixel_format == b.mtl_pixel_format &&
+           a.width == b.width &&
+           a.height == b.height &&
+           a.depth_or_layers == b.depth_or_layers &&
+           a.row_stride_bytes == b.row_stride_bytes &&
+           a.flags_mip_slice == b.flags_mip_slice;
+}
+
+static inline uint32_t tic_cache_lookup(const NVGLContextRec *ctx, const NVGLTicCacheEntry &key) {
+    uint32_t h = hash_tic_key(key) & NVGL_TIC_CACHE_MASK;
+    for (uint32_t p = 0u; p < 16u; ++p) {
+        const NVGLTicCacheEntry &e = ctx->tic_cache[(h + p) & NVGL_TIC_CACHE_MASK];
+        if (e.tic_slot == 0u) return 0u;
+        if (tic_key_eq(e, key)) return e.tic_slot;
+    }
+    return 0u;
+}
+
+static inline uint32_t tic_cache_insert(NVGLContextRec *ctx,
+                                        const NVGLTicCacheEntry &key,
+                                        const NVMTLTicDesc &tic,
+                                        bool *out_wrote_new) {
+    if (ctx->tic_pool_next >= 4096u) {
+        return 0u;
+    }
+    uint32_t slot = ctx->tic_pool_next++;
+    memcpy((uint8_t *)ctx->tic_pool.cpu_ptr + (size_t)slot * NVMTL_TIC_SIZE, &tic, sizeof(tic));
+    if (out_wrote_new) *out_wrote_new = true;
+    uint32_t h = hash_tic_key(key) & NVGL_TIC_CACHE_MASK;
+    for (uint32_t p = 0u; p < 16u; ++p) {
+        NVGLTicCacheEntry &e = ctx->tic_cache[(h + p) & NVGL_TIC_CACHE_MASK];
+        if (e.tic_slot == 0u || tic_key_eq(e, key)) {
+            e = key;
+            e.tic_slot = slot;
+            return slot;
+        }
+    }
+    // Overwrite home bucket on long probe chain (old slot stays valid in tic_pool until wrap)
+    ctx->tic_cache[h] = key;
+    ctx->tic_cache[h].tic_slot = slot;
+    return slot;
+}
+
+static inline uint32_t hash_tsc_key(const NVGLTscCacheEntry &k) {
+    uint32_t h = fnv1a_bytes(k.raw_samp, sizeof(k.raw_samp));
+    h ^= k.flags * 2654435761u;
+    h ^= h >> 16;
+    return h;
+}
+
+static inline uint32_t tsc_cache_lookup(const NVGLContextRec *ctx, const NVGLTscCacheEntry &key, uint32_t *out_hash) {
+    uint32_t raw_h = hash_tsc_key(key);
+    if (out_hash) *out_hash = raw_h ? raw_h : 1u;
+    uint32_t h = raw_h & NVGL_TSC_CACHE_MASK;
+    for (uint32_t p = 0u; p < 16u; ++p) {
+        const NVGLTscCacheEntry &e = ctx->tsc_cache[(h + p) & NVGL_TSC_CACHE_MASK];
+        if (e.tsc_slot == 0u) return 0u;
+        if (e.flags == key.flags && memcmp(e.raw_samp, key.raw_samp, sizeof(key.raw_samp)) == 0) {
+            return e.tsc_slot;
+        }
+    }
+    return 0u;
+}
+
+static inline uint32_t tsc_cache_insert(NVGLContextRec *ctx,
+                                        const NVGLTscCacheEntry &key,
+                                        const NVMTLTscDesc &tsc,
+                                        bool *out_wrote_new) {
+    if (ctx->tsc_pool_next >= 2048u) {
+        return 0u;
+    }
+    uint32_t slot = ctx->tsc_pool_next++;
+    memcpy((uint8_t *)ctx->tsc_pool.cpu_ptr + (size_t)slot * NVMTL_TSC_SIZE, &tsc, sizeof(tsc));
+    if (out_wrote_new) *out_wrote_new = true;
+    uint32_t h = hash_tsc_key(key) & NVGL_TSC_CACHE_MASK;
+    for (uint32_t p = 0u; p < 16u; ++p) {
+        NVGLTscCacheEntry &e = ctx->tsc_cache[(h + p) & NVGL_TSC_CACHE_MASK];
+        if (e.tsc_slot == 0u || (e.flags == key.flags && memcmp(e.raw_samp, key.raw_samp, sizeof(key.raw_samp)) == 0)) {
+            e = key;
+            e.tsc_slot = slot;
+            return slot;
+        }
+    }
+    ctx->tsc_cache[h] = key;
+    ctx->tsc_cache[h].tsc_slot = slot;
+    return slot;
+}
+
+static inline void ctx_ensure_tic_tsc_capacity(NVGLContextRec *ctx, uint32_t need_tic, uint32_t need_tsc) {
+    if (ctx->tic_pool_next + need_tic >= 4096u || ctx->tsc_pool_next + need_tsc >= 2048u) {
+        nvgl_context_flush_batch(ctx);
+        if (ctx->tic_pool_next + need_tic >= 4096u) {
+            memset(ctx->tic_cache, 0, sizeof(ctx->tic_cache));
+            ctx->tic_pool_next = 1u;
+            ctx->batch_need_tic_inval = true;
+        }
+        if (ctx->tsc_pool_next + need_tsc >= 2048u) {
+            memset(ctx->tsc_cache, 0, sizeof(ctx->tsc_cache));
+            ctx->tsc_pool_next = 1u;
+            ctx->batch_need_tsc_inval = true;
+        }
+    }
+}
 
 static inline uint32_t rid_hash(uint32_t rid) {
     return (rid * 2654435761u) >> 22; // 10 bits -> 0..1023
@@ -273,6 +397,7 @@ static inline bool ht_insert(uint32_t *ht_gen, uint32_t *ht_rid, uint32_t gen, u
 
 static inline void batch_add_read(NVGLContextRec *ctx, const NVGLBuffer *b) {
     if (!b || !b->ioaccel_res || b->resource_id == 0) return;
+    if (!b->is_vram) ctx->batch_has_sysmem_read = true;
     if (ht_insert(ctx->batch_read_ht_gen, ctx->batch_read_ht_rid, ctx->batch_ht_gen, b->resource_id)) {
         if (ctx->batch_read_count < 480u) {
             ctx->batch_reads[ctx->batch_read_count++] = *b;
@@ -282,6 +407,7 @@ static inline void batch_add_read(NVGLContextRec *ctx, const NVGLBuffer *b) {
 
 static inline void batch_add_write(NVGLContextRec *ctx, const NVGLBuffer *b) {
     if (!b || !b->ioaccel_res || b->resource_id == 0) return;
+    if (!b->is_vram) ctx->batch_has_sysmem_write = true;
     if (ht_insert(ctx->batch_write_ht_gen, ctx->batch_write_ht_rid, ctx->batch_ht_gen, b->resource_id)) {
         if (ctx->batch_write_count < 480u) {
             ctx->batch_writes[ctx->batch_write_count++] = *b;
@@ -535,6 +661,9 @@ static bool nvgl_context_flush_batch_ex(NVGLContextRec *ctx, bool wait_gpu) {
         const NVGLBuffer *wptrs[480];
         for (uint32_t i = 0; i < ctx->batch_read_count; ++i) rptrs[i] = &ctx->batch_reads[i];
         for (uint32_t i = 0; i < ctx->batch_write_count; ++i) wptrs[i] = &ctx->batch_writes[i];
+        uint32_t submit_flags = NVMTL_SUBMIT_FLAG_EXPLICIT_COH;
+        if (ctx->batch_has_sysmem_read) submit_flags |= NVMTL_SUBMIT_FLAG_SYSMEM_READ;
+        if (ctx->batch_has_sysmem_write) submit_flags |= NVMTL_SUBMIT_FLAG_SYSMEM_WRITE;
         seq = nvgl_queue_submit_async(ctx->queue,
                                       &entry,
                                       1u,
@@ -542,7 +671,7 @@ static bool nvgl_context_flush_batch_ex(NVGLContextRec *ctx, bool wait_gpu) {
                                       ctx->batch_read_count,
                                       wptrs,
                                       ctx->batch_write_count,
-                                      NVMTL_SUBMIT_FLAG_SYSMEM_READ | NVMTL_SUBMIT_FLAG_SYSMEM_WRITE);
+                                      submit_flags);
         sub = (seq != 0u);
         NVGL_LOG("Flush batch slot=%u async=%d: %u ops, %u dwords, %u reads, %u writes, %u retired -> seq=%llu",
                  slot, wait_gpu ? 0 : 1, ctx->batch_draw_count, entry.dword_count, ctx->batch_read_count,
@@ -581,6 +710,11 @@ static bool nvgl_context_flush_batch_ex(NVGLContextRec *ctx, bool wait_gpu) {
     ctx->batch_state_valid = false;
     ctx->batch_fs_root_cb_valid = false;
     ctx->batch_pending_ce_barrier = false;
+    ctx->batch_has_sysmem_read = false;
+    ctx->batch_has_sysmem_write = false;
+    ctx->batch_bound_tex_mask = 0u;
+    ctx->batch_vs_ubo_mask = 0u;
+    ctx->batch_fs_ubo_mask = 0u;
     ctx->batch_draw_count = 0;
     ctx->batch_read_count = 0;
     ctx->batch_write_count = 0;
@@ -599,13 +733,12 @@ static bool nvgl_context_flush_batch_ex(NVGLContextRec *ctx, bool wait_gpu) {
     memset(ctx->batch_bound_tex_rid, 0, sizeof(ctx->batch_bound_tex_rid));
     memset(ctx->batch_bound_tex_mip, 0, sizeof(ctx->batch_bound_tex_mip));
     memset(ctx->batch_bound_samp, 0, sizeof(ctx->batch_bound_samp));
+    memset(ctx->batch_bound_samp_hash, 0, sizeof(ctx->batch_bound_samp_hash));
     memset(ctx->batch_stream_active, 0, sizeof(ctx->batch_stream_active));
     ctx->cur_slot = (slot + 1u) % NVGL_FRAME_SLOTS;
     ctx->batch_cb0_off = slot_cb0_base(ctx);
     ctx->batch_uniform_off = slot_uniform_base(ctx);
     ctx->batch_scratch_off = slot_scratch_base(ctx);
-    ctx->batch_tic_next = slot_tic_start(ctx);
-    ctx->batch_tsc_next = slot_tsc_start(ctx);
     return sub;
 }
 
@@ -649,9 +782,16 @@ static bool batch_ensure_started(NVGLContextRec *ctx) {
                     (uint32_t *)((uint8_t *)ctx->push_buf.cpu_ptr + pb_base),
                     NVGL_PUSH_SLOT_SIZE / sizeof(uint32_t),
                     ctx->push_buf.gpu_va + pb_base);
-    if (!nvmtl_emit_cb_prologue(&ctx->dev->hw_info, &ctx->batch_pb, true, true, true, true, true, true)) {
+    uint32_t cur_sgen = __atomic_load_n(&ctx->dev->gl_shader_gen, __ATOMIC_ACQUIRE);
+    bool need_icache = (ctx->last_shader_gen != cur_sgen);
+    bool need_tic = ctx->batch_need_tic_inval;
+    bool need_tsc = ctx->batch_need_tsc_inval;
+    if (!nvmtl_emit_cb_prologue(&ctx->dev->hw_info, &ctx->batch_pb, true, true, true, need_icache, need_tic, need_tsc)) {
         return false;
     }
+    ctx->last_shader_gen = cur_sgen;
+    ctx->batch_need_tic_inval = false;
+    ctx->batch_need_tsc_inval = false;
     ctx->batch_ht_gen++;
     if (ctx->batch_ht_gen == 0u) {
         memset(ctx->batch_read_ht_gen, 0, sizeof(ctx->batch_read_ht_gen));
@@ -663,12 +803,15 @@ static bool batch_ensure_started(NVGLContextRec *ctx) {
     ctx->batch_state_valid = false;
     ctx->batch_fs_root_cb_valid = false;
     ctx->batch_pending_ce_barrier = false;
+    ctx->batch_has_sysmem_read = false;
+    ctx->batch_has_sysmem_write = false;
+    ctx->batch_bound_tex_mask = 0u;
+    ctx->batch_vs_ubo_mask = 0u;
+    ctx->batch_fs_ubo_mask = 0u;
     ctx->batch_draw_count = 0;
     ctx->batch_cb0_off = slot_cb0_base(ctx);
     ctx->batch_uniform_off = slot_uniform_base(ctx);
     ctx->batch_scratch_off = slot_scratch_base(ctx);
-    ctx->batch_tic_next = slot_tic_start(ctx);
-    ctx->batch_tsc_next = slot_tsc_start(ctx);
     ctx->batch_read_count = 0;
     ctx->batch_write_count = 0;
     ctx->batch_dirty_write_count = 0;
@@ -686,6 +829,7 @@ static bool batch_ensure_started(NVGLContextRec *ctx) {
     memset(ctx->batch_bound_tex_rid, 0, sizeof(ctx->batch_bound_tex_rid));
     memset(ctx->batch_bound_tex_mip, 0, sizeof(ctx->batch_bound_tex_mip));
     memset(ctx->batch_bound_samp, 0, sizeof(ctx->batch_bound_samp));
+    memset(ctx->batch_bound_samp_hash, 0, sizeof(ctx->batch_bound_samp_hash));
     memset(ctx->batch_stream_active, 0, sizeof(ctx->batch_stream_active));
     batch_add_read(ctx, &ctx->push_buf);
     batch_add_read(ctx, &ctx->tic_pool);
@@ -706,8 +850,6 @@ static inline bool batch_needs_flush_for_draw(const NVGLContextRec *ctx) {
     if (used_dw + 2048u > max_dw) return true;
     if (ctx->batch_cb0_off + 2u * cb0_step > slot_cb0_end(ctx)) return true;
     if (ctx->batch_uniform_off + 262144u > slot_uniform_end(ctx)) return true;
-    if (ctx->batch_tic_next + 18u >= slot_tic_end(ctx)) return true;
-    if (ctx->batch_tsc_next + 18u >= slot_tsc_end(ctx)) return true;
     if (ctx->batch_read_count + 48u >= 480u) return true;
     if (ctx->batch_write_count + 16u >= 480u) return true;
     return false;
@@ -1265,9 +1407,11 @@ extern "C" NVGL_EXPORT int gldClearFramebufferData(void *ctx_raw, uint32_t mask,
     ok = ok && nvmtl_emit_render_pass_begin(&ctx->dev->hw_info, &ctx->batch_pb, &rp);
     if (ok) {
         ctx->batch_has_target = true;
-        ctx->batch_color0_va = (tgt.color_count > 0 && tgt.color_buf[0]) ? tgt.color_buf[0]->gpu_va : 0u;
-        ctx->batch_color0_mip = (tgt.color_count > 0) ? tgt.color_mip[0] : 0u;
-        ctx->batch_color0_slice = (tgt.color_count > 0) ? tgt.color_slice[0] : 0u;
+        for (uint32_t i = 0; i < tgt.color_count && i < NVMTL_MAX_COLOR_TARGETS; ++i) {
+            ctx->batch_color_va[i] = tgt.color_buf[i] ? tgt.color_buf[i]->gpu_va : 0u;
+            ctx->batch_color_mip[i] = tgt.color_mip[i];
+            ctx->batch_color_slice[i] = tgt.color_slice[i];
+        }
         ctx->batch_ds_va = tgt.ds_buf ? tgt.ds_buf->gpu_va : 0u;
         ctx->batch_ds_mip = tgt.ds_mip;
         ctx->batch_ds_slice = tgt.ds_slice;
@@ -1452,10 +1596,12 @@ static int nvgl_draw_core(NVGLContextRec *ctx,
     nvgl_context_ensure_slm(ctx, need_slm, &emit_slm);
 
     // Flush batch asynchronously if staging pools or pushbuffer are nearing capacity (only when not mid-prim-buf)
-    if (!use_prim_buf &&
-        (batch_needs_flush_for_draw(ctx) ||
-         (ctx->batch_active && ctx->batch_scratch_off + 512u * 1024u > slot_scratch_end(ctx)))) {
-        nvgl_context_flush_batch_async(ctx);
+    if (!use_prim_buf) {
+        ctx_ensure_tic_tsc_capacity(ctx, 18u, 18u);
+        if (batch_needs_flush_for_draw(ctx) ||
+            (ctx->batch_active && ctx->batch_scratch_off + 512u * 1024u > slot_scratch_end(ctx))) {
+            nvgl_context_flush_batch_async(ctx);
+        }
     }
     if (!batch_ensure_started(ctx)) {
         return 1;
@@ -1519,27 +1665,31 @@ static int nvgl_draw_core(NVGLContextRec *ctx,
     pipe.fragment_shader.num_gprs = (uint8_t)std::min(fs_pp->num_gprs, 255u);
     pipe.fragment_shader.writes_depth = fs_pp->writes_depth;
 
-    // Blend + Color Write Mask from GLDStateRec
+    // Blend + Color Write Mask from GLDStateRec (only active color attachments; skip blend factors when disabled)
     uint8_t blend_en_mask = rd_u8(ctx->gl_state, 0x3bd0);
     uint8_t cm_r = rd_u8(ctx->gl_state, 0x3ca8);
     uint8_t cm_g = rd_u8(ctx->gl_state, 0x3ca9);
     uint8_t cm_b = rd_u8(ctx->gl_state, 0x3caa);
     uint8_t cm_a = rd_u8(ctx->gl_state, 0x3cab);
-    for (uint32_t i = 0; i < NVMTL_MAX_COLOR_TARGETS; ++i) {
+    uint32_t blend_count = std::min<uint32_t>(tgt.color_count, NVMTL_MAX_COLOR_TARGETS);
+    for (uint32_t i = 0; i < blend_count; ++i) {
         uint8_t wmask = 0;
         if (cm_r & (1u << i)) wmask |= 0x1u;
         if (cm_g & (1u << i)) wmask |= 0x2u;
         if (cm_b & (1u << i)) wmask |= 0x4u;
         if (cm_a & (1u << i)) wmask |= 0x8u;
         pipe.blend[i].write_mask = wmask;
-        pipe.blend[i].blend_enable = (blend_en_mask & (1u << i)) != 0;
-        size_t boff = 0x3b60u + i * 0x0cu;
-        pipe.blend[i].src_rgb = gl_to_blend_factor(rd_u16(ctx->gl_state, boff + 0x00));
-        pipe.blend[i].dst_rgb = gl_to_blend_factor(rd_u16(ctx->gl_state, boff + 0x02));
-        pipe.blend[i].src_alpha = gl_to_blend_factor(rd_u16(ctx->gl_state, boff + 0x04));
-        pipe.blend[i].dst_alpha = gl_to_blend_factor(rd_u16(ctx->gl_state, boff + 0x06));
-        pipe.blend[i].rgb_op = gl_to_blend_op(rd_u16(ctx->gl_state, boff + 0x08));
-        pipe.blend[i].alpha_op = gl_to_blend_op(rd_u16(ctx->gl_state, boff + 0x0a));
+        bool b_en = (blend_en_mask & (1u << i)) != 0;
+        pipe.blend[i].blend_enable = b_en;
+        if (b_en) {
+            size_t boff = 0x3b60u + i * 0x0cu;
+            pipe.blend[i].src_rgb = gl_to_blend_factor(rd_u16(ctx->gl_state, boff + 0x00));
+            pipe.blend[i].dst_rgb = gl_to_blend_factor(rd_u16(ctx->gl_state, boff + 0x02));
+            pipe.blend[i].src_alpha = gl_to_blend_factor(rd_u16(ctx->gl_state, boff + 0x04));
+            pipe.blend[i].dst_alpha = gl_to_blend_factor(rd_u16(ctx->gl_state, boff + 0x06));
+            pipe.blend[i].rgb_op = gl_to_blend_op(rd_u16(ctx->gl_state, boff + 0x08));
+            pipe.blend[i].alpha_op = gl_to_blend_op(rd_u16(ctx->gl_state, boff + 0x0a));
+        }
     }
 
     // 4. Vertex Array Object (VAO) -> vertex attributes + streams + VBOs
@@ -1859,12 +2009,8 @@ static int nvgl_draw_core(NVGLContextRec *ctx,
     // 8. Upload Uniforms / Root Cbuf (textures + per-stage UBOs)
     // Note: pp_to_nir uses hardware SR_VERTEX_ID/SR_INSTANCE_ID (not root_cb.base_draw), so leaving
     // base_draw zeroed keeps vs_root_cb/fs_root_cb 100% invariant across glMultiDrawElementsBaseVertex chunks!
-    NVMTLRootCbuf vs_root_cb = {};
-    for (uint32_t u = 0; u < NV_ROOT_CBUF_MAX_BUFFERS; ++u) {
-        vs_root_cb.buffers[u] = ctx->zero_page.gpu_va;
-        vs_root_cb.buffer_sizes[u] = (uint32_t)ctx->zero_page.size;
-    }
-    NVMTLRootCbuf fs_root_cb = vs_root_cb;
+    NVMTLRootCbuf vs_root_cb = ctx->root_cb_template;
+    NVMTLRootCbuf fs_root_cb = ctx->root_cb_template;
 
     size_t u_off = ctx->batch_uniform_off;
     const size_t u_limit = slot_uniform_end(ctx);
@@ -1881,13 +2027,15 @@ static int nvgl_draw_core(NVGLContextRec *ctx,
                                NVGLProgramRec *prog,
                                NVMTLRootCbuf *dst_cb,
                                const NVMTLRootCbuf *prev_cb,
-                               bool prev_valid) {
+                               bool prev_valid) -> uint32_t {
+        uint32_t bound_mask = 0u;
         auto bind_slot = [&](uint32_t slot, uint32_t bind_pt) {
             if (slot >= NV_ROOT_CBUF_MAX_BUFFERS || bind_pt >= 64u) return;
             NVGLBufferRec *ubo = (NVGLBufferRec *)rd_ptr(ctx->gl_plugin_state, 0x510u + (size_t)bind_pt * 8u);
             if (!ubo) return;
             nvgl_buffer_ensure_loaded(ubo);
             if (!ubo->gpu_valid) return;
+            bound_mask |= (1u << slot);
             uint64_t boff = rd_u64(ctx->gl_state, 0x49c0u + (size_t)bind_pt * 16u);
             uint64_t bsz = rd_u64(ctx->gl_state, 0x49c8u + (size_t)bind_pt * 16u);
             if (boff >= ubo->capacity) boff = 0;
@@ -1944,7 +2092,7 @@ static int nvgl_draw_core(NVGLContextRec *ctx,
                     uint32_t bind_pt = (blk_idx < 64u) ? rd_u32(prog->gl_state, 0x40u + (size_t)blk_idx * 4u) : s;
                     bind_slot(s, bind_pt);
                 }
-                return;
+                return bound_mask;
             }
             uint32_t num_blks = rd_u32(prog->gl_state, 0x3cu);
             if (num_blks > 0 && num_blks <= 64u) {
@@ -1953,25 +2101,32 @@ static int nvgl_draw_core(NVGLContextRec *ctx,
                     uint32_t bind_pt = rd_u32(prog->gl_state, 0x40u + (size_t)blk_idx * 4u);
                     bind_slot(blk_idx, bind_pt);
                 }
-                return;
+                return bound_mask;
             }
+            // Program explicitly has 0 uniform blocks — skip 16-slot fallback scan!
+            return 0u;
         }
         for (uint32_t u = 0; u < 16u; ++u) {
             bind_slot(u, u);
         }
+        return bound_mask;
     };
     NVGLProgramRec *vs_prog = resolve_stage_program(ctx, 0);
     NVGLProgramRec *fs_prog = resolve_stage_program(ctx, 4);
-    bind_stage_ubos(vs_pp, vs_prog, &vs_root_cb, &ctx->batch_root_cb, ctx->batch_state_valid);
-    bind_stage_ubos(fs_pp, fs_prog, &fs_root_cb, &ctx->batch_fs_root_cb,
-                    ctx->batch_state_valid && ctx->batch_fs_root_cb_valid);
+    uint32_t vs_ubo_mask = bind_stage_ubos(vs_pp, vs_prog, &vs_root_cb, &ctx->batch_root_cb, ctx->batch_state_valid);
+    uint32_t fs_ubo_mask = bind_stage_ubos(fs_pp, fs_prog, &fs_root_cb, &ctx->batch_fs_root_cb,
+                                           ctx->batch_state_valid && ctx->batch_fs_root_cb_valid);
 
     // Pack TIC & TSC descriptors for bound textures (plugin_state + 0x000) & samplers (plugin_state + 0x790)
-    // Reuse already-packed TIC/TSC slots within the batch when texture & sampler bindings haven't changed!
+    // Deduplicate across the entire context lifetime via persistent tic_cache/tsc_cache hash tables!
     bool need_tex_barrier = false;
+    bool new_tic_written = false;
+    bool new_tsc_written = false;
+    uint32_t cur_tex_mask = 0u;
     for (uint32_t t = 0; t < 16u; ++t) {
         NVGLTextureRec *tex = (NVGLTextureRec *)rd_ptr(ctx->gl_plugin_state, (size_t)t * 8u);
         if (tex) {
+            cur_tex_mask |= (1u << t);
             nvgl_texture_ensure_loaded(tex);
             if (tex->target_kind == 7u) {
                 // GL_TEXTURE_BUFFER: bind attached NVGLBufferRec* via hardware 1D buffer TIC descriptor
@@ -2000,14 +2155,24 @@ static int nvgl_draw_core(NVGLContextRec *ctx,
                         batch_add_read(ctx, &tbo->gpu_buf);
                         continue;
                     }
-                    uint32_t tic_slot = (ctx->batch_tic_next < slot_tic_end(ctx)) ? ctx->batch_tic_next++ : (slot_tic_start(ctx) + t);
-                    NVMTLTicDesc tic = {};
-                    if (nvmtl_buffer_pack_tic(&ctx->dev->hw_info,
-                                              tbo->gpu_buf.gpu_va,
-                                              tex->mtl_pixel_format,
-                                              (uint32_t)num_elems,
-                                              &tic)) {
-                        memcpy((uint8_t *)ctx->tic_pool.cpu_ptr + tic_slot * NVMTL_TIC_SIZE, &tic, sizeof(tic));
+                    NVGLTicCacheEntry tkey = {};
+                    tkey.gpu_va = tbo->gpu_buf.gpu_va;
+                    tkey.resource_id = tbo->gpu_buf.resource_id;
+                    tkey.view_key = (uint32_t)num_elems;
+                    tkey.mtl_pixel_format = (uint32_t)tex->mtl_pixel_format;
+                    tkey.flags_mip_slice = (7u) | (1u << 13);
+                    uint32_t tic_slot = tic_cache_lookup(ctx, tkey);
+                    if (tic_slot == 0u) {
+                        NVMTLTicDesc tic = {};
+                        if (nvmtl_buffer_pack_tic(&ctx->dev->hw_info,
+                                                  tbo->gpu_buf.gpu_va,
+                                                  tex->mtl_pixel_format,
+                                                  (uint32_t)num_elems,
+                                                  &tic)) {
+                            tic_slot = tic_cache_insert(ctx, tkey, tic, &new_tic_written);
+                        }
+                    }
+                    if (tic_slot != 0u) {
                         vs_root_cb.textures[t] = tic_slot;
                         vs_root_cb.samplers[t] = 0u;
                         fs_root_cb.textures[t] = tic_slot;
@@ -2016,6 +2181,7 @@ static int nvgl_draw_core(NVGLContextRec *ctx,
                         ctx->batch_bound_tex_rid[t] = tbo->gpu_buf.resource_id;
                         ctx->batch_bound_tex_mip[t] = tbo_key;
                         ctx->batch_bound_samp[t] = nullptr;
+                        ctx->batch_bound_samp_hash[t] = 0u;
                         batch_add_read(ctx, &tbo->gpu_buf);
                     }
                 }
@@ -2040,11 +2206,30 @@ static int nvgl_draw_core(NVGLContextRec *ctx,
                 }
                 uint32_t num_lvls = max_lvl - base_lvl + 1u;
                 uint32_t tex_view_key = (base_lvl & 0xffu) | ((num_lvls & 0xffu) << 8) | ((uint32_t)swz << 16);
+
+                const void *samp_state = (samp && samp->gl_state)
+                                             ? samp->gl_state
+                                             : ((tex->gl_state && !tex->is_iosurface)
+                                                    ? (const void *)((const uint8_t *)tex->gl_state + 0x38u)
+                                                    : nullptr);
+                bool is_unnorm = (tex->target_kind == 2u) ||
+                                 ((tex->gl_state != nullptr) && ((rd_u8(tex->gl_state, 0x7fu) & 1u) != 0));
+                NVGLTscCacheEntry skey = {};
+                skey.flags = (is_unnorm ? 1u : 0u) | ((num_lvls <= 1u) ? 2u : 0u) | (samp_state ? 4u : 0u);
+                if (samp_state) {
+                    memcpy(skey.raw_samp, samp_state, sizeof(skey.raw_samp));
+                    skey.raw_samp[0x0e] = 0u;
+                    skey.raw_samp[0x0f] = 0u;
+                }
+                uint32_t shash = hash_tsc_key(skey);
+                if (shash == 0u) shash = 1u;
+
                 if (ctx->batch_state_valid &&
                     ctx->batch_bound_tex[t] == tex &&
                     ctx->batch_bound_tex_rid[t] == tex->gpu_buf.resource_id &&
                     ctx->batch_bound_tex_mip[t] == tex_view_key &&
                     ctx->batch_bound_samp[t] == samp &&
+                    ctx->batch_bound_samp_hash[t] == shash &&
                     ctx->batch_root_cb.textures[t] != 0u) {
                     vs_root_cb.textures[t] = ctx->batch_root_cb.textures[t];
                     vs_root_cb.samplers[t] = ctx->batch_root_cb.samplers[t];
@@ -2053,73 +2238,84 @@ static int nvgl_draw_core(NVGLContextRec *ctx,
                     batch_add_read(ctx, &tex->gpu_buf);
                     continue;
                 }
-                uint32_t tic_slot = (ctx->batch_tic_next < slot_tic_end(ctx)) ? ctx->batch_tic_next++ : (slot_tic_start(ctx) + t);
-                NVMTLTextureViewDesc vd = {};
-                vd.mtl_pixel_format = tex->mtl_pixel_format;
-                if (tex->target_kind == 0u) {
-                    vd.view_type = NVMTL_VIEW_CUBE;
-                    vd.array_len = 6u;
-                } else if (tex->target_kind == 10u) {
-                    vd.view_type = NVMTL_VIEW_CUBE_ARRAY;
-                    vd.array_len = tex->layout.array_len ? tex->layout.array_len : 6u;
-                } else if (tex->target_kind == 5u || tex->target_kind == 6u || tex->target_kind == 9u) {
-                    vd.view_type = NVMTL_VIEW_2D_ARRAY;
-                    vd.array_len = tex->layout.array_len ? tex->layout.array_len : 1u;
-                } else if (tex->target_kind == 1u) {
-                    vd.view_type = NVMTL_VIEW_3D;
-                    vd.array_len = 1u;
-                } else {
-                    vd.view_type = NVMTL_VIEW_2D;
-                    vd.array_len = 1u;
-                }
-                vd.base_level = base_lvl;
-                vd.num_levels = num_lvls;
-                vd.base_array_layer = 0;
-                vd.swizzle[0] = NVMTL_SWIZZLE_R;
-                vd.swizzle[1] = NVMTL_SWIZZLE_G;
-                vd.swizzle[2] = NVMTL_SWIZZLE_B;
-                vd.swizzle[3] = NVMTL_SWIZZLE_A;
-                // Decode GL_TEXTURE_SWIZZLE_RGBA packed at GLDTextureStateRec +0x28 (3 bits/ch: 0=R,1=G,2=B,3=A,4=0,5=1)
-                if (tex->gl_state && !tex->is_iosurface) {
-                    static const NVMTLSwizzle kSwzMap[8] = {
-                        NVMTL_SWIZZLE_R, NVMTL_SWIZZLE_G, NVMTL_SWIZZLE_B, NVMTL_SWIZZLE_A,
-                        NVMTL_SWIZZLE_ZERO, NVMTL_SWIZZLE_ONE, NVMTL_SWIZZLE_R, NVMTL_SWIZZLE_A
-                    };
-                    if ((swz & 0x2000u) == 0u) {
-                        for (int c = 0; c < 4; ++c) {
-                            vd.swizzle[c] = kSwzMap[(swz >> (c * 3)) & 7u];
+
+                // 1) Persistent TIC cache lookup (avoids nvmtl_texture_pack_tic + slot burn on alternating textures!)
+                NVGLTicCacheEntry tkey = {};
+                tkey.gpu_va = tex->gpu_buf.gpu_va;
+                tkey.resource_id = tex->gpu_buf.resource_id;
+                tkey.view_key = tex_view_key;
+                tkey.mtl_pixel_format = (uint32_t)tex->mtl_pixel_format;
+                tkey.width = tex->width;
+                tkey.height = tex->height;
+                tkey.depth_or_layers = (tex->target_kind == 1u) ? tex->depth
+                                                                : (tex->layout.array_len ? tex->layout.array_len : 1u);
+                tkey.row_stride_bytes = tex->layout.is_linear ? tex->layout.levels[0].row_stride_bytes : 0u;
+                tkey.flags_mip_slice = (tex->target_kind & 0xfu) | ((total_mips & 0xffu) << 4) |
+                                       (tex->layout.is_linear ? (1u << 12) : 0u);
+                uint32_t tic_slot = tic_cache_lookup(ctx, tkey);
+                if (tic_slot == 0u) {
+                    NVMTLTextureViewDesc vd = {};
+                    vd.mtl_pixel_format = tex->mtl_pixel_format;
+                    if (tex->target_kind == 0u) {
+                        vd.view_type = NVMTL_VIEW_CUBE;
+                        vd.array_len = 6u;
+                    } else if (tex->target_kind == 10u) {
+                        vd.view_type = NVMTL_VIEW_CUBE_ARRAY;
+                        vd.array_len = tex->layout.array_len ? tex->layout.array_len : 6u;
+                    } else if (tex->target_kind == 5u || tex->target_kind == 6u || tex->target_kind == 9u) {
+                        vd.view_type = NVMTL_VIEW_2D_ARRAY;
+                        vd.array_len = tex->layout.array_len ? tex->layout.array_len : 1u;
+                    } else if (tex->target_kind == 1u) {
+                        vd.view_type = NVMTL_VIEW_3D;
+                        vd.array_len = 1u;
+                    } else {
+                        vd.view_type = NVMTL_VIEW_2D;
+                        vd.array_len = 1u;
+                    }
+                    vd.base_level = base_lvl;
+                    vd.num_levels = num_lvls;
+                    vd.base_array_layer = 0;
+                    vd.swizzle[0] = NVMTL_SWIZZLE_R;
+                    vd.swizzle[1] = NVMTL_SWIZZLE_G;
+                    vd.swizzle[2] = NVMTL_SWIZZLE_B;
+                    vd.swizzle[3] = NVMTL_SWIZZLE_A;
+                    if (tex->gl_state && !tex->is_iosurface) {
+                        static const NVMTLSwizzle kSwzMap[8] = {
+                            NVMTL_SWIZZLE_R, NVMTL_SWIZZLE_G, NVMTL_SWIZZLE_B, NVMTL_SWIZZLE_A,
+                            NVMTL_SWIZZLE_ZERO, NVMTL_SWIZZLE_ONE, NVMTL_SWIZZLE_R, NVMTL_SWIZZLE_A
+                        };
+                        if ((swz & 0x2000u) == 0u) {
+                            for (int c = 0; c < 4; ++c) {
+                                vd.swizzle[c] = kSwzMap[(swz >> (c * 3)) & 7u];
+                            }
                         }
                     }
+                    NVMTLTicDesc tic = {};
+                    if (nvmtl_texture_pack_tic(&ctx->dev->hw_info, &tex->layout, &vd, tex->gpu_buf.gpu_va, &tic)) {
+                        tic_slot = tic_cache_insert(ctx, tkey, tic, &new_tic_written);
+                    }
                 }
-                NVMTLTicDesc tic = {};
-                if (nvmtl_texture_pack_tic(&ctx->dev->hw_info, &tex->layout, &vd, tex->gpu_buf.gpu_va, &tic)) {
-                    memcpy((uint8_t *)ctx->tic_pool.cpu_ptr + tic_slot * NVMTL_TIC_SIZE, &tic, sizeof(tic));
+                if (tic_slot != 0u) {
                     vs_root_cb.textures[t] = tic_slot;
                     fs_root_cb.textures[t] = tic_slot;
 
-                    // Pack dynamic hardware TSC from bound GLDSamplerRec (plugin_state + 0x790 + t*8)
-                    // or texture's embedded sampler state at tex->gl_state + 0x38.
+                    // 2) Persistent TSC cache lookup (avoids gl_to_sampler_desc + nvmtl_sampler_pack_tsc!)
                     uint32_t tsc_slot = 0u;
-                    const void *samp_state = (samp && samp->gl_state)
-                                                 ? samp->gl_state
-                                                 : ((tex->gl_state && !tex->is_iosurface)
-                                                        ? (const void *)((const uint8_t *)tex->gl_state + 0x38u)
-                                                        : nullptr);
-                    bool is_unnorm = (tex->target_kind == 2u) ||
-                                     ((tex->gl_state != nullptr) && ((rd_u8(tex->gl_state, 0x7fu) & 1u) != 0));
                     if (samp_state || is_unnorm) {
-                        NVMTLSamplerDesc sd = {};
-                        gl_to_sampler_desc(samp_state, is_unnorm, &sd);
-                        if (num_lvls <= 1u) {
-                            sd.mip_filter = NVMTL_MIP_FILTER_NONE;
+                        tsc_slot = tsc_cache_lookup(ctx, skey, nullptr);
+                        if (tsc_slot == 0u) {
+                            NVMTLSamplerDesc sd = {};
+                            gl_to_sampler_desc(samp_state, is_unnorm, &sd);
+                            if (num_lvls <= 1u) {
+                                sd.mip_filter = NVMTL_MIP_FILTER_NONE;
+                            }
+                            NVGL_LOG("  TEX[%u] tic=%u samp=%p unnorm=%d min=%d mag=%d mip=%d wrap=(%d,%d)",
+                                     t, tic_slot, (void *)samp, is_unnorm ? 1 : 0, (int)sd.min_filter, (int)sd.mag_filter,
+                                     (int)sd.mip_filter, (int)sd.addr_u, (int)sd.addr_v);
+                            NVMTLTscDesc tsc = {};
+                            nvmtl_sampler_pack_tsc(&ctx->dev->hw_info, &sd, &tsc);
+                            tsc_slot = tsc_cache_insert(ctx, skey, tsc, &new_tsc_written);
                         }
-                        NVGL_LOG("  TEX[%u] tic=%u samp=%p unnorm=%d min=%d mag=%d mip=%d wrap=(%d,%d)",
-                                 t, tic_slot, (void *)samp, is_unnorm ? 1 : 0, (int)sd.min_filter, (int)sd.mag_filter,
-                                 (int)sd.mip_filter, (int)sd.addr_u, (int)sd.addr_v);
-                        NVMTLTscDesc tsc = {};
-                        nvmtl_sampler_pack_tsc(&ctx->dev->hw_info, &sd, &tsc);
-                        tsc_slot = (ctx->batch_tsc_next < slot_tsc_end(ctx)) ? ctx->batch_tsc_next++ : (slot_tsc_start(ctx) + t);
-                        memcpy((uint8_t *)ctx->tsc_pool.cpu_ptr + tsc_slot * NVMTL_TSC_SIZE, &tsc, sizeof(tsc));
                     }
                     vs_root_cb.samplers[t] = (tsc_slot << 20);
                     fs_root_cb.samplers[t] = (tsc_slot << 20);
@@ -2127,14 +2323,16 @@ static int nvgl_draw_core(NVGLContextRec *ctx,
                     ctx->batch_bound_tex_rid[t] = tex->gpu_buf.resource_id;
                     ctx->batch_bound_tex_mip[t] = tex_view_key;
                     ctx->batch_bound_samp[t] = samp;
+                    ctx->batch_bound_samp_hash[t] = shash;
                     batch_add_read(ctx, &tex->gpu_buf);
                 }
             }
-        } else {
+        } else if (ctx->batch_bound_tex[t] != nullptr) {
             ctx->batch_bound_tex[t] = nullptr;
             ctx->batch_bound_tex_rid[t] = 0u;
             ctx->batch_bound_tex_mip[t] = 0u;
             ctx->batch_bound_samp[t] = nullptr;
+            ctx->batch_bound_samp_hash[t] = 0u;
         }
     }
 
@@ -2348,10 +2546,19 @@ static int nvgl_draw_core(NVGLContextRec *ctx,
         ctx->batch_pending_ce_barrier = false;
         need_tex_barrier = false;
     }
+    uint32_t cur_sgen = __atomic_load_n(&ctx->dev->gl_shader_gen, __ATOMIC_ACQUIRE);
+    bool need_icache_now = (ctx->last_shader_gen != cur_sgen);
+    if (need_icache_now) {
+        ctx->last_shader_gen = cur_sgen;
+    }
     if (need_tex_barrier) {
         ok = ok && nvmtl_emit_barrier(&ctx->dev->hw_info, pb) &&
-             nvmtl_emit_cb_prologue(&ctx->dev->hw_info, pb, true, true, false, false, false, false);
+             nvmtl_emit_cb_prologue(&ctx->dev->hw_info, pb, true, true, false, need_icache_now, new_tic_written, new_tsc_written);
         ctx->batch_dirty_write_count = 0u;
+        new_tic_written = false;
+        new_tsc_written = false;
+    } else if (need_icache_now || new_tic_written || new_tsc_written) {
+        ok = ok && nvmtl_emit_cb_prologue(&ctx->dev->hw_info, pb, false, false, false, need_icache_now, new_tic_written, new_tsc_written);
     }
     if (emit_slm) {
         ok = ok && nvmtl_emit_slm_state(&ctx->dev->hw_info,
@@ -2363,30 +2570,36 @@ static int nvgl_draw_core(NVGLContextRec *ctx,
         ctx->slm_bound = true;
     }
 
-    uint64_t cur_c0_va = (tgt.color_count > 0 && tgt.color_buf[0]) ? tgt.color_buf[0]->gpu_va : 0u;
-    uint32_t cur_c0_mip = (tgt.color_count > 0) ? tgt.color_mip[0] : 0u;
-    uint32_t cur_c0_slice = (tgt.color_count > 0) ? tgt.color_slice[0] : 0u;
     uint64_t cur_ds_va = tgt.ds_buf ? tgt.ds_buf->gpu_va : 0u;
     bool same_tgt = ctx->batch_has_target &&
-                    ctx->batch_color0_va == cur_c0_va &&
-                    ctx->batch_color0_mip == cur_c0_mip &&
-                    ctx->batch_color0_slice == cur_c0_slice &&
                     ctx->batch_ds_va == cur_ds_va &&
                     ctx->batch_ds_mip == tgt.ds_mip &&
                     ctx->batch_ds_slice == tgt.ds_slice &&
                     ctx->batch_width == tgt.width &&
                     ctx->batch_height == tgt.height &&
-                    ctx->batch_color_count == tgt.color_count &&
-                    tgt.color_count <= 1u;
+                    ctx->batch_color_count == tgt.color_count;
+    if (same_tgt) {
+        for (uint32_t i = 0; i < tgt.color_count && i < NVMTL_MAX_COLOR_TARGETS; ++i) {
+            uint64_t cva = tgt.color_buf[i] ? tgt.color_buf[i]->gpu_va : 0u;
+            if (ctx->batch_color_va[i] != cva ||
+                ctx->batch_color_mip[i] != tgt.color_mip[i] ||
+                ctx->batch_color_slice[i] != tgt.color_slice[i]) {
+                same_tgt = false;
+                break;
+            }
+        }
+    }
     if (!same_tgt) {
         if (ctx->batch_has_target) {
             ok = ok && nvmtl_emit_barrier(&ctx->dev->hw_info, pb);
         }
         ok = ok && nvmtl_emit_render_pass_begin(&ctx->dev->hw_info, pb, &rp);
         ctx->batch_has_target = true;
-        ctx->batch_color0_va = cur_c0_va;
-        ctx->batch_color0_mip = cur_c0_mip;
-        ctx->batch_color0_slice = cur_c0_slice;
+        for (uint32_t i = 0; i < tgt.color_count && i < NVMTL_MAX_COLOR_TARGETS; ++i) {
+            ctx->batch_color_va[i] = tgt.color_buf[i] ? tgt.color_buf[i]->gpu_va : 0u;
+            ctx->batch_color_mip[i] = tgt.color_mip[i];
+            ctx->batch_color_slice[i] = tgt.color_slice[i];
+        }
         ctx->batch_ds_va = cur_ds_va;
         ctx->batch_ds_mip = tgt.ds_mip;
         ctx->batch_ds_slice = tgt.ds_slice;
@@ -2426,11 +2639,39 @@ static int nvgl_draw_core(NVGLContextRec *ctx,
         ctx->batch_cb0_off += cb0_step;
         return nvmtl_emit_bind_root_cbuf_graphics(&ctx->dev->hw_info, pb, cb0_va, stage_mask);
     };
-    bool vs_cb_chg = !sv || memcmp(&vs_root_cb, &ctx->batch_root_cb, sizeof(vs_root_cb)) != 0;
-    bool fs_cb_chg = !sv || !ctx->batch_fs_root_cb_valid ||
-                     memcmp(&fs_root_cb, &ctx->batch_fs_root_cb, sizeof(fs_root_cb)) != 0;
+    const bool no_ubos = (vs_ubo_mask == 0u && fs_ubo_mask == 0u &&
+                          ctx->batch_vs_ubo_mask == 0u && ctx->batch_fs_ubo_mask == 0u);
+    bool vs_cb_chg = !sv;
+    bool fs_cb_chg = !sv || !ctx->batch_fs_root_cb_valid;
+    if (no_ubos) {
+        // Fast path: 0 UBOs bound -> compare only active texture/sampler slots (16 x 8B instead of 2 x 1280B)!
+        bool tex_chg = (cur_tex_mask != ctx->batch_bound_tex_mask);
+        if (!tex_chg && cur_tex_mask != 0u) {
+            uint32_t m = cur_tex_mask;
+            while (m != 0u) {
+                uint32_t idx = (uint32_t)__builtin_ctz(m);
+                m &= m - 1u;
+                if (vs_root_cb.textures[idx] != ctx->batch_root_cb.textures[idx] ||
+                    vs_root_cb.samplers[idx] != ctx->batch_root_cb.samplers[idx]) {
+                    tex_chg = true;
+                    break;
+                }
+            }
+        }
+        if (tex_chg) {
+            vs_cb_chg = true;
+            fs_cb_chg = true;
+        }
+    } else {
+        if (!vs_cb_chg) {
+            vs_cb_chg = (memcmp(&vs_root_cb, &ctx->batch_root_cb, sizeof(vs_root_cb)) != 0);
+        }
+        if (!fs_cb_chg) {
+            fs_cb_chg = (memcmp(&fs_root_cb, &ctx->batch_fs_root_cb, sizeof(fs_root_cb)) != 0);
+        }
+    }
     if (vs_cb_chg || fs_cb_chg) {
-        if (vs_cb_chg && fs_cb_chg && memcmp(&vs_root_cb, &fs_root_cb, sizeof(vs_root_cb)) == 0) {
+        if (vs_cb_chg && fs_cb_chg && (no_ubos || memcmp(&vs_root_cb, &fs_root_cb, sizeof(vs_root_cb)) == 0)) {
             ok = ok && bind_root_cb_direct(vs_root_cb, NVMTL_STAGE_BIT_VERTEX | NVMTL_STAGE_BIT_FRAGMENT);
             ctx->batch_root_cb = vs_root_cb;
             ctx->batch_fs_root_cb = fs_root_cb;
@@ -2446,6 +2687,9 @@ static int nvgl_draw_core(NVGLContextRec *ctx,
                 ctx->batch_fs_root_cb_valid = true;
             }
         }
+        ctx->batch_bound_tex_mask = cur_tex_mask;
+        ctx->batch_vs_ubo_mask = vs_ubo_mask;
+        ctx->batch_fs_ubo_mask = fs_ubo_mask;
     }
     // Bind hardware constant buffers c[2..7] for UBO slots 0..5 (used directly by pp_to_nir ldc_nv)
     for (uint32_t u = 0u; u < 6u; ++u) {
@@ -2587,10 +2831,10 @@ extern "C" NVGL_EXPORT int gldReadFramebufferData(void *ctx_raw,
     if (!ctx || w <= 0 || h <= 0) {
         return 1;
     }
-    nvgl_context_flush_batch(ctx);
 
     NVGLResolvedTarget tgt = {};
     if (!nvgl_resolve_read_target(ctx, &tgt) || tgt.color_count == 0 || !tgt.color_buf[0] || !tgt.color_layout[0]) {
+        nvgl_context_flush_batch(ctx);
         return 0;
     }
 
@@ -2603,8 +2847,22 @@ extern "C" NVGL_EXPORT int gldReadFramebufferData(void *ctx_raw,
         }
     }
     if (!dst_base) {
+        nvgl_context_flush_batch(ctx);
         return 0;
     }
+
+    // Clamped in-bounds GL rectangle [cx0, cx1) x [cy0, cy1)
+    int32_t cx0 = std::max<int32_t>(0, x);
+    int32_t cx1 = std::min<int32_t>((int32_t)tgt.width, x + w);
+    int32_t cy0 = std::max<int32_t>(0, y);
+    int32_t cy1 = std::min<int32_t>((int32_t)tgt.height, y + h);
+    if (cx1 <= cx0 || cy1 <= cy0) {
+        nvgl_context_flush_batch(ctx);
+        return 1;
+    }
+    uint32_t rw = (uint32_t)(cx1 - cx0);
+    uint32_t rh = (uint32_t)(cy1 - cy0);
+    int32_t mem_y0 = tgt.is_default_window ? ((int32_t)tgt.height - cy1) : cy0;
 
     const NVGLBuffer *src_buf = tgt.color_buf[0];
     const NVMTLTextureLayout *layout = tgt.color_layout[0];
@@ -2617,65 +2875,61 @@ extern "C" NVGL_EXPORT int gldReadFramebufferData(void *ctx_raw,
     bool used_vram_dma = false;
     const uint8_t *src_ptr = (const uint8_t *)src_buf->cpu_ptr;
     uint32_t src_stride = layout->levels[0].row_stride_bytes;
+    int32_t src_off_x = 0;
+    int32_t src_off_y = 0;
     std::vector<uint8_t> linear_tmp;
 
     if ((src_buf->is_vram || (!src_ptr && !locked_surf)) && ctx->gpu_ready && nvgl_context_ensure_channel_init(ctx)) {
-        // Hardware Copy Engine DMA download from VRAM block-linear surface -> linear sysmem staging buffer
-        NVMTLTextureDesc ltd = {};
-        ltd.mtl_pixel_format = layout->mtl_pixel_format;
-        ltd.dim = NVMTL_TEX_DIM_2D;
-        ltd.width = tgt.width;
-        ltd.height = tgt.height;
-        ltd.depth = 1;
-        ltd.array_len = 1;
-        ltd.mip_levels = 1;
-        ltd.sample_count = 1;
-        ltd.linear = true;
-        NVMTLTextureLayout lin_layout = {};
-        if (nvmtl_texture_layout_init(&ctx->dev->hw_info, &ltd, &lin_layout)) {
-            size_t lin_bytes = (size_t)lin_layout.size_bytes;
-            if (lin_bytes < 4096) lin_bytes = 4096;
-            if (nvgl_buffer_alloc(ctx->dev->ioaccel_dev, lin_bytes, false, false, &vram_readback_buf)) {
+        // Single-submit sub-rect Hardware Copy Engine DMA directly into pooled sysmem staging buffer!
+        // Copies ONLY the requested rw x rh sub-rect and appends onto ctx->batch_pb (1 GPU sync instead of 2).
+        uint32_t sub_stride = (uint32_t)(((size_t)rw * src_bpp + 63u) & ~63ull);
+        if (sub_stride < rw * src_bpp) sub_stride = rw * src_bpp;
+        size_t sub_bytes = (size_t)sub_stride * (size_t)rh;
+        if (sub_bytes < 4096u) sub_bytes = 4096u;
+        if (nvgl_device_pool_alloc(ctx->dev, sub_bytes, &vram_readback_buf)) {
+            if (ctx->batch_active && batch_needs_flush_for_draw(ctx)) {
+                nvgl_context_flush_batch_async(ctx);
+            }
+            if (batch_ensure_started(ctx)) {
                 NVMTLCopySurface cs_src = {};
                 cs_src.is_buffer = false;
                 cs_src.gpu_va = src_buf->gpu_va;
                 cs_src.layout = layout;
                 cs_src.mip_level = tgt.color_mip[0];
                 cs_src.slice = tgt.color_slice[0];
+                cs_src.x = (uint32_t)cx0;
+                cs_src.y = (uint32_t)mem_y0;
 
                 NVMTLCopySurface cs_dst = {};
-                cs_dst.is_buffer = false;
+                cs_dst.is_buffer = true;
                 cs_dst.gpu_va = vram_readback_buf.gpu_va;
-                cs_dst.layout = &lin_layout;
+                cs_dst.bpp = src_bpp;
+                cs_dst.row_stride_bytes = sub_stride;
+                cs_dst.image_stride_bytes = (uint32_t)((size_t)sub_stride * (size_t)rh);
 
-                NVMTLPushBuf pb = {};
-                nvmtl_push_init(&pb,
-                                (uint32_t *)ctx->push_buf.cpu_ptr,
-                                ctx->push_buf.size / sizeof(uint32_t),
-                                ctx->push_buf.gpu_va);
-                if (nvmtl_emit_copy_texture(&ctx->dev->hw_info, &pb, &cs_src, &cs_dst, tgt.width, tgt.height, 1u) &&
-                    nvmtl_emit_copy_barrier(&ctx->dev->hw_info, &pb)) {
-                    NVMTLGpfifoWireEntry entry = {};
-                    entry.gpu_va = ctx->push_buf.gpu_va;
-                    entry.dword_count = (uint32_t)nvmtl_push_dwords(&pb);
-                    entry.flags = NVMTL_GPFIFO_FLAG_SYNC;
-                    const NVGLBuffer *reads[] = {&ctx->push_buf, src_buf};
-                    const NVGLBuffer *writes[] = {&vram_readback_buf};
-                    if (nvgl_queue_submit_and_wait(ctx->queue, &entry, 1u, reads, 2u, writes, 1u,
-                                                   NVMTL_SUBMIT_FLAG_SYSMEM_READ | NVMTL_SUBMIT_FLAG_SYSMEM_WRITE)) {
-                        src_ptr = (const uint8_t *)vram_readback_buf.cpu_ptr;
-                        src_stride = lin_layout.levels[0].row_stride_bytes;
-                        if (src_stride == 0) src_stride = tgt.width * src_bpp;
-                        used_vram_dma = true;
-                    }
+                bool enc = nvmtl_emit_barrier(&ctx->dev->hw_info, &ctx->batch_pb) &&
+                           nvmtl_emit_copy_texture(&ctx->dev->hw_info, &ctx->batch_pb, &cs_src, &cs_dst, rw, rh, 1u) &&
+                           nvmtl_emit_copy_barrier(&ctx->dev->hw_info, &ctx->batch_pb);
+                batch_add_read(ctx, src_buf);
+                batch_add_write(ctx, &vram_readback_buf);
+                ctx->batch_draw_count++;
+                if (enc && nvgl_context_flush_batch(ctx)) {
+                    src_ptr = (const uint8_t *)vram_readback_buf.cpu_ptr;
+                    src_stride = sub_stride;
+                    src_off_x = cx0;
+                    src_off_y = mem_y0;
+                    used_vram_dma = true;
                 }
             }
         }
     }
 
     if (!used_vram_dma) {
+        nvgl_context_flush_batch(ctx);
         if (!src_ptr && !locked_surf) {
-            nvgl_buffer_free(&vram_readback_buf);
+            if (vram_readback_buf.ioaccel_res) {
+                nvgl_device_pool_recycle(ctx->dev, vram_readback_buf);
+            }
             return NVGL_CGL_NO_ERROR;
         }
         // Lock IOSurface for CPU read if backed by IOSurface
@@ -2688,28 +2942,32 @@ extern "C" NVGL_EXPORT int gldReadFramebufferData(void *ctx_raw,
         }
         if (!src_ptr) {
             if (locked_surf) IOSurfaceUnlock(locked_surf, kIOSurfaceLockReadOnly, nullptr);
-            nvgl_buffer_free(&vram_readback_buf);
+            if (vram_readback_buf.ioaccel_res) {
+                nvgl_device_pool_recycle(ctx->dev, vram_readback_buf);
+            }
             return NVGL_CGL_NO_ERROR;
         }
 
-        // Download full linear RGBA/BGRA image first if tiled
+        // Untile only the clamped rw x rh sub-rect if tiled
         if (!layout->is_linear) {
-            src_stride = tgt.width * src_bpp;
-            linear_tmp.resize((size_t)src_stride * tgt.height);
+            src_stride = rw * src_bpp;
+            linear_tmp.resize((size_t)src_stride * rh);
             nvmtl_texture_cpu_download(layout,
                                        src_ptr,
                                        tgt.color_mip[0],
                                        tgt.color_slice[0],
+                                       (uint32_t)cx0,
+                                       (uint32_t)mem_y0,
                                        0,
-                                       0,
-                                       0,
-                                       tgt.width,
-                                       tgt.height,
+                                       rw,
+                                       rh,
                                        1,
                                        linear_tmp.data(),
                                        src_stride,
                                        linear_tmp.size());
             src_ptr = linear_tmp.data();
+            src_off_x = cx0;
+            src_off_y = mem_y0;
         } else if (src_stride == 0) {
             src_stride = tgt.width * src_bpp;
         }
@@ -2725,18 +2983,25 @@ extern "C" NVGL_EXPORT int gldReadFramebufferData(void *ctx_raw,
     size_t dst_row_bytes = (size_t)w * dst_comps * dst_comp_bytes;
     // OpenGL default GL_PACK_ALIGNMENT = 4
     dst_row_bytes = (dst_row_bytes + 3u) & ~3ull;
+    bool dst_bgra = (format == GL_BGRA || format == GL_BGR);
 
     for (int32_t row = 0; row < h; ++row) {
         int32_t gl_y = y + row;
-        if (gl_y < 0 || gl_y >= (int32_t)tgt.height) continue;
+        if (gl_y < cy0 || gl_y >= cy1) continue;
         int32_t mem_y = tgt.is_default_window ? ((int32_t)tgt.height - 1 - gl_y) : gl_y;
-        const uint8_t *srow = src_ptr + (size_t)mem_y * src_stride;
+        const uint8_t *srow = src_ptr + (size_t)(mem_y - src_off_y) * src_stride;
         uint8_t *drow = (uint8_t *)dst_base + (size_t)row * dst_row_bytes;
+
+        if (src_bpp == 4u && dst_comps == 4u && type == GL_UNSIGNED_BYTE && src_bgra == dst_bgra &&
+            cx0 == x && cx1 == x + w) {
+            memcpy(drow, srow + (size_t)(cx0 - src_off_x) * 4u, (size_t)rw * 4u);
+            continue;
+        }
 
         for (int32_t col = 0; col < w; ++col) {
             int32_t gx = x + col;
-            if (gx < 0 || gx >= (int32_t)tgt.width) continue;
-            const uint8_t *sp = srow + (size_t)gx * src_bpp;
+            if (gx < cx0 || gx >= cx1) continue;
+            const uint8_t *sp = srow + (size_t)(gx - src_off_x) * src_bpp;
 
             uint8_t r = 0, g = 0, b = 0, a = 255;
             if (src_bpp >= 4) {
@@ -2749,7 +3014,6 @@ extern "C" NVGL_EXPORT int gldReadFramebufferData(void *ctx_raw,
                 r = sp[0];
             }
 
-            bool dst_bgra = (format == GL_BGRA || format == GL_BGR);
             uint8_t out_c[4] = {
                 dst_bgra ? b : r,
                 g,
@@ -2775,7 +3039,7 @@ extern "C" NVGL_EXPORT int gldReadFramebufferData(void *ctx_raw,
         IOSurfaceUnlock(locked_surf, kIOSurfaceLockReadOnly, nullptr);
     }
     if (vram_readback_buf.ioaccel_res) {
-        nvgl_buffer_free(&vram_readback_buf);
+        nvgl_device_pool_recycle(ctx->dev, vram_readback_buf);
     }
 
     NVGL_LOG("gldReadFramebufferData(%d,%d %dx%d fmt=0x%x type=0x%x win=%d)",
@@ -2815,6 +3079,7 @@ static bool nvgl_ensure_blit_shaders(NVGLDeviceRec *dev) {
             if (upload_code(vs, &dev->blit_vs_buf, &dev->blit_vs_size, &dev->blit_vs_gprs) &&
                 upload_code(fs, &dev->blit_fs_buf, &dev->blit_fs_size, &dev->blit_fs_gprs)) {
                 dev->blit_shaders_ready = true;
+                __atomic_fetch_add(&dev->gl_shader_gen, 1u, __ATOMIC_RELEASE);
                 NVGL_LOG("Compiled GPU hardware blit shaders (VS=%uB FS=%uB)", dev->blit_vs_size, dev->blit_fs_size);
             } else {
                 nvgl_buffer_free(&dev->blit_vs_buf);
@@ -2928,6 +3193,7 @@ extern "C" NVGL_EXPORT int gldBlitFramebufferData(void *ctx_raw,
     // Fast path 2: Hardware 3D GPU textured fullscreen-triangle blit (pipelined directly inside ctx->batch_pb!)
     if (src.color_buf[0]->gpu_va != dst.color_buf[0]->gpu_va &&
         ctx->gpu_ready && nvgl_ensure_blit_shaders(ctx->dev)) {
+        ctx_ensure_tic_tsc_capacity(ctx, 2u, 2u);
         if (batch_needs_flush_for_draw(ctx)) {
             nvgl_context_flush_batch_async(ctx);
         }
@@ -2937,35 +3203,56 @@ extern "C" NVGL_EXPORT int gldBlitFramebufferData(void *ctx_raw,
                 nvmtl_emit_cb_prologue(&ctx->dev->hw_info, &ctx->batch_pb, true, true, false, false, false, false);
                 ctx->batch_pending_ce_barrier = false;
             }
-            NVMTLTextureViewDesc vd = {};
-            vd.mtl_pixel_format = src.color_layout[0]->mtl_pixel_format;
-            vd.view_type = NVMTL_VIEW_2D;
-            vd.base_level = src.color_mip[0];
-            vd.num_levels = 1u;
-            vd.base_array_layer = src.color_slice[0];
-            vd.array_len = 1u;
-            vd.swizzle[0] = NVMTL_SWIZZLE_R;
-            vd.swizzle[1] = NVMTL_SWIZZLE_G;
-            vd.swizzle[2] = NVMTL_SWIZZLE_B;
-            vd.swizzle[3] = NVMTL_SWIZZLE_A;
-            NVMTLTicDesc tic = {};
-            if (nvmtl_texture_pack_tic(&ctx->dev->hw_info, src.color_layout[0], &vd, src.color_buf[0]->gpu_va, &tic)) {
-                uint32_t tic_slot = (ctx->batch_tic_next < slot_tic_end(ctx)) ? ctx->batch_tic_next++ : slot_tic_start(ctx);
-                memcpy((uint8_t *)ctx->tic_pool.cpu_ptr + tic_slot * NVMTL_TIC_SIZE, &tic, sizeof(tic));
-
-                NVMTLSamplerDesc sd = {};
-                sd.addr_u = NVMTL_ADDR_CLAMP_TO_EDGE;
-                sd.addr_v = NVMTL_ADDR_CLAMP_TO_EDGE;
-                sd.addr_w = NVMTL_ADDR_CLAMP_TO_EDGE;
-                sd.min_filter = (filter == GL_LINEAR) ? NVMTL_FILTER_LINEAR : NVMTL_FILTER_NEAREST;
-                sd.mag_filter = sd.min_filter;
-                sd.mip_filter = NVMTL_MIP_FILTER_NONE;
-                sd.max_anisotropy = 1u;
-                sd.normalized_coords = true;
-                NVMTLTscDesc tsc = {};
-                nvmtl_sampler_pack_tsc(&ctx->dev->hw_info, &sd, &tsc);
-                uint32_t tsc_slot = (ctx->batch_tsc_next < slot_tsc_end(ctx)) ? ctx->batch_tsc_next++ : slot_tsc_start(ctx);
-                memcpy((uint8_t *)ctx->tsc_pool.cpu_ptr + tsc_slot * NVMTL_TSC_SIZE, &tsc, sizeof(tsc));
+            bool blit_new_tic = false;
+            bool blit_new_tsc = false;
+            NVGLTicCacheEntry btkey = {};
+            btkey.gpu_va = src.color_buf[0]->gpu_va;
+            btkey.resource_id = src.color_buf[0]->resource_id;
+            btkey.view_key = (src.color_mip[0] & 0xffu) | (1u << 8) | (0x2000u << 16);
+            btkey.mtl_pixel_format = (uint32_t)src.color_layout[0]->mtl_pixel_format;
+            btkey.width = src.color_layout[0]->width;
+            btkey.height = src.color_layout[0]->height;
+            btkey.depth_or_layers = 1u;
+            btkey.row_stride_bytes = src.color_layout[0]->is_linear ? src.color_layout[0]->levels[0].row_stride_bytes : 0u;
+            btkey.flags_mip_slice = 3u | ((src.color_layout[0]->mip_levels & 0xffu) << 4) |
+                                    (src.color_layout[0]->is_linear ? (1u << 12) : 0u) |
+                                    ((src.color_slice[0] & 0xffffu) << 16);
+            uint32_t tic_slot = tic_cache_lookup(ctx, btkey);
+            if (tic_slot == 0u) {
+                NVMTLTextureViewDesc vd = {};
+                vd.mtl_pixel_format = src.color_layout[0]->mtl_pixel_format;
+                vd.view_type = NVMTL_VIEW_2D;
+                vd.base_level = src.color_mip[0];
+                vd.num_levels = 1u;
+                vd.base_array_layer = src.color_slice[0];
+                vd.array_len = 1u;
+                vd.swizzle[0] = NVMTL_SWIZZLE_R;
+                vd.swizzle[1] = NVMTL_SWIZZLE_G;
+                vd.swizzle[2] = NVMTL_SWIZZLE_B;
+                vd.swizzle[3] = NVMTL_SWIZZLE_A;
+                NVMTLTicDesc tic = {};
+                if (nvmtl_texture_pack_tic(&ctx->dev->hw_info, src.color_layout[0], &vd, src.color_buf[0]->gpu_va, &tic)) {
+                    tic_slot = tic_cache_insert(ctx, btkey, tic, &blit_new_tic);
+                }
+            }
+            if (tic_slot != 0u) {
+                NVGLTscCacheEntry bskey = {};
+                bskey.flags = (1u << 3) | ((filter == GL_LINEAR) ? (1u << 4) : 0u);
+                uint32_t tsc_slot = tsc_cache_lookup(ctx, bskey, nullptr);
+                if (tsc_slot == 0u) {
+                    NVMTLSamplerDesc sd = {};
+                    sd.addr_u = NVMTL_ADDR_CLAMP_TO_EDGE;
+                    sd.addr_v = NVMTL_ADDR_CLAMP_TO_EDGE;
+                    sd.addr_w = NVMTL_ADDR_CLAMP_TO_EDGE;
+                    sd.min_filter = (filter == GL_LINEAR) ? NVMTL_FILTER_LINEAR : NVMTL_FILTER_NEAREST;
+                    sd.mag_filter = sd.min_filter;
+                    sd.mip_filter = NVMTL_MIP_FILTER_NONE;
+                    sd.max_anisotropy = 1u;
+                    sd.normalized_coords = true;
+                    NVMTLTscDesc tsc = {};
+                    nvmtl_sampler_pack_tsc(&ctx->dev->hw_info, &sd, &tsc);
+                    tsc_slot = tsc_cache_insert(ctx, bskey, tsc, &blit_new_tsc);
+                }
 
                 float u0 = (float)sx0 / (float)src.width;
                 float u1 = (float)sx_end / (float)src.width;
@@ -3060,9 +3347,12 @@ extern "C" NVGL_EXPORT int gldBlitFramebufferData(void *ctx_raw,
                 memcpy((uint8_t *)ctx->draw_cb0.cpu_ptr + ctx->batch_cb0_off, &root_cb, sizeof(root_cb));
                 ctx->batch_cb0_off += cb0_step;
 
+                uint32_t blit_sgen = __atomic_load_n(&ctx->dev->gl_shader_gen, __ATOMIC_ACQUIRE);
+                bool blit_icache = (ctx->last_shader_gen != blit_sgen);
+                if (blit_icache) ctx->last_shader_gen = blit_sgen;
                 NVMTLPushBuf *pb = &ctx->batch_pb;
                 bool ok = nvmtl_emit_barrier(&ctx->dev->hw_info, pb) &&
-                          nvmtl_emit_cb_prologue(&ctx->dev->hw_info, pb, true, true, false, false, false, false) &&
+                          nvmtl_emit_cb_prologue(&ctx->dev->hw_info, pb, true, true, false, blit_icache, blit_new_tic, blit_new_tsc) &&
                           nvmtl_emit_render_pass_begin(&ctx->dev->hw_info, pb, &rp) &&
                           nvmtl_emit_render_pipeline(&ctx->dev->hw_info, pb, &pipe) &&
                           nvmtl_emit_viewport(&ctx->dev->hw_info, pb, 0u, &vp) &&
@@ -3089,9 +3379,9 @@ extern "C" NVGL_EXPORT int gldBlitFramebufferData(void *ctx_raw,
                     ctx->batch_dirty_write_count = 0u;
                     batch_mark_dirty_write(ctx, dst.color_buf[0]->resource_id);
                     ctx->batch_has_target = true;
-                    ctx->batch_color0_va = dst.color_buf[0]->gpu_va;
-                    ctx->batch_color0_mip = dst.color_mip[0];
-                    ctx->batch_color0_slice = dst.color_slice[0];
+                    ctx->batch_color_va[0] = dst.color_buf[0]->gpu_va;
+                    ctx->batch_color_mip[0] = dst.color_mip[0];
+                    ctx->batch_color_slice[0] = dst.color_slice[0];
                     ctx->batch_ds_va = 0u;
                     ctx->batch_ds_mip = 0u;
                     ctx->batch_ds_slice = 0u;
@@ -3099,7 +3389,7 @@ extern "C" NVGL_EXPORT int gldBlitFramebufferData(void *ctx_raw,
                     ctx->batch_height = dst.height;
                     ctx->batch_color_count = 1u;
                     ctx->batch_state_valid = false;
-    ctx->batch_fs_root_cb_valid = false;
+                    ctx->batch_fs_root_cb_valid = false;
                     ctx->batch_draw_count++;
                     return 1;
                 }
@@ -3294,6 +3584,7 @@ static void *nvgl_begin_prim_buf(NVGLContextRec *ctx, uint32_t mode, int *count)
         if (count) *count = 0;
         return nullptr;
     }
+    ctx_ensure_tic_tsc_capacity(ctx, 18u, 18u);
     if (batch_needs_flush_for_draw(ctx) ||
         (ctx->batch_active && ctx->batch_scratch_off + 512u * 1024u > slot_scratch_end(ctx))) {
         nvgl_context_flush_batch_async(ctx);

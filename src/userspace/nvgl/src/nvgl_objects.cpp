@@ -502,8 +502,13 @@ extern "C" uint32_t nvgl_gl_vertex_to_mtl_format(uint16_t gl_type, int8_t size, 
 // ============================================================================
 
 // Rename/orphan a sysmem GPU buffer if it is currently referenced by an active GPU batch,
-// avoiding synchronous GPU flushes on dynamic VBO/EBO/UBO streaming (Minecraft BufferUploader).
-static void nvgl_buffer_prepare_cpu_write(NVGLBufferRec *buf, bool preserve_old) {
+// avoiding synchronous GPU flushes on dynamic VBO/EBO/UBO streaming (Minecraft / PixiJS / WebGL2).
+// When preserve_old is true, skips copying the [write_off, write_off + write_sz) range that will
+// immediately be overwritten by the caller.
+static void nvgl_buffer_prepare_cpu_write_range(NVGLBufferRec *buf,
+                                                bool preserve_old,
+                                                size_t write_off,
+                                                size_t write_sz) {
     if (!buf || !buf->gpu_valid || !buf->sg || !buf->sg->dev) return;
     NVGLDeviceRec *dev = buf->sg->dev;
     NVGLBuffer old_buf = buf->gpu_buf;
@@ -517,11 +522,27 @@ static void nvgl_buffer_prepare_cpu_write(NVGLBufferRec *buf, bool preserve_old)
     size_t alloc_bytes = buf->capacity ? buf->capacity : 256u;
     if (nvgl_device_pool_alloc(dev, alloc_bytes, &fresh)) {
         if (preserve_old && old_buf.cpu_ptr && fresh.cpu_ptr && buf->size > 0 && buf->size <= fresh.size) {
-            memcpy(fresh.cpu_ptr, old_buf.cpu_ptr, buf->size);
+            if (write_sz == 0u || write_off >= buf->size) {
+                memcpy(fresh.cpu_ptr, old_buf.cpu_ptr, buf->size);
+            } else {
+                if (write_off > 0u) {
+                    memcpy(fresh.cpu_ptr, old_buf.cpu_ptr, write_off);
+                }
+                size_t write_end = write_off + write_sz;
+                if (write_end < buf->size) {
+                    memcpy((uint8_t *)fresh.cpu_ptr + write_end,
+                           (const uint8_t *)old_buf.cpu_ptr + write_end,
+                           buf->size - write_end);
+                }
+            }
         }
         buf->gpu_buf = fresh;
         buf->capacity = fresh.size;
     }
+}
+
+static void nvgl_buffer_prepare_cpu_write(NVGLBufferRec *buf, bool preserve_old) {
+    nvgl_buffer_prepare_cpu_write_range(buf, preserve_old, 0u, 0u);
 }
 
 extern "C" void nvgl_buffer_ensure_loaded(NVGLBufferRec *buf) {
@@ -626,12 +647,16 @@ extern "C" NVGL_EXPORT int gldBufferSubData(void *ctx_raw,
     if (buf->gpu_valid && data && (size_t)(offset + size) <= buf->capacity) {
         bool preserve = !(offset == 0 && (size_t)size >= buf->size);
         bool used_dma = false;
-        // For partial updates into a large in-use buffer (> 64 KB, e.g. Sodium 16-64MB chunk region VBOs),
-        // stage ONLY the delta bytes via hardware Copy Engine DMA instead of copying the entire VBO!
-        // Small dynamic buffers (<= 64 KB, e.g. UBOs / BufferUploader) use O(1) pool renaming with zero 3D/CE barrier.
-        if (buf->gpu_buf.is_vram ||
-            (preserve && (buf->size > 65536u || buf->gpu_written) && buf->sg && buf->sg->dev &&
-             nvgl_device_resource_is_busy(buf->sg->dev, buf->gpu_buf.resource_id))) {
+        // For small partial updates into a large in-use buffer (> 2 MB or < 25% of a > 64 KB buffer,
+        // e.g. Sodium 16-64MB chunk region VBOs), stage ONLY the delta bytes via hardware Copy Engine DMA!
+        // Full overwrites and large partial updates (>= 25% of <= 2 MB dynamic VBOs, e.g. PixiJS/WebGL2)
+        // use O(1) sysmem pool renaming with ZERO 3D WFI barrier and ZERO Copy Engine PCIe round-trip.
+        const bool prefer_ce_dma =
+            buf->gpu_buf.is_vram ||
+            (preserve && (buf->gpu_written || buf->size > 2u * 1024u * 1024u ||
+                          (buf->size > 65536u && (size_t)size * 4u < buf->size)) &&
+             buf->sg && buf->sg->dev && nvgl_device_resource_is_busy(buf->sg->dev, buf->gpu_buf.resource_id));
+        if (prefer_ce_dma) {
             used_dma = nvgl_batch_upload_buffer_subdata((NVGLContextRec *)ctx_raw,
                                                         buf,
                                                         (size_t)offset,
@@ -639,7 +664,7 @@ extern "C" NVGL_EXPORT int gldBufferSubData(void *ctx_raw,
                                                         (size_t)size);
         }
         if (!used_dma && buf->gpu_buf.cpu_ptr) {
-            nvgl_buffer_prepare_cpu_write(buf, preserve);
+            nvgl_buffer_prepare_cpu_write_range(buf, preserve, (size_t)offset, (size_t)size);
             if (buf->gpu_buf.cpu_ptr && (size_t)(offset + size) <= buf->capacity) {
                 memcpy((uint8_t *)buf->gpu_buf.cpu_ptr + offset, data, (size_t)size);
                 if (!preserve) buf->gpu_written = false;
@@ -755,9 +780,12 @@ extern "C" NVGL_EXPORT void gldFinishBufferCPUAccess(void *ctx_raw, void *buf_ra
     if ((size_t)(off + sz) <= buf->capacity && (uint64_t)(off + sz) <= total) {
         bool preserve = !(off == 0 && (size_t)sz >= buf->size);
         bool used_dma = false;
-        if (buf->gpu_buf.is_vram ||
-            (preserve && (buf->size > 65536u || buf->gpu_written) && buf->sg && buf->sg->dev &&
-             nvgl_device_resource_is_busy(buf->sg->dev, buf->gpu_buf.resource_id))) {
+        const bool prefer_ce_dma =
+            buf->gpu_buf.is_vram ||
+            (preserve && (buf->gpu_written || buf->size > 2u * 1024u * 1024u ||
+                          (buf->size > 65536u && (size_t)sz * 4u < buf->size)) &&
+             buf->sg && buf->sg->dev && nvgl_device_resource_is_busy(buf->sg->dev, buf->gpu_buf.resource_id));
+        if (prefer_ce_dma) {
             used_dma = nvgl_batch_upload_buffer_subdata((NVGLContextRec *)ctx_raw,
                                                         buf,
                                                         (size_t)off,
@@ -765,7 +793,7 @@ extern "C" NVGL_EXPORT void gldFinishBufferCPUAccess(void *ctx_raw, void *buf_ra
                                                         (size_t)sz);
         }
         if (!used_dma && buf->gpu_buf.cpu_ptr) {
-            nvgl_buffer_prepare_cpu_write(buf, preserve);
+            nvgl_buffer_prepare_cpu_write_range(buf, preserve, (size_t)off, (size_t)sz);
             if (buf->gpu_buf.cpu_ptr && (size_t)(off + sz) <= buf->capacity) {
                 memcpy((uint8_t *)buf->gpu_buf.cpu_ptr + off, (const uint8_t *)shadow + off, (size_t)sz);
                 if (!preserve) buf->gpu_written = false;
@@ -1725,6 +1753,7 @@ extern "C" bool nvgl_pipeline_ensure_compiled(NVGLPipelineProgramRec *pp, NVGLDe
     pp->num_gprs = res->num_gprs ? res->num_gprs : 32u;
     pp->total_code_size = (uint32_t)(hdr_size + code_size);
     pp->writes_depth = res->writes_depth;
+    __atomic_fetch_add(&dev->gl_shader_gen, 1u, __ATOMIC_RELEASE);
 
     if (res->nir_str) fprintf(stderr, "=== NIR stage=%d ===\n%s\n", (int)stage, res->nir_str);
     if (res->asm_str) fprintf(stderr, "=== SASS stage=%d ===\n%s\n", (int)stage, res->asm_str);

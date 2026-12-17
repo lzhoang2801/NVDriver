@@ -189,6 +189,9 @@ struct NVGLDeviceRec {
     uint32_t cl_shader_slab_count;
     size_t cl_shader_slab_off;
 
+    // Monotonic shader generation counter for selective I-cache invalidation on GL batches
+    uint32_t gl_shader_gen;
+
     // Cached GPU hardware blit shaders (fullscreen triangle VS + textured FS, zero Metal)
     pthread_mutex_t blit_lock;
     bool blit_shaders_attempted;
@@ -383,6 +386,29 @@ typedef struct NVGLResolvedTarget {
 #define NVGL_SCRATCH_SLOT_SIZE (16u * 1024u * 1024u)
 #define NVGL_BATCH_HT_SIZE 1024u
 #define NVGL_BATCH_HT_MASK (NVGL_BATCH_HT_SIZE - 1u)
+#define NVGL_TIC_CACHE_SIZE 1024u
+#define NVGL_TIC_CACHE_MASK (NVGL_TIC_CACHE_SIZE - 1u)
+#define NVGL_TSC_CACHE_SIZE 512u
+#define NVGL_TSC_CACHE_MASK (NVGL_TSC_CACHE_SIZE - 1u)
+
+typedef struct NVGLTicCacheEntry {
+    uint64_t gpu_va;
+    uint32_t resource_id;
+    uint32_t view_key;
+    uint32_t mtl_pixel_format;
+    uint32_t width;
+    uint32_t height;
+    uint32_t depth_or_layers;
+    uint32_t row_stride_bytes;
+    uint32_t flags_mip_slice; // target_kind | (mip_levels<<4) | (is_linear<<12) | (is_tbo<<13) | (base_slice<<16)
+    uint32_t tic_slot;        // 0 = empty, 1..4095 = valid persistent slot
+} NVGLTicCacheEntry;
+
+typedef struct NVGLTscCacheEntry {
+    uint8_t raw_samp[28]; // GLD sampler state bytes 0x00..0x1b (bytes 0x0e..0x0f zeroed)
+    uint32_t flags;       // bit0=unnorm, bit1=no_mip, bit2=has_samp, bit3=blit_mode, bit4=blit_linear
+    uint32_t tsc_slot;    // 0 = empty, 1..2047 = valid persistent slot
+} NVGLTscCacheEntry;
 
 typedef struct NVGLInflightSlot {
     uint64_t seq;
@@ -452,12 +478,17 @@ struct NVGLContextRec {
     size_t batch_uniform_off;
     size_t batch_scratch_off;
     size_t prim_buf_off;
-    uint32_t batch_tic_next;
-    uint32_t batch_tsc_next;
+    uint32_t tic_pool_next;
+    uint32_t tsc_pool_next;
+    bool batch_need_tic_inval;
+    bool batch_need_tsc_inval;
+    uint32_t last_shader_gen;
+    bool batch_has_sysmem_read;
+    bool batch_has_sysmem_write;
     bool batch_has_target;
-    uint64_t batch_color0_va;
-    uint32_t batch_color0_mip;
-    uint32_t batch_color0_slice;
+    uint64_t batch_color_va[NVMTL_MAX_COLOR_TARGETS];
+    uint32_t batch_color_mip[NVMTL_MAX_COLOR_TARGETS];
+    uint32_t batch_color_slice[NVMTL_MAX_COLOR_TARGETS];
     uint64_t batch_ds_va;
     uint32_t batch_ds_mip;
     uint32_t batch_ds_slice;
@@ -484,6 +515,13 @@ struct NVGLContextRec {
     uint32_t batch_write_ht_gen[NVGL_BATCH_HT_SIZE];
     uint32_t batch_write_ht_rid[NVGL_BATCH_HT_SIZE];
 
+    // Persistent deduplicated TIC/TSC descriptor caches (slots 1..4095 / 1..2047)
+    NVGLTicCacheEntry tic_cache[NVGL_TIC_CACHE_SIZE];
+    NVGLTscCacheEntry tsc_cache[NVGL_TSC_CACHE_SIZE];
+
+    // Pre-initialized root cbuf template (all UBO slots -> zero_page)
+    NVMTLRootCbuf root_cb_template;
+
     // Redundant-state elimination cache within the active batch
     bool batch_state_valid;
     NVMTLRenderPipelineHW batch_pipe;
@@ -497,10 +535,14 @@ struct NVGLContextRec {
     NVMTLRootCbuf batch_fs_root_cb;
     bool batch_fs_root_cb_valid;
     bool batch_pending_ce_barrier;
+    uint32_t batch_bound_tex_mask;
+    uint32_t batch_vs_ubo_mask;
+    uint32_t batch_fs_ubo_mask;
     const void *batch_bound_tex[16];
     uint32_t batch_bound_tex_rid[16];
     uint32_t batch_bound_tex_mip[16];
     const void *batch_bound_samp[16];
+    uint32_t batch_bound_samp_hash[16];
     uint64_t batch_stream_va[16];
     uint64_t batch_stream_sz[16];
     uint32_t batch_stream_stride[16];
