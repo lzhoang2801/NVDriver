@@ -440,6 +440,8 @@ struct NVGLContextRec {
     bool batch_ds_has_depth;
     bool batch_ds_has_stencil;
     NVMTLRootCbuf batch_root_cb;
+    NVMTLRootCbuf batch_fs_root_cb;
+    bool batch_fs_root_cb_valid;
     const void *batch_bound_tex[16];
     uint32_t batch_bound_tex_rid[16];
     const void *batch_bound_samp[16];

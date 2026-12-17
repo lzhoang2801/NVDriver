@@ -927,7 +927,7 @@ NVPPShaderResult *nvpp_compile_ppstream(NVPPCompiler *compiler,
     };
 
     // Helper: emit texture sample / fetch / size using bindless TIC/TSC handles from root cbuf[0]
-    auto emit_texture_op = [&](uint32_t opcode, uint32_t src0_tok, uint32_t src_count) -> nir_def * {
+    auto emit_texture_op = [&](uint32_t opcode, uint32_t src0_tok, uint32_t src_count, PPDataType op_dt) -> nir_def * {
         if (src_count < 2u) {
             return nir_imm_vec4(&b, 0.0f, 0.0f, 0.0f, 1.0f);
         }
@@ -943,8 +943,9 @@ NVPPShaderResult *nvpp_compile_ppstream(NVPPCompiler *compiler,
         // Read sampler unit integer -> index into root cbuf[0].textures/samplers
         // ARBfp1.0 TEX has 2 source tokens: [coord, target_tok{target, unit}];
         // GLSL texture() has >=3 source tokens: [coord, ..., unit_tok, target_tok].
+        // GLSL textureSize(samplerBuffer / sampler2DMS) has 2 source tokens: [unit_tok, target_tok] (no LOD).
         nir_def *unit_i = nullptr;
-        if (src_count == 2u) {
+        if (src_count == 2u && opcode != kPPOpTextureSize) {
             uint32_t const_unit = tok_w1(target_tok) & (NV_ROOT_CBUF_MAX_TEXTURES - 1u);
             unit_i = nir_imm_int(&b, (int)const_unit);
         } else {
@@ -961,14 +962,17 @@ NVPPShaderResult *nvpp_compile_ppstream(NVPPCompiler *compiler,
             NV_ROOT_CBUF_INDEX, 1u, 32u, nir_iadd_imm(&b, unit_byte_off, NV_ROOT_CBUF_SAMPLERS_OFFSET));
 
         if (opcode == kPPOpTextureSize) {
-            nir_def *lod = nir_channel(&b, load_src(src0_tok, PPDataType::Int), 0);
-            nir_tex_instr *txs = nir_tex_instr_create(nir, 2);
+            bool has_lod = (sdim != GLSL_SAMPLER_DIM_BUF && sdim != GLSL_SAMPLER_DIM_MS);
+            nir_tex_instr *txs = nir_tex_instr_create(nir, has_lod ? 2u : 1u);
             txs->op = nir_texop_txs;
             txs->sampler_dim = sdim;
             txs->is_array = is_array;
             txs->dest_type = nir_type_int32;
             txs->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, tex_h);
-            txs->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, lod);
+            if (has_lod) {
+                nir_def *lod = nir_channel(&b, load_src(src0_tok, PPDataType::Int), 0);
+                txs->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, lod);
+            }
             unsigned res_comps = coord_comps;
             if (sdim == GLSL_SAMPLER_DIM_CUBE) res_comps = is_array ? 3u : 2u;
             nir_def_init(&txs->instr, &txs->def, res_comps, 32);
@@ -1007,8 +1011,10 @@ NVPPShaderResult *nvpp_compile_ppstream(NVPPCompiler *compiler,
             }
         } else if (opcode == kPPOpTexelFetch) {
             top = nir_texop_txf;
-            nir_def *lod = (src_count >= 4u) ? nir_channel(&b, load_src(src0_tok + 1u, PPDataType::Int), 0) : nir_imm_int(&b, 0);
-            tsrcs.push_back(nir_tex_src_for_ssa(nir_tex_src_lod, lod));
+            if (sdim != GLSL_SAMPLER_DIM_BUF) {
+                nir_def *lod = (src_count >= 4u) ? nir_channel(&b, load_src(src0_tok + 1u, PPDataType::Int), 0) : nir_imm_int(&b, 0);
+                tsrcs.push_back(nir_tex_src_for_ssa(nir_tex_src_lod, lod));
+            }
         } else if (opcode == kPPOpTextureGather) {
             top = nir_texop_tg4;
         } else if (mesa_stage != MESA_SHADER_FRAGMENT) {
@@ -1022,7 +1028,9 @@ NVPPShaderResult *nvpp_compile_ppstream(NVPPCompiler *compiler,
         tex->sampler_dim = sdim;
         tex->is_array = is_array;
         tex->coord_components = coord_comps;
-        tex->dest_type = nir_type_float32;
+        if (op_dt == PPDataType::Int) tex->dest_type = nir_type_int32;
+        else if (op_dt == PPDataType::UInt) tex->dest_type = nir_type_uint32;
+        else tex->dest_type = nir_type_float32;
         for (size_t i = 0; i < tsrcs.size(); ++i) {
             tex->src[i] = tsrcs[i];
         }
@@ -1724,7 +1732,7 @@ NVPPShaderResult *nvpp_compile_ppstream(NVPPCompiler *compiler,
         case kPPOpTexelFetch:
         case kPPOpTextureSize:
         case kPPOpTextureGather:
-            res = emit_texture_op(opcode, src0_tok, src_count);
+            res = emit_texture_op(opcode, src0_tok, src_count, op_dt);
             break;
 
             default: {

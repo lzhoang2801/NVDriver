@@ -498,6 +498,26 @@ extern "C" void nvgl_texture_ensure_loaded(NVGLTextureRec *tex) {
     uint16_t d = rd_u16(tex->gl_state, 0x6e);
     uint16_t fmt = rd_u16(tex->gl_state, 0x70);
     uint16_t type = rd_u16(tex->gl_state, 0x72);
+
+    // GL_TEXTURE_BUFFER (target_kind == 7): backed directly by attached NVGLBufferRec* at gl_plugin_data + 0x00
+    if ((flags_target & 0xfu) == 7u) {
+        tex->target_kind = 7u;
+        tex->gl_internal_format = internal_fmt;
+        tex->gl_format = fmt;
+        tex->gl_type = type;
+        tex->mtl_pixel_format = nvgl_gl_to_mtl_format(internal_fmt, fmt, type);
+        NVGLBufferRec *tbo = tex->gl_plugin_data ? (NVGLBufferRec *)rd_ptr(tex->gl_plugin_data, 0x00) : nullptr;
+        if (tbo) {
+            nvgl_buffer_ensure_loaded(tbo);
+            tex->gpu_valid = tbo->gpu_valid;
+        } else {
+            tex->gpu_valid = false;
+        }
+        if (tex->gl_plugin_data) {
+            wr_u8(tex->gl_plugin_data, 0x14, 0u);
+        }
+        return;
+    }
     uint8_t mips = rd_u8(tex->gl_state, 0x78);
     uint8_t samples = rd_u8(tex->gl_state, 0x7c);
     uint16_t iosurf_plane = rd_u16(tex->gl_state, 0xa0);
