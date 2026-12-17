@@ -269,9 +269,9 @@ typedef struct NVAirCompileOptions {
     bool skip_cache;
     bool nonuniform_dispatch;
     bool opencl_mode;
+    const char *cache_dir;
     bool opencl_zero_global_offset;
     uint64_t opencl_scalar_arg_mask;
-    const char *cache_dir;
 } NVAirCompileOptions;
 
 typedef struct NVAirBinding {

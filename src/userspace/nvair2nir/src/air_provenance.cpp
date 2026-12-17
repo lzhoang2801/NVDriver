@@ -1202,12 +1202,18 @@ void AirToNirConverter::analyze_hw_cbuf_fn(const AirFunction &cur_fn,
                             (iv && (iv->kind == ValueKind::ConstInt || iv->kind == ValueKind::ConstNull));
                         const int64_t cidx =
                             (iv && iv->kind == ValueKind::ConstInt) ? static_cast<int64_t>(iv->int_val) : 0;
+                        auto add_scaled = [&](uint64_t count, uint64_t stride) -> bool {
+                            uint64_t delta = 0;
+                            if (__builtin_mul_overflow(count, stride, &delta) ||
+                                __builtin_add_overflow(max_off, delta, &max_off)) {
+                                return false;
+                            }
+                            return true;
+                        };
                         if (k == 1) {
                             const uint64_t stride = mod.type_size_bytes(cur_ty);
-                            if (!is_const || cidx < 0) {
+                            if (!is_const || cidx < 0 || !add_scaled(static_cast<uint64_t>(cidx), stride)) {
                                 ok = false;
-                            } else {
-                                max_off += static_cast<uint64_t>(cidx) * stride;
                             }
                         } else if (cur_ty < mod.types.size()) {
                             const AirType &t = mod.types[cur_ty];
@@ -1215,19 +1221,23 @@ void AirToNirConverter::analyze_hw_cbuf_fn(const AirFunction &cur_fn,
                                 if (!is_const || cidx < 0 || static_cast<size_t>(cidx) >= t.fields.size()) {
                                     ok = false;
                                 } else {
-                                    max_off += mod.struct_field_offset(cur_ty, static_cast<uint32_t>(cidx));
-                                    cur_ty = t.fields[static_cast<size_t>(cidx)];
+                                    const uint64_t foff = mod.struct_field_offset(cur_ty, static_cast<uint32_t>(cidx));
+                                    if (__builtin_add_overflow(max_off, foff, &max_off)) {
+                                        ok = false;
+                                    } else {
+                                        cur_ty = t.fields[static_cast<size_t>(cidx)];
+                                    }
                                 }
                             } else if (t.kind == TypeKind::Array || t.kind == TypeKind::Vector) {
                                 const uint64_t stride = mod.type_size_bytes(t.elem_type);
                                 if (is_const) {
-                                    if (cidx < 0) {
+                                    if (cidx < 0 || !add_scaled(static_cast<uint64_t>(cidx), stride)) {
                                         ok = false;
-                                    } else {
-                                        max_off += static_cast<uint64_t>(cidx) * stride;
                                     }
                                 } else if (t.num_elems > 0u && stride > 0u) {
-                                    max_off += static_cast<uint64_t>(t.num_elems - 1u) * stride;
+                                    if (!add_scaled(static_cast<uint64_t>(t.num_elems - 1u), stride)) {
+                                        ok = false;
+                                    }
                                 } else {
                                     ok = false;
                                 }
@@ -1318,8 +1328,10 @@ void AirToNirConverter::analyze_hw_cbuf_fn(const AirFunction &cur_fn,
             auto it = ptrs.find(inst.operands[0]);
             if (it != ptrs.end() && !cands[it->second.cand_idx].disqualified) {
                 const uint64_t load_sz = mod.type_size_bytes(inst.type_id);
-                const uint64_t end_off = it->second.max_off + load_sz;
-                if (load_sz == 0u || end_off > NV_HW_CBUF_MAX_BYTES) {
+                uint64_t end_off = 0;
+                if (load_sz == 0u ||
+                    __builtin_add_overflow(it->second.max_off, load_sz, &end_off) ||
+                    end_off > NV_HW_CBUF_MAX_BYTES) {
                     cands[it->second.cand_idx].disqualified = true;
                 } else if (is_aggregate_type(mod, inst.type_id)) {
                     std::vector<uint32_t> leaf_tys;
@@ -1528,8 +1540,11 @@ void AirToNirConverter::analyze_hw_cbuf_args(const std::unordered_map<uint32_t, 
                 continue;
             }
             const uint32_t span = std::max<uint32_t>(static_cast<uint32_t>(c.max_end), c.elem_size);
+            if (span == 0u || span > 256u) {
+                continue;
+            }
             const uint32_t stride = (span + 15u) & ~15u;
-            if (stride == 0u || pack_off > 4080u || pack_off + stride > 4096u) {
+            if (pack_off > 4080u || stride > 4096u - pack_off) {
                 continue;
             }
             pack_indices.push_back(ci);

@@ -226,15 +226,29 @@ struct CLVaRangeSet {
 
     void add(uint64_t va, uint64_t len) {
         if (va == 0ull || len == 0ull) return;
-        const uint64_t end = (UINT64_MAX - va < len) ? UINT64_MAX : (va + len);
+        uint64_t s = va;
+        uint64_t e = (UINT64_MAX - va < len) ? UINT64_MAX : (va + len);
+        // Coalesce with any overlapping or adjacent existing intervals so the set stays compact & sound.
+        uint32_t w = 0u;
         for (uint32_t i = 0; i < count; ++i) {
-            if (items[i].start == va && items[i].end == end) return;
+            if (items[i].end >= s && items[i].start <= e) {
+                s = std::min(s, items[i].start);
+                e = std::max(e, items[i].end);
+            } else {
+                items[w++] = items[i];
+            }
         }
+        count = w;
         if (count < kCap) {
-            items[count++] = {va, end};
+            items[count++] = {s, e};
         } else {
-            items[0].start = std::min(items[0].start, va);
-            items[0].end = std::max(items[0].end, end);
+            // Conservative sound collapse of all intervals into one bounding [min_start, max_end] range.
+            for (uint32_t i = 0; i < count; ++i) {
+                s = std::min(s, items[i].start);
+                e = std::max(e, items[i].end);
+            }
+            items[0] = {s, e};
+            count = 1u;
         }
     }
 
@@ -679,7 +693,9 @@ bool cl_queue_wait_idle_locked(NVGLCLQueueRec *q) {
 
 bool cl_queue_advance_ring_locked(NVGLCLQueueRec *q) {
     if (__builtin_expect(g_cl_stats_enabled, 0)) g_cl_perf.ring_advances.fetch_add(1u, std::memory_order_relaxed);
-    cl_queue_flush_batch_locked(q);
+    if (!cl_queue_flush_batch_locked(q)) {
+        return false;
+    }
     const uint32_t next = (q->cur_ring + 1u) % kClRingSlots;
     const uint64_t wait_s = q->rings[next].seq;
     if (wait_s != 0ull && q->ioq) {
@@ -694,7 +710,7 @@ bool cl_queue_advance_ring_locked(NVGLCLQueueRec *q) {
     return true;
 }
 
-void cl_queue_ensure_space_locked(NVGLCLQueueRec *q,
+bool cl_queue_ensure_space_locked(NVGLCLQueueRec *q,
                                   size_t push_bytes,
                                   size_t qmd_bytes,
                                   size_t cbuf_bytes,
@@ -706,9 +722,10 @@ void cl_queue_ensure_space_locked(NVGLCLQueueRec *q,
 
     // TIC/TSC overflow (rare thanks to deduplication + 4096/512 slots) requires draining GPU before reset.
     if (q->tic_next + tic_slots > kTicPoolCount || q->tsc_next + tsc_slots > kTscPoolCount) {
-        if (cl_queue_wait_idle_locked(q)) {
-            cl_queue_reset_tic_tsc_locked(q);
+        if (!cl_queue_wait_idle_locked(q)) {
+            return false;
         }
+        cl_queue_reset_tic_tsc_locked(q);
     }
 
     const size_t push_cap = q->cur_push().size;
@@ -727,11 +744,12 @@ void cl_queue_ensure_space_locked(NVGLCLQueueRec *q,
             (q->qmd_off + qmd_need > qmd_cap) ||
             (q->cbuf_off + cbuf_need > cbuf_cap);
         if (ring_full) {
-            cl_queue_advance_ring_locked(q);
-            return;
+            return cl_queue_advance_ring_locked(q);
         }
         if (q->batch_ops >= kMaxBatchOps || q->batch_reads.count >= 400u || q->batch_writes.count >= 400u) {
-            cl_queue_flush_batch_locked(q);
+            if (!cl_queue_flush_batch_locked(q)) {
+                return false;
+            }
         }
     }
 
@@ -739,8 +757,9 @@ void cl_queue_ensure_space_locked(NVGLCLQueueRec *q,
         (q->push_off + push_need + 256u > push_cap ||
          q->qmd_off + qmd_need > qmd_cap ||
          q->cbuf_off + cbuf_need > cbuf_cap)) {
-        cl_queue_advance_ring_locked(q);
+        return cl_queue_advance_ring_locked(q);
     }
+    return true;
 }
 
 bool cl_queue_alloc_slm_locked(NVGLCLQueueRec *q, size_t total_bytes) {
@@ -1093,7 +1112,7 @@ bool cl_download_gpu_buf_range_locked(NVGLCLQueueRec *q,
         }
     }
 
-    cl_queue_flush_batch_locked(q);
+    if (!cl_queue_flush_batch_locked(q)) return false;
 
     auto *dst = static_cast<uint8_t *>(dst_cpu);
     const size_t nchunks = (len + kClStageBufBytes - 1u) / kClStageBufBytes;
@@ -1104,7 +1123,7 @@ bool cl_download_gpu_buf_range_locked(NVGLCLQueueRec *q,
             if (!nvgl_queue_wait_seq(q->ioq, q->dn_stage_seq[slot])) return 0ull;
             q->dn_stage_seq[slot] = 0ull;
         }
-        cl_queue_ensure_space_locked(q, 512u, 0, 0, 0, 0);
+        if (!cl_queue_ensure_space_locked(q, 512u, 0, 0, 0, 0)) return 0ull;
         NVGLBuffer &pbuf = q->cur_push();
         const size_t pos = ci * kClStageBufBytes;
         const size_t clen = std::min<size_t>(kClStageBufBytes, len - pos);
@@ -1171,7 +1190,9 @@ bool cl_upload_gpu_buf_range_locked(NVGLCLQueueRec *q,
     constexpr size_t kInlineWriteMaxBytes = 64u * 1024u;
     if (async_ok && gpu_buf->is_vram && len <= kInlineWriteMaxBytes && cl_queue_ensure_channel_init_locked(q)) {
         const size_t st_sz = align_up(len, 64u);
-        cl_queue_ensure_space_locked(q, 512u, 0u, st_sz, 0u, 0u);
+        if (!cl_queue_ensure_space_locked(q, 512u, 0u, st_sz, 0u, 0u)) {
+            return false;
+        }
         if (!q->batch_active) {
             cl_queue_open_batch_locked(q, false);
         }
@@ -1197,7 +1218,7 @@ bool cl_upload_gpu_buf_range_locked(NVGLCLQueueRec *q,
             }
         }
     }
-    cl_queue_flush_batch_locked(q);
+    if (!cl_queue_flush_batch_locked(q)) return false;
     if (gpu_buf->cpu_ptr && !gpu_buf->is_vram) {
         cl_queue_wait_idle_locked(q);
         std::memcpy(reinterpret_cast<uint8_t *>(gpu_buf->cpu_ptr) + offset, src_cpu, len);
@@ -1221,7 +1242,7 @@ bool cl_upload_gpu_buf_range_locked(NVGLCLQueueRec *q,
         }
         std::memcpy(q->up_stage_buf[slot].cpu_ptr, src + pos, clen);
 
-        cl_queue_ensure_space_locked(q, 512u, 0, 0, 0, 0);
+        if (!cl_queue_ensure_space_locked(q, 512u, 0, 0, 0, 0)) return false;
         NVGLBuffer &pbuf = q->cur_push();
         NVMTLPushBuf pb {};
         nvmtl_push_init(&pb,
@@ -2756,6 +2777,18 @@ extern "C" NVGL_EXPORT int gldCopyBufferDataWithQueue(void *q_raw,
     const bool src_host = is_host_transfer_buf(src_buf);
     const bool dst_host = is_host_transfer_buf(dst_buf);
 
+    size_t row_h = 0u;
+    size_t total_rect_bytes = 0u;
+    if (__builtin_mul_overflow(row_bytes, h, &row_h) ||
+        __builtin_mul_overflow(row_h, d, &total_rect_bytes)) {
+        return kCLErrInvalidValue;
+    }
+    auto gpu_range_valid = [](const NVGLBuffer &b, size_t off, size_t len) -> bool {
+        size_t end = 0u;
+        return !__builtin_add_overflow(off, len, &end) && end <= b.size &&
+               (UINT64_MAX - b.gpu_va >= end);
+    };
+
     // ---- clEnqueueFillBuffer ----
     if (is_fill != 0u) {
         size_t pat_sz = src_reg->width ? src_reg->width : (src_reg->elem_size ? src_reg->elem_size : 1u);
@@ -2779,8 +2812,11 @@ extern "C" NVGL_EXPORT int gldCopyBufferDataWithQueue(void *q_raw,
             fill_pattern_rect_cpu(get_buf_host_ptr(dst_buf), dst_off, dst_rp, dst_sp, pat_ptr, pat_sz, row_bytes, h, d);
         } else if (ensure_cl_buffer_gpu_on_queue_locked(q, dst_buf)) {
             const bool contig_dst = (h == 1u && d == 1u) ||
-                                    (dst_rp == row_bytes && (d == 1u || dst_sp == row_bytes * h));
-            const size_t total = row_bytes * h * d;
+                                    (dst_rp == row_bytes && (d == 1u || dst_sp == row_h));
+            const size_t total = total_rect_bytes;
+            if (contig_dst && !gpu_range_valid(dst_buf->gpu_buf, dst_off, total)) {
+                return kCLErrInvalidValue;
+            }
             bool uniform_byte = (pat_sz >= 1u);
             for (size_t pi = 1u; pi < pat_sz && uniform_byte; ++pi) {
                 if (pat_ptr[pi] != pat_ptr[0]) uniform_byte = false;
@@ -2789,7 +2825,9 @@ extern "C" NVGL_EXPORT int gldCopyBufferDataWithQueue(void *q_raw,
             if (dst_buf->gpu_buf.is_vram && contig_dst && uniform_byte &&
                 cl_queue_ensure_channel_init_locked(q)) {
                 // Fast hardware GPU Copy Engine fill directly in GDDR6 VRAM, inlined into active command batch!
-                cl_queue_ensure_space_locked(q, 512u, 0, 0, 0, 0);
+                if (!cl_queue_ensure_space_locked(q, 512u, 0, 0, 0, 0)) {
+                    return kCLErrOutOfResources;
+                }
                 if (!q->batch_active) {
                     cl_queue_open_batch_locked(q, false);
                 }
@@ -2815,7 +2853,9 @@ extern "C" NVGL_EXPORT int gldCopyBufferDataWithQueue(void *q_raw,
                                       dst_off, dst_rp, dst_sp, pat_ptr, pat_sz, row_bytes, h, d);
             } else if (contig_dst && cl_queue_ensure_channel_init_locked(q) && cl_queue_ensure_up_stage_bufs_locked(q)) {
                 // Stream multi-byte fill pattern directly through ping-pong WC staging buffers (no std::vector copy!)
-                cl_queue_flush_batch_locked(q);
+                if (!cl_queue_flush_batch_locked(q)) {
+                    return kCLErrOutOfResources;
+                }
                 const uint32_t up_flags = kSubmitFlagsComputeBase | NVMTL_SUBMIT_FLAG_SYSMEM_READ;
                 for (size_t pos = 0; pos < total; ) {
                     size_t clen = std::min<size_t>(kClStageBufBytes, total - pos);
@@ -2825,15 +2865,16 @@ extern "C" NVGL_EXPORT int gldCopyBufferDataWithQueue(void *q_raw,
                     const uint32_t slot = q->up_stage_next;
                     q->up_stage_next ^= 1u;
                     if (q->up_stage_seq[slot] != 0ull) {
-                        nvgl_queue_wait_seq(q->ioq, q->up_stage_seq[slot]);
+                        if (!nvgl_queue_wait_seq(q->ioq, q->up_stage_seq[slot])) {
+                            return kCLErrOutOfResources;
+                        }
                         q->up_stage_seq[slot] = 0ull;
                     }
                     fill_pattern_rect_cpu(static_cast<uint8_t *>(q->up_stage_buf[slot].cpu_ptr),
                                           0u, clen, clen, pat_ptr, pat_sz, clen, 1u, 1u);
-#if defined(__x86_64__)
-                    __builtin_ia32_sfence();
-#endif
-                    cl_queue_ensure_space_locked(q, 512u, 0, 0, 0, 0);
+                    if (!cl_queue_ensure_space_locked(q, 512u, 0, 0, 0, 0)) {
+                        return kCLErrOutOfResources;
+                    }
                     NVGLBuffer &pbuf = q->cur_push();
                     NVMTLPushBuf pb {};
                     nvmtl_push_init(&pb,
@@ -2883,31 +2924,38 @@ extern "C" NVGL_EXPORT int gldCopyBufferDataWithQueue(void *q_raw,
                 copy_rect_cpu(static_cast<uint8_t *>(dst_buf->gpu_buf.cpu_ptr), dst_off, dst_rp, dst_sp,
                               sh, src_off, src_rp, src_sp, row_bytes, h, d);
             } else {
-                const size_t total = row_bytes * h * d;
+                const size_t total = total_rect_bytes;
                 const bool contig_src = (h == 1u && d == 1u) ||
-                                        (src_rp == row_bytes && (d == 1u || src_sp == row_bytes * h));
+                                        (src_rp == row_bytes && (d == 1u || src_sp == row_h));
                 const bool contig_dst = (h == 1u && d == 1u) ||
-                                        (dst_rp == row_bytes && (d == 1u || dst_sp == row_bytes * h));
+                                        (dst_rp == row_bytes && (d == 1u || dst_sp == row_h));
+                if (contig_dst && !gpu_range_valid(dst_buf->gpu_buf, dst_off, total)) {
+                    return kCLErrInvalidValue;
+                }
                 if (contig_src && contig_dst) {
                     // Direct zero-vector pipelined ping-pong DMA directly from host_ptr!
-                    if (cl_upload_gpu_buf_range_locked(q, &dst_buf->gpu_buf, dst_off, sh + src_off, total, true)) {
-                        write_async = true;
+                    if (!cl_upload_gpu_buf_range_locked(q, &dst_buf->gpu_buf, dst_off, sh + src_off, total, true)) {
+                        return kCLErrOutOfResources;
                     }
+                    write_async = true;
                 } else if (contig_dst && total <= kClStageBufBytes &&
                            cl_queue_ensure_channel_init_locked(q) && cl_queue_ensure_up_stage_bufs_locked(q)) {
-                    cl_queue_flush_batch_locked(q);
+                    if (!cl_queue_flush_batch_locked(q)) {
+                        return kCLErrOutOfResources;
+                    }
                     const uint32_t slot = q->up_stage_next;
                     q->up_stage_next ^= 1u;
                     if (q->up_stage_seq[slot] != 0ull) {
-                        nvgl_queue_wait_seq(q->ioq, q->up_stage_seq[slot]);
+                        if (!nvgl_queue_wait_seq(q->ioq, q->up_stage_seq[slot])) {
+                            return kCLErrOutOfResources;
+                        }
                         q->up_stage_seq[slot] = 0ull;
                     }
-                    copy_rect_cpu(static_cast<uint8_t *>(q->up_stage_buf[slot].cpu_ptr), 0u, row_bytes, row_bytes * h,
+                    copy_rect_cpu(static_cast<uint8_t *>(q->up_stage_buf[slot].cpu_ptr), 0u, row_bytes, row_h,
                                   sh, src_off, src_rp, src_sp, row_bytes, h, d);
-#if defined(__x86_64__)
-                    __builtin_ia32_sfence();
-#endif
-                    cl_queue_ensure_space_locked(q, 512u, 0, 0, 0, 0);
+                    if (!cl_queue_ensure_space_locked(q, 512u, 0, 0, 0, 0)) {
+                        return kCLErrOutOfResources;
+                    }
                     NVGLBuffer &pbuf = q->cur_push();
                     NVMTLPushBuf pb {};
                     nvmtl_push_init(&pb,
@@ -3019,7 +3067,11 @@ extern "C" NVGL_EXPORT int gldCopyBufferDataWithQueue(void *q_raw,
 
     const bool contig = (h == 1u && d == 1u) ||
                         (src_rp == row_bytes && dst_rp == row_bytes &&
-                         (d == 1u || (src_sp == row_bytes * h && dst_sp == row_bytes * h)));
+                         (d == 1u || (src_sp == row_h && dst_sp == row_h)));
+    if (contig && (!gpu_range_valid(src_buf->gpu_buf, src_off, total_rect_bytes) ||
+                   !gpu_range_valid(dst_buf->gpu_buf, dst_off, total_rect_bytes))) {
+        return kCLErrInvalidValue;
+    }
     const uint32_t copy_flags = kSubmitFlagsComputeBase | NVMTL_SUBMIT_FLAG_SYSMEM_READ |
                                 (dst_buf->gpu_buf.is_vram ? 0u : NVMTL_SUBMIT_FLAG_SYSMEM_WRITE);
 
@@ -3034,19 +3086,21 @@ extern "C" NVGL_EXPORT int gldCopyBufferDataWithQueue(void *q_raw,
                                &q->batch_pb,
                                src_buf->gpu_buf.gpu_va + src_off,
                                dst_buf->gpu_buf.gpu_va + dst_off,
-                               row_bytes * h * d);
+                               total_rect_bytes);
         q->batch_reads.add(&src_buf->gpu_buf);
         q->batch_writes.add(&dst_buf->gpu_buf);
         q->hazards.reset_after_barrier(false);
         q->hazards.last_was_copy = true;
-        q->hazards.dirty_const_ranges.add(dst_buf->gpu_buf.gpu_va + dst_off, row_bytes * h * d);
+        q->hazards.dirty_const_ranges.add(dst_buf->gpu_buf.gpu_va + dst_off, total_rect_bytes);
         q->batch_ops++;
         dst_buf->gpu_written = true;
         cl_queue_attach_fence_locked(q, fence, false);
         return NVGL_CGL_NO_ERROR;
     }
 
-    cl_queue_flush_batch_locked(q);
+    if (!cl_queue_flush_batch_locked(q)) {
+        return kCLErrOutOfResources;
+    }
 
     auto submit_ce_chunk = [&](NVMTLPushBuf &pb, bool async) {
         nvmtl_emit_copy_barrier(&q->dev->hw_info, &pb);
@@ -3073,7 +3127,9 @@ extern "C" NVGL_EXPORT int gldCopyBufferDataWithQueue(void *q_raw,
     };
 
     if (contig) {
-        cl_queue_ensure_space_locked(q, 512u, 0, 0, 0, 0);
+        if (!cl_queue_ensure_space_locked(q, 512u, 0, 0, 0, 0)) {
+            return kCLErrOutOfResources;
+        }
         NVGLBuffer &pbuf = q->cur_push();
         NVMTLPushBuf pb {};
         nvmtl_push_init(&pb,
@@ -3084,10 +3140,12 @@ extern "C" NVGL_EXPORT int gldCopyBufferDataWithQueue(void *q_raw,
                                &pb,
                                src_buf->gpu_buf.gpu_va + src_off,
                                dst_buf->gpu_buf.gpu_va + dst_off,
-                               row_bytes * h * d);
+                               total_rect_bytes);
         submit_ce_chunk(pb, true);
     } else {
-        cl_queue_ensure_space_locked(q, 4096u, 0, 0, 0, 0);
+        if (!cl_queue_ensure_space_locked(q, 4096u, 0, 0, 0, 0)) {
+            return kCLErrOutOfResources;
+        }
         NVGLBuffer &pbuf = q->cur_push();
         NVMTLPushBuf pb {};
         nvmtl_push_init(&pb,
@@ -3172,8 +3230,9 @@ extern "C" NVGL_EXPORT int gldCopyBufferDataToTextureWithQueue(void *q_raw,
                 cl_upload_gpu_buf_range_locked(q, &tbo->gpu_buf, dst_off,
                                                get_buf_host_ptr(src_buf) + src_reg->byte_offset, total_bytes);
             } else if (ensure_cl_buffer_gpu_on_queue_locked(q, src_buf) && cl_queue_ensure_channel_init_locked(q)) {
-                cl_queue_flush_batch_locked(q);
-                cl_queue_ensure_space_locked(q, 512u, 0, 0, 0, 0);
+                if (!cl_queue_flush_batch_locked(q) || !cl_queue_ensure_space_locked(q, 512u, 0, 0, 0, 0)) {
+                    return kCLErrOutOfResources;
+                }
                 NVGLBuffer &pbuf = q->cur_push();
                 NVMTLPushBuf pb {};
                 nvmtl_push_init(&pb,
@@ -3289,7 +3348,9 @@ extern "C" NVGL_EXPORT int gldCopyBufferDataToTextureWithQueue(void *q_raw,
     cs_dst.aspect = NVMTL_COPY_ASPECT_ALL;
 
     const size_t push_need = std::max<size_t>(1024u, static_cast<size_t>(cc.depth_or_layers) * 256u + 256u);
-    cl_queue_ensure_space_locked(q, push_need, 0, 0, 0, 0);
+    if (!cl_queue_ensure_space_locked(q, push_need, 0, 0, 0, 0)) {
+        return kCLErrOutOfResources;
+    }
 
     NVGLBuffer &pbuf = q->cur_push();
     NVMTLPushBuf pb {};
@@ -3375,8 +3436,9 @@ extern "C" NVGL_EXPORT int gldCopyTextureDataToBufferWithQueue(void *q_raw,
                 cl_download_gpu_buf_range_locked(q, &tbo->gpu_buf, src_off,
                                                  get_buf_host_ptr(dst_buf) + dst_reg->byte_offset, total_bytes);
             } else if (ensure_cl_buffer_gpu_on_queue_locked(q, dst_buf) && cl_queue_ensure_channel_init_locked(q)) {
-                cl_queue_flush_batch_locked(q);
-                cl_queue_ensure_space_locked(q, 512u, 0, 0, 0, 0);
+                if (!cl_queue_flush_batch_locked(q) || !cl_queue_ensure_space_locked(q, 512u, 0, 0, 0, 0)) {
+                    return kCLErrOutOfResources;
+                }
                 NVGLBuffer &pbuf = q->cur_push();
                 NVMTLPushBuf pb {};
                 nvmtl_push_init(&pb,
@@ -3474,7 +3536,9 @@ extern "C" NVGL_EXPORT int gldCopyTextureDataToBufferWithQueue(void *q_raw,
     cs_dst.image_stride_bytes = ce_dst_sp;
 
     const size_t push_need = std::max<size_t>(1024u, static_cast<size_t>(cc.depth_or_layers) * 256u + 256u);
-    cl_queue_ensure_space_locked(q, push_need, 0, 0, 0, 0);
+    if (!cl_queue_ensure_space_locked(q, push_need, 0, 0, 0, 0)) {
+        return kCLErrOutOfResources;
+    }
 
     NVGLBuffer &pbuf = q->cur_push();
     NVMTLPushBuf pb {};
@@ -3608,7 +3672,9 @@ extern "C" NVGL_EXPORT int gldCopyTextureDataWithQueue(void *q_raw,
     cs_dst.aspect = NVMTL_COPY_ASPECT_ALL;
 
     const size_t push_need = std::max<size_t>(1024u, static_cast<size_t>(copy_d) * 256u + 256u);
-    cl_queue_ensure_space_locked(q, push_need, 0, 0, 0, 0);
+    if (!cl_queue_ensure_space_locked(q, push_need, 0, 0, 0, 0)) {
+        return kCLErrOutOfResources;
+    }
 
     NVGLBuffer &pbuf = q->cur_push();
     NVMTLPushBuf pb {};
@@ -4193,7 +4259,14 @@ extern "C" NVGL_EXPORT int gldExecuteKernel(void *q_raw,
     uint32_t goff[3] = {0u, 0u, 0u};
     for (uint32_t d = 0; d < wd; ++d) {
         gsize[d] = global_size[d];
-        goff[d] = global_offset ? static_cast<uint32_t>(global_offset[d]) : 0u;
+        if (global_offset) {
+            if (global_offset[d] > static_cast<size_t>(UINT32_MAX)) {
+                NVGL_LOG("gldExecuteKernel '%s': global_offset[%u]=%zu exceeds 32-bit dispatch metadata limit",
+                         kern->info.name, d, global_offset[d]);
+                return kCLErrInvalidValue;
+            }
+            goff[d] = static_cast<uint32_t>(global_offset[d]);
+        }
     }
     if (gsize[0] == 0u || gsize[1] == 0u || gsize[2] == 0u) {
         ScopedMutex qguard(&q->lock);
@@ -4492,7 +4565,9 @@ extern "C" NVGL_EXPORT int gldExecuteKernel(void *q_raw,
     const size_t est_push = 2048u + plan.count * 64u;
     const uint32_t est_tics = var->has_any_image ? 64u : 0u;
     const uint32_t est_tscs = 32u;
-    cl_queue_ensure_space_locked(q, est_push, est_qmd, est_cbuf, est_tics, est_tscs);
+    if (!cl_queue_ensure_space_locked(q, est_push, est_qmd, est_cbuf, est_tics, est_tscs)) {
+        return kCLErrOutOfResources;
+    }
 
     // Open compute batch if not already active (or emit compute prologue if batch was opened by inline CE copy).
     const uint64_t cur_code_gen = g_cl_code_gen.load(std::memory_order_acquire);
@@ -4594,9 +4669,24 @@ extern "C" NVGL_EXPORT int gldExecuteKernel(void *q_raw,
     CLVaRange disp_writes[64] {};
     uint32_t n_disp_reads = 0u;
     uint32_t n_disp_writes = 0u;
-    auto push_range = [](CLVaRange *arr, uint32_t &n, uint64_t va, uint64_t len) {
-        if (va == 0ull || len == 0ull || n >= 64u) return;
-        arr[n++] = {va, (UINT64_MAX - va < len) ? UINT64_MAX : (va + len)};
+    bool disp_ranges_overflow = false;
+    auto push_range = [&disp_ranges_overflow](CLVaRange *arr, uint32_t &n, uint64_t va, uint64_t len) {
+        if (va == 0ull || len == 0ull) return;
+        const uint64_t end = (UINT64_MAX - va < len) ? UINT64_MAX : (va + len);
+        for (uint32_t i = 0; i < n; ++i) {
+            if (arr[i].end >= va && arr[i].start <= end) {
+                arr[i].start = std::min(arr[i].start, va);
+                arr[i].end = std::max(arr[i].end, end);
+                return;
+            }
+        }
+        if (n < 64u) {
+            arr[n++] = {va, end};
+        } else {
+            disp_ranges_overflow = true;
+            arr[0].start = std::min(arr[0].start, va);
+            arr[0].end = std::max(arr[0].end, end);
+        }
     };
     bool disp_reads_tex = false;
     bool disp_writes_tex = false;
@@ -4843,7 +4933,8 @@ extern "C" NVGL_EXPORT int gldExecuteKernel(void *q_raw,
 
     const bool raw_or_waw =
         q->hazards.has_dispatched &&
-        (q->hazards.written_ranges.overlaps_arr(disp_reads, n_disp_reads) ||
+        (disp_ranges_overflow ||
+         q->hazards.written_ranges.overlaps_arr(disp_reads, n_disp_reads) ||
          q->hazards.written_ranges.overlaps_arr(disp_writes, n_disp_writes));
     const bool war =
         q->hazards.has_dispatched &&
@@ -5003,12 +5094,18 @@ extern "C" NVGL_EXPORT int gldExecuteKernel(void *q_raw,
     }
 
     // Record this dispatch's VA hazard ranges into the active batch
-    for (uint32_t i = 0; i < n_disp_reads; ++i) {
-        q->hazards.read_ranges.add(disp_reads[i].start, disp_reads[i].end - disp_reads[i].start);
-    }
-    for (uint32_t i = 0; i < n_disp_writes; ++i) {
-        q->hazards.written_ranges.add(disp_writes[i].start, disp_writes[i].end - disp_writes[i].start);
-        q->hazards.dirty_const_ranges.add(disp_writes[i].start, disp_writes[i].end - disp_writes[i].start);
+    if (disp_ranges_overflow) {
+        q->hazards.read_ranges.add(1ull, UINT64_MAX - 1ull);
+        q->hazards.written_ranges.add(1ull, UINT64_MAX - 1ull);
+        q->hazards.dirty_const_ranges.add(1ull, UINT64_MAX - 1ull);
+    } else {
+        for (uint32_t i = 0; i < n_disp_reads; ++i) {
+            q->hazards.read_ranges.add(disp_reads[i].start, disp_reads[i].end - disp_reads[i].start);
+        }
+        for (uint32_t i = 0; i < n_disp_writes; ++i) {
+            q->hazards.written_ranges.add(disp_writes[i].start, disp_writes[i].end - disp_writes[i].start);
+            q->hazards.dirty_const_ranges.add(disp_writes[i].start, disp_writes[i].end - disp_writes[i].start);
+        }
     }
     if (disp_writes_tex) q->hazards.wrote_any_tex = true;
     q->hazards.has_dispatched = true;
@@ -5017,7 +5114,13 @@ extern "C" NVGL_EXPORT int gldExecuteKernel(void *q_raw,
 
     cl_queue_attach_fence_locked(q, fence, false);
     if (q->batch_ops >= kMaxBatchOps) {
-        cl_queue_flush_batch_locked(q);
+        if (!cl_queue_flush_batch_locked(q)) {
+            if (fence) {
+                fence->status = 3u;
+                fence->signaled = true;
+            }
+            return kCLErrOutOfResources;
+        }
     }
     return NVGL_CGL_NO_ERROR;
 }

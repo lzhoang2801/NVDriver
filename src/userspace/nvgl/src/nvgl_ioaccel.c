@@ -11,6 +11,7 @@
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <mach/mach_time.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -901,13 +902,25 @@ bool nvgl_queue_wait_seq(NVGLCommandQueue *q, uint64_t seq) {
     if (__builtin_expect(__atomic_load_n(&q->completed_seq, __ATOMIC_ACQUIRE) >= seq, 1)) {
         return true;
     }
-    // Brief adaptive spin (~95 us) to catch fast compute/copy completions without kernel thread sleep/wakeup latency.
-    for (uint32_t spin = 0u; spin < 6144u; ++spin) {
+    // Brief time-bounded adaptive spin (~95 us) to catch fast compute/copy completions without thread sleep latency.
+    static mach_timebase_info_data_t s_tb = {0u, 0u};
+    if (__builtin_expect(s_tb.denom == 0u, 0)) {
+        mach_timebase_info(&s_tb);
+    }
+    const uint64_t spin_budget_ticks =
+        (s_tb.numer != 0u) ? ((95000ull * (uint64_t)s_tb.denom) / (uint64_t)s_tb.numer) : 95000ull;
+    const uint64_t spin_deadline = mach_absolute_time() + spin_budget_ticks;
+    for (uint32_t spin = 0u; spin < 65536u; ++spin) {
 #if defined(__x86_64__) || defined(__i386__)
         __builtin_ia32_pause();
+#elif defined(__aarch64__)
+        __asm__ volatile("yield");
 #endif
         if (__atomic_load_n(&q->completed_seq, __ATOMIC_ACQUIRE) >= seq) {
             return true;
+        }
+        if ((spin & 31u) == 31u && mach_absolute_time() >= spin_deadline) {
+            break;
         }
     }
     pthread_mutex_lock(&q->wait_lock);
@@ -1117,6 +1130,14 @@ uint64_t nvgl_queue_submit_async(NVGLCommandQueue *q,
     submit.cmds[0].seg_list_shmem_id = slot->seg_shmem_id;
     submit.cmds[0].notify_scheduled = empty_scheduled_block;
     submit.cmds[0].notify_completed = completed_block;
+
+    // Drain CPU store/WC buffers before exposing sysmem pushbuf/QMD/cbuf/staging writes to GPU DMA/compute.
+    if (submit_flags & NVMTL_SUBMIT_FLAG_SYSMEM_READ) {
+#if defined(__x86_64__) || defined(__i386__)
+        __builtin_ia32_sfence();
+#endif
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+    }
 
     IOReturn rc = ioa->commandQueueSubmitCommandBuffers(q->ioaccel_cq, &submit);
     if (rc != kIOReturnSuccess) {
