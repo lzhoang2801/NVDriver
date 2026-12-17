@@ -197,6 +197,7 @@ struct NVGLBufferRec {
     void *gl_plugin_data; // +0x00 uint32_t dirty_flags
     NVGLBuffer gpu_buf;
     bool gpu_valid;
+    bool gpu_written;
     size_t capacity;
     size_t size;
     uint32_t dynamic_writes;

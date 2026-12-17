@@ -868,6 +868,7 @@ extern "C" bool nvgl_batch_upload_buffer_subdata(NVGLContextRec *ctx,
     }
     bool ok = nvmtl_emit_copy_buffer(&dev->hw_info, &ctx->batch_pb, stg_va, dst->gpu_buf.gpu_va + dst_off, size);
     ctx->batch_pending_ce_barrier = true;
+    dst->gpu_written = true;
     batch_add_write(ctx, &dst->gpu_buf);
     batch_mark_dirty_write(ctx, dst->gpu_buf.resource_id);
     ctx->batch_draw_count++;
@@ -924,6 +925,7 @@ extern "C" bool nvgl_batch_copy_buffer_subdata(NVGLContextRec *ctx,
                                      dst->gpu_buf.gpu_va + dst_off,
                                      size);
     ctx->batch_pending_ce_barrier = true;
+    dst->gpu_written = true;
     batch_add_read(ctx, &src->gpu_buf);
     batch_add_write(ctx, &dst->gpu_buf);
     batch_mark_dirty_write(ctx, dst->gpu_buf.resource_id);
@@ -1582,7 +1584,7 @@ static int nvgl_draw_core(NVGLContextRec *ctx,
                 // stage directly into ctx->scratch_vbo so the VBO resource is never added to batch_reads[] and subsequent
                 // glBufferData/glBufferSubData calls require ZERO IOAccelResource allocations or GPU flushes!
                 bool staged_inline = false;
-                if (vbo->dynamic_writes > 0 && vbo->size > 0 && vbo->size <= 65536u && vbo->gpu_buf.cpu_ptr != nullptr &&
+                if (vbo->dynamic_writes >= 4u && vbo->size > 0 && vbo->size <= 65536u && vbo->gpu_buf.cpu_ptr != nullptr &&
                     voff < vbo->size) {
                     uint64_t base_va = 0u;
                     for (uint32_t sv_i = 0; sv_i < staged_vbo_count; ++sv_i) {
@@ -2220,7 +2222,7 @@ static int nvgl_draw_core(NVGLContextRec *ctx,
             }
             if (index_type == GL_UNSIGNED_BYTE) {
                 src_idx = (const uint8_t *)ebo->gpu_buf.cpu_ptr + off;
-            } else if (ebo->dynamic_writes > 0 && ebo->gpu_buf.cpu_ptr != nullptr &&
+            } else if (ebo->dynamic_writes >= 4u && ebo->size > 0 && ebo->size <= 65536u && ebo->gpu_buf.cpu_ptr != nullptr &&
                        (size_t)count * ib_elem <= 65536u && off + (size_t)count * ib_elem <= ebo->capacity) {
                 src_idx = (const uint8_t *)ebo->gpu_buf.cpu_ptr + off;
             } else {
