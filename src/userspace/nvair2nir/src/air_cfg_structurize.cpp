@@ -459,6 +459,83 @@ void AirToNirConverter::emit_structured_range(uint32_t lo,
         }
         const uint32_t u = order[idx];
         const bool guard = (live_pos.size() > 1u || has_external);
+        if (guard && idx > lo && idx < hi) {
+            // Coalesce a maximal single-entry contiguous sub-region [idx..best_hi] rooted at u
+            // under one `if (pc == u)` guard instead of re-checking `pc_var` at every block/loop
+            // boundary (which injects phantom PHI merges for locals initialized inside the region,
+            // notably after short-circuit `&&`/`||` merges in GLIR/OpenCL shaders).
+            uint32_t limit = hi;
+            for (uint32_t lp : live_pos) {
+                if (lp > idx && lp <= limit) {
+                    limit = lp - 1u;
+                }
+            }
+            uint32_t best_hi = idx;
+            uint32_t cand_end = idx;
+            bool blocked = false;
+            for (uint32_t k = idx; k <= limit; ++k) {
+                const uint32_t knode = order[k];
+                if (knode != loop_header) {
+                    auto klit = loop_end_pos.find(knode);
+                    if (klit != loop_end_pos.end()) {
+                        if (klit->second > limit) {
+                            blocked = true;
+                            break;
+                        }
+                        if (klit->second > cand_end) {
+                            cand_end = klit->second;
+                        }
+                    }
+                }
+                if (k > idx) {
+                    for (uint32_t p : pred[knode]) {
+                        const int pp = pos_of[p];
+                        if (pp < 0) {
+                            continue;
+                        }
+                        const uint32_t pu = static_cast<uint32_t>(pp);
+                        if (pu < idx || pu > limit) {
+                            blocked = true;
+                            break;
+                        }
+                        if (pu > cand_end) {
+                            // Backedge from within [idx..limit] not enclosed by a loop header in [idx..k].
+                            blocked = true;
+                            break;
+                        }
+                    }
+                    if (blocked) {
+                        break;
+                    }
+                }
+                if (k == cand_end) {
+                    best_hi = cand_end;
+                    cand_end = k + 1u;
+                }
+            }
+            auto ulit = loop_end_pos.find(u);
+            const bool is_just_single_loop = (ulit != loop_end_pos.end() && u != loop_header && best_hi == ulit->second);
+            if (best_hi > idx && !is_just_single_loop) {
+                nir_push_if(&b, nir_ieq_imm(&b, nir_load_var(&b, pc_var), static_cast<int>(u)));
+                emit_structured_range(idx,
+                                      best_hi,
+                                      loop_header,
+                                      loop_lo,
+                                      loop_hi,
+                                      order,
+                                      pos_of,
+                                      succ,
+                                      pred,
+                                      loop_end_pos,
+                                      block_cross_vars,
+                                      pc_var);
+                nir_pop_if(&b, nullptr);
+                live_pos.erase(idx);
+                add_region_outgoing(idx, best_hi, true, live_pos, has_external);
+                idx = best_hi + 1u;
+                continue;
+            }
+        }
         auto lit = loop_end_pos.find(u);
         if (lit != loop_end_pos.end() && u != loop_header) {
             const uint32_t sub_hi = lit->second;
