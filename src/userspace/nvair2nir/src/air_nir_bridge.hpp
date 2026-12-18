@@ -108,6 +108,7 @@ bool nvair_opt_canonicalize_disjoint_ior_addr(nir_shader *nir);
 bool nvair_opt_fold_ldsm_movm(nir_shader *nir);
 bool nvair_opt_fuse_hmma_m16(nir_shader *nir);
 bool nvair_opt_fuse_hmma_k16(nir_shader *nir);
+uint32_t nvair_opt_coalesce_ldsm(nir_shader *nir);
 bool nvair_guard_zero_normalize(nir_shader *nir);
 
 bool lower_nvair_sysval_intrin(nir_builder *b, nir_intrinsic_instr *intrin, void *cb_data);

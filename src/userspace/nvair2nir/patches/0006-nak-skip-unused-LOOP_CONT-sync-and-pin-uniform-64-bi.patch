@@ -1,4 +1,4 @@
-From 38cdb3da9593f0c6b817d646571ed7148d3c7dcf Mon Sep 17 00:00:00 2001
+From 78f8cebd21760687bfde2d5fbedb757e088115d0 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Anh=20T=C3=A0i?= <263092882+xnpty@users.noreply.github.com>
 Date: Fri, 18 Dec 2026 06:45:15 +0700
 Subject: [PATCH 6/7] nak: skip unused LOOP_CONT sync and pin uniform 64-bit
@@ -12,12 +12,12 @@ Subject: [PATCH 6/7] nak: skip unused LOOP_CONT sync and pin uniform 64-bit
 
 Base Mesa commit: 237a6ae3ac5b6217c9011d62b8f04e042ec51674
 ---
- src/nouveau/compiler/nak_nir_lower_cf.c       |  29 ++-
+ src/nouveau/compiler/nak_nir_lower_cf.c       |  43 +++-
  .../compiler/nak_nir_lower_non_uniform_ldcx.c | 227 ++++++++++++++++++
- 2 files changed, 255 insertions(+), 1 deletion(-)
+ 2 files changed, 269 insertions(+), 1 deletion(-)
 
 diff --git a/src/nouveau/compiler/nak_nir_lower_cf.c b/src/nouveau/compiler/nak_nir_lower_cf.c
-index 078ed9d..0952666 100644
+index 078ed9d..acdc541 100644
 --- a/src/nouveau/compiler/nak_nir_lower_cf.c
 +++ b/src/nouveau/compiler/nak_nir_lower_cf.c
 @@ -6,6 +6,8 @@
@@ -29,12 +29,32 @@ index 078ed9d..0952666 100644
  static void
  push_block(nir_builder *b, nir_block *block, bool divergent)
  {
-@@ -249,6 +251,31 @@ block_is_merge(const nir_block *block)
+@@ -249,6 +251,45 @@ block_is_merge(const nir_block *block)
     return num_preds > 1;
  }
  
 +/* Divergent loop LOOP_CONT sync (bssy/bsync + escape compare/branch per iter)
 + * is only needed when the body holds a continue jump. */
++static bool
++nak_cf_list_has_direct_continue(struct exec_list *cf_list)
++{
++   foreach_list_typed(nir_cf_node, node, node, cf_list) {
++      if (node->type == nir_cf_node_block) {
++         nir_instr *last = nir_block_last_instr(nir_cf_node_as_block(node));
++         if (last != NULL && last->type == nir_instr_type_jump &&
++             nir_instr_as_jump(last)->type == nir_jump_continue)
++            return true;
++      } else if (node->type == nir_cf_node_if) {
++         nir_if *nif = nir_cf_node_as_if(node);
++         if (nak_cf_list_has_direct_continue(&nif->then_list) ||
++             nak_cf_list_has_direct_continue(&nif->else_list))
++            return true;
++      }
++      /* Nested loops consume their own continue jumps; do not descend. */
++   }
++   return false;
++}
++
 +static bool
 +nak_loop_cont_needs_sync(nir_loop *loop)
 +{
@@ -49,19 +69,13 @@ index 078ed9d..0952666 100644
 +   if (force_sync)
 +      return true;
 +
-+   nir_foreach_block_in_cf_node(block, &loop->cf_node) {
-+      nir_instr *last = nir_block_last_instr(block);
-+      if (last != NULL && last->type == nir_instr_type_jump &&
-+          nir_instr_as_jump(last)->type == nir_jump_continue)
-+         return true;
-+   }
-+   return false;
++   return nak_cf_list_has_direct_continue(&loop->body);
 +}
 +
  static void
  lower_cf_list(nir_builder *b, nir_def *esc_reg, struct scope *parent_scope,
                struct exec_list *cf_list)
-@@ -350,7 +377,7 @@ lower_cf_list(nir_builder *b, nir_def *esc_reg, struct scope *parent_scope,
+@@ -350,7 +391,7 @@ lower_cf_list(nir_builder *b, nir_def *esc_reg, struct scope *parent_scope,
           struct scope cont_scope = push_scope(b, SCOPE_TYPE_LOOP_CONT,
                                                &break_scope,
                                                nir_loop_is_divergent(loop),

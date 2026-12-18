@@ -345,6 +345,11 @@ typedef struct NVAirReflection {
     // are 2D non-array txf fetches at exact int2/uint2(frag_pos.xy) LOD 0 (no offset or
     // untraceable handle reads), allowing barrier-synchronized in-place RT self-sampling.
     uint64_t same_pixel_tex_mask[2];
+    // Compute-stage bitmask of single-slot root device buffer bindings promoted to
+    // ACCESS_CAN_REORDER | ACCESS_NON_WRITEABLE purely because they are unwritten and
+    // non-escaping; the runtime must fall back to disable_unwritten_readonly_opt if any
+    // such slot can alias a writable binding at dispatch time.
+    uint32_t unwritten_ro_buf_mask;
 } NVAirReflection;
 
 static inline uint32_t nvair_workgroup_threads(uint64_t x, uint64_t y, uint64_t z) {

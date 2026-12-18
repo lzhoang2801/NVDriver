@@ -3251,6 +3251,7 @@ static void buildComputeBindingSummary(const NVAirShaderResult *res, NVMTLComput
             out->tgBindMask |= (1u << b.slot);
         }
     }
+    out->unwrittenRoBufMask = res->reflection.unwritten_ro_buf_mask;
     const uint8_t nhw =
         res->reflection.num_hw_cbufs > NV_MAX_HW_CBUFS ? NV_MAX_HW_CBUFS : res->reflection.num_hw_cbufs;
     for (uint8_t hi = 0u; hi < nhw; ++hi) {
@@ -3346,6 +3347,7 @@ struct NVMTLComputeVariant {
     NVMTLComputeVariant _singleWarp;
     NVMTLComputeVariant _nonuniform;
     NVMTLComputeVariant _unaligned[4]; // [nonuniform ? 2 : 0] | [align == 1 ? 1 : 0]
+    NVMTLComputeVariant _aliasedRo[6]; // [nonuniform ? 3 : 0] + [align: 0, 4->1, 1->2]
     uint64_t _lastWgKey;
     const NVMTLComputeVariant *_lastWgVar;
     std::unordered_map<uint64_t, std::unique_ptr<NVMTLComputeVariant>> _fixedWgVariants;
@@ -3469,7 +3471,10 @@ struct NVMTLComputeVariant {
                                                   nil,
                                                   self->_disableHwCbufs,
                                                   YES,
-                                                  self->_openCL);
+                                                  self->_openCL,
+                                                  nullptr,
+                                                  0u,
+                                                  self->_disableHwCbufs);
         }
         if (variant.result) {
             variant.slice = [self->_nvDevice uploadShaderResult:variant.result includeSph:NO];
@@ -3532,6 +3537,25 @@ static bool computeVariantInlineSamplersMatch(const NVAirShaderResult *base, con
                    outCodeSlice:(NVMTLShaderCodeSlice *)outSlice
                 outShaderBuffer:(NVMTLBuffer *__autoreleasing _Nullable *_Nullable)outBuffer
               outBindingSummary:(const NVMTLComputeBindingSummary *_Nullable *_Nullable)outSummary {
+    return [self airResultForThreadsPerGroup:threads
+                                  nonuniform:nonuniform
+                                     partial:partial
+                              maxBufferAlign:maxBufferAlign
+                          disableUnwrittenRo:NO
+                                outCodeSlice:outSlice
+                             outShaderBuffer:outBuffer
+                           outBindingSummary:outSummary];
+}
+
+- (const NVAirShaderResult *_Nullable)
+    airResultForThreadsPerGroup:(MTLSize)threads
+                     nonuniform:(BOOL)nonuniform
+                        partial:(BOOL)partial
+                 maxBufferAlign:(uint8_t)maxBufferAlign
+             disableUnwrittenRo:(BOOL)disableUnwrittenRo
+                   outCodeSlice:(NVMTLShaderCodeSlice *)outSlice
+                outShaderBuffer:(NVMTLBuffer *__autoreleasing _Nullable *_Nullable)outBuffer
+              outBindingSummary:(const NVMTLComputeBindingSummary *_Nullable *_Nullable)outSummary {
     if (!_airResult || !nvair_workgroup_fits(&_airResult->reflection, threads.width, threads.height, threads.depth)) {
         return nullptr;
     }
@@ -3540,8 +3564,51 @@ static bool computeVariantInlineSamplersMatch(const NVAirShaderResult *base, con
         return nullptr;
     }
     const uint8_t normAlign = (maxBufferAlign == 0u || maxBufferAlign >= 16u) ? 0u : (maxBufferAlign < 4u ? 1u : 4u);
+    const BOOL needNoUro =
+        disableUnwrittenRo && !_disableHwCbufs && (_airResult->reflection.unwritten_ro_buf_mask != 0u);
     const NVMTLComputeVariant *variant = nullptr;
-    if (normAlign != 0u) {
+    if (needNoUro) {
+        const uint32_t alignIdx = (normAlign == 0u) ? 0u : (normAlign == 4u ? 1u : 2u);
+        std::lock_guard<std::mutex> lock(_unalignedLock);
+        NVMTLComputeVariant &avar = _aliasedRo[(nonuniform ? 3u : 0u) + alignIdx];
+        if (!avar.attempted) {
+            avar.attempted = true;
+            if (!avar.result && _computeFunction) {
+                avar.result = compileFunctionToAir(
+                    _nvDevice,
+                    _computeFunction,
+                    _linkedFunctions,
+                    _preloadedLibraries,
+                    nil,
+                    MTLPipelineOptionNone,
+                    static_cast<uint16_t>(_maxTotalThreadsPerThreadgroup),
+                    nullptr,
+                    nullptr,
+                    nil,
+                    _disableHwCbufs,
+                    nonuniform,
+                    _openCL,
+                    (!nonuniform && _airResult->reflection.has_fixed_workgroup_size)
+                        ? _airResult->reflection.workgroup_size
+                        : nullptr,
+                    normAlign,
+                    YES);
+            }
+            if (avar.result && computeVariantInlineSamplersMatch(_airResult, avar.result)) {
+                avar.slice = [_nvDevice uploadShaderResult:avar.result includeSph:NO];
+                if (avar.slice.valid) {
+                    buildComputeBindingSummary(avar.result, &avar.bindings);
+                    avar.buffer = avar.slice.backingBuffer;
+                }
+            }
+        }
+        if (!avar.result ||
+            !avar.slice.valid ||
+            totalThreads > computeMaxThreadsForResult(avar.result, [_nvDevice maxThreadgroupMemoryLength])) {
+            return nullptr;
+        }
+        variant = &avar;
+    } else if (normAlign != 0u) {
         std::lock_guard<std::mutex> lock(_unalignedLock);
         NVMTLComputeVariant &uvar = _unaligned[(nonuniform ? 2u : 0u) | (normAlign == 1u ? 1u : 0u)];
         if (!uvar.attempted) {
@@ -3564,7 +3631,8 @@ static bool computeVariantInlineSamplersMatch(const NVAirShaderResult *base, con
                     (!nonuniform && _airResult->reflection.has_fixed_workgroup_size)
                         ? _airResult->reflection.workgroup_size
                         : nullptr,
-                    normAlign);
+                    normAlign,
+                    _disableHwCbufs);
             }
             if (uvar.result) {
                 uvar.slice = [_nvDevice uploadShaderResult:uvar.result includeSph:NO];
@@ -3622,7 +3690,8 @@ static bool computeVariantInlineSamplersMatch(const NVAirShaderResult *base, con
                         NO,
                         _openCL,
                         reqSize,
-                        0u);
+                        0u,
+                        _disableHwCbufs);
                     if (v->result &&
                         computeVariantInlineSamplersMatch(_airResult, v->result) &&
                         totalThreads <= computeMaxThreadsForResult(v->result, [_nvDevice maxThreadgroupMemoryLength])) {
@@ -3848,7 +3917,9 @@ static bool computeVariantInlineSamplersMatch(const NVAirShaderResult *base, con
                                       _disableHwCbufs,
                                       NO,
                                       _openCL,
-                                      requiredSize);
+                                      requiredSize,
+                                      0u,
+                                      _disableHwCbufs);
     if (!_airResult) {
         return nil;
     }
@@ -3875,7 +3946,9 @@ static bool computeVariantInlineSamplersMatch(const NVAirShaderResult *base, con
                                                             _disableHwCbufs,
                                                             NO,
                                                             _openCL,
-                                                            requiredSize);
+                                                            requiredSize,
+                                                            0u,
+                                                            _disableHwCbufs);
         if (compatibleSingleWarpResult(_airResult, candidate)) {
             _singleWarp.slice = [device uploadShaderResult:candidate includeSph:NO];
             if (_singleWarp.slice.valid) {
@@ -4362,7 +4435,9 @@ static std::string keyToHexString(const uint8_t key[32]) {
                                     descriptor.supportIndirectCommandBuffers,
                                     nonuniform,
                                     usesOpenCL(descriptor),
-                                    nonuniform ? nullptr : requiredSize);
+                                    nonuniform ? nullptr : requiredSize,
+                                    0u,
+                                    YES);
     };
     uint8_t key[32] {};
     NVAirShaderResult *res = compile(false, key);

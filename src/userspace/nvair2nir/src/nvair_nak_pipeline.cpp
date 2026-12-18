@@ -1285,7 +1285,7 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
             nir_shrink_vec_array_vars(cand, nir_var_function_temp);
             static const bool sPostIfElse = []() {
                 const char *e = std::getenv("NVMTL_POST_IF_ELSE");
-                return e != nullptr && e[0] == '1';
+                return !(e != nullptr && e[0] == '0');
             }();
             if (sPostIfElse && pol.max_if_else_tree_size > 0u) {
                 nir_lower_indirect_derefs_to_if_else_trees(cand, nir_var_function_temp, pol.max_if_else_tree_size);
@@ -1325,7 +1325,7 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
                                                       nir_move_comparisons);
         }
         nir_opt_sink(cand, sink_opts);
-        if (cimpl && !pol.sink_loads_and_copies && opts && opts->opencl_mode) {
+        if (cimpl && !pol.sink_loads_and_copies && cand->info.stage == MESA_SHADER_COMPUTE) {
             group_shared_copies(cimpl);
         }
 
@@ -1354,12 +1354,40 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
 
         nvair_opt_canonicalize_disjoint_ior_addr(cand);
         nvair_opt_fuse_dp4a(cand);
+        nir_shader *pre_ldsm_nir = nullptr;
+        uint32_t ldsm_eliminated = 0u;
         if (matrix_k) {
             nvair_opt_fold_ldsm_movm(cand);
             nvair_opt_fuse_hmma_m16(cand);
             if (matrix_k >= 16u)
                 nvair_opt_fuse_hmma_k16(cand);
+            bool has_mma = false;
+            if (nir_function_impl *mimpl = nir_shader_get_entrypoint(cand)) {
+                nir_foreach_block(mblk, mimpl) {
+                    nir_foreach_instr(mi, mblk) {
+                        if (mi->type == nir_instr_type_intrinsic &&
+                            nir_instr_as_intrinsic(mi)->intrinsic == nir_intrinsic_cmat_muladd_nv) {
+                            has_mma = true;
+                            break;
+                        }
+                    }
+                    if (has_mma)
+                        break;
+                }
+            }
+            if (has_mma) {
+                pre_ldsm_nir = nir_shader_clone(nullptr, cand);
+                ldsm_eliminated = nvair_opt_coalesce_ldsm(cand);
+                if (ldsm_eliminated == 0u) {
+                    ralloc_free(pre_ldsm_nir);
+                    pre_ldsm_nir = nullptr;
+                }
+            }
         }
+
+        auto finish_candidate = [&](nir_shader *cand,
+                                    uint32_t *out_root_buf_used,
+                                    uint64_t *out_same_pixel_tex_mask) -> struct nak_shader_bin * {
 
         // Fold uniform tile addresses before subgroup ID becomes arithmetic on the local thread index.
         if (cand->info.stage == MESA_SHADER_COMPUTE &&
@@ -1537,6 +1565,48 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
 
         cand->options = orig_opts;
         return out_bin;
+        };
+
+        struct nak_shader_bin *final_bin = finish_candidate(cand, out_root_buf_used, out_same_pixel_tex_mask);
+        if (pre_ldsm_nir) {
+            uint32_t base_rbu = out_root_buf_used ? *out_root_buf_used : 0xffffffffu;
+            uint64_t base_sptm[2] = {0ull, 0ull};
+            struct nak_shader_bin *base_bin = finish_candidate(
+                pre_ldsm_nir,
+                out_root_buf_used ? &base_rbu : nullptr,
+                out_same_pixel_tex_mask ? base_sptm : nullptr);
+            ralloc_free(pre_ldsm_nir);
+            // Keep LDSM.X2/X4 coalescing only when it preserves occupancy/registers/spills and
+            // does not raise static cycles beyond the MIO issue savings (~20 loop-weighted cycles/op).
+            constexpr uint64_t kLdsmIssueSaveCycles = 20ull;
+            const bool keep_coalesced =
+                final_bin &&
+                (!base_bin ||
+                 (final_bin->info.num_spills_to_mem <= base_bin->info.num_spills_to_mem &&
+                  final_bin->info.max_warps_per_sm >= base_bin->info.max_warps_per_sm &&
+                  final_bin->info.num_gprs <= base_bin->info.num_gprs &&
+                  static_cast<uint64_t>(final_bin->info.num_static_cycles) <=
+                      static_cast<uint64_t>(base_bin->info.num_static_cycles) +
+                          static_cast<uint64_t>(ldsm_eliminated) * kLdsmIssueSaveCycles));
+            if (keep_coalesced) {
+                if (base_bin) {
+                    nak_shader_bin_destroy(base_bin);
+                }
+            } else {
+                if (final_bin) {
+                    nak_shader_bin_destroy(final_bin);
+                }
+                final_bin = base_bin;
+                if (out_root_buf_used) {
+                    *out_root_buf_used = base_rbu;
+                }
+                if (out_same_pixel_tex_mask) {
+                    out_same_pixel_tex_mask[0] = base_sptm[0];
+                    out_same_pixel_tex_mask[1] = base_sptm[1];
+                }
+            }
+        }
+        return final_bin;
     };
 
     std::string nir_dump;

@@ -165,6 +165,7 @@ struct NVMTLComputeBindingSummary {
     uint8_t texAcc[NV_ROOT_CBUF_MAX_TEXTURES];
     uint32_t activeBufMask;
     uint32_t hwCbufOnlySlotMask;
+    uint32_t unwrittenRoBufMask;
     uint64_t activeTexMask[2];
     uint32_t tgBindMask;
     uint32_t numBindings;
@@ -1158,6 +1159,16 @@ struct NVMTLStageHwCbufs {
 - (MTLResourceID)gpuResourceID;
 - (uint64_t)uniqueIdentifier;
 - (void)nvDetachDeviceOwner;
+
+- (const NVAirShaderResult *_Nullable)
+    airResultForThreadsPerGroup:(MTLSize)threads
+                     nonuniform:(BOOL)nonuniform
+                        partial:(BOOL)partial
+                 maxBufferAlign:(uint8_t)maxBufferAlign
+             disableUnwrittenRo:(BOOL)disableUnwrittenRo
+                   outCodeSlice:(NVMTLShaderCodeSlice *)outSlice
+                outShaderBuffer:(NVMTLBuffer *__autoreleasing _Nullable *_Nullable)outBuffer
+              outBindingSummary:(const NVMTLComputeBindingSummary *_Nullable *_Nullable)outSummary;
 
 - (const NVAirShaderResult *_Nullable)
     airResultForThreadsPerGroup:(MTLSize)threads

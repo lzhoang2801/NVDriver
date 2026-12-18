@@ -394,7 +394,7 @@ nir_def *emit_load_global(nir_builder *b,
     nir_intrinsic_set_align_offset(intrin, 0);
     unsigned acc = 0u;
     if (use_const) {
-        acc |= ACCESS_CAN_REORDER | ACCESS_NON_WRITEABLE;
+        acc |= ACCESS_CAN_REORDER | ACCESS_NON_WRITEABLE | ACCESS_RESTRICT;
     } else {
         if (is_coherent || is_volatile) {
             acc |= ACCESS_COHERENT;
@@ -4084,7 +4084,9 @@ struct FixedReadState {
 // A constant pointer may escape. Keep its VA intact and promote only proven fixed-offset reads.
 static bool promote_constant_read(nir_builder *b, nir_intrinsic_instr *load, void *data) {
     if (load->intrinsic != nir_intrinsic_load_global_constant ||
-        nir_intrinsic_access(load) != (ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER)) {
+        (nir_intrinsic_access(load) &
+         (ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER | ACCESS_VOLATILE | ACCESS_COHERENT)) !=
+            (ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER)) {
         return false;
     }
 
@@ -4265,7 +4267,8 @@ NVAirStatus translate_air_to_nir(const AirModule &mod,
             }
         }
         if (denorms_disable) {
-            nir->info.float_controls_execution_mode |= FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP32;
+            nir->info.float_controls_execution_mode |=
+                FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP32 | FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP16;
         }
     }
 

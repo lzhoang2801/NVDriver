@@ -1616,7 +1616,7 @@ void AirToNirConverter::analyze_hw_cbuf_args(const std::unordered_map<uint32_t, 
                                            : kAddrSpaceDevice);
         static const bool sAllowDeviceRo = []() {
             const char *e = std::getenv("NVMTL_HW_CBUF_DEVICE_RO");
-            return e && e[0] == '1';
+            return !(e && e[0] == '0');
         }();
         if (aspace != kAddrSpaceConstant && (!sAllowDeviceRo || aspace != kAddrSpaceDevice)) {
             continue;

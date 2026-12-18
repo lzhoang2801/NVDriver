@@ -1,4 +1,4 @@
-From 1a6187fdf78a54716670709872056897ae312686 Mon Sep 17 00:00:00 2001
+From f98878344e6a10ab08d67b67a4d92e8deae6f4f0 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Anh=20T=C3=A0i?= <263092882+xnpty@users.noreply.github.com>
 Date: Fri, 18 Dec 2026 06:45:16 +0700
 Subject: [PATCH 7/7] nak: add NIR math, scratch-array, and compute lowering
@@ -20,11 +20,11 @@ Subject: [PATCH 7/7] nak: add NIR math, scratch-array, and compute lowering
 
 Base Mesa commit: 237a6ae3ac5b6217c9011d62b8f04e042ec51674
 ---
- src/nouveau/compiler/nak_nir.c | 1332 ++++++++++++++++++++++++++++++++
- 1 file changed, 1332 insertions(+)
+ src/nouveau/compiler/nak_nir.c | 1333 ++++++++++++++++++++++++++++++++
+ 1 file changed, 1333 insertions(+)
 
 diff --git a/src/nouveau/compiler/nak_nir.c b/src/nouveau/compiler/nak_nir.c
-index bd92b00..6a7dd4c 100644
+index bd92b00..3c90c65 100644
 --- a/src/nouveau/compiler/nak_nir.c
 +++ b/src/nouveau/compiler/nak_nir.c
 @@ -6,10 +6,15 @@
@@ -542,7 +542,7 @@ index bd92b00..6a7dd4c 100644
     nak_optimize_nir(nir, nak);
  
     OPT(nir, nir_opt_barrier_modes);
-@@ -1629,6 +2103,823 @@ nak_lower_nir_before_linking(nir_shader *nir, const struct nak_compiler *nak)
+@@ -1629,6 +2103,824 @@ nak_lower_nir_before_linking(nir_shader *nir, const struct nak_compiler *nak)
     }
  }
  
@@ -1244,7 +1244,8 @@ index bd92b00..6a7dd4c 100644
 +static bool
 +nak_cg_punroll(nir_shader *nir)
 +{
-+   if (!nak_cg_punroll_enabled() || (nir->info.stage != MESA_SHADER_COMPUTE && nir->info.stage != MESA_SHADER_KERNEL))
++   if (!nak_cg_punroll_enabled() || nir->options->max_unroll_iterations <= 1 ||
++       (nir->info.stage != MESA_SHADER_COMPUTE && nir->info.stage != MESA_SHADER_KERNEL))
 +      return false;
 +   bool progress = false;
 +   nir_foreach_function_impl(impl, nir) {
@@ -1366,7 +1367,7 @@ index bd92b00..6a7dd4c 100644
  void
  nak_postprocess_nir(nir_shader *nir,
                      const struct nak_compiler *nak,
-@@ -1645,6 +2936,9 @@ nak_postprocess_nir(nir_shader *nir,
+@@ -1645,6 +2937,9 @@ nak_postprocess_nir(nir_shader *nir,
  
     nak_optimize_nir(nir, nak);
  
@@ -1376,7 +1377,7 @@ index bd92b00..6a7dd4c 100644
     const nir_lower_subgroups_options subgroups_options = {
        .subgroup_size = NAK_SUBGROUP_SIZE,
        .ballot_bit_size = 32,
-@@ -1692,6 +2986,12 @@ nak_postprocess_nir(nir_shader *nir,
+@@ -1692,6 +2987,12 @@ nak_postprocess_nir(nir_shader *nir,
     vectorize_opts.robust_modes = robust2_modes;
     OPT(nir, nir_opt_load_store_vectorize, &vectorize_opts);
  
@@ -1389,7 +1390,7 @@ index bd92b00..6a7dd4c 100644
     nir_lower_mem_access_bit_sizes_options mem_bit_size_options = {
        .modes = nir_var_mem_constant | nir_var_mem_ubo | nir_var_mem_generic |
                 nir_var_mem_task_payload,
-@@ -1699,6 +2999,7 @@ nak_postprocess_nir(nir_shader *nir,
+@@ -1699,6 +3000,7 @@ nak_postprocess_nir(nir_shader *nir,
                                                               : nak_mem_access_size_align,
     };
     OPT(nir, nir_lower_mem_access_bit_sizes, &mem_bit_size_options);
@@ -1397,7 +1398,7 @@ index bd92b00..6a7dd4c 100644
     OPT(nir, nir_lower_bit_size, lower_bit_size_cb, (void *)nak);
  
     OPT(nir, nir_opt_combine_barriers, NULL, NULL);
-@@ -1791,8 +3092,20 @@ nak_postprocess_nir(nir_shader *nir,
+@@ -1791,8 +3093,20 @@ nak_postprocess_nir(nir_shader *nir,
        UNREACHABLE("Unsupported shader stage");
     }
  
@@ -1418,7 +1419,7 @@ index bd92b00..6a7dd4c 100644
  
     struct nir_opt_offsets_options nak_offset_options = {
        .max_offset_cb = nak_nir_max_imm_offset,
-@@ -1820,8 +3133,24 @@ nak_postprocess_nir(nir_shader *nir,
+@@ -1820,8 +3134,24 @@ nak_postprocess_nir(nir_shader *nir,
        OPT(nir, nir_normalize_sin_cos);
  
     OPT(nir, nir_opt_fp_math_ctrl);
@@ -1443,7 +1444,7 @@ index bd92b00..6a7dd4c 100644
     do {
        progress = false;
        OPT(nir, nir_opt_algebraic_late);
-@@ -1872,6 +3201,9 @@ nak_postprocess_nir(nir_shader *nir,
+@@ -1872,6 +3202,9 @@ nak_postprocess_nir(nir_shader *nir,
        }
     }
  
