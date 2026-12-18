@@ -1149,6 +1149,20 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
     [self trackRes:resource access:kNVMTLResAccessReadWrite];
 }
 
+// A sampled IOSurface must not be dirtied by a read-only draw: the next
+// CPU lock with kIOSurfaceLockAvoidSync can otherwise fail. Keep unknown
+// and potentially writable bindings conservative.
+- (void)trackBoundTexture:(nullable id<MTLTexture>)texture {
+    if (!texture) {
+        return;
+    }
+    const MTLTextureUsage usage = texture.usage;
+    constexpr NSUInteger allowed = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget |
+                                   MTLTextureUsagePixelFormatView;
+    const bool readOnly = (usage & MTLTextureUsageShaderRead) && !(usage & ~allowed);
+    [self trackRes:texture access:readOnly ? kNVMTLResAccessRead : kNVMTLResAccessReadWrite];
+}
+
 - (void)trackHeapRes:(nullable id<MTLHeap>)heap {
     if (!heap) {
         return;
@@ -2106,7 +2120,7 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
     if (index >= NV_ROOT_CBUF_MAX_TEXTURES) {
         return;
     }
-    [self trackRes:texture];
+    [self trackBoundTexture:texture];
     const uint32_t tic = resolveTextureHandle(texture);
     if (_vsCbuf.textures[index] != tic) {
         _vsCbuf.textures[index] = tic;
@@ -2272,7 +2286,7 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
     if (index >= NV_ROOT_CBUF_MAX_TEXTURES) {
         return;
     }
-    [self trackRes:texture];
+    [self trackBoundTexture:texture];
     const uint32_t tic = resolveTextureHandle(texture);
     if (_fsCbuf.textures[index] != tic) {
         _fsCbuf.textures[index] = tic;
@@ -2503,7 +2517,7 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
     if (index >= NV_ROOT_CBUF_MAX_TEXTURES) {
         return;
     }
-    [self trackRes:texture];
+    [self trackBoundTexture:texture];
     _objCbuf.textures[index] = resolveTextureHandle(texture);
     _objCbufDirty = true;
 }
@@ -2636,7 +2650,7 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
     if (index >= NV_ROOT_CBUF_MAX_TEXTURES) {
         return;
     }
-    [self trackRes:texture];
+    [self trackBoundTexture:texture];
     _meshCbuf.textures[index] = resolveTextureHandle(texture);
     _meshCbufDirty = true;
 }
