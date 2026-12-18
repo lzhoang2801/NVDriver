@@ -1164,11 +1164,8 @@ def build_rust_crates(
     tgt_dir.mkdir(parents=True, exist_ok=True)
 
     opt_flags = ["-C", "opt-level=2"] if config == "Release" else ["-C", "opt-level=1", "-C", "debuginfo=2"]
-    target_cpu_flags: list[str] = []
-    if IS_MACOS and target_triple and target_triple.startswith("x86_64"):
-        target_cpu_flags = ["-C", "target-cpu=haswell"]
     target_sig_file = tgt_dir / ".rustc_target_flags.sig"
-    target_sig = "\0".join(opt_flags + target_cpu_flags + ([target_triple] if target_triple else []))
+    target_sig = "\0".join(opt_flags + ([target_triple] if target_triple else []))
     force_target_rebuild = (
         not target_sig_file.is_file() or target_sig_file.read_text(encoding="utf-8").strip() != target_sig
     )
@@ -1197,7 +1194,6 @@ def build_rust_crates(
         if for_target:
             if target_triple:
                 cmd.extend(["--target", target_triple])
-            cmd.extend(target_cpu_flags)
         cmd.extend(extra)
         cmd.extend([str(src), "-o", str(out_path)])
         run_checked(cmd, env=env)
@@ -1455,7 +1451,6 @@ def build_rust_crates(
         ] + opt_flags + RUST_COMMON_LINTS
         if target_triple:
             cmd.extend(["--target", target_triple])
-        cmd.extend(target_cpu_flags)
         cmd.extend(
             [
                 "-L", "dependency=" + str(tgt_dir),
@@ -1515,7 +1510,6 @@ def build_rust_crates(
         ] + opt_flags + RUST_COMMON_LINTS
         if target_triple:
             cmd.extend(["--target", target_triple])
-        cmd.extend(target_cpu_flags)
         cmd.extend(
             [
                 "-L", "dependency=" + str(tgt_dir),
@@ -1598,14 +1592,12 @@ def main(argv: list[str] | None = None) -> int:
 
     inc_flags = ["-I" + str(d) for d in get_include_dirs(mesa, gen)]
     opt_c = ["-O2"] if args.config == "Release" else ["-O0", "-g"]
-    cpu_c_flags = ["-march=haswell"] if (IS_MACOS and target_triple and target_triple.startswith("x86_64")) else []
     common_warn_suppress = [
         "-w",
         "-fvisibility=hidden" if not IS_WINDOWS else "-Wno-everything",
     ]
     base_c_flags = (
         clang_target_args
-        + cpu_c_flags
         + ["-std=gnu11"]
         + opt_c
         + common_warn_suppress
@@ -1614,7 +1606,6 @@ def main(argv: list[str] | None = None) -> int:
     )
     base_cxx_flags = (
         clang_target_args
-        + cpu_c_flags
         + ["-std=c++17"]
         + opt_c
         + common_warn_suppress

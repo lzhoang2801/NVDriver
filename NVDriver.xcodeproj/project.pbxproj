@@ -899,7 +899,6 @@
 				MARKETING_VERSION = "$(MODULE_VERSION)";
 				MODULE_VERSION = 1.0.0;
 				OTHER_CPLUSPLUSFLAGS = (
-					"-march=haswell",
 					"-Wno-gnu-anonymous-struct",
 					"-Wno-nested-anon-types",
 					"-isystem",
@@ -1002,7 +1001,6 @@
 				MARKETING_VERSION = "$(MODULE_VERSION)";
 				MODULE_VERSION = 1.0.0;
 				OTHER_CPLUSPLUSFLAGS = (
-					"-march=haswell",
 					"-Wno-gnu-anonymous-struct",
 					"-Wno-nested-anon-types",
 					"-isystem",
@@ -1110,7 +1108,6 @@
 				MARKETING_VERSION = "$(MODULE_VERSION)";
 				MODULE_VERSION = 1.0.0;
 				OTHER_CFLAGS = (
-					"-march=haswell",
 					"-Wno-gnu-zero-variadic-macro-arguments",
 					"-isystem",
 					"$(MESA_NAK_LIB_DIR)/gen",
@@ -1247,7 +1244,6 @@
 				MARKETING_VERSION = "$(MODULE_VERSION)";
 				MODULE_VERSION = 1.0.0;
 				OTHER_CFLAGS = (
-					"-march=haswell",
 					"-Wno-gnu-zero-variadic-macro-arguments",
 					"-isystem",
 					"$(MESA_NAK_LIB_DIR)/gen",
