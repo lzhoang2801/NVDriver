@@ -12,12 +12,14 @@
 #include <libkern/libkern.h>
 #include <libkern/OSAtomic.h>
 #include <libkern/OSDebug.h>
+#include <libkern/c++/OSBoolean.h>
 #include <libkern/copyio.h>
 #include <libkern/version.h>
 #include <libkern/locks.h>
 #include <libkern/sysctl.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
+#include <IOKit/IOUserClient.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOPlatformExpert.h>
@@ -100,6 +102,54 @@ struct os_work_queue {
 };
 
 static inline bool nvrmCanSleep() { return (!ml_at_interrupt_context() && ml_get_interrupts_enabled()); }
+
+static constexpr size_t kNiceOverrideSlots = 8U;
+static thread_t sNiceOverrideThreads[kNiceOverrideSlots] {};
+
+namespace NVRMOpenRegistry {
+
+bool nvrmTaskHasHighInterleaveEntitlement() {
+    if (!nvrmCanSleep()) {
+        return false;
+    }
+    task_t task = current_task();
+    if (task == TASK_NULL) {
+        return false;
+    }
+    static constexpr const char *kKeys[] = {
+        "com.apple.private.allow-explicit-graphics-priority",
+        "com.apple.private.windowmanager",
+    };
+    for (const char *key : kKeys) {
+        OSObject *obj = IOUserClient::copyClientEntitlement(task, key);
+        const bool granted = (obj == kOSBooleanTrue);
+        OSSafeReleaseNULL(obj);
+        if (granted) {
+            return true;
+        }
+    }
+    return false;
+}
+
+int nvrmPushNiceAccessOverride() {
+    thread_t self = current_thread();
+    for (size_t i = 0; i < kNiceOverrideSlots; ++i) {
+        thread_t expected = nullptr;
+        if (__atomic_compare_exchange_n(
+                &sNiceOverrideThreads[i], &expected, self, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+            return static_cast<int>(i);
+        }
+    }
+    return -1;
+}
+
+void nvrmPopNiceAccessOverride(int slot) {
+    if (slot >= 0 && static_cast<size_t>(slot) < kNiceOverrideSlots) {
+        __atomic_store_n(&sNiceOverrideThreads[slot], nullptr, __ATOMIC_RELEASE);
+    }
+}
+
+} // namespace NVRMOpenRegistry
 
 static void nvrmWorkQueueDrain(thread_call_param_t p0, thread_call_param_t p1) {
     (void)p1;
@@ -293,8 +343,24 @@ NvU32 NV_API_CALL os_get_current_process_flags(void) {
 NvBool NV_API_CALL os_is_administrator(void) { return (kauth_cred_getuid(kauth_cred_get()) == 0) ? NV_TRUE : NV_FALSE; }
 
 NvBool NV_API_CALL os_check_access(RsAccessRight accessRight) {
-    (void)accessRight;
-    return os_is_administrator();
+    const uid_t uid = kauth_cred_getuid(kauth_cred_get());
+    if (uid == 0) {
+        return NV_TRUE;
+    }
+    // macOS WindowServer runs as uid 88 (_windowserver) with IOAccelerator high-priority entitlement;
+    // permit RS_ACCESS_NICE so NVA06C_CTRL_INTERLEAVE_LEVEL_HIGH succeeds for compositor channels.
+    if (accessRight == RS_ACCESS_NICE) {
+        if (uid == 88) {
+            return NV_TRUE;
+        }
+        thread_t self = current_thread();
+        for (size_t i = 0; i < kNiceOverrideSlots; ++i) {
+            if (__atomic_load_n(&sNiceOverrideThreads[i], __ATOMIC_ACQUIRE) == self) {
+                return NV_TRUE;
+            }
+        }
+    }
+    return NV_FALSE;
 }
 
 NV_STATUS NV_API_CALL os_get_euid(NvU32 *pSecToken) {

@@ -8,13 +8,19 @@
 #include "nvair_internal.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <functional>
+#include <list>
+#include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #ifdef __APPLE__
@@ -27,6 +33,8 @@
 #include <process.h>
 #include <sys/stat.h>
 #else
+#include <dirent.h>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -34,11 +42,8 @@
 namespace nvair {
 
 static constexpr uint32_t kCacheMagic = 0x4E565343u;
-static constexpr uint32_t kLegacyCacheFormatVersion = 37u;
-static constexpr uint32_t kPreMatrixCacheVersion = 42u;
-static constexpr uint32_t kMatrixCacheVersion = 43u;
-static constexpr uint32_t kCacheFormatVersion = 44u;
-static constexpr uint32_t kDiskCacheVersion = 66u;
+static constexpr uint32_t kCacheFormatVersion = 45u;
+static constexpr uint32_t kDiskCacheVersion = 114u;
 
 #ifdef __APPLE__
 using Sha256Ctx = CC_SHA256_CTX;
@@ -285,7 +290,7 @@ static void unpack_disk_header(const DiskHeader &hdr, CacheRecord &out_rec) {
     out_rec.num_control_barriers = hdr.num_control_barriers;
     out_rec.max_warps_per_sm = hdr.max_warps_per_sm;
     out_rec.num_instrs = hdr.num_instrs;
-    out_rec.matrix_usage = hdr.version < kMatrixCacheVersion ? NVAIR_MATRIX_UNKNOWN : hdr.matrix_usage;
+    out_rec.matrix_usage = hdr.matrix_usage;
     out_rec.num_static_cycles = hdr.num_static_cycles;
     out_rec.slm_size = hdr.slm_size;
     out_rec.crs_size = hdr.crs_size;
@@ -309,13 +314,7 @@ static void unpack_disk_header(const DiskHeader &hdr, CacheRecord &out_rec) {
     std::memcpy(out_rec.sph, hdr.sph, sizeof(out_rec.sph));
     std::memcpy(out_rec.gs_sph, hdr.gs_sph, sizeof(out_rec.gs_sph));
     out_rec.reflection = hdr.reflection;
-    // Earlier records used the limit field for a specialization hint and padding.
-    if (hdr.version < kCacheFormatVersion)
-        out_rec.reflection.max_threads_per_threadgroup = 0;
-    out_rec.prefer_unsplit_single_warp = hdr.version >= kCacheFormatVersion && hdr.prefer_unsplit_single_warp;
-    if (hdr.version == kLegacyCacheFormatVersion) {
-        out_rec.reflection.can_pair_threadgroups = 0;
-    }
+    out_rec.prefer_unsplit_single_warp = hdr.prefer_unsplit_single_warp != 0;
 }
 
 void populate_cache_record(const NVAirShaderResult &res, CacheRecord &out_rec) {
@@ -434,7 +433,17 @@ void compute_compile_cache_key(uint8_t sm,
             for (uint32_t fi = 0u; fi < count; ++fi) {
                 const NVAirFunctionConstant &fc = fcs[fi];
                 const uint32_t sz = std::min<uint32_t>(fc.byte_size, sizeof(fc.data));
-                sha256_update(ctx, &fc.index, sizeof(fc.index));
+                sha256_update(ctx, &fc.is_named, sizeof(fc.is_named));
+                if (fc.is_named) {
+                    const size_t nlen = strnlen(fc.name, sizeof(fc.name));
+                    const uint32_t nlen32 = static_cast<uint32_t>(nlen);
+                    sha256_update(ctx, &nlen32, sizeof(nlen32));
+                    if (nlen > 0u) {
+                        sha256_update(ctx, fc.name, nlen);
+                    }
+                } else {
+                    sha256_update(ctx, &fc.index, sizeof(fc.index));
+                }
                 sha256_update(ctx, &sz, sizeof(sz));
                 if (sz > 0u) {
                     sha256_update(ctx, fc.data, sz);
@@ -449,6 +458,11 @@ void compute_compile_cache_key(uint8_t sm,
                 const NVAirLinkedFunction &lf = opts->linked_functions[i];
                 if (lf.name) {
                     sha256_update(ctx, lf.name, std::strlen(lf.name) + 1);
+                }
+                if (lf.entry_name && lf.entry_name[0]) {
+                    static const uint8_t kEnTag[2] {'E', 'N'};
+                    sha256_update(ctx, kEnTag, sizeof(kEnTag));
+                    sha256_update(ctx, lf.entry_name, std::strlen(lf.entry_name) + 1);
                 }
                 const uint64_t bsz = static_cast<uint64_t>(lf.bitcode_size);
                 sha256_update(ctx, &bsz, sizeof(bsz));
@@ -484,14 +498,205 @@ void compute_compile_cache_key(uint8_t sm,
             }
         }
         sha256_update(ctx, opts->prev_stage_prim_omap, sizeof(opts->prev_stage_prim_omap));
+        if (opts->max_buffer_align != 0u) {
+            static const uint8_t kMbaTag[4] {'M', 'B', 'A', 0u};
+            sha256_update(ctx, kMbaTag, sizeof(kMbaTag));
+            sha256_update(ctx, &opts->max_buffer_align, sizeof(opts->max_buffer_align));
+        }
+        if (opts->disable_unwritten_readonly_opt) {
+            static const uint8_t kNroTag[4] {'N', 'R', 'O', 1u};
+            sha256_update(ctx, kNroTag, sizeof(kNroTag));
+        }
+    }
+    if (const char *ie = std::getenv("NVMTL_IF_ELSE_MAX"); ie && *ie) {
+        static const uint8_t kIeTag[4] {'I', 'E', 'M', 1u};
+        sha256_update(ctx, kIeTag, sizeof(kIeTag));
+        sha256_update(ctx, ie, strlen(ie));
+    }
+    if (const char *clg = std::getenv("NVMTL_CL_TARGET_GPRS"); clg && *clg) {
+        static const uint8_t kClgTag[4] {'C', 'L', 'G', 1u};
+        sha256_update(ctx, kClgTag, sizeof(kClgTag));
+        sha256_update(ctx, clg, strlen(clg));
+    }
+    if (const char *uro = std::getenv("NVMTL_UNWRITTEN_RO"); uro && uro[0] == '1') {
+        static const uint8_t kUroTag[4] {'U', 'R', 'O', 1u};
+        sha256_update(ctx, kUroTag, sizeof(kUroTag));
+    }
+    if (const char *smem = std::getenv("NVMTL_MAX_SMEM_SCRATCH"); smem && *smem) {
+        static const uint8_t kSmemTag[4] {'S', 'M', 'S', 1u};
+        sha256_update(ctx, kSmemTag, sizeof(kSmemTag));
+        sha256_update(ctx, smem, strlen(smem));
+    }
+    if (const char *pie = std::getenv("NVMTL_POST_IF_ELSE"); pie && *pie) {
+        static const uint8_t kPieTag[4] {'P', 'I', 'E', 1u};
+        sha256_update(ctx, kPieTag, sizeof(kPieTag));
+        sha256_update(ctx, pie, strlen(pie));
+    }
+    if (const char *hcd = std::getenv("NVMTL_HW_CBUF_DEVICE_RO"); hcd && *hcd) {
+        static const uint8_t kHcdTag[4] {'H', 'C', 'D', 1u};
+        sha256_update(ctx, kHcdTag, sizeof(kHcdTag));
+        sha256_update(ctx, hcd, strlen(hcd));
+    }
+    static constexpr const char *kNakPatchEnvVars[] {
+        "NVK_STRONG_GLOBAL_LOADS",
+        "NVMTL_NAK_STRONG_STORES",
+        "NVMTL_NAK_NO_PREPASS",
+        "NVMTL_NAK_PREPASS_PICK",
+        "NVMTL_NAK_NOIMMCSE",
+        "NVMTL_NAK_NOIMMHOIST",
+        "NVMTL_NAK_LOOPCONT",
+        "NVMTL_NAK_NO_PIN_WHOLE",
+        "NVMTL_NAK_PIN_WHOLE_MIN",
+        "NAK_NO_PIN_ADDR",
+        "NVMTL_NAK_NO_PEEP",
+        "NVMTL_NAK_NO_U2FMAGIC",
+        "NAK_NO_OPT_FPOW",
+        "NVMTL_NAK_ARR_SCRATCH",
+        "NVMTL_NAK_NO_SINKINC",
+        "NVMTL_NAK_NO_LDSINK",
+        "NVMTL_NAK_NO_PUNROLL",
+        "NVMTL_NAK_NO_PUNROLL2",
+        "NVMTL_NAK_NO_PREDLOAD",
+        "NVMTL_NAK_PREDLOAD_MAX",
+        "NAK_NO_LICM",
+    };
+    for (const char *name : kNakPatchEnvVars) {
+        if (const char *val = std::getenv(name); val && *val) {
+            static const uint8_t kNakEnvTag[4] {'N', 'E', 'N', 'V'};
+            const uint32_t nlen = static_cast<uint32_t>(strlen(name));
+            const uint32_t vlen = static_cast<uint32_t>(strlen(val));
+            sha256_update(ctx, kNakEnvTag, sizeof(kNakEnvTag));
+            sha256_update(ctx, &nlen, sizeof(nlen));
+            sha256_update(ctx, name, nlen);
+            sha256_update(ctx, &vlen, sizeof(vlen));
+            sha256_update(ctx, val, vlen);
+        }
     }
     sha256_final(ctx, out_key);
+}
+
+static void maybe_prune_obsolete_cache_async(const char *cache_dir) {
+#if defined(_WIN32)
+    (void)cache_dir;
+#else
+    if (!cache_dir || !cache_dir[0]) {
+        return;
+    }
+    static auto *s_mu = new std::mutex();
+    static auto *s_seen = new std::unordered_set<std::string>();
+    std::string dir(cache_dir);
+    {
+        std::lock_guard<std::mutex> lock(*s_mu);
+        if (!s_seen->insert(dir).second) {
+            return;
+        }
+    }
+    if (::access(dir.c_str(), R_OK | W_OK | X_OK) != 0) {
+        return;
+    }
+    const std::string marker = dir + "/.cache_version";
+    auto read_marker = [](const std::string &path) -> uint32_t {
+        const int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (fd < 0) {
+            return 0u;
+        }
+        char buf[32] {};
+        const ssize_t n = ::read(fd, buf, sizeof(buf) - 1u);
+        ::close(fd);
+        if (n <= 0) {
+            return 0u;
+        }
+        char *end = nullptr;
+        const unsigned long v = std::strtoul(buf, &end, 10);
+        return (end != buf && v <= UINT32_MAX) ? static_cast<uint32_t>(v) : 0u;
+    };
+    if (read_marker(marker) >= kDiskCacheVersion) {
+        return;
+    }
+    try {
+        // Capture only value-owned directory string; touch no globals so exit() cannot race destructors.
+        std::thread([dir, marker]() {
+            DIR *dp = ::opendir(dir.c_str());
+            if (!dp) {
+                return;
+            }
+            struct dirent *ent = nullptr;
+            while ((ent = ::readdir(dp)) != nullptr) {
+                const char *name = ent->d_name;
+                if (!name || name[0] == '.') {
+                    continue;
+                }
+                const size_t len = std::strlen(name);
+                if (len <= 7u || std::memcmp(name + len - 7u, ".nvsass", 7u) != 0) {
+                    continue;
+                }
+                const std::string full = dir + "/" + name;
+#if defined(DT_REG) && defined(DT_UNKNOWN)
+                if (ent->d_type != DT_REG) {
+                    if (ent->d_type != DT_UNKNOWN) {
+                        continue;
+                    }
+                    struct stat st {};
+                    if (::lstat(full.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
+                        continue;
+                    }
+                }
+#else
+                struct stat st {};
+                if (::lstat(full.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
+                    continue;
+                }
+#endif
+                const int fd = ::open(full.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+                if (fd < 0) {
+                    continue;
+                }
+                uint32_t hdr[2] {};
+                const ssize_t n = ::read(fd, hdr, sizeof(hdr));
+                ::close(fd);
+                // Strictly '<' so an older running driver never deletes a newer driver's cached shaders.
+                if (n == static_cast<ssize_t>(sizeof(hdr)) && hdr[0] == kCacheMagic && hdr[1] < kDiskCacheVersion) {
+                    ::unlink(full.c_str());
+                }
+            }
+            ::closedir(dp);
+
+            // Re-check marker so we never downgrade a marker written concurrently by a newer driver.
+            const int rfd = ::open(marker.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+            if (rfd >= 0) {
+                char buf[32] {};
+                const ssize_t n = ::read(rfd, buf, sizeof(buf) - 1u);
+                ::close(rfd);
+                if (n > 0) {
+                    char *end = nullptr;
+                    const unsigned long v = std::strtoul(buf, &end, 10);
+                    if (end != buf && v >= kDiskCacheVersion) {
+                        return;
+                    }
+                }
+            }
+            const std::string tmp = marker + ".tmp." + std::to_string(static_cast<long>(::getpid()));
+            const int wfd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
+            if (wfd >= 0) {
+                char out[32] {};
+                const int olen = std::snprintf(out, sizeof(out), "%u\n", kDiskCacheVersion);
+                const bool ok = (olen > 0 && ::write(wfd, out, static_cast<size_t>(olen)) == olen);
+                ::close(wfd);
+                if (!ok || ::rename(tmp.c_str(), marker.c_str()) != 0) {
+                    ::unlink(tmp.c_str());
+                }
+            }
+        }).detach();
+    } catch (...) {
+    }
+#endif
 }
 
 bool cache_load_record(const char *cache_dir, const uint8_t key[32], CacheRecord &out_rec) {
     if (!cache_dir || !cache_dir[0]) {
         return false;
     }
+    maybe_prune_obsolete_cache_async(cache_dir);
     const std::string path = std::string(cache_dir) + "/" + hex_key(key) + ".nvsass";
     std::ifstream in(path, std::ios::binary);
     if (!in) {
@@ -508,8 +713,8 @@ bool cache_load_record(const char *cache_dir, const uint8_t key[32], CacheRecord
     if (std::memcmp(hdr.key, key, 32) != 0) {
         return false;
     }
-    if ((hdr.version >= kMatrixCacheVersion && hdr.matrix_usage > NVAIR_MATRIX_UNKNOWN) ||
-        (hdr.version >= kCacheFormatVersion && hdr.reflection.max_threads_per_threadgroup > 1024u) ||
+    if (hdr.matrix_usage > NVAIR_MATRIX_UNKNOWN ||
+        hdr.reflection.max_threads_per_threadgroup > 1024u ||
         hdr.code_size == 0 ||
         hdr.code_size > (64u * 1024u * 1024u) ||
         hdr.rodata_size > (64u * 1024u * 1024u) ||
@@ -539,6 +744,7 @@ bool cache_store_record(const char *cache_dir, const uint8_t key[32], const Cach
         return false;
     }
     make_dir_if_needed(cache_dir);
+    maybe_prune_obsolete_cache_async(cache_dir);
 
     const std::string base = std::string(cache_dir) + "/" + hex_key(key);
     const std::string final_path = base + ".nvsass";
@@ -626,17 +832,14 @@ bool cache_deserialize_record(
     const auto *src = static_cast<const uint8_t *>(data);
     DiskHeader hdr {};
     std::memcpy(&hdr, src, sizeof(hdr));
-    if (hdr.magic != kCacheMagic || (hdr.version != kCacheFormatVersion &&
-                                     hdr.version != kMatrixCacheVersion &&
-                                     hdr.version != kPreMatrixCacheVersion &&
-                                     hdr.version != kLegacyCacheFormatVersion)) {
+    if (hdr.magic != kCacheMagic || hdr.version != kCacheFormatVersion) {
         return false;
     }
     if (expected_key && std::memcmp(hdr.key, expected_key, 32) != 0) {
         return false;
     }
-    if ((hdr.version >= kMatrixCacheVersion && hdr.matrix_usage > NVAIR_MATRIX_UNKNOWN) ||
-        (hdr.version >= kCacheFormatVersion && hdr.reflection.max_threads_per_threadgroup > 1024u) ||
+    if (hdr.matrix_usage > NVAIR_MATRIX_UNKNOWN ||
+        hdr.reflection.max_threads_per_threadgroup > 1024u ||
         hdr.code_size == 0 ||
         hdr.code_size > (64u * 1024u * 1024u) ||
         hdr.rodata_size > (64u * 1024u * 1024u) ||
@@ -671,6 +874,106 @@ bool cache_deserialize_record(
         out_rec.asm_str.clear();
     }
     return true;
+}
+
+namespace {
+
+using CacheKey32 = std::array<uint8_t, 32>;
+
+struct CacheKey32Hash {
+    size_t operator()(const CacheKey32 &k) const noexcept {
+        uint64_t h0 = 0, h1 = 0;
+        std::memcpy(&h0, k.data(), sizeof(h0));
+        std::memcpy(&h1, k.data() + 8, sizeof(h1));
+        return static_cast<size_t>(h0 ^ (h1 * 0x9e3779b97f4a7c15ull));
+    }
+};
+
+struct MemCacheEntry {
+    CacheKey32 key;
+    std::shared_ptr<const CacheRecord> rec;
+    size_t bytes = 0;
+};
+
+struct MemShaderCache {
+    static constexpr size_t kMaxEntries = 4096u;
+    static constexpr size_t kMaxBytes = 64u * 1024u * 1024u;
+
+    std::mutex mu;
+    std::list<MemCacheEntry> lru;
+    std::unordered_map<CacheKey32, std::list<MemCacheEntry>::iterator, CacheKey32Hash> index;
+    size_t total_bytes = 0;
+};
+
+static bool mem_cache_enabled() {
+    static const bool enabled = []() {
+        const char *e = std::getenv("NVMTL_NO_MEM_SHADER_CACHE");
+        return !(e && e[0] == '1');
+    }();
+    return enabled;
+}
+
+static MemShaderCache &mem_shader_cache() {
+    static auto *cache = new MemShaderCache();
+    return *cache;
+}
+
+static size_t estimate_record_bytes(const CacheRecord &rec) {
+    return sizeof(CacheRecord) + rec.code.size() + rec.rodata.size() + rec.asm_str.size();
+}
+
+} // namespace
+
+std::shared_ptr<const CacheRecord> cache_mem_lookup(const uint8_t key[32]) {
+    if (!key || !mem_cache_enabled()) {
+        return nullptr;
+    }
+    CacheKey32 k {};
+    std::memcpy(k.data(), key, 32);
+    MemShaderCache &c = mem_shader_cache();
+    std::lock_guard<std::mutex> g(c.mu);
+    auto it = c.index.find(k);
+    if (it == c.index.end()) {
+        return nullptr;
+    }
+    if (it->second != c.lru.begin()) {
+        c.lru.splice(c.lru.begin(), c.lru, it->second);
+    }
+    return it->second->rec;
+}
+
+void cache_mem_insert(const uint8_t key[32], std::shared_ptr<const CacheRecord> rec) {
+    if (!key || !rec || rec->code.empty() || !mem_cache_enabled()) {
+        return;
+    }
+    const size_t entry_bytes = estimate_record_bytes(*rec);
+    if (entry_bytes > MemShaderCache::kMaxBytes / 2u) {
+        return;
+    }
+    CacheKey32 k {};
+    std::memcpy(k.data(), key, 32);
+    MemShaderCache &c = mem_shader_cache();
+    std::lock_guard<std::mutex> g(c.mu);
+    auto it = c.index.find(k);
+    if (it != c.index.end()) {
+        c.total_bytes -= it->second->bytes;
+        it->second->rec = std::move(rec);
+        it->second->bytes = entry_bytes;
+        c.total_bytes += entry_bytes;
+        if (it->second != c.lru.begin()) {
+            c.lru.splice(c.lru.begin(), c.lru, it->second);
+        }
+    } else {
+        c.lru.push_front(MemCacheEntry {k, std::move(rec), entry_bytes});
+        c.index.emplace(k, c.lru.begin());
+        c.total_bytes += entry_bytes;
+    }
+    while (c.lru.size() > MemShaderCache::kMaxEntries || c.total_bytes > MemShaderCache::kMaxBytes) {
+        const auto &back = c.lru.back();
+        c.total_bytes -= back.bytes;
+        c.index.erase(back.key);
+        c.lru.pop_back();
+    }
 }
 
 }
@@ -725,12 +1028,29 @@ extern "C" uint64_t nvair_visible_function_id(const char *name,
         for (uint32_t i = 0; i < num_fconsts; ++i) {
             order[i] = i;
         }
-        std::sort(
-            order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return fconsts[a].index < fconsts[b].index; });
+        std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
+            if (fconsts[a].is_named != fconsts[b].is_named) {
+                return fconsts[a].is_named < fconsts[b].is_named;
+            }
+            if (fconsts[a].is_named) {
+                return std::strncmp(fconsts[a].name, fconsts[b].name, sizeof(fconsts[a].name)) < 0;
+            }
+            return fconsts[a].index < fconsts[b].index;
+        });
         for (uint32_t idx : order) {
             const NVAirFunctionConstant &fc = fconsts[idx];
             const uint32_t sz = std::min<uint32_t>(fc.byte_size, sizeof(fc.data));
-            nvair::sha256_update(ctx, &fc.index, sizeof(fc.index));
+            nvair::sha256_update(ctx, &fc.is_named, sizeof(fc.is_named));
+            if (fc.is_named) {
+                const size_t nlen = strnlen(fc.name, sizeof(fc.name));
+                const uint32_t nlen32 = static_cast<uint32_t>(nlen);
+                nvair::sha256_update(ctx, &nlen32, sizeof(nlen32));
+                if (nlen > 0u) {
+                    nvair::sha256_update(ctx, fc.name, nlen);
+                }
+            } else {
+                nvair::sha256_update(ctx, &fc.index, sizeof(fc.index));
+            }
             nvair::sha256_update(ctx, &sz, sizeof(sz));
             if (sz > 0) {
                 nvair::sha256_update(ctx, fc.data, sz);
@@ -755,7 +1075,7 @@ extern "C" uint8_t nvair_blob_matrix_usage(const void *data, size_t size) {
     uint32_t magic, version;
     std::memcpy(&magic, bytes + offsetof(nvair::DiskHeader, magic), sizeof(magic));
     std::memcpy(&version, bytes + offsetof(nvair::DiskHeader, version), sizeof(version));
-    if (magic != nvair::kCacheMagic || (version != nvair::kCacheFormatVersion && version != nvair::kMatrixCacheVersion))
+    if (magic != nvair::kCacheMagic || version != nvair::kCacheFormatVersion)
         return NVAIR_MATRIX_UNKNOWN;
     return bytes[offsetof(nvair::DiskHeader, matrix_usage)];
 }

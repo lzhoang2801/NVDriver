@@ -11,6 +11,7 @@
 #include "nvair2nir/nvair2nir.h"
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -305,6 +306,7 @@ enum class ArgSemantic : uint8_t {
     PrimitiveId,
     PointCoord,
     BarycentricCoord,
+    ColorInput,
     Layer,
     ViewportIndex,
     BufferSize,
@@ -320,6 +322,7 @@ enum class OutSemantic : uint8_t {
     PointSize,
     RenderTarget,
     Depth,
+    Stencil,
     SampleMask,
     ClipDistance,
     CullDistance,
@@ -411,7 +414,8 @@ struct MetallibSlice {
 NVAirStatus parse_metallib_container(const uint8_t *data,
                                      size_t size,
                                      std::vector<MetallibSlice> &out_slices,
-                                     std::string &out_err);
+                                     std::string &out_err,
+                                     bool compute_hashes = false);
 
 NVAirStatus parse_llvm_bitcode(const uint8_t *data, size_t size, AirModule &out_mod, std::string &out_err);
 
@@ -476,6 +480,10 @@ void compute_compile_cache_key(uint8_t sm,
 bool cache_load_record(const char *cache_dir, const uint8_t key[32], CacheRecord &out_rec);
 
 bool cache_store_record(const char *cache_dir, const uint8_t key[32], const CacheRecord &rec);
+
+std::shared_ptr<const CacheRecord> cache_mem_lookup(const uint8_t key[32]);
+
+void cache_mem_insert(const uint8_t key[32], std::shared_ptr<const CacheRecord> rec);
 
 bool cache_serialize_record(const uint8_t key[32], const CacheRecord &rec, std::vector<uint8_t> &out_blob);
 

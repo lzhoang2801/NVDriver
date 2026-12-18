@@ -28,10 +28,12 @@ struct ResultHolder {
     std::vector<uint8_t> rodata;
     std::string asm_str;
     std::string nir_str;
+    std::shared_ptr<const CacheRecord> cached_rec;
 };
 
 struct LinkedAirUnit {
     std::string name;
+    std::string entry_name;
     uint64_t function_id = 0;
     AirModule mod;
     NVAirCompileOptions opts {};
@@ -88,15 +90,17 @@ struct FixedCbufReads {
     uint8_t bank[NV_ROOT_CBUF_MAX_BUFFERS];
     uint32_t span[NV_ROOT_CBUF_MAX_BUFFERS];
 
-    void lower(nir_shader *nir, const NVAirReflection &refl);
+    bool lower(nir_shader *nir, const NVAirReflection &refl);
     void apply(NVAirReflection &refl) const;
 };
 
 void nvair_opt_predicate_zero_loads(nir_shader *shader, const NVAirReflection &refl, const FixedCbufReads &reads);
+bool nvair_opt_bounds_check_frag_global_loads(nir_shader *nir);
 void nvair_opt_conditional_accumulations(nir_shader *shader);
 void nvair_opt_pipeline_tiles(nir_shader *shader);
 void nvair_opt_strip_mine_loops(nir_shader *nir);
 void nvair_mark_dont_unroll_barrier_loops(nir_shader *nir);
+bool nvair_opt_safe_length_and_sfu_if(nir_shader *nir);
 bool nir_has_loops(const nir_shader *nir);
 void split_64bit_phis_to_u32(nir_shader *nir);
 bool nvair_opt_fuse_dp4a(nir_shader *nir);
@@ -104,6 +108,7 @@ bool nvair_opt_canonicalize_disjoint_ior_addr(nir_shader *nir);
 bool nvair_opt_fold_ldsm_movm(nir_shader *nir);
 bool nvair_opt_fuse_hmma_m16(nir_shader *nir);
 bool nvair_opt_fuse_hmma_k16(nir_shader *nir);
+bool nvair_guard_zero_normalize(nir_shader *nir);
 
 bool lower_nvair_sysval_intrin(nir_builder *b, nir_intrinsic_instr *intrin, void *cb_data);
 ResultHolder *alloc_error_result(NVAirStatus st, uint8_t sm, const std::string &err);

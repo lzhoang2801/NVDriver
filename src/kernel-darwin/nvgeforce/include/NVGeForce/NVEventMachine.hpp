@@ -35,9 +35,11 @@ private:
         void expire(uint32_t current);
         ForcedInterval *reserve(uint32_t current);
         bool contains(uint32_t stamp) const;
+        bool isEmpty() const;
     };
     IOLock *_forceLock = nullptr;
     mutable ForcedHistory _forced[kMaxTrackedStamps] {};
+    mutable uint64_t _forcedSlotMask[2] {};
     uint64_t _waiterMask[2] {};
 
 public:

@@ -41,7 +41,9 @@ static enum pipe_format mtl_to_pipe_format(uint64_t fmt) {
     case 30:
         return PIPE_FORMAT_R8G8_UNORM;
     case 31:
-        return PIPE_FORMAT_R8G8_UNORM;
+        // Promote RG8Unorm_sRGB to hardware-native R8G8B8A8_SRGB with RG01 TIC swizzle
+        // and 2B<->4B CPU/blit conversion so sRGB EOTF/OETF and blending run in hardware.
+        return PIPE_FORMAT_R8G8B8A8_SRGB;
     case 32:
         return PIPE_FORMAT_R8G8_SNORM;
     case 33:
@@ -158,6 +160,11 @@ static enum pipe_format mtl_to_pipe_format(uint64_t fmt) {
     case 153:
         return PIPE_FORMAT_BPTC_SRGBA;
 
+    case 240:
+        return PIPE_FORMAT_G8B8_G8R8_422_UNORM;
+    case 241:
+        return PIPE_FORMAT_B8G8_R8G8_422_UNORM;
+
     case 250:
         return PIPE_FORMAT_Z16_UNORM;
     case 252:
@@ -172,6 +179,13 @@ static enum pipe_format mtl_to_pipe_format(uint64_t fmt) {
         return PIPE_FORMAT_X32_S8X24_UINT;
     case 262:
         return PIPE_FORMAT_X24S8_UINT;
+
+    case 552: // MTLPixelFormatBGRA10_XR (64-bit, 10-bit biased XR in upper bits [15:6])
+    case 553: // MTLPixelFormatBGRA10_XR_sRGB
+        return PIPE_FORMAT_R16G16B16A16_UNORM;
+    case 554: // MTLPixelFormatBGR10_XR (32-bit 'w30r', 10-bit biased XR)
+    case 555: // MTLPixelFormatBGR10_XR_sRGB
+        return PIPE_FORMAT_B10G10R10A2_UNORM;
 
     default:
         return PIPE_FORMAT_NONE;
@@ -201,7 +215,8 @@ bool nvmtl_format_lookup_for_device(const NVMTLDeviceInfo *dev, uint64_t mtl_pix
     out->block_height = (uint8_t)desc->block.height;
     out->is_depth = util_format_has_depth(desc);
     out->is_stencil = util_format_has_stencil(desc);
-    out->is_srgb = util_format_is_srgb(pf) || (mtl_pixel_format == 31u);
+    out->is_srgb = util_format_is_srgb(pf) || (mtl_pixel_format == 31u) || (mtl_pixel_format == 553u) ||
+                   (mtl_pixel_format == 555u);
     out->is_compressed = util_format_is_compressed(pf);
     out->is_integer = util_format_is_pure_integer(pf);
 

@@ -121,6 +121,17 @@ bool NVEventMachine::ForcedHistory::contains(uint32_t stamp) const {
     return false;
 }
 
+bool NVEventMachine::ForcedHistory::isEmpty() const {
+    for (auto *block = this; block; block = block->older) {
+        for (const auto &range : block->ranges) {
+            if (range.low != range.high) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 bool NVEventMachine::isEventHardwareComplete(const IOAccelEvent *event) const {
     if (!event) {
         return true;
@@ -145,14 +156,24 @@ bool NVEventMachine::isEventHardwareComplete(const IOAccelEvent *event) const {
         }
         const uint32_t target = static_cast<uint32_t>(pair >> 32);
         const auto *slot = reinterpret_cast<volatile uint32_t *>(base + offset);
-        NVScopedLock guard(_forceLock);
         const uint32_t current = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
         if (static_cast<int32_t>(target - current) > 0) {
             return false;
         }
-        _forced[index].expire(current);
-        if (_forced[index].contains(target)) {
-            return false;
+        // Fast lock-free path when this stamp slot has no active forced-advance intervals.
+        const uint64_t slotBit = 1ULL << (index & 63U);
+        if ((__atomic_load_n(&_forcedSlotMask[index >> 6], __ATOMIC_ACQUIRE) & slotBit) != 0ULL) {
+            NVScopedLock guard(_forceLock);
+            const uint32_t lockedCur = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+            if (static_cast<int32_t>(target - lockedCur) > 0) {
+                return false;
+            }
+            _forced[index].expire(lockedCur);
+            if (_forced[index].isEmpty()) {
+                __atomic_fetch_and(&_forcedSlotMask[index >> 6], ~slotBit, __ATOMIC_RELEASE);
+            } else if (_forced[index].contains(target)) {
+                return false;
+            }
         }
     }
     return true;
@@ -180,6 +201,10 @@ bool NVEventMachine::advanceStampSlotToAtLeast(int stampIndex, uint32_t targetSt
             auto *next = _forced[stampIndex].reserve(cur);
             const auto saved = *next;
             next->high = targetStamp;
+            // Publish forced mask bit before updating the stamp slot so lock-free readers always observe it.
+            __atomic_fetch_or(&_forcedSlotMask[static_cast<uint32_t>(stampIndex) >> 6],
+                              1ULL << (static_cast<uint32_t>(stampIndex) & 63U),
+                              __ATOMIC_RELEASE);
             if (__atomic_compare_exchange_n(slot, &cur, targetStamp, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {
                 __asm__ __volatile__("sfence" ::: "memory");
                 break;

@@ -65,7 +65,8 @@ static NVAirStage map_mtlb_stage(uint8_t ftype) {
 NVAirStatus parse_metallib_container(const uint8_t *data,
                                      size_t size,
                                      std::vector<MetallibSlice> &out_slices,
-                                     std::string &out_err) {
+                                     std::string &out_err,
+                                     bool compute_hashes) {
     out_slices.clear();
     if (!data || size < 88) {
         out_err = "metallib buffer smaller than 88-byte header";
@@ -177,7 +178,7 @@ NVAirStatus parse_metallib_container(const uint8_t *data,
         slice.entry.bitcode_size = bc_len;
         slice.bitcode_ptr = data + slice.entry.bitcode_offset;
         slice.bitcode_size = static_cast<size_t>(bc_len);
-        if (!has_hash) {
+        if (compute_hashes && !has_hash) {
             nvair_sha256(slice.bitcode_ptr, slice.bitcode_size, slice.entry.sha256);
         }
         out_slices.push_back(slice);

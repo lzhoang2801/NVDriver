@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import Iterable
 
 ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_PATCH_DIR = ROOT / "src" / "userspace" / "nvair2nir" / "patches"
 IS_WINDOWS = platform.system() == "Windows"
 IS_MACOS = platform.system() == "Darwin"
 
@@ -553,8 +554,157 @@ def get_common_c_defines(is_windows: bool, is_macos: bool) -> list[str]:
     return defs
 
 
-def get_include_dirs(mesa: Path, gen: Path) -> list[Path]:
-    return [
+def _apply_patch_file(patch_path: Path, cwd: Path) -> None:
+    patch_bin = shutil.which("patch")
+    env = None
+    if patch_bin:
+        cmd = [patch_bin, "-p1", "--fuzz=0", "--batch", "-N", "-r", os.devnull, "-i", str(patch_path.resolve())]
+    else:
+        git_bin = shutil.which("git")
+        if not git_bin:
+            raise RuntimeError(f"Neither 'patch' nor 'git' found to apply {patch_path.name}")
+        cmd = [git_bin, "-c", "core.autocrlf=false", "apply", "--whitespace=nowarn", str(patch_path.resolve())]
+        env = os.environ.copy()
+        env.pop("GIT_DIR", None)
+        env.pop("GIT_WORK_TREE", None)
+        env["GIT_CEILING_DIRECTORIES"] = str(cwd.resolve().parent)
+    r = subprocess.run(cmd, cwd=str(cwd), env=env, capture_output=True, text=True)
+    if r.returncode != 0:
+        raise RuntimeError(f"Failed to apply Mesa patch {patch_path.name}:\n{r.stdout}\n{r.stderr}")
+
+
+def _validate_mesa_patch_rel(patch_name: str, rel: str) -> None:
+    if (
+        not rel
+        or "\\" in rel
+        or ".." in Path(rel).parts
+        or Path(rel).is_absolute()
+        or not rel.startswith("src/nouveau/compiler/")
+    ):
+        raise RuntimeError(
+            f"Mesa patch {patch_name} targets unsupported path '{rel}' (only src/nouveau/compiler/ is overlaid)"
+        )
+
+
+def stage_mesa_patches(mesa: Path, out_dir: Path, patch_dir: Path | None) -> tuple[Path, bool]:
+    """Stage src/nouveau/compiler patches into out_dir/patched-mesa without modifying upstream mesa/."""
+    orig_nak = mesa / "src" / "nouveau" / "compiler"
+    overlay = out_dir / "patched-mesa"
+    if patch_dir is None:
+        if overlay.exists():
+            shutil.rmtree(overlay)
+            invalidate_nak_outputs(out_dir)
+            print("[mesa-nak] cleared stale patch overlay (building unmodified Mesa)", flush=True)
+            return orig_nak, True
+        return orig_nak, False
+    if not patch_dir.is_dir():
+        raise RuntimeError(f"Mesa patch directory not found: {patch_dir}")
+
+    patches = sorted(p for p in patch_dir.glob("*.patch") if p.is_file())
+    if not patches:
+        if overlay.exists():
+            shutil.rmtree(overlay)
+            invalidate_nak_outputs(out_dir)
+            print("[mesa-nak] cleared stale patch overlay (building unmodified Mesa)", flush=True)
+            return orig_nak, True
+        return orig_nak, False
+
+    touched: list[str] = []
+    seen: set[str] = set()
+    hasher = hashlib.sha256()
+    for p in patches:
+        raw = p.read_bytes()
+        hasher.update(p.name.encode("utf-8"))
+        hasher.update(b"\0")
+        hasher.update(raw)
+        hasher.update(b"\0")
+        prev_was_minus = False
+        for line in raw.decode("utf-8").splitlines():
+            if line.startswith("--- "):
+                old_raw = line[4:].split("\t", 1)[0].strip()
+                if old_raw != "/dev/null":
+                    if not old_raw.startswith("a/"):
+                        raise RuntimeError(f"Mesa patch {p.name} has unsupported header line: {line}")
+                    _validate_mesa_patch_rel(p.name, old_raw[2:])
+                prev_was_minus = True
+                continue
+            if prev_was_minus and line.startswith("+++ "):
+                prev_was_minus = False
+                new_raw = line[4:].split("\t", 1)[0].strip()
+                if new_raw == "/dev/null":
+                    raise RuntimeError(f"Mesa patch {p.name} deletes files (unsupported by overlay)")
+                if not new_raw.startswith("b/"):
+                    raise RuntimeError(f"Mesa patch {p.name} has unsupported header line: {line}")
+                rel = new_raw[2:]
+                _validate_mesa_patch_rel(p.name, rel)
+                if rel not in seen:
+                    seen.add(rel)
+                    touched.append(rel)
+                continue
+            prev_was_minus = False
+
+    for rel in sorted(touched):
+        orig = mesa / rel
+        if not orig.is_file():
+            raise RuntimeError(f"Mesa patch target missing: {orig}")
+
+    # Hash the full copied src/nouveau/compiler tree so upstream edits to untouched files refresh the overlay.
+    ignore_suffixes = (".pyc", ".orig", ".rej")
+    for src_file in sorted(p for p in orig_nak.rglob("*") if p.is_file()):
+        rel_parts = src_file.relative_to(orig_nak).parts
+        if "__pycache__" in rel_parts or src_file.name == ".DS_Store" or src_file.name.endswith(ignore_suffixes):
+            continue
+        hasher.update("/".join(rel_parts).encode("utf-8"))
+        hasher.update(b"\0")
+        hasher.update(hashlib.sha256(src_file.read_bytes()).digest())
+
+    digest = hasher.hexdigest()
+    stamp = overlay / ".stamp"
+    staged_nak = overlay / "src" / "nouveau" / "compiler"
+    if (
+        stamp.is_file()
+        and stamp.read_text(encoding="utf-8").strip() == digest
+        and all((overlay / rel).is_file() for rel in touched)
+    ):
+        return staged_nak, False
+
+    if overlay.exists():
+        shutil.rmtree(overlay)
+    shutil.copytree(
+        orig_nak,
+        staged_nak,
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".DS_Store", "*.orig", "*.rej"),
+    )
+    for p in patches:
+        _apply_patch_file(p, overlay)
+    invalidate_nak_outputs(out_dir)
+    stamp.write_text(digest, encoding="utf-8")
+    print(f"[mesa-nak] applied {len(patches)} Mesa patch(es) ({len(touched)} file(s)) -> {overlay}", flush=True)
+    return staged_nak, True
+
+
+def invalidate_nak_outputs(out_dir: Path) -> None:
+    for rel in (
+        "obj/nak",
+        "gen/nouveau/compiler",
+        "libnak.a",
+        "libnak_rs.a",
+        "rust/target/libnak_latencies.rlib",
+        "rust/target/libnak_bindings.rlib",
+    ):
+        p = out_dir / rel
+        if p.is_dir():
+            shutil.rmtree(p)
+        elif p.exists():
+            p.unlink()
+    host_dir = out_dir / "rust" / "host"
+    if host_dir.is_dir():
+        for p in host_dir.glob("*nak_ir_proc*"):
+            p.unlink()
+
+
+def get_include_dirs(mesa: Path, gen: Path, nak_dir: Path | None = None) -> list[Path]:
+    dirs = [
         gen,
         gen / "util",
         gen / "util" / "format",
@@ -564,6 +714,10 @@ def get_include_dirs(mesa: Path, gen: Path) -> list[Path]:
         gen / "nouveau" / "headers",
         gen / "nouveau" / "nil",
         mesa / "include",
+    ]
+    if nak_dir is not None and nak_dir != (mesa / "src" / "nouveau" / "compiler"):
+        dirs.append(nak_dir.parents[1])
+    dirs.extend([
         mesa / "src",
         mesa / "src" / "util",
         mesa / "src" / "util" / "format",
@@ -572,9 +726,10 @@ def get_include_dirs(mesa: Path, gen: Path) -> list[Path]:
         mesa / "src" / "compiler" / "rust",
         mesa / "src" / "nouveau" / "headers",
         mesa / "src" / "nouveau" / "headers" / "nvidia" / "classes",
-        mesa / "src" / "nouveau" / "compiler",
+        nak_dir if nak_dir is not None else (mesa / "src" / "nouveau" / "compiler"),
         mesa / "src" / "nouveau" / "nil",
-    ]
+    ])
+    return dirs
 
 
 def generate_mesa_sources(
@@ -583,8 +738,10 @@ def generate_mesa_sources(
     tc: dict[str, str],
     c_defines: list[str],
     clang_target_args: list[str],
+    nak_dir: Path | None = None,
 ) -> dict[str, object]:
-    """Run all unmodified Mesa Python, bindgen, and cbindgen generators."""
+    """Run Mesa Python, bindgen, and cbindgen generators (using staged nak_dir when patched)."""
+    nak_root = nak_dir if nak_dir is not None else (mesa / "src/nouveau/compiler")
     py = sys.executable
     env: dict[str, str] = tc["env"]  # type: ignore[assignment]
     bindgen = tc["bindgen"]
@@ -858,24 +1015,30 @@ def generate_mesa_sources(
         )
 
     # 5. NAK latencies & nak_nir_algebraic.c
-    lat_src = mesa / "src/nouveau/compiler/latencies"
+    lat_src = nak_root / "latencies"
     lat_gen = gen / "nouveau/compiler/latencies"
     lat_sms = parse_meson_latencies(lat_src / "meson.build")
+    lat_gen_py = lat_src / "lat_rs_gen.py"
     for sm, csvs in lat_sms.items():
         out_sm_rs = lat_gen / (sm + ".rs")
-        if not out_sm_rs.is_file():
+        csv_paths = [lat_src / sm / c for c in csvs]
+        stale = (not out_sm_rs.is_file()) or any(
+            dep.stat().st_mtime > out_sm_rs.stat().st_mtime for dep in [lat_gen_py] + csv_paths
+        )
+        if stale:
             run_checked(
-                [py, str(lat_src / "lat_rs_gen.py")]
-                + [str(lat_src / sm / c) for c in csvs]
+                [py, str(lat_gen_py)]
+                + [str(cp) for cp in csv_paths]
                 + ["-p", str(nvh_src), "--out-rs", str(out_sm_rs), "--sm", sm],
                 env=env,
             )
     lat_lib_rs = lat_gen / "lib.rs"
-    if not lat_lib_rs.is_file():
+    lib_gen_py = lat_src / "lib_rs_gen.py"
+    if (not lat_lib_rs.is_file()) or lib_gen_py.stat().st_mtime > lat_lib_rs.stat().st_mtime:
         run_checked(
             [
                 py,
-                str(lat_src / "lib_rs_gen.py"),
+                str(lib_gen_py),
                 "-p",
                 str(nvh_src),
                 "--out-rs",
@@ -886,11 +1049,12 @@ def generate_mesa_sources(
         )
 
     nak_alg_c = gen / "nouveau/compiler/nak_nir_algebraic.c"
-    if not nak_alg_c.is_file():
+    nak_alg_py = nak_root / "nak_nir_algebraic.py"
+    if (not nak_alg_c.is_file()) or nak_alg_py.stat().st_mtime > nak_alg_c.stat().st_mtime:
         run_checked(
             [
                 py,
-                str(mesa / "src/nouveau/compiler/nak_nir_algebraic.py"),
+                str(nak_alg_py),
                 "-p",
                 str(nir_dir),
                 "--out",
@@ -1010,7 +1174,17 @@ def generate_mesa_sources(
 
     nak_bindings_rs = gen / "nouveau/compiler/nak_bindings.rs"
     if not nak_bindings_rs.is_file():
-        cmd = [bindgen, str(mesa / "src/nouveau/compiler/nak_private.h")] + bindgen_base_args + [
+        nak_inc_flags = ["-I" + str(d) for d in get_include_dirs(mesa, gen, nak_root)]
+        nak_bindgen_clang_args = clang_target_args + c_defines + ["-DMESA_BINDGEN=1"] + nak_inc_flags
+        if IS_WINDOWS and tc.get("mingw_root"):
+            mingw_inc = Path(tc["mingw_root"]) / "x86_64-w64-mingw32" / "include"
+            if mingw_inc.is_dir():
+                nak_bindgen_clang_args.extend(["-isystem", str(mingw_inc)])
+        elif IS_WINDOWS and env.get("INCLUDE"):
+            for inc in env["INCLUDE"].split(os.pathsep):
+                if inc:
+                    nak_bindgen_clang_args.extend(["-isystem", str(inc)])
+        cmd = [bindgen, str(nak_root / "nak_private.h")] + bindgen_base_args + [
             "--raw-line",
             "use compiler::bindings::*;",
             "--allowlist-type",
@@ -1036,7 +1210,7 @@ def generate_mesa_sources(
         for t in COMPILER_BINDING_TYPES:
             cmd.extend(["--blocklist-type", t])
         cmd.append("--")
-        cmd.extend(bindgen_clang_args)
+        cmd.extend(nak_bindgen_clang_args)
         run_checked(cmd, env=env)
 
     nil_bindings_rs = gen / "nouveau/nil/nil_bindings.rs"
@@ -1155,7 +1329,9 @@ def build_rust_crates(
     gen_info: dict[str, object],
     config: str,
     target_triple: str | None,
+    nak_dir: Path | None = None,
 ) -> Path:
+    nak_root = nak_dir if nak_dir is not None else (mesa / "src/nouveau/compiler")
     rustc = tc["rustc"]
     env: dict[str, str] = tc["env"]  # type: ignore[assignment]
     host_dir = rust_out / "host"
@@ -1323,7 +1499,7 @@ def build_rust_crates(
     rustc_cmd(
         "nak_ir_proc",
         "proc-macro",
-        mesa / "src/nouveau/compiler/nak/ir_proc.rs",
+        nak_root / "nak/ir_proc.rs",
         pm_nak_ir_proc,
         "2021",
         [
@@ -1403,6 +1579,9 @@ def build_rust_crates(
     )
 
     r_lat = tgt_dir / "libnak_latencies.rlib"
+    lat_gen_files = list((gen / "nouveau/compiler/latencies").glob("*.rs"))
+    if r_lat.is_file() and any(p.stat().st_mtime > r_lat.stat().st_mtime for p in lat_gen_files):
+        r_lat.unlink()
     rustc_cmd(
         "nak_latencies",
         "rlib",
@@ -1438,7 +1617,7 @@ def build_rust_crates(
         pm_paste,
         pm_util_proc,
         pm_nak_ir_proc,
-    ] + list((mesa / "src/nouveau/compiler/nak").glob("*.rs"))
+    ] + list((nak_root / "nak").glob("*.rs"))
     nak_uptodate = (not force_target_rebuild) and out_nak_rs.is_file() and all(
         p.is_file() and out_nak_rs.stat().st_mtime >= p.stat().st_mtime for p in nak_deps
     )
@@ -1469,7 +1648,7 @@ def build_rust_crates(
                 "--extern", "nak_bindings=" + str(r_nak_bind),
                 "--extern", "nak_ir_proc=" + str(pm_nak_ir_proc),
                 "--extern", "nak_latencies=" + str(r_lat),
-                str(mesa / "src/nouveau/compiler/nak/lib.rs"),
+                str(nak_root / "nak/lib.rs"),
                 "-o",
                 str(out_nak_rs),
             ]
@@ -1555,6 +1734,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--bindgen", default=None)
     ap.add_argument("--cbindgen", default=None)
     ap.add_argument("--jobs", type=int, default=os.cpu_count() or 4)
+    ap.add_argument(
+        "--patch-dir",
+        default=os.environ.get("MESA_PATCH_DIR", str(DEFAULT_PATCH_DIR) if DEFAULT_PATCH_DIR.is_dir() else ""),
+        help="Directory of *.patch files overlaid onto src/nouveau/compiler/ (empty to disable)",
+    )
     args = ap.parse_args(argv)
 
     mesa = detect_mesa_dir(args)
@@ -1592,9 +1776,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.config == "Release":
         c_defines.append("-DNDEBUG")
 
+    patch_dir = Path(args.patch_dir).resolve() if args.patch_dir else None
+    nak_dir, _ = stage_mesa_patches(mesa, out_dir, patch_dir)
+
     crates = fetch_and_extract_crates(mesa, crates_dir)
     gen = out_dir / "gen"
-    gen_info = generate_mesa_sources(mesa, gen, tc, c_defines, clang_target_args)
+    gen_info = generate_mesa_sources(mesa, gen, tc, c_defines, clang_target_args, nak_dir=nak_dir)
 
     inc_flags = ["-I" + str(d) for d in get_include_dirs(mesa, gen)]
     opt_c = ["-O2"] if args.config == "Release" else ["-O0", "-g"]
@@ -1722,19 +1909,30 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     # 4. libnak.a (NAK C NIR lowering passes)
-    nak_meson = (mesa / "src/nouveau/compiler/meson.build").read_text(encoding="utf-8")
+    nak_meson = (nak_dir / "meson.build").read_text(encoding="utf-8")
     nak_srcs: list[tuple[Path, list[str]]] = []
     for f in parse_meson_string_list(nak_meson, "libnak_c_files", files_call=True):
         if f.endswith(".c"):
-            nak_srcs.append((mesa / "src/nouveau/compiler" / f, []))
+            nak_srcs.append((nak_dir / f, []))
     nak_srcs.append((gen_info["nak_alg_c"], []))  # type: ignore[arg-type]
+    nak_inc_flags = ["-I" + str(d) for d in get_include_dirs(mesa, gen, nak_dir)]
+    nak_c_flags = (
+        clang_target_args
+        + cpu_c_flags
+        + ["-std=gnu11"]
+        + opt_c
+        + common_warn_suppress
+        + c_defines
+        + nak_inc_flags
+        + (["-fms-extensions"] if IS_WINDOWS else [])
+    )
     compile_c_archive(
         "nak",
         nak_srcs,
         out_dir / "libnak.a",
         out_dir / "obj/nak",
         tc,
-        base_c_flags,
+        nak_c_flags,
         base_cxx_flags,
         args.jobs,
     )
@@ -1750,6 +1948,7 @@ def main(argv: list[str] | None = None) -> int:
         gen_info,
         args.config,
         target_triple,
+        nak_dir=nak_dir,
     )
 
     print("[mesa-nak] ALL Mesa NIR + NAK artifacts ready in {}".format(out_dir), flush=True)

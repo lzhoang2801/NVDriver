@@ -7,10 +7,31 @@
 
 #include "nvair_internal.hpp"
 
+#include <algorithm>
 #include <cstring>
 #include <unordered_set>
 
 namespace nvair {
+
+static uint32_t count_agg_leaves(const AirModule &mod, uint32_t ty_id, int depth = 0) {
+    if (depth > 16 || ty_id >= mod.types.size()) {
+        return 1u;
+    }
+    const AirType &t = mod.types[ty_id];
+    if (t.kind == TypeKind::Struct) {
+        uint32_t total = 0u;
+        for (uint32_t fty : t.fields) {
+            total += count_agg_leaves(mod, fty, depth + 1);
+        }
+        return std::max<uint32_t>(1u, total);
+    }
+    if (t.kind == TypeKind::Array) {
+        const uint64_t elem_leaves = count_agg_leaves(mod, t.elem_type, depth + 1);
+        const uint64_t total = std::max<uint64_t>(1u, t.num_elems * elem_leaves);
+        return static_cast<uint32_t>(std::min<uint64_t>(total, 64u));
+    }
+    return 1u;
+}
 
 static const AirMetadata *resolve_md_1based(const AirModule &mod, uint32_t ref) {
     if (ref == 0 || ref > mod.metadata.size()) {
@@ -326,6 +347,12 @@ static void parse_arg_tuple(const AirModule &mod, const AirMetadata &tup, AirArg
             desc.semantic = ArgSemantic::BarycentricCoord;
         } else if (tag == "air.render_target_array_index") {
             desc.semantic = ArgSemantic::Layer;
+        } else if (tag == "air.render_target" || tag == "air.color") {
+            desc.semantic = ArgSemantic::ColorInput;
+            uint64_t rt = 0;
+            if (i < tup.operands.size() && md_as_u64(mod, tup.operands[i], rt)) {
+                ++i;
+            }
         } else if (tag == "air.viewport_array_index") {
             desc.semantic = ArgSemantic::ViewportIndex;
         } else if (tag == "air.buffer_size") {
@@ -491,6 +518,8 @@ static void parse_output_tuple(const AirModule &mod, const AirMetadata &tup, uin
                 }
                 ++i;
             }
+        } else if (tag == "air.stencil") {
+            desc.semantic = OutSemantic::Stencil;
         } else if (tag == "air.sample_mask") {
             desc.semantic = OutSemantic::SampleMask;
         } else if (tag == "air.clip_distance") {
@@ -589,6 +618,15 @@ static NVAirStatus parse_stage_entries(const AirModule &mod,
         if (entry_md->operands.size() > 1) {
             const AirMetadata *out_list = resolve_md_1based(mod, entry_md->operands[1]);
             if (out_list && out_list->kind == MdKind::Tuple) {
+                const AirFunction &fn = mod.functions[fn_idx];
+                const AirType *ret_struct = nullptr;
+                if (fn.func_type_id < mod.types.size()) {
+                    const AirType &ft = mod.types[fn.func_type_id];
+                    if (ft.kind == TypeKind::Function && ft.ret_type < mod.types.size() &&
+                        mod.types[ft.ret_type].kind == TypeKind::Struct) {
+                        ret_struct = &mod.types[ft.ret_type];
+                    }
+                }
                 std::unordered_set<uint32_t> explicit_out_locs;
                 for (uint32_t oi = 0; oi < out_list->operands.size(); ++oi) {
                     const AirMetadata *ot = resolve_md_1based(mod, out_list->operands[oi]);
@@ -597,18 +635,42 @@ static NVAirStatus parse_stage_entries(const AirModule &mod,
                     }
                     AirOutDesc od;
                     parse_output_tuple(mod, *ot, oi, od);
-                    if (od.semantic == OutSemantic::UserOutput && od.has_explicit_location) {
-                        explicit_out_locs.insert(od.user_loc);
-                    }
                     ep.outputs.push_back(std::move(od));
                 }
+                const bool ret_matches_outputs =
+                    (ret_struct != nullptr && ret_struct->fields.size() == ep.outputs.size());
+                std::vector<uint32_t> out_leaf_counts(ep.outputs.size(), 1u);
+                for (size_t oi = 0; oi < ep.outputs.size(); ++oi) {
+                    if (ret_matches_outputs) {
+                        out_leaf_counts[oi] = count_agg_leaves(mod, ret_struct->fields[oi]);
+                    }
+                    const AirOutDesc &od = ep.outputs[oi];
+                    if (od.semantic == OutSemantic::UserOutput && od.has_explicit_location) {
+                        for (uint32_t k = 0u; k < out_leaf_counts[oi]; ++k) {
+                            explicit_out_locs.insert(od.user_loc + k);
+                        }
+                    }
+                }
                 uint32_t user_loc_counter = 0;
-                for (auto &od : ep.outputs) {
+                for (size_t oi = 0; oi < ep.outputs.size(); ++oi) {
+                    auto &od = ep.outputs[oi];
                     if (od.semantic == OutSemantic::UserOutput && !od.has_explicit_location && !od.attr_name.empty()) {
-                        while (explicit_out_locs.count(user_loc_counter)) {
+                        const uint32_t nleaves = out_leaf_counts[oi];
+                        for (;;) {
+                            bool free_span = true;
+                            for (uint32_t k = 0u; k < nleaves; ++k) {
+                                if (explicit_out_locs.count(user_loc_counter + k)) {
+                                    free_span = false;
+                                    break;
+                                }
+                            }
+                            if (free_span) {
+                                break;
+                            }
                             ++user_loc_counter;
                         }
-                        od.user_loc = user_loc_counter++;
+                        od.user_loc = user_loc_counter;
+                        user_loc_counter += nleaves;
                     }
                 }
             }
@@ -618,7 +680,9 @@ static NVAirStatus parse_stage_entries(const AirModule &mod,
         if (entry_md->operands.size() > 2) {
             const AirMetadata *in_list = resolve_md_1based(mod, entry_md->operands[2]);
             if (in_list && in_list->kind == MdKind::Tuple) {
+                const AirFunction &fn = mod.functions[fn_idx];
                 std::unordered_set<uint32_t> explicit_in_locs;
+                std::vector<uint32_t> in_leaf_counts;
                 for (uint32_t ai = 0; ai < in_list->operands.size(); ++ai) {
                     const AirMetadata *at = resolve_md_1based(mod, in_list->operands[ai]);
                     if (!at || at->kind != MdKind::Tuple) {
@@ -627,21 +691,27 @@ static NVAirStatus parse_stage_entries(const AirModule &mod,
                     AirArgDesc ad;
                     ad.arg_index = ai;
                     parse_arg_tuple(mod, *at, ad, &ep);
-                    if (ad.semantic == ArgSemantic::StageInput && ad.has_explicit_location) {
-                        explicit_in_locs.insert(ad.user_loc);
-                    }
-                    // Infer address space from argument pointer type if metadata omitted it.
-                    const AirFunction &fn = mod.functions[fn_idx];
-                    if (ad.address_space == 0 && ad.arg_index < fn.arg_vals.size()) {
+                    uint32_t nleaves = 1u;
+                    if (ad.arg_index < fn.arg_vals.size()) {
                         const AirValue *av = get_value(mod, &fn, fn.arg_vals[ad.arg_index]);
                         if (av) {
-                            ad.address_space = av->addrspace;
-                            if (ad.address_space == 0 && av->type_id < mod.types.size()) {
-                                const AirType &at_ty = mod.types[av->type_id];
-                                if (at_ty.kind == TypeKind::Pointer || at_ty.kind == TypeKind::OpaquePointer) {
-                                    ad.address_space = at_ty.addrspace;
+                            if (ad.semantic == ArgSemantic::StageInput) {
+                                nleaves = count_agg_leaves(mod, av->type_id);
+                            }
+                            if (ad.address_space == 0) {
+                                ad.address_space = av->addrspace;
+                                if (ad.address_space == 0 && av->type_id < mod.types.size()) {
+                                    const AirType &at_ty = mod.types[av->type_id];
+                                    if (at_ty.kind == TypeKind::Pointer || at_ty.kind == TypeKind::OpaquePointer) {
+                                        ad.address_space = at_ty.addrspace;
+                                    }
                                 }
                             }
+                        }
+                    }
+                    if (ad.semantic == ArgSemantic::StageInput && ad.has_explicit_location) {
+                        for (uint32_t k = 0u; k < nleaves; ++k) {
+                            explicit_in_locs.insert(ad.user_loc + k);
                         }
                     }
                     if (ad.semantic == ArgSemantic::Buffer && ad.address_space == 3u) {
@@ -650,14 +720,28 @@ static NVAirStatus parse_stage_entries(const AirModule &mod,
                         ad.address_space = 1u;
                     }
                     ep.args.push_back(std::move(ad));
+                    in_leaf_counts.push_back(nleaves);
                 }
                 uint32_t frag_in_loc = 0;
-                for (auto &ad : ep.args) {
+                for (size_t i = 0; i < ep.args.size(); ++i) {
+                    auto &ad = ep.args[i];
                     if (ad.semantic == ArgSemantic::StageInput && !ad.has_explicit_location && !ad.attr_name.empty()) {
-                        while (explicit_in_locs.count(frag_in_loc)) {
+                        const uint32_t nleaves = in_leaf_counts[i];
+                        for (;;) {
+                            bool free_span = true;
+                            for (uint32_t k = 0u; k < nleaves; ++k) {
+                                if (explicit_in_locs.count(frag_in_loc + k)) {
+                                    free_span = false;
+                                    break;
+                                }
+                            }
+                            if (free_span) {
+                                break;
+                            }
                             ++frag_in_loc;
                         }
-                        ad.user_loc = frag_in_loc++;
+                        ad.user_loc = frag_in_loc;
+                        frag_in_loc += nleaves;
                     }
                 }
 

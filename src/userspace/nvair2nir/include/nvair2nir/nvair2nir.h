@@ -234,6 +234,8 @@ typedef struct NVAirFunctionConstant {
     uint32_t index;
     uint32_t byte_size;
     uint8_t data[16];
+    uint8_t is_named;
+    char name[64];
 } NVAirFunctionConstant;
 
 typedef struct NVAirLinkedFunction {
@@ -243,6 +245,7 @@ typedef struct NVAirLinkedFunction {
     const NVAirFunctionConstant *function_constants;
     uint32_t num_function_constants;
     uint64_t function_id;
+    const char *entry_name;
 } NVAirLinkedFunction;
 
 typedef struct NVAirStageIO NVAirStageIO;
@@ -268,6 +271,8 @@ typedef struct NVAirCompileOptions {
     bool skip_cache;
     bool nonuniform_dispatch;
     bool opencl_mode;
+    bool disable_unwritten_readonly_opt;
+    uint8_t max_buffer_align;
     const char *cache_dir;
 } NVAirCompileOptions;
 
@@ -308,6 +313,7 @@ typedef struct NVAirInlineSampler {
     uint8_t border_color;
     uint8_t max_anisotropy;
     bool normalized_coords;
+    uint8_t compare_func;
     float lod_min_clamp;
     float lod_max_clamp;
 } NVAirInlineSampler;
@@ -333,7 +339,12 @@ typedef struct NVAirReflection {
     uint8_t num_hw_cbufs;
     uint8_t hw_cbuf_slots[NV_MAX_HW_CBUFS];
     uint16_t max_threads_per_threadgroup;
+    uint8_t hw_cbuf_only_bits;
     uint32_t hw_cbuf_max_bytes[NV_MAX_HW_CBUFS];
+    // Fragment-stage bitmask of root texture slots whose only texel reads in the shader
+    // are 2D non-array txf fetches at exact int2/uint2(frag_pos.xy) LOD 0 (no offset or
+    // untraceable handle reads), allowing barrier-synchronized in-place RT self-sampling.
+    uint64_t same_pixel_tex_mask[2];
 } NVAirReflection;
 
 static inline uint32_t nvair_workgroup_threads(uint64_t x, uint64_t y, uint64_t z) {
@@ -470,6 +481,14 @@ typedef enum NVAirBuiltinShader {
     NVAIR_BUILTIN_MSAA_DEPTH_RESOLVE_FS = 7,
     NVAIR_BUILTIN_BUFFER_COPY_CS = 8,
     NVAIR_BUILTIN_BUFFER_FILL_CS = 9,
+    NVAIR_BUILTIN_TEX_COPY_F32_FS = 10,
+    NVAIR_BUILTIN_TEX_COPY_U32_FS = 11,
+    NVAIR_BUILTIN_TEX_COPY_I32_FS = 12,
+    NVAIR_BUILTIN_XR_UNPACK_FS = 13,
+    NVAIR_BUILTIN_XR_PACK_FS = 14,
+    NVAIR_BUILTIN_TEX_COPY_2D_F32_CS = 15,
+    NVAIR_BUILTIN_TEX_COPY_2D_U32_CS = 16,
+    NVAIR_BUILTIN_TEX_COPY_2D_I32_CS = 17,
 } NVAirBuiltinShader;
 
 NVAIR_API NVAirStatus nvair_compile_builtin_shader(NVAirCompiler *compiler,
@@ -530,6 +549,34 @@ NVAIR_API NVAirStatus nvair_reflect_arg_buffer(const void *data,
                                                uint32_t buffer_index,
                                                NVAirArgBufferReflection **out_reflection);
 NVAIR_API void nvair_arg_buffer_reflection_destroy(NVAirArgBufferReflection *refl);
+
+#define NVAIR_MAX_STITCHABLE_ARGS 32u
+
+typedef struct NVAirStitchableParam {
+    char name[64];
+    char struct_name[128];
+    uint32_t data_type;
+    uint32_t access;
+    uint32_t index;
+    uint32_t addr_space;
+    uint32_t tex_type;
+    uint32_t tex_data_type;
+    uint32_t tex_access;
+    uint32_t array_len;
+    bool is_depth_texture;
+} NVAirStitchableParam;
+
+typedef struct NVAirStitchableReflection {
+    NVAirStitchableParam return_type;
+    NVAirStitchableParam args[NVAIR_MAX_STITCHABLE_ARGS];
+    uint32_t num_args;
+} NVAirStitchableReflection;
+
+NVAIR_API NVAirStatus nvair_reflect_stitchable_function(const void *data,
+                                                        size_t size,
+                                                        bool is_metallib,
+                                                        const char *entry_name,
+                                                        NVAirStitchableReflection *out_reflection);
 
 NVAIR_API void nvair_sha256(const void *data, size_t size, uint8_t out_hash[32]);
 

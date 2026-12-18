@@ -1,0 +1,28 @@
+From 4d86f6adabb6ae07638a6dc786edc61548774b7d Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Anh=20T=C3=A0i?= <263092882+xnpty@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 01:03:20 +0700
+Subject: [PATCH 1/5] rm: timer: clear pOSTmrCBdata after destroying OS timer
+
+Prevents a double-destroy fault in `nv_destroy_nano_timer` on a stale/freed
+handle when retry paths invoke `kfspCleanupBootState` twice.
+
+Base OGKM commit: e6a2e01579fbbd1ca2ed43fef2ee2589e9bd8bd9
+---
+ src/nvidia/src/kernel/gpu/timer/timer_ostimer.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/src/nvidia/src/kernel/gpu/timer/timer_ostimer.c b/src/nvidia/src/kernel/gpu/timer/timer_ostimer.c
+index 3de11f8..d54e935 100644
+--- a/src/nvidia/src/kernel/gpu/timer/timer_ostimer.c
++++ b/src/nvidia/src/kernel/gpu/timer/timer_ostimer.c
+@@ -224,6 +224,10 @@ NV_STATUS tmrEventDestroyOSTimer_OSTIMER
+     {
+         // Cancel the callback of OS timer
+         status = osDestroyNanoTimer(pGpu->pOsGpuInfo, pTmrEvent->super.pOSTmrCBdata);
++        // Clear the handle after destroying it — a second destroy of the
++        // same event (retry paths call kfspCleanupBootState twice) otherwise
++        // faults in nv_destroy_nano_timer on the freed/stale handle.
++        pTmrEvent->super.pOSTmrCBdata = NULL;
+         pTmrEvent->super.flags &= ~TMR_FLAG_OS_TIMER_QUEUED;
+     }
+     else

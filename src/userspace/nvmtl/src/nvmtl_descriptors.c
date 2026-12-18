@@ -275,7 +275,12 @@ static bool nvmtl_validate_nil_image_info(const struct nv_device_info *dev, cons
             return false;
         }
         if (info->explicit_row_stride_B != 0u) {
-            uint64_t min_row = (uint64_t)w * (uint64_t)util_format_get_blocksize(info->format.p_format);
+            uint64_t bw = (uint64_t)util_format_get_blockwidth(info->format.p_format);
+            if (bw == 0u) {
+                bw = 1u;
+            }
+            uint64_t min_row =
+                (((uint64_t)w + bw - 1ull) / bw) * (uint64_t)util_format_get_blocksize(info->format.p_format);
             if ((uint64_t)info->explicit_row_stride_B < min_row || (info->explicit_row_stride_B & 0x1fu) != 0u) {
                 return false;
             }
@@ -670,6 +675,14 @@ bool nvmtl_texture_pack_tic(const NVMTLDeviceInfo *dev,
                 nv.swizzle[i] = argb[nv.swizzle[i]];
             }
         }
+    } else if (view_mtl_fmt == 31u) {
+        // RG8Unorm_sRGB is promoted to R8G8B8A8_SRGB storage; enforce RG01 channel semantics.
+        static const enum pipe_swizzle rg01[] = {PIPE_SWIZZLE_X, PIPE_SWIZZLE_Y, PIPE_SWIZZLE_0, PIPE_SWIZZLE_1};
+        for (unsigned i = 0; i < 4; ++i) {
+            if (nv.swizzle[i] <= PIPE_SWIZZLE_W) {
+                nv.swizzle[i] = rg01[nv.swizzle[i]];
+            }
+        }
     }
     nv.min_lod_clamp = view->min_lod_clamp;
 
@@ -926,6 +939,8 @@ static uint32_t to_hw_addr_mode(NVMTLAddressMode m) {
     case NVMTL_ADDR_CLAMP_TO_ZERO:
     case NVMTL_ADDR_CLAMP_TO_BORDER:
         return NV9097_TEXSAMP0_ADDRESS_U_BORDER;
+    case NVMTL_ADDR_CLAMP_TO_HALF_BORDER:
+        return NV9097_TEXSAMP0_ADDRESS_U_CLAMP_OGL;
     case NVMTL_ADDR_CLAMP_TO_EDGE:
     default:
         return NV9097_TEXSAMP0_ADDRESS_U_CLAMP_TO_EDGE;
@@ -1022,7 +1037,8 @@ void nvmtl_sampler_pack_tsc(const NVMTLDeviceInfo *dev, const NVMTLSamplerDesc *
     default:
         TSC_E(out, NV9097, 1, MIP_FILTER, MIP_NONE);
         min_lod = 0.0f;
-        max_lod = 0.0f;
+        // Allow LOD > 0 when min_filter != mag_filter so HW can still select minification on mip 0.
+        max_lod = (desc->min_filter == desc->mag_filter) ? 0.0f : 0.25f;
         break;
     }
 
@@ -1052,22 +1068,26 @@ void nvmtl_sampler_pack_tsc(const NVMTLDeviceInfo *dev, const NVMTLSamplerDesc *
     TSC_UF(out, NV9097, 2, MAX_LOD_CLAMP, max_lod);
 
     float border_f[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    uint32_t border_u32[4] = {0u, 0u, 0u, 0u};
     bool clamp_zero = (desc->addr_u == NVMTL_ADDR_CLAMP_TO_ZERO ||
                        desc->addr_v == NVMTL_ADDR_CLAMP_TO_ZERO ||
                        desc->addr_w == NVMTL_ADDR_CLAMP_TO_ZERO);
     if (!clamp_zero) {
-        if (desc->border_color == NVMTL_BORDER_OPAQUE_BLACK) {
-            border_f[3] = 1.0f;
-        } else if (desc->border_color == NVMTL_BORDER_OPAQUE_WHITE) {
-            border_f[0] = 1.0f;
-            border_f[1] = 1.0f;
-            border_f[2] = 1.0f;
-            border_f[3] = 1.0f;
+        if (desc->border_color == NVMTL_BORDER_CUSTOM) {
+            memcpy(border_u32, desc->custom_border_u32, sizeof(border_u32));
+            memcpy(border_f, desc->custom_border_u32, sizeof(border_f));
+        } else {
+            if (desc->border_color == NVMTL_BORDER_OPAQUE_BLACK) {
+                border_f[3] = 1.0f;
+            } else if (desc->border_color == NVMTL_BORDER_OPAQUE_WHITE) {
+                border_f[0] = 1.0f;
+                border_f[1] = 1.0f;
+                border_f[2] = 1.0f;
+                border_f[3] = 1.0f;
+            }
+            memcpy(border_u32, border_f, sizeof(border_u32));
         }
     }
-
-    uint32_t border_u32[4];
-    memcpy(border_u32, border_f, sizeof(border_u32));
 
     uint8_t srgb_r = util_format_linear_float_to_srgb_8unorm(border_f[0]);
     uint8_t srgb_g = util_format_linear_float_to_srgb_8unorm(border_f[1]);

@@ -1,0 +1,250 @@
+From adafd04b58b3a74c189b05014e9347a0862bda41 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Anh=20T=C3=A0i?= <263092882+xnpty@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 06:45:13 +0700
+Subject: [PATCH 4/7] nak: tune prepass latency estimate and add dual-compile
+ prepass pick
+
+- `opt_instr_sched_common.rs`: mark immutable per-thread/CTA/lane `S2R`
+  sysvals as `SideEffect::None` and add `estimate_prepass_variable_latency`
+  (32 cycles for memory/texture ops) to avoid over-hoisting loads across
+  register-occupancy cliffs before RA.
+- `opt_instr_sched_prepass.rs`: switch pre-RA dep graph latency queries to
+  `estimate_prepass_variable_latency`.
+- `api.rs`: compare prepass vs. no-prepass for compute shaders and large
+  spilling or low-occupancy fragment shaders (`NVMTL_NAK_PREPASS_PICK`,
+  `NVMTL_NAK_NO_PREPASS`), keeping no-prepass when occupancy is >=, spills
+  are <=, and static cycles are lower.
+
+Base Mesa commit: 237a6ae3ac5b6217c9011d62b8f04e042ec51674
+---
+ src/nouveau/compiler/nak/api.rs               | 105 +++++++++++++-----
+ .../compiler/nak/opt_instr_sched_common.rs    |  40 ++++++-
+ .../compiler/nak/opt_instr_sched_prepass.rs   |   6 +-
+ 3 files changed, 116 insertions(+), 35 deletions(-)
+
+diff --git a/src/nouveau/compiler/nak/api.rs b/src/nouveau/compiler/nak/api.rs
+index 93aa771..2ef688e 100644
+--- a/src/nouveau/compiler/nak/api.rs
++++ b/src/nouveau/compiler/nak/api.rs
+@@ -516,43 +516,88 @@ fn nak_compile_shader_internal(
+     };
+ 
+     let sm = ShaderModelInfo::new(nak.sm, nak.warps_per_sm);
+-    let mut s = nak_shader_from_nir(nak, nir, &sm, has_task_shader);
++    let build = |prepass: bool| {
++        let mut s = nak_shader_from_nir(nak, nir, &sm, has_task_shader);
+ 
+-    if DEBUG.print() {
+-        eprintln!("NAK IR:\n{}", &s);
+-    }
++        if DEBUG.print() {
++            eprintln!("NAK IR:\n{}", &s);
++        }
+ 
+-    pass!(s, opt_bar_prop);
+-    pass!(s, opt_uniform_instrs);
+-    pass!(s, opt_copy_prop);
+-    pass!(s, opt_prmt);
+-    pass!(s, opt_lop);
+-    pass!(s, opt_copy_prop);
+-    pass!(s, opt_dce);
+-    pass!(s, opt_out);
+-    pass!(s, legalize);
+-    pass!(s, opt_dce);
+-    pass!(s, opt_instr_sched_prepass);
+-    pass!(s, assign_regs);
+-    pass!(s, lower_par_copies);
+-    pass!(s, lower_copy_swap);
+-    if nak.sm >= 70 {
+-        pass!(s, opt_jump_thread);
+-    } else {
+-        pass!(s, opt_crs);
+-    }
++        pass!(s, opt_bar_prop);
++        pass!(s, opt_uniform_instrs);
++        pass!(s, opt_copy_prop);
++        pass!(s, opt_prmt);
++        pass!(s, opt_lop);
++        pass!(s, opt_copy_prop);
++        pass!(s, opt_dce);
++        pass!(s, opt_out);
++        pass!(s, legalize);
++        pass!(s, opt_dce);
++        if prepass {
++            pass!(s, opt_instr_sched_prepass);
++        }
++        pass!(s, assign_regs);
++        pass!(s, lower_par_copies);
++        pass!(s, lower_copy_swap);
++        if nak.sm >= 70 {
++            pass!(s, opt_jump_thread);
++        } else {
++            pass!(s, opt_crs);
++        }
+ 
+-    s.remove_annotations();
++        s.remove_annotations();
+ 
+-    pass!(s, opt_instr_sched_postpass);
++        pass!(s, opt_instr_sched_postpass);
+ 
+-    if s.info.uses_ttu {
+-        pass!(s, add_ttu_macrofuse_instrs);
+-    }
++        if s.info.uses_ttu {
++            pass!(s, add_ttu_macrofuse_instrs);
++        }
+ 
+-    pass!(s, calc_instr_deps);
++        pass!(s, calc_instr_deps);
+ 
+-    s.gather_info();
++        s.gather_info();
++        s
++    };
++
++    static NO_PREPASS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    static PREPASS_PICK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    let never = *NO_PREPASS.get_or_init(|| {
++        std::env::var("NVMTL_NAK_NO_PREPASS").map_or(false, |v| v == "1")
++    });
++    let pick = *PREPASS_PICK.get_or_init(|| {
++        std::env::var("NVMTL_NAK_PREPASS_PICK").map_or(true, |v| v != "0")
++    });
++    let s = if never {
++        build(false)
++    } else {
++        let a = build(true);
++        let stage = nir.info.stage();
++        // Avoid double-compiling normal UI/Liquid Glass fragment shaders (which multiplies cold
++        // shader compilation stutter on macOS). Keep prepass-pick for compute shaders and only
++        // large fragment shaders that actually spill or lose occupancy.
++        let try_no_prepass = pick
++            && (stage == MESA_SHADER_COMPUTE
++                || (stage == MESA_SHADER_FRAGMENT
++                    && a.info.num_instrs >= 192
++                    && (a.info.num_spills_to_mem > 0
++                        || a.info.max_warps_per_sm < u32::from(nak.warps_per_sm))));
++        if try_no_prepass {
++            let b = build(false);
++            let spills = |x: &ShaderInfo| {
++                x.num_spills_to_mem + x.num_fills_from_mem + x.num_spills_to_reg
++            };
++            if b.info.max_warps_per_sm >= a.info.max_warps_per_sm
++                && spills(&b.info) <= spills(&a.info)
++                && b.info.num_static_cycles < a.info.num_static_cycles
++            {
++                b
++            } else {
++                a
++            }
++        } else {
++            a
++        }
++    };
+ 
+     let mut asm = String::new();
+     if dump_asm {
+diff --git a/src/nouveau/compiler/nak/opt_instr_sched_common.rs b/src/nouveau/compiler/nak/opt_instr_sched_common.rs
+index 5dab30b..460712e 100644
+--- a/src/nouveau/compiler/nak/opt_instr_sched_common.rs
++++ b/src/nouveau/compiler/nak/opt_instr_sched_common.rs
+@@ -75,7 +75,7 @@ pub enum SideEffect {
+     /// SideEffect::Memory instructions
+     Memory,
+ 
+-    /// This instcuction is a full code motion barrier
++    /// This instruction is a full code motion barrier
+     ///
+     /// No other instruction will be re-ordered with respect to this one
+     Barrier,
+@@ -216,6 +216,12 @@ pub fn side_effect_type(op: &Op) -> SideEffect {
+         | Op::TtuSt(_) => SideEffect::Barrier,
+ 
+         // Miscellaneous ops
++        Op::S2R(op) => match op.idx {
++            // Immutable per-thread/CTA/lane sysvals (matches nak_nir.c ACCESS_CAN_REORDER).
++            0x00 | 0x10 | 0x11 | 0x20 | 0x21 | 0x22 | 0x23 | 0x25 | 0x26
++            | 0x27 | 0x38 | 0x39 | 0x3a | 0x3b | 0x3c | 0x84 => SideEffect::None,
++            _ => SideEffect::Barrier,
++        },
+         Op::Bar(_)
+         | Op::TexDepBar(_)
+         | Op::CS2R(_)
+@@ -223,7 +229,6 @@ pub fn side_effect_type(op: &Op) -> SideEffect {
+         | Op::Isbewr(_)
+         | Op::ViLd(_)
+         | Op::Kill(_)
+-        | Op::S2R(_)
+         | Op::Nanosleep(_) => SideEffect::Barrier,
+         Op::PixLd(_) | Op::Vote(_) | Op::Match(_) => SideEffect::None,
+         Op::Nop(OpNop { label, .. }) => {
+@@ -361,6 +366,37 @@ pub fn estimate_variable_latency(sm: &ShaderModelInfo, op: &Op) -> u32 {
+     }
+ }
+ 
++/// Conservative memory latency estimate for pre-RA scheduling so prepass does not
++/// over-hoist global/texture loads and inflate register pressure across occupancy cliffs.
++pub fn estimate_prepass_variable_latency(sm: &ShaderModelInfo, op: &Op) -> u32 {
++    if !sm.op_needs_scoreboard(op) {
++        return 0;
++    }
++
++    match op {
++        Op::Tex(_)
++        | Op::Tld(_)
++        | Op::Tld4(_)
++        | Op::Tmml(_)
++        | Op::Txd(_)
++        | Op::Txq(_)
++        | Op::SuLd(_)
++        | Op::SuSt(_)
++        | Op::SuAtom(_)
++        | Op::SuLdGa(_)
++        | Op::SuStGa(_)
++        | Op::Ld(_)
++        | Op::Ldsm(_)
++        | Op::Movm(_)
++        | Op::LdSharedLock(_)
++        | Op::St(_)
++        | Op::StSCheckUnlock(_)
++        | Op::Atom(_)
++        | Op::ASt(_) => 32,
++        _ => estimate_variable_latency(sm, op),
++    }
++}
++
+ #[derive(Default, Clone)]
+ pub struct NodeLabel {
+     pub cycles_to_end: u32,
+diff --git a/src/nouveau/compiler/nak/opt_instr_sched_prepass.rs b/src/nouveau/compiler/nak/opt_instr_sched_prepass.rs
+index e680c29..1f15ade 100644
+--- a/src/nouveau/compiler/nak/opt_instr_sched_prepass.rs
++++ b/src/nouveau/compiler/nak/opt_instr_sched_prepass.rs
+@@ -6,7 +6,7 @@ use crate::ir::*;
+ use crate::liveness::{BlockLiveness, LiveSet, Liveness, SimpleLiveness};
+ use crate::opt_instr_sched_common::{
+     DepGraph, EdgeLabel, FutureReadyInstr, ReadyInstr, SideEffect,
+-    calc_statistics, estimate_variable_latency, side_effect_type,
++    calc_statistics, estimate_prepass_variable_latency, side_effect_type,
+ };
+ use rustc_hash::FxHashMap;
+ use std::cmp::Reverse;
+@@ -124,7 +124,7 @@ fn generate_dep_graph(sm: &ShaderModelInfo, instrs: &[Instr]) -> DepGraph {
+                                     &instr.op,
+                                     i,
+                                 ),
+-                                estimate_variable_latency(sm, &def_instr.op),
++                                estimate_prepass_variable_latency(sm, &def_instr.op),
+                             )
+                         };
+ 
+@@ -142,7 +142,7 @@ fn generate_dep_graph(sm: &ShaderModelInfo, instrs: &[Instr]) -> DepGraph {
+                 } else {
+                     max(
+                         sm.paw_latency(&def_instr.op, def_idx),
+-                        estimate_variable_latency(sm, &def_instr.op),
++                        estimate_prepass_variable_latency(sm, &def_instr.op),
+                     )
+                 };
+ 

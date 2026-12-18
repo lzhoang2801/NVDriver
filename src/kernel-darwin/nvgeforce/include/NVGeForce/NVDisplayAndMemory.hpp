@@ -55,6 +55,8 @@ private:
     NVRMOpenAdapter *_callbackAdapter = nullptr;
     NVDisplayScanoutPin _activePins[NVRM_DISPLAY_MAX_FLIP_LAYERS] {};
     NVDisplayScanoutPin _retirePins[NVRM_DISPLAY_MAX_FLIP_LAYERS] {};
+    NVRMDisplayFlipRequestEx *_flipReqScratch = nullptr;
+    bool _flipReqInUse = false;
 
     void publishDisplayStamp(uint32_t value);
     bool retireCompletedPins();
@@ -534,7 +536,10 @@ public:
     NVRMMemoryHandle *getRmMemory() const { return _rmMem; }
     NVRMMemoryHandle *retainRmMemory();
     bool isScanout() const { return (_nvResFlags & kNVResFlagScanout) != 0; }
-    NVRMDisplaySurfaceHandle *acquireDisplaySurface(NVRMOpenAdapter *adapter, const NVRMDisplaySurfaceDesc &desc);
+    NVRMDisplaySurfaceHandle *acquireDisplaySurface(NVRMOpenAdapter *adapter,
+                                                    const NVRMDisplaySurfaceDesc &desc,
+                                                    bool createIfMissing = true,
+                                                    bool *outCanCreate = nullptr);
     const NVRMMemoryDesc &getRmMemoryDesc() const { return _rmMemDesc; }
     bool isBar1CpuVisible() const { return (_nvResFlags & kNVResFlagBar1CpuVisible) != 0; }
     uint64_t getRmSubOffset() const { return _rmSubOffset; }
@@ -544,6 +549,7 @@ public:
     bool isSubAllocated() const { return (_vramSlabIdx >= 0); }
     bool consumeSubAllocZeroEvent(bool *outHasEvent, IOAccelEvent *outEv);
     bool isCompressed() const { return (_rmMemDesc.flags & NVRM_MEM_FLAG_COMPRESSED) != 0; }
+    void clearCompressionLocked() { _nvResFlags &= ~kNVResFlagCompressed; }
     uint32_t getPteKind() const { return _rmMemDesc.pteKind; }
     uint64_t getPagingTag() const { return _pagingTag; }
     bool acquirePagingGpuVa(NVRMMemoryHandle *expectedRm, uint64_t *outVa);

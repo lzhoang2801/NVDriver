@@ -1,0 +1,110 @@
+From 557a495b7ddfe2e70fbf75f6c3267aab8e4cbcd2 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Anh=20T=C3=A0i?= <263092882+xnpty@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 06:45:11 +0700
+Subject: [PATCH 2/7] nak: fix postpass pred hazards, QMD clamp, and SM70
+ dst_high encoding
+
+- `opt_instr_sched_postpass.rs`: emit predicate WAR edges and preserve
+  downstream reads across predicated writes.
+- `qmd.rs`: clamp `workgroups_per_sm` to `[1, dev.max_blocks_per_mp]` when
+  `max_blocks_per_mp > 0`.
+- `sm70_encode.rs`: force `a_high` into a GPR whenever `dst_high` is set.
+
+Base Mesa commit: 237a6ae3ac5b6217c9011d62b8f04e042ec51674
+---
+ .../compiler/nak/opt_instr_sched_postpass.rs  | 21 +++++++++++++++----
+ src/nouveau/compiler/nak/qmd.rs               |  6 +++++-
+ src/nouveau/compiler/nak/sm70_encode.rs       | 14 ++-----------
+ 3 files changed, 24 insertions(+), 17 deletions(-)
+
+diff --git a/src/nouveau/compiler/nak/opt_instr_sched_postpass.rs b/src/nouveau/compiler/nak/opt_instr_sched_postpass.rs
+index 7271455..4ac67d4 100644
+--- a/src/nouveau/compiler/nak/opt_instr_sched_postpass.rs
++++ b/src/nouveau/compiler/nak/opt_instr_sched_postpass.rs
+@@ -26,9 +26,11 @@ impl<T: Clone> RegUse<T> {
+         self.reads.push(dep);
+     }
+ 
+-    pub fn set_write(&mut self, dep: T) {
++    pub fn set_write(&mut self, dep: T, clear_reads: bool) {
+         self.write = Some(dep);
+-        self.reads.clear();
++        if clear_reads {
++            self.reads.clear();
++        }
+     }
+ }
+ 
+@@ -107,10 +109,21 @@ fn generate_dep_graph(sm: &ShaderModelInfo, instrs: &[Instr]) -> DepGraph {
+                 g.add_edge(ip, w_ip, EdgeLabel { latency });
+             }
+         });
++        uses.for_each_instr_pred_mut(instr, |u| {
++            if let Some((w_ip, _w_dst_idx)) = u.write {
++                let mut latency = 1;
++                if sm.op_needs_scoreboard(&instr.op) {
++                    latency = max(latency, 2);
++                }
++                g.add_edge(ip, w_ip, EdgeLabel { latency });
++            }
++        });
+ 
+-        // We're iterating in reverse, so writes are logically first
++        // We're iterating in reverse, so writes are logically first.
++        // A predicated write may not execute, so preserve downstream reads for earlier writers.
++        let unpredicated = instr.pred.pred_ref.is_none();
+         uses.for_each_instr_dst_mut(instr, |i, c| {
+-            c.set_write((ip, i));
++            c.set_write((ip, i), unpredicated);
+         });
+         uses.for_each_instr_pred_mut(instr, |c| {
+             c.add_read((ip, usize::MAX));
+diff --git a/src/nouveau/compiler/nak/qmd.rs b/src/nouveau/compiler/nak/qmd.rs
+index 50f9a4c..8a8a68b 100644
+--- a/src/nouveau/compiler/nak/qmd.rs
++++ b/src/nouveau/compiler/nak/qmd.rs
+@@ -591,7 +591,11 @@ fn gv100_get_hw_smem_sizes(
+     let threads =
+         cs_info.local_size[0] * cs_info.local_size[1] * cs_info.local_size[2];
+     let warps = threads.div_ceil(32);
+-    let workgroups_per_sm = info.max_warps_per_sm / u32::from(warps);
++    let mut workgroups_per_sm = info.max_warps_per_sm / u32::from(warps);
++    if dev.max_blocks_per_mp > 0 {
++        workgroups_per_sm = workgroups_per_sm.min(u32::from(dev.max_blocks_per_mp));
++    }
++    workgroups_per_sm = workgroups_per_sm.max(1);
+ 
+     let min = gv100_pick_smem_size_kb(smem_size, smem_sizes, 1);
+     let target =
+diff --git a/src/nouveau/compiler/nak/sm70_encode.rs b/src/nouveau/compiler/nak/sm70_encode.rs
+index f5451b6..e027e56 100644
+--- a/src/nouveau/compiler/nak/sm70_encode.rs
++++ b/src/nouveau/compiler/nak/sm70_encode.rs
+@@ -1929,12 +1929,7 @@ impl SM70Op for OpLea {
+         let gpr = op_gpr(self);
+         b.copy_alu_src_if_not_reg(&mut self.a, gpr, SrcType::ALU);
+         if self.dst_high {
+-            b.copy_alu_src_if_both_not_reg(
+-                &self.b,
+-                &mut self.a_high,
+-                gpr,
+-                SrcType::ALU,
+-            );
++            b.copy_alu_src_if_not_reg(&mut self.a_high, gpr, SrcType::ALU);
+         }
+     }
+ 
+@@ -1985,12 +1980,7 @@ impl SM70Op for OpLeaX {
+         let gpr = op_gpr(self);
+         b.copy_alu_src_if_not_reg(&mut self.a, gpr, SrcType::ALU);
+         if self.dst_high {
+-            b.copy_alu_src_if_both_not_reg(
+-                &self.b,
+-                &mut self.a_high,
+-                gpr,
+-                SrcType::ALU,
+-            );
++            b.copy_alu_src_if_not_reg(&mut self.a_high, gpr, SrcType::ALU);
+         }
+     }
+ 

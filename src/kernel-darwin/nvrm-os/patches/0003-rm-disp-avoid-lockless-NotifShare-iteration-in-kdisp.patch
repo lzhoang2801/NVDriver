@@ -1,0 +1,678 @@
+From c1c28c76cff83d7e7da10f6de4b5206ea24484b4 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Anh=20T=C3=A0i?= <263092882+xnpty@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 01:03:22 +0700
+Subject: [PATCH 3/5] rm: disp: avoid lockless NotifShare iteration in
+ kdispNotifyEvent
+
+Maintain a per-GPU `NvDispApi` table guarded by `lowLatencyLock` instead of
+calling `serverutilShareIter(classId(NotifShare))` in the ISR path, fixing
+races/panics during concurrent event registration and teardown.
+
+Base OGKM commit: e6a2e01579fbbd1ca2ed43fef2ee2589e9bd8bd9
+---
+ src/nvidia/inc/kernel/gpu/disp/kern_disp.h    |   7 +
+ src/nvidia/inc/kernel/rmapi/event_api.h       |  15 ++
+ src/nvidia/src/kernel/gpu/disp/disp_objs.c    |  50 ++++-
+ src/nvidia/src/kernel/gpu/disp/kern_disp.c    | 211 +++++++++++++++---
+ src/nvidia/src/kernel/rmapi/event_api.c       |  93 ++++++--
+ .../src/kernel/rmapi/event_notification.c     |  87 +++++++-
+ 6 files changed, 411 insertions(+), 52 deletions(-)
+
+diff --git a/src/nvidia/inc/kernel/gpu/disp/kern_disp.h b/src/nvidia/inc/kernel/gpu/disp/kern_disp.h
+index 25be380..5401b97 100644
+--- a/src/nvidia/inc/kernel/gpu/disp/kern_disp.h
++++ b/src/nvidia/inc/kernel/gpu/disp/kern_disp.h
+@@ -1,3 +1,10 @@
+ 
+ #include "g_kern_disp_nvoc.h"
++struct NvDispApi;
++struct OBJGPUGRP;
++NV_STATUS kdispRegisterNvDispApi(OBJGPU *pGpu, KernelDisplay *pKernelDisplay, struct NvDispApi *pNvDispApi);
++void kdispUnregisterNvDispApi(OBJGPU *pGpu, KernelDisplay *pKernelDisplay, struct NvDispApi *pNvDispApi);
++void kdispUnregisterNvDispApiForGpuGrp(struct OBJGPUGRP *pGpuGrp, struct NvDispApi *pNvDispApi);
++void kdispLockLowLatencyForGpuGrp(struct OBJGPUGRP *pGpuGrp);
++void kdispUnlockLowLatencyForGpuGrp(struct OBJGPUGRP *pGpuGrp);
+ 
+diff --git a/src/nvidia/inc/kernel/rmapi/event_api.h b/src/nvidia/inc/kernel/rmapi/event_api.h
+index 4633771..41d4cc7 100644
+--- a/src/nvidia/inc/kernel/rmapi/event_api.h
++++ b/src/nvidia/inc/kernel/rmapi/event_api.h
+@@ -1,3 +1,18 @@
+ 
+ #include "g_event_api_nvoc.h"
+ 
++NV_STATUS eventNotificationAlloc(NvHandle hEventClient,
++                                 NvHandle hEvent,
++                                 NvU32 NotifyIndex,
++                                 NvU32 NotifyType,
++                                 NvP64 Data,
++                                 NvBool bUserOsEventHandle,
++                                 PEVENTNOTIFICATION *ppOutEvent);
++NV_STATUS eventNotificationUnlink(PEVENTNOTIFICATION *ppEventNotification,
++                                  NvHandle hEventClient,
++                                  NvHandle hEvent,
++                                  NvBool bMatchData,
++                                  NvP64 Data,
++                                  PEVENTNOTIFICATION *ppOldEvent);
++void eventNotificationDestroy(PEVENTNOTIFICATION pEvent);
++
+diff --git a/src/nvidia/src/kernel/gpu/disp/disp_objs.c b/src/nvidia/src/kernel/gpu/disp/disp_objs.c
+index c55a8f6..0c3f244 100644
+--- a/src/nvidia/src/kernel/gpu/disp/disp_objs.c
++++ b/src/nvidia/src/kernel/gpu/disp/disp_objs.c
+@@ -118,6 +118,12 @@ dispapiDestruct_IMPL
+ )
+ {
+     NvU32 i;
++    NvDispApi *pNvDispApi = dynamicCast(pDisplayApi, NvDispApi);
++
++    if ((pNvDispApi != NULL) && (pDisplayApi->pGpuGrp != NULL))
++    {
++        kdispUnregisterNvDispApiForGpuGrp(pDisplayApi->pGpuGrp, pNvDispApi);
++    }
+ 
+     // Free notify actions memory if it's been allocated
+     for (i = 0; i < NV2080_MAX_SUBDEVICES; i++)
+@@ -217,6 +223,37 @@ nvdispapiConstructHal_IMPL
+                                         NV0073_CTRL_EVENT_SET_NOTIFICATION_ACTION_DISABLE);
+     }
+ 
++    if (rmStatus == NV_OK)
++    {
++        SLI_LOOP_START(SLI_LOOP_FLAGS_BC_ONLY);
++        {
++            KernelDisplay *pKernelDisplay = GPU_GET_KERNEL_DISPLAY(pGpu);
++            if (pKernelDisplay != NULL)
++            {
++                NV_STATUS regStatus = kdispRegisterNvDispApi(pGpu, pKernelDisplay, pNvDispApi);
++                if (regStatus != NV_OK)
++                {
++                    rmStatus = regStatus;
++                    SLI_LOOP_BREAK;
++                }
++            }
++        }
++        SLI_LOOP_END;
++
++        if (rmStatus != NV_OK)
++        {
++            SLI_LOOP_START(SLI_LOOP_FLAGS_BC_ONLY);
++            {
++                KernelDisplay *pKernelDisplay = GPU_GET_KERNEL_DISPLAY(pGpu);
++                if (pKernelDisplay != NULL)
++                {
++                    kdispUnregisterNvDispApi(pGpu, pKernelDisplay, pNvDispApi);
++                }
++            }
++            SLI_LOOP_END;
++        }
++    }
++
+     return rmStatus;
+ }
+ 
+@@ -619,6 +656,12 @@ dispapiCtrlCmdEventSetNotification_IMPL
+ 
+     pNotifyActions = pDisplayApi->pNotifyActions[pSetEventParams->subDeviceInstance];
+ 
++    NvDispApi *pNvDispApi = dynamicCast(pDisplayApi, NvDispApi);
++    if ((pNvDispApi != NULL) && (pDisplayApi->pGpuGrp != NULL))
++    {
++        kdispLockLowLatencyForGpuGrp(pDisplayApi->pGpuGrp);
++    }
++
+     switch (pSetEventParams->action)
+     {
+         case NV0073_CTRL_EVENT_SET_NOTIFICATION_ACTION_SINGLE:
+@@ -636,7 +679,7 @@ dispapiCtrlCmdEventSetNotification_IMPL
+                                                       pSetEventParams->hEvent,
+                                                       pSetEventParams->subDeviceInstance);
+             if (status != NV_OK)
+-                return status;
++                break;
+ 
+             pNotifyActions[pSetEventParams->event] = pSetEventParams->action;
+             break;
+@@ -654,6 +697,11 @@ dispapiCtrlCmdEventSetNotification_IMPL
+         }
+     }
+ 
++    if ((pNvDispApi != NULL) && (pDisplayApi->pGpuGrp != NULL))
++    {
++        kdispUnlockLowLatencyForGpuGrp(pDisplayApi->pGpuGrp);
++    }
++
+     return status;
+ }
+ 
+diff --git a/src/nvidia/src/kernel/gpu/disp/kern_disp.c b/src/nvidia/src/kernel/gpu/disp/kern_disp.c
+index 88de10d..1177e29 100644
+--- a/src/nvidia/src/kernel/gpu/disp/kern_disp.c
++++ b/src/nvidia/src/kernel/gpu/disp/kern_disp.c
+@@ -180,12 +180,178 @@ kdispConstructEngine_IMPL(OBJGPU        *pGpu,
+     return status;
+ }
+ 
++#define KDISP_MAX_NVDISP_PER_GPU 64
++static NvDispApi *g_kdispNvDispApis[NV_MAX_DEVICES][KDISP_MAX_NVDISP_PER_GPU];
++
++NV_STATUS
++kdispRegisterNvDispApi
++(
++    OBJGPU        *pGpu,
++    KernelDisplay *pKernelDisplay,
++    NvDispApi     *pNvDispApi
++)
++{
++    NvU32 i;
++    NvS32 freeIdx = -1;
++    NV_STATUS status = NV_ERR_INSUFFICIENT_RESOURCES;
++
++    if ((pGpu == NULL) || (pKernelDisplay == NULL) || (pNvDispApi == NULL) ||
++        (pGpu->gpuInstance >= NV_MAX_DEVICES))
++    {
++        return NV_ERR_INVALID_ARGUMENT;
++    }
++
++    kdispAcquireLowLatencyLock(&pKernelDisplay->lowLatencyLock);
++    for (i = 0; i < KDISP_MAX_NVDISP_PER_GPU; i++)
++    {
++        if (g_kdispNvDispApis[pGpu->gpuInstance][i] == pNvDispApi)
++        {
++            status = NV_OK;
++            freeIdx = -1;
++            break;
++        }
++        if ((freeIdx < 0) && (g_kdispNvDispApis[pGpu->gpuInstance][i] == NULL))
++        {
++            freeIdx = (NvS32)i;
++        }
++    }
++    if (freeIdx >= 0)
++    {
++        g_kdispNvDispApis[pGpu->gpuInstance][freeIdx] = pNvDispApi;
++        status = NV_OK;
++    }
++    kdispReleaseLowLatencyLock(&pKernelDisplay->lowLatencyLock);
++
++    return status;
++}
++
++void
++kdispUnregisterNvDispApi
++(
++    OBJGPU        *pGpu,
++    KernelDisplay *pKernelDisplay,
++    NvDispApi     *pNvDispApi
++)
++{
++    NvU32 i;
++
++    if ((pGpu == NULL) || (pKernelDisplay == NULL) || (pNvDispApi == NULL) ||
++        (pGpu->gpuInstance >= NV_MAX_DEVICES))
++    {
++        return;
++    }
++
++    kdispAcquireLowLatencyLock(&pKernelDisplay->lowLatencyLock);
++    for (i = 0; i < KDISP_MAX_NVDISP_PER_GPU; i++)
++    {
++        if (g_kdispNvDispApis[pGpu->gpuInstance][i] == pNvDispApi)
++        {
++            g_kdispNvDispApis[pGpu->gpuInstance][i] = NULL;
++        }
++    }
++    kdispReleaseLowLatencyLock(&pKernelDisplay->lowLatencyLock);
++}
++
++void
++kdispUnregisterNvDispApiForGpuGrp
++(
++    OBJGPUGRP *pGpuGrp,
++    NvDispApi *pNvDispApi
++)
++{
++    NvU32 gpuMask, gpuInst = 0;
++    OBJGPU *pGpu;
++
++    if ((pGpuGrp == NULL) || (pNvDispApi == NULL))
++    {
++        return;
++    }
++
++    gpuMask = gpugrpGetGpuMask(pGpuGrp);
++    while ((pGpu = gpumgrGetNextGpu(gpuMask, &gpuInst)) != NULL)
++    {
++        KernelDisplay *pKernelDisplay = GPU_GET_KERNEL_DISPLAY(pGpu);
++        if (pKernelDisplay != NULL)
++        {
++            kdispUnregisterNvDispApi(pGpu, pKernelDisplay, pNvDispApi);
++        }
++    }
++}
++
++void
++kdispLockLowLatencyForGpuGrp
++(
++    OBJGPUGRP *pGpuGrp
++)
++{
++    NvU32 gpuMask, gpuInst = 0;
++    OBJGPU *pGpu;
++
++    if (pGpuGrp == NULL)
++    {
++        return;
++    }
++
++    gpuMask = gpugrpGetGpuMask(pGpuGrp);
++    while ((pGpu = gpumgrGetNextGpu(gpuMask, &gpuInst)) != NULL)
++    {
++        KernelDisplay *pKernelDisplay = GPU_GET_KERNEL_DISPLAY(pGpu);
++        if (pKernelDisplay != NULL)
++        {
++            kdispAcquireLowLatencyLock(&pKernelDisplay->lowLatencyLock);
++        }
++    }
++}
++
++void
++kdispUnlockLowLatencyForGpuGrp
++(
++    OBJGPUGRP *pGpuGrp
++)
++{
++    NvU32 gpuMask, gpuInst = 0;
++    NvU32 count = 0;
++    OBJGPU *pGpu;
++    KernelDisplay *locked[NV_MAX_DEVICES];
++
++    if (pGpuGrp == NULL)
++    {
++        return;
++    }
++
++    gpuMask = gpugrpGetGpuMask(pGpuGrp);
++    while ((pGpu = gpumgrGetNextGpu(gpuMask, &gpuInst)) != NULL)
++    {
++        KernelDisplay *pKernelDisplay = GPU_GET_KERNEL_DISPLAY(pGpu);
++        if ((pKernelDisplay != NULL) && (count < NV_MAX_DEVICES))
++        {
++            locked[count++] = pKernelDisplay;
++        }
++    }
++    while (count > 0)
++    {
++        kdispReleaseLowLatencyLock(&locked[--count]->lowLatencyLock);
++    }
++}
++
+ void
+ kdispDestruct_IMPL
+ (
+     KernelDisplay *pKernelDisplay
+ )
+ {
++    OBJGPU *pGpu = ENG_GET_GPU(pKernelDisplay);
++    if ((pGpu != NULL) && (pGpu->gpuInstance < NV_MAX_DEVICES))
++    {
++        NvU32 i;
++        kdispAcquireLowLatencyLock(&pKernelDisplay->lowLatencyLock);
++        for (i = 0; i < KDISP_MAX_NVDISP_PER_GPU; i++)
++        {
++            g_kdispNvDispApis[pGpu->gpuInstance][i] = NULL;
++        }
++        kdispReleaseLowLatencyLock(&pKernelDisplay->lowLatencyLock);
++    }
++
+     // Destroy children
+     kdispDestructInstMem_HAL(pKernelDisplay);
+     kdispDestructKhead(pKernelDisplay);
+@@ -1012,67 +1178,52 @@ kdispNotifyEvent_IMPL
+     NvU32             *pNotifyActions;
+     NvU32              disableCmd, singleCmd;
+     NvU32              subDeviceInst;
+-    RS_SHARE_ITERATOR  it = serverutilShareIter(classId(NotifShare));
++    NvU32              i;
+ 
+-    // search notifiers with events hooked up for this gpu
+-    while (serverutilShareIterNext(&it))
++    if ((pGpu == NULL) || (pKernelDisplay == NULL) || (pGpu->gpuInstance >= NV_MAX_DEVICES))
+     {
+-        RsShared   *pShared = it.pShared;
+-        NvDispApi  *pNvDispApi;
+-        DisplayApi *pDisplayApi;
+-        INotifier  *pNotifier;
+-        Device     *pDevice;
+-        NotifShare *pNotifierShare = dynamicCast(pShared, NotifShare);
++        return;
++    }
+ 
+-        if ((pNotifierShare == NULL) || (pNotifierShare->pNotifier == NULL))
+-            continue;
++    disableCmd = NV0073_CTRL_EVENT_SET_NOTIFICATION_ACTION_DISABLE;
++    singleCmd = NV0073_CTRL_EVENT_SET_NOTIFICATION_ACTION_SINGLE;
++    subDeviceInst = gpumgrGetSubDeviceInstanceFromGpu(pGpu);
+ 
+-        pNotifier = pNotifierShare->pNotifier;
+-        pNvDispApi = dynamicCast(pNotifier, NvDispApi);
++    for (i = 0; i < KDISP_MAX_NVDISP_PER_GPU; i++)
++    {
++        NvDispApi  *pNvDispApi = g_kdispNvDispApis[pGpu->gpuInstance][i];
++        DisplayApi *pDisplayApi;
++        INotifier  *pNotifier;
+ 
+-        // Only notify matching GPUs
+         if (pNvDispApi == NULL)
+             continue;
+ 
+-        pDevice = dynamicCast(RES_GET_REF(pNvDispApi)->pParentRef->pResource, Device);
+-
+-        if (GPU_RES_GET_GPU(pDevice) != pGpu)
+-            continue;
+-
+         pDisplayApi = staticCast(pNvDispApi, DisplayApi);
++        pNotifier = staticCast(pNvDispApi, INotifier);
+ 
+-        gpuSetThreadBcState(GPU_RES_GET_GPU(pDevice), pDisplayApi->bBcResource);
+-
+-        disableCmd = NV0073_CTRL_EVENT_SET_NOTIFICATION_ACTION_DISABLE;
+-        singleCmd = NV0073_CTRL_EVENT_SET_NOTIFICATION_ACTION_SINGLE;
++        gpuSetThreadBcState(pGpu, pDisplayApi->bBcResource);
+ 
+-        // get notify actions list
+-        subDeviceInst = gpumgrGetSubDeviceInstanceFromGpu(pGpu);
+         pNotifyActions = pDisplayApi->pNotifyActions[subDeviceInst];
+-        if (pNotifyActions == NULL)
++        if ((pNotifyActions == NULL) || (notifyIndex >= pDisplayApi->numNotifiers))
+         {
+             continue;
+         }
+ 
+-        // get event list
+         pEventNotifications = inotifyGetNotificationList(pNotifier);
+         if (pEventNotifications == NULL)
+         {
+             continue;
+         }
+ 
+-        // skip if client not "listening" to events of this type
+         if (pNotifyActions[notifyIndex] == disableCmd)
+         {
+             continue;
+         }
+ 
+-        // ping events bound to subdevice associated with pGpu
+         osEventNotification(pGpu, pEventNotifications,
+                             (notifyIndex | OS_EVENT_NOTIFICATION_INDEX_MATCH_SUBDEV),
+                             pNotifyParams, notifyParamsSize);
+ 
+-        // reset if single shot notify action
+         if (pNotifyActions[notifyIndex] == singleCmd)
+         {
+             pNotifyActions[notifyIndex] = disableCmd;
+diff --git a/src/nvidia/src/kernel/rmapi/event_api.c b/src/nvidia/src/kernel/rmapi/event_api.c
+index 9297f2f..7da2f3f 100644
+--- a/src/nvidia/src/kernel/rmapi/event_api.c
++++ b/src/nvidia/src/kernel/rmapi/event_api.c
+@@ -32,6 +32,8 @@
+ #include "virtualization/kernel_hostvgpudeviceapi.h"
+ 
+ #include "gpu/external_device/gsync_api.h"
++#include "gpu/disp/disp_objs.h"
++#include "gpu/disp/kern_disp.h"
+ 
+ #include "resserv/rs_client.h"
+ #include "class/cl0005.h"
+@@ -185,14 +187,48 @@ eventapiConstruct_IMPL
+         }
+ 
+         if (rmStatus == NV_OK)
+-            rmStatus = registerEventNotification(ppEventNotification,
+-                                                 pRsClient,
+-                                                 pEvent->hNotifierResource,
+-                                                 pResourceRef->hResource,
+-                                                 pNv0050AllocParams->notifyIndex,
+-                                                 pResourceRef->externalClassId,
+-                                                 pNv0050AllocParams->data,
+-                                                 bUserOsEventHandle);
++        {
++            NvDispApi *pNvDispApi = ((pEvent->pNotifierShare != NULL) &&
++                                     (pEvent->pNotifierShare->pNotifier != NULL))
++                                    ? dynamicCast(pEvent->pNotifierShare->pNotifier, NvDispApi)
++                                    : NULL;
++            if (pNvDispApi != NULL)
++            {
++                if (pNv0050AllocParams->notifyIndex & NV01_EVENT_NONSTALL_INTR)
++                {
++                    rmStatus = NV_ERR_INVALID_ARGUMENT;
++                }
++                else
++                {
++                    PEVENTNOTIFICATION pNode = NULL;
++                    rmStatus = eventNotificationAlloc(pRsClient->hClient,
++                                                      pResourceRef->hResource,
++                                                      pNv0050AllocParams->notifyIndex,
++                                                      pResourceRef->externalClassId,
++                                                      pNv0050AllocParams->data,
++                                                      bUserOsEventHandle,
++                                                      &pNode);
++                    if (rmStatus == NV_OK)
++                    {
++                        kdispLockLowLatencyForGpuGrp(DISPAPI_GET_GPUGRP(pNvDispApi));
++                        pNode->Next = *ppEventNotification;
++                        *ppEventNotification = pNode;
++                        kdispUnlockLowLatencyForGpuGrp(DISPAPI_GET_GPUGRP(pNvDispApi));
++                    }
++                }
++            }
++            else
++            {
++                rmStatus = registerEventNotification(ppEventNotification,
++                                                     pRsClient,
++                                                     pEvent->hNotifierResource,
++                                                     pResourceRef->hResource,
++                                                     pNv0050AllocParams->notifyIndex,
++                                                     pResourceRef->externalClassId,
++                                                     pNv0050AllocParams->data,
++                                                     bUserOsEventHandle);
++            }
++        }
+     }
+ 
+     if (rmStatus != NV_OK)
+@@ -312,10 +348,34 @@ NV_STATUS notifyUnregisterEvent_IMPL
+             }
+         }
+ 
+-        unregisterEventNotification(ppEventNotification,
+-                          hEventClient,
+-                          hNotifierResource,
+-                          hEvent);
++        {
++            NvDispApi *pNvDispApi = dynamicCast(pNotifier, NvDispApi);
++            if (pNvDispApi != NULL)
++            {
++                PEVENTNOTIFICATION pOldEvent = NULL;
++                NV_STATUS unlinkStatus;
++                kdispLockLowLatencyForGpuGrp(DISPAPI_GET_GPUGRP(pNvDispApi));
++                unlinkStatus = eventNotificationUnlink(ppEventNotification,
++                                                       hEventClient,
++                                                       hEvent,
++                                                       NV_FALSE,
++                                                       NvP64_NULL,
++                                                       &pOldEvent);
++                kdispUnlockLowLatencyForGpuGrp(DISPAPI_GET_GPUGRP(pNvDispApi));
++                if (unlinkStatus == NV_OK && pOldEvent != NULL)
++                {
++                    NV_ASSERT(!pOldEvent->bNonStallIntrEvent);
++                    eventNotificationDestroy(pOldEvent);
++                }
++            }
++            else
++            {
++                unregisterEventNotification(ppEventNotification,
++                                  hEventClient,
++                                  hNotifierResource,
++                                  hEvent);
++            }
++        }
+ 
+     }
+ 
+@@ -451,7 +511,14 @@ notifyGetOrAllocNotifShare_IMPL
+         pNotifierShare->pNotifier = staticCast(pNotifier, INotifier);
+         pNotifierShare->hNotifierClient = hNotifierClient;
+         pNotifierShare->hNotifierResource = hNotifierResource;
+-        inotifySetNotificationShare(staticCast(pNotifier, INotifier), pNotifierShare);
++        {
++            NvDispApi *pNvDispApi = dynamicCast(pNotifier, NvDispApi);
++            if (pNvDispApi != NULL)
++                kdispLockLowLatencyForGpuGrp(DISPAPI_GET_GPUGRP(pNvDispApi));
++            inotifySetNotificationShare(staticCast(pNotifier, INotifier), pNotifierShare);
++            if (pNvDispApi != NULL)
++                kdispUnlockLowLatencyForGpuGrp(DISPAPI_GET_GPUGRP(pNvDispApi));
++        }
+     }
+ 
+     if (ppNotifierShare)
+diff --git a/src/nvidia/src/kernel/rmapi/event_notification.c b/src/nvidia/src/kernel/rmapi/event_notification.c
+index 7c24b57..75e9ad5 100644
+--- a/src/nvidia/src/kernel/rmapi/event_notification.c
++++ b/src/nvidia/src/kernel/rmapi/event_notification.c
+@@ -37,6 +37,7 @@
+ #include "class/cl0005.h"
+ #include "gpu/subdevice/subdevice.h"
+ #include "rmapi/rs_utils.h"
++#include "rmapi/event_api.h"
+ #include "mem_mgr/mem.h"
+ #include "kernel/gpu/gpu_engine_type.h"
+ #include "platform/sli/sli.h"
+@@ -765,16 +766,15 @@ failed_insert:
+     return rmStatus;
+ }
+ 
+-static NV_STATUS _insertEventNotification
++NV_STATUS eventNotificationAlloc
+ (
+-    PEVENTNOTIFICATION *ppEventNotification,
+     NvHandle            hEventClient,
+     NvHandle            hEvent,
+     NvU32               NotifyIndex,
+     NvU32               NotifyType,
+     NvP64               Data,
+-    NvBool              bUserOsEventHandle
+-
++    NvBool              bUserOsEventHandle,
++    PEVENTNOTIFICATION *ppOutEvent
+ )
+ {
+     PEVENTNOTIFICATION EventNotify;
+@@ -847,6 +847,34 @@ static NV_STATUS _insertEventNotification
+     EventNotify->pGpu = NULL;
+     EventNotify->pTmrEvent = NULL;
+ 
++    EventNotify->Next = NULL;
++    *ppOutEvent = EventNotify;
++
++    return (NV_OK);
++}
++
++static NV_STATUS _insertEventNotification
++(
++    PEVENTNOTIFICATION *ppEventNotification,
++    NvHandle            hEventClient,
++    NvHandle            hEvent,
++    NvU32               NotifyIndex,
++    NvU32               NotifyType,
++    NvP64               Data,
++    NvBool              bUserOsEventHandle
++)
++{
++    PEVENTNOTIFICATION EventNotify = NULL;
++    NV_STATUS rmStatus = eventNotificationAlloc(hEventClient,
++                                                hEvent,
++                                                NotifyIndex,
++                                                NotifyType,
++                                                Data,
++                                                bUserOsEventHandle,
++                                                &EventNotify);
++    if (rmStatus != NV_OK)
++        return rmStatus;
++
+     //
+     // Now insert the event into the event chain of this object.
+     // Order doesn't really matter.
+@@ -960,7 +988,7 @@ error:
+     return rmStatus;
+ }
+ 
+-static NV_STATUS _removeEventNotification
++NV_STATUS eventNotificationUnlink
+ (
+     PEVENTNOTIFICATION *ppEventNotification,
+     NvHandle            hEventClient,
+@@ -1007,8 +1035,52 @@ static NV_STATUS _removeEventNotification
+         }
+     }
+ 
+-    // delete the event if it was found
+     if (found)
++    {
++        *ppOldEvent = nextEvent;
++    }
++
++    return (found) ? NV_OK : NV_ERR_GENERIC;
++}
++
++void eventNotificationDestroy(PEVENTNOTIFICATION pEvent)
++{
++    if (pEvent == NULL)
++        return;
++
++    if (pEvent->pTmrEvent != NULL)
++    {
++        NV_ASSERT(pEvent->pGpu != NULL);
++        if (pEvent->pGpu != NULL)
++            tmrEventDestroy(GPU_GET_TIMER(pEvent->pGpu), pEvent->pTmrEvent);
++        pEvent->pGpu = NULL;
++        pEvent->pTmrEvent = NULL;
++    }
++
++    if (pEvent->bUserOsEventHandle)
++        osDereferenceObjectCount(NvP64_VALUE(pEvent->Data));
++
++    portMemFree(pEvent);
++}
++
++static NV_STATUS _removeEventNotification
++(
++    PEVENTNOTIFICATION *ppEventNotification,
++    NvHandle            hEventClient,
++    NvHandle            hEvent,
++    NvBool              bMatchData,
++    NvP64               Data,
++    PEVENTNOTIFICATION *ppOldEvent
++)
++{
++    PEVENTNOTIFICATION nextEvent = NULL;
++    NV_STATUS rmStatus = eventNotificationUnlink(ppEventNotification,
++                                                 hEventClient,
++                                                 hEvent,
++                                                 bMatchData,
++                                                 Data,
++                                                 &nextEvent);
++    if (rmStatus == NV_OK)
+     {
+         if (nextEvent->pTmrEvent != NULL)
+         {
+@@ -1022,8 +1094,7 @@ static NV_STATUS _removeEventNotification
+         *ppOldEvent = nextEvent;
+     }
+ 
+-    return (found) ? NV_OK : NV_ERR_GENERIC;
+-
++    return rmStatus;
+ } // end of unregisterEventNotificationEventNotify()
+ 
+ NV_STATUS notifyEvents

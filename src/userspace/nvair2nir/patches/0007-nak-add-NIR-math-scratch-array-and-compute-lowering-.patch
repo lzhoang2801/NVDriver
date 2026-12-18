@@ -1,0 +1,1447 @@
+From 5385fb635f43d464bcb8c2b20c6e0a4e04e5853d Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Anh=20T=C3=A0i?= <263092882+xnpty@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 06:45:16 +0700
+Subject: [PATCH 7/7] nak: add NIR math, scratch-array, and compute lowering
+ passes
+
+- Strength-reduce constant-exponent `fpow` / `exp2(c * log2(x))` to FMUL
+  chains or `MUFU.SQRT`/`RSQ`/`RCP` (`nak_nir_opt_fpow`, `NAK_NO_OPT_FPOW`)
+  and lower 8/16-bit `u2f32` via `PRMT`/`IOR` + `FADD` (`nak_cg_u2f_magic`,
+  `NVMTL_NAK_NO_U2FMAGIC`).
+- Enable compute `nir_opt_peephole_select` flattening (`NVMTL_NAK_NO_PEEP`),
+  `nir_opt_uub`, `nir_opt_licm` (`NAK_NO_LICM`),
+  `nir_opt_reassociate_matrix_mul`, and `nir_opt_reassociate_for_fma`.
+- Lower large computed fragment temp arrays to scratch
+  (`nak_lower_computed_arrays_to_scratch`, `NVMTL_NAK_ARR_SCRATCH`).
+- Add partial loop unrolling (`nak_cg_punroll`), predicated load hoisting
+  (`nak_cg_predload`), loop-increment and global-load sinking
+  (`nak_cg_sink_loop_incs`, `nak_cg_ldsink`), and late alignment splitting
+  (`nir_lower_mem_access_bit_sizes` and `nak_nir_split_wide_global_loads`).
+
+Base Mesa commit: 237a6ae3ac5b6217c9011d62b8f04e042ec51674
+---
+ src/nouveau/compiler/nak_nir.c | 1324 ++++++++++++++++++++++++++++++++
+ 1 file changed, 1324 insertions(+)
+
+diff --git a/src/nouveau/compiler/nak_nir.c b/src/nouveau/compiler/nak_nir.c
+index bd92b00..8d3bf88 100644
+--- a/src/nouveau/compiler/nak_nir.c
++++ b/src/nouveau/compiler/nak_nir.c
+@@ -6,10 +6,15 @@
+ #include "nak_private.h"
+ #include "nir_builder.h"
+ #include "nir_control_flow.h"
++#include "nir_deref.h"
+ #include "nir_xfb_info.h"
+ 
+ #include "util/u_math.h"
+ 
++#include <math.h>
++#include <stdlib.h>
++#include <string.h>
++
+ #define _OPT(pass_macro, ...) ({                         \
+    bool this_progress = false;                           \
+    pass_macro(this_progress, ##__VA_ARGS__);             \
+@@ -155,6 +160,258 @@ phi_vectorize_cb(const nir_instr *instr, const void *data)
+    return 1;
+ }
+ 
++static bool
++nak_cg_peep_enabled(void)
++{
++   static int enabled = -1;
++   if (enabled < 0) {
++      const char *e = getenv("NVMTL_NAK_NO_PEEP");
++      enabled = !(e != NULL && e[0] == '1');
++   }
++   return enabled;
++}
++
++/* u2f32 of an 8/16-bit value via PRMT + FADD(-2^23) instead of slow I2F. */
++static bool
++nak_cg_u2f_magic_instr(nir_builder *b, nir_instr *instr, UNUSED void *data)
++{
++   if (instr->type != nir_instr_type_alu)
++      return false;
++   nir_alu_instr *alu = nir_instr_as_alu(instr);
++   if (alu->op != nir_op_u2f32)
++      return false;
++   const unsigned bs = nir_src_bit_size(alu->src[0].src);
++   if (bs != 8 && bs != 16)
++      return false;
++   b->cursor = nir_before_instr(instr);
++   nir_instr *upi = nir_def_instr(alu->src[0].src.ssa);
++   nir_alu_instr *up = upi->type == nir_instr_type_alu ? nir_instr_as_alu(upi) : NULL;
++   const uint32_t saved_fp_ctrl = b->fp_math_ctrl;
++   b->fp_math_ctrl = nir_fp_exact | nir_fp_preserve_sz_inf_nan;
++   nir_def *f;
++   if (bs == 8 && up && up->op == nir_op_unpack_32_4x8) {
++      nir_def *word = nir_ssa_for_alu_src(b, up, 0);
++      nir_def *comps[NIR_MAX_VEC_COMPONENTS];
++      for (unsigned i = 0; i < alu->def.num_components; i++) {
++         nir_def *bits = nir_prmt_nv(b, nir_imm_int(b, 0x7650 | alu->src[0].swizzle[i]), word,
++                                     nir_imm_int(b, 0x4B000000));
++         comps[i] = nir_fadd_imm(b, bits, -8388608.0);
++      }
++      f = nir_vec(b, comps, alu->def.num_components);
++   } else {
++      nir_def *x = nir_u2u32(b, nir_ssa_for_alu_src(b, alu, 0));
++      f = nir_fadd_imm(b, nir_ior_imm(b, x, 0x4B000000), -8388608.0);
++   }
++   b->fp_math_ctrl = saved_fp_ctrl;
++   nir_def_replace(&alu->def, f);
++   return true;
++}
++
++static bool
++nak_cg_u2f_magic(nir_shader *nir)
++{
++   static int enabled = -1;
++   if (enabled < 0) {
++      const char *e = getenv("NVMTL_NAK_NO_U2FMAGIC");
++      enabled = !(e != NULL && e[0] == '1');
++   }
++   if (!enabled)
++      return false;
++   return nir_shader_instructions_pass(nir, nak_cg_u2f_magic_instr, nir_metadata_control_flow, NULL);
++}
++
++/* Strength-reduce constant-exponent fpow / exp2(log2(a) * c) to full-rate FMUL
++ * chains or single MUFU.SQRT/RSQ/RCP, avoiding 1/8-rate MUFU.LOG2 + MUFU.EXP2. */
++static nir_def *
++nak_emit_fpow_uint(nir_builder *b, nir_def *base, unsigned n)
++{
++   nir_def *res = NULL;
++   nir_def *cur = base;
++   while (n > 0) {
++      if (n & 1u)
++         res = res ? nir_fmul(b, res, cur) : cur;
++      n >>= 1;
++      if (n > 0)
++         cur = nir_fmul(b, cur, cur);
++   }
++   return res;
++}
++
++static bool
++nak_fpow_exp_supported(double exp)
++{
++   if (exp == 0.5 || exp == -0.5 || exp == -1.0 || exp == 1.5 || exp == 2.5)
++      return true;
++   if (!isfinite(exp) || floor(exp) != exp)
++      return false;
++
++   if (exp >= 2.0 && exp <= 64.0) {
++      unsigned n = (unsigned)exp;
++      unsigned muls = (util_last_bit(n) - 1u) + (util_bitcount(n) - 1u);
++      return muls <= 6u;
++   }
++   if (exp <= -2.0 && exp >= -8.0) {
++      unsigned n = (unsigned)(-exp);
++      unsigned muls = (util_last_bit(n) - 1u) + (util_bitcount(n) - 1u);
++      return muls <= 3u;
++   }
++   return false;
++}
++
++static nir_def *
++nak_build_const_fpow(nir_builder *b, nir_def *a, double exp)
++{
++   if (exp == 0.5)
++      return nir_fsqrt(b, a);
++   if (exp == -0.5)
++      return nir_frsq(b, a);
++   if (exp == -1.0)
++      return nir_frcp(b, a);
++   if (exp == 1.5)
++      return nir_fmul(b, a, nir_fsqrt(b, a));
++   if (exp == 2.5) {
++      nir_def *a2 = nir_fmul(b, a, a);
++      return nir_fmul(b, a2, nir_fsqrt(b, a));
++   }
++   if (!isfinite(exp) || floor(exp) != exp)
++      return NULL;
++
++   if (exp >= 2.0 && exp <= 64.0) {
++      unsigned n = (unsigned)exp;
++      unsigned muls = (util_last_bit(n) - 1u) + (util_bitcount(n) - 1u);
++      if (muls <= 6u)
++         return nak_emit_fpow_uint(b, a, n);
++   } else if (exp <= -2.0 && exp >= -8.0) {
++      unsigned n = (unsigned)(-exp);
++      unsigned muls = (util_last_bit(n) - 1u) + (util_bitcount(n) - 1u);
++      if (muls <= 3u) {
++         nir_def *r = nir_frcp(b, a);
++         return nak_emit_fpow_uint(b, r, n);
++      }
++   }
++   return NULL;
++}
++
++static bool
++nak_match_flog2_src(nir_alu_src *src, nir_alu_instr **flog2_out, bool *neg_out)
++{
++   nir_alu_instr *alu = nir_def_as_alu_or_null(src->src.ssa);
++   if (!alu || alu->def.num_components != 1)
++      return false;
++
++   bool neg = false;
++   if (alu->op == nir_op_fneg) {
++      if (nir_alu_instr_is_exact(alu) || nir_alu_instr_no_contract(alu) ||
++          nir_alu_instr_no_reassoc(alu))
++         return false;
++      neg = true;
++      alu = nir_def_as_alu_or_null(alu->src[0].src.ssa);
++      if (!alu || alu->def.num_components != 1)
++         return false;
++   }
++
++   if (alu->op != nir_op_flog2 || nir_alu_instr_is_exact(alu) ||
++       nir_alu_instr_no_contract(alu) || nir_alu_instr_no_reassoc(alu))
++      return false;
++
++   *flog2_out = alu;
++   *neg_out = neg;
++   return true;
++}
++
++static bool
++nak_nir_opt_fpow_instr(nir_builder *b, nir_alu_instr *alu, UNUSED void *data)
++{
++   if (alu->def.num_components != 1)
++      return false;
++   if (alu->def.bit_size != 16 && alu->def.bit_size != 32)
++      return false;
++   if (nir_alu_instr_is_exact(alu))
++      return false;
++
++   nir_alu_instr *base_alu = NULL;
++   double exp = 0.0;
++
++   if (alu->op == nir_op_fpow) {
++      if (!nir_src_is_const(alu->src[1].src))
++         return false;
++      exp = nir_src_comp_as_float(alu->src[1].src, alu->src[1].swizzle[0]);
++      /* Positive integer powers via squaring are strictly more accurate than
++       * exp2(log2(x) * n) even when fast-math is off (e.g. ANGLE WebGL). */
++      const bool pos_int_pow = isfinite(exp) && floor(exp) == exp && exp >= 2.0 && exp <= 64.0;
++      if (!pos_int_pow && (nir_alu_instr_no_contract(alu) ||
++                           nir_alu_instr_no_reassoc(alu) ||
++                           nir_alu_instr_is_signed_zero_inf_nan_preserve(alu)))
++         return false;
++      base_alu = alu;
++   } else if (alu->op == nir_op_fexp2) {
++      if (nir_alu_instr_no_contract(alu) || nir_alu_instr_no_reassoc(alu) ||
++          nir_alu_instr_is_signed_zero_inf_nan_preserve(alu))
++         return false;
++      nir_alu_instr *inner = nir_def_as_alu_or_null(alu->src[0].src.ssa);
++      if (!inner || inner->def.num_components != 1)
++         return false;
++      if (nir_alu_instr_is_exact(inner) || nir_alu_instr_no_contract(inner) ||
++          nir_alu_instr_no_reassoc(inner))
++         return false;
++
++      if (inner->op == nir_op_fneg) {
++         bool neg = false;
++         if (!nak_match_flog2_src(&inner->src[0], &base_alu, &neg))
++            return false;
++         exp = neg ? 1.0 : -1.0;
++      } else if (inner->op == nir_op_fmul || inner->op == nir_op_fmulz) {
++         bool neg = false;
++         if (nir_src_is_const(inner->src[1].src) &&
++             nak_match_flog2_src(&inner->src[0], &base_alu, &neg)) {
++            exp = nir_src_comp_as_float(inner->src[1].src, inner->src[1].swizzle[0]);
++         } else if (nir_src_is_const(inner->src[0].src) &&
++                    nak_match_flog2_src(&inner->src[1], &base_alu, &neg)) {
++            exp = nir_src_comp_as_float(inner->src[0].src, inner->src[0].swizzle[0]);
++         } else {
++            return false;
++         }
++         if (neg)
++            exp = -exp;
++      } else {
++         return false;
++      }
++   } else {
++      return false;
++   }
++
++   if (!base_alu || !nak_fpow_exp_supported(exp))
++      return false;
++   if (base_alu->src[0].src.ssa->bit_size != alu->def.bit_size)
++      return false;
++
++   b->cursor = nir_before_instr(&alu->instr);
++   uint32_t old_ctrl = b->fp_math_ctrl;
++   b->fp_math_ctrl = alu->fp_math_ctrl;
++   nir_def *base = nir_ssa_for_alu_src(b, base_alu, 0);
++   nir_def *res = nak_build_const_fpow(b, base, exp);
++   b->fp_math_ctrl = old_ctrl;
++
++   if (!res)
++      return false;
++
++   nir_def_replace(&alu->def, res);
++   return true;
++}
++
++static bool
++nak_nir_opt_fpow(nir_shader *nir)
++{
++   static int enabled = -1;
++   if (enabled < 0) {
++      const char *e = getenv("NAK_NO_OPT_FPOW");
++      enabled = !(e != NULL && e[0] == '1');
++   }
++   if (!enabled)
++      return false;
++   return nir_shader_alu_pass(nir, nak_nir_opt_fpow_instr, nir_metadata_control_flow, NULL);
++}
++
+ void
+ nak_optimize_nir(nir_shader *nir, const struct nak_compiler *nak)
+ {
+@@ -209,8 +466,18 @@ nak_optimize_nir(nir_shader *nir, const struct nak_compiler *nak)
+       };
+       LOOP_OPT_NOT_IDEMPOTENT(nir, nir_opt_peephole_select,
+                               &peephole_select_options);
++      if (nir->info.stage == MESA_SHADER_COMPUTE && nak_cg_peep_enabled()) {
++         nir_opt_peephole_select_options flatten_options = {
++            .limit = 8,
++            .expensive_alu_ok = true,
++            .discard_ok = true,
++         };
++         LOOP_OPT_NOT_IDEMPOTENT(nir, nir_opt_peephole_select, &flatten_options);
++      }
+       LOOP_OPT(nir, nir_opt_intrinsics);
+       LOOP_OPT(nir, nir_opt_idiv_const, 32);
++      LOOP_OPT(nir, nir_opt_uub, &(nir_opt_uub_options){0});
++      LOOP_OPT(nir, nak_nir_opt_fpow);
+       LOOP_OPT_NOT_IDEMPOTENT(nir, nir_opt_algebraic);
+       LOOP_OPT(nir, nir_lower_constant_convert_alu_types);
+       LOOP_OPT(nir, nir_opt_constant_folding);
+@@ -369,6 +636,206 @@ lower_bit_size_cb(const nir_instr *instr, void *data)
+    }
+ }
+ 
++static void
++nak_cas_lower_load_store(nir_builder *b,
++                         nir_intrinsic_instr *intrin,
++                         glsl_type_size_align_func size_align)
++{
++   b->cursor = nir_before_instr(&intrin->instr);
++
++   nir_deref_instr *deref = nir_src_as_deref(intrin->src[0]);
++   nir_variable *var = nir_deref_instr_get_variable(deref);
++
++   nir_def *offset =
++      nir_iadd_imm(b, nir_build_deref_offset(b, deref, size_align),
++                   var->data.location);
++
++   unsigned align, UNUSED size;
++   size_align(deref->type, &size, &align);
++
++   if (intrin->intrinsic == nir_intrinsic_load_deref) {
++      unsigned bit_size = intrin->def.bit_size;
++      nir_def *value = nir_load_scratch(
++         b, intrin->num_components, bit_size == 1 ? 32 : bit_size, offset, .align_mul = align);
++      if (bit_size == 1)
++         value = nir_b2b1(b, value);
++
++      nir_def_rewrite_uses(&intrin->def, value);
++   } else {
++      assert(intrin->intrinsic == nir_intrinsic_store_deref);
++
++      nir_def *value = intrin->src[1].ssa;
++      if (value->bit_size == 1)
++         value = nir_b2b32(b, value);
++
++      nir_store_scratch(b, value, offset, .align_mul = align,
++                        .write_mask = nir_intrinsic_write_mask(intrin));
++   }
++
++   nir_instr_remove(&intrin->instr);
++   nir_deref_instr_remove_if_unused(deref);
++}
++
++static bool
++nak_cas_only_used_for_load_store(nir_deref_instr *deref)
++{
++   nir_foreach_use(src, &deref->def) {
++      if (!nir_src_use_instr(src))
++         return false;
++      if (nir_src_use_instr(src)->type == nir_instr_type_deref) {
++         if (!nak_cas_only_used_for_load_store(nir_instr_as_deref(nir_src_use_instr(src))))
++            return false;
++      } else if (nir_src_use_instr(src)->type != nir_instr_type_intrinsic) {
++         return false;
++      } else {
++         nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(nir_src_use_instr(src));
++         if (intrin->intrinsic != nir_intrinsic_load_deref &&
++             intrin->intrinsic != nir_intrinsic_store_deref)
++            return false;
++      }
++   }
++   return true;
++}
++
++static bool
++nak_lower_computed_arrays_to_scratch(nir_shader *shader,
++                                     nir_variable_mode modes,
++                                     int size_threshold,
++                                     glsl_type_size_align_func variable_size_align,
++                                     glsl_type_size_align_func scratch_layout_size_align)
++{
++   struct set *set = _mesa_pointer_set_create(NULL);
++   struct set *computed = _mesa_pointer_set_create(NULL);
++   nir_foreach_function_impl(impl, shader) {
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr(instr, block) {
++            if (instr->type != nir_instr_type_intrinsic)
++               continue;
++            nir_intrinsic_instr *st = nir_instr_as_intrinsic(instr);
++            if (st->intrinsic != nir_intrinsic_store_deref || nir_src_is_const(st->src[1]))
++               continue;
++            nir_variable *sv = nir_deref_instr_get_variable(nir_src_as_deref(st->src[0]));
++            if (sv)
++               _mesa_set_add(computed, sv);
++         }
++      }
++   }
++
++   nir_foreach_function_impl(impl, shader) {
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr(instr, block) {
++            if (instr->type != nir_instr_type_intrinsic)
++               continue;
++
++            nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
++            if (intrin->intrinsic != nir_intrinsic_load_deref &&
++                intrin->intrinsic != nir_intrinsic_store_deref)
++               continue;
++
++            nir_deref_instr *deref = nir_src_as_deref(intrin->src[0]);
++            if (!nir_deref_mode_is_one_of(deref, modes))
++               continue;
++
++            if (!nir_deref_instr_has_indirect(deref))
++               continue;
++
++            nir_variable *var = nir_deref_instr_get_variable(deref);
++            if (!var || var->data.mode == 0)
++               continue;
++            if (var->constant_initializer || var->pointer_initializer ||
++                !_mesa_set_search(computed, var))
++               continue;
++
++            unsigned var_size, var_align;
++            variable_size_align(var->type, &var_size, &var_align);
++            if ((int)var_size <= size_threshold)
++               continue;
++
++            _mesa_set_add(set, var);
++         }
++      }
++   }
++
++   if (set->entries == 0) {
++      _mesa_set_destroy(set, NULL);
++      _mesa_set_destroy(computed, NULL);
++      return false;
++   }
++
++   bool progress = false;
++   nir_foreach_function_impl(impl, shader) {
++      bool impl_removed = false;
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr_safe(instr, block) {
++            if (instr->type != nir_instr_type_deref)
++               continue;
++
++            nir_deref_instr *deref = nir_instr_as_deref(instr);
++            if (nir_deref_instr_remove_if_unused(deref)) {
++               impl_removed = true;
++               continue;
++            }
++
++            if (deref->deref_type != nir_deref_type_var)
++               continue;
++
++            struct set_entry *entry = _mesa_set_search(set, deref->var);
++            if (!entry)
++               continue;
++
++            if (!nak_cas_only_used_for_load_store(deref))
++               _mesa_set_remove(set, entry);
++         }
++      }
++      progress |= nir_progress(impl_removed, impl, nir_metadata_control_flow);
++   }
++
++   set_foreach(set, entry) {
++      nir_variable *var = (void *)entry->key;
++      exec_node_remove(&var->node);
++      var->data.mode = 0;
++      var->data.location = INT_MAX;
++   }
++
++   nir_foreach_function_impl(impl, shader) {
++      nir_builder build = nir_builder_create(impl);
++
++      bool impl_progress = false;
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr_safe(instr, block) {
++            if (instr->type != nir_instr_type_intrinsic)
++               continue;
++
++            nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
++            if (intrin->intrinsic != nir_intrinsic_load_deref &&
++                intrin->intrinsic != nir_intrinsic_store_deref)
++               continue;
++
++            nir_variable *var = nir_intrinsic_get_var(intrin, 0);
++            if (!var || var->data.mode)
++               continue;
++
++            if (var->data.location == INT_MAX) {
++               unsigned var_size, var_align;
++               scratch_layout_size_align(var->type, &var_size, &var_align);
++
++               var->data.location = ALIGN_POT(shader->scratch_size, var_align);
++               shader->scratch_size = var->data.location + var_size;
++            }
++
++            nak_cas_lower_load_store(&build, intrin, scratch_layout_size_align);
++            impl_progress = true;
++         }
++      }
++
++      progress |= nir_progress(impl_progress, impl, nir_metadata_control_flow);
++   }
++
++   _mesa_set_destroy(set, NULL);
++   _mesa_set_destroy(computed, NULL);
++   return progress;
++}
++
+ void
+ nak_preprocess_nir(nir_shader *nir, const struct nak_compiler *nak)
+ {
+@@ -402,6 +869,13 @@ nak_preprocess_nir(nir_shader *nir, const struct nak_compiler *nak)
+ 
+    OPT(nir, nir_split_struct_vars, nir_var_function_temp);
+ 
++   if (nir->info.stage == MESA_SHADER_FRAGMENT) {
++      const char *as = getenv("NVMTL_NAK_ARR_SCRATCH");
++      if (!(as != NULL && as[0] == '0'))
++         OPT(nir, nak_lower_computed_arrays_to_scratch, nir_var_function_temp, 128,
++             glsl_get_natural_size_align_bytes, glsl_get_natural_size_align_bytes);
++   }
++
+    nak_optimize_nir(nir, nak);
+ 
+    OPT(nir, nir_opt_barrier_modes);
+@@ -1629,6 +2103,815 @@ nak_lower_nir_before_linking(nir_shader *nir, const struct nak_compiler *nak)
+    }
+ }
+ 
++static bool
++nak_cg_sink_enabled(void)
++{
++   static int enabled = -1;
++   if (enabled < 0) {
++      const char *e = getenv("NVMTL_NAK_NO_SINKINC");
++      enabled = !(e != NULL && e[0] == '1');
++   }
++   return enabled;
++}
++
++static bool
++nak_cg_sink_is_alias(const nir_instr *instr, const nir_def *of)
++{
++   if (instr->type != nir_instr_type_alu)
++      return false;
++   const nir_alu_instr *alu = nir_instr_as_alu(instr);
++   if (alu->op != nir_op_u2u64 && alu->op != nir_op_i2i64 && alu->op != nir_op_mov)
++      return false;
++   return alu->src[0].src.ssa == of;
++}
++
++struct nak_cg_reads_state { const nir_def *def; bool hit; };
++static bool
++nak_cg_reads_cb(nir_src *src, void *data)
++{
++   struct nak_cg_reads_state *st = data;
++   if (src->ssa == st->def)
++      st->hit = true;
++   return true;
++}
++static bool
++nak_cg_reads(nir_instr *instr, const nir_def *def)
++{
++   struct nak_cg_reads_state st = { def, false };
++   nir_foreach_src(instr, nak_cg_reads_cb, &st);
++   return st.hit;
++}
++
++static bool
++nak_cg_sink_one(nir_phi_instr *phi, nir_block *header)
++{
++   nir_alu_instr *s = NULL;
++   nir_foreach_phi_src(ps, phi) {
++      if (ps->pred->index < header->index)
++         continue;
++      nir_instr *pi = nir_def_instr(ps->src.ssa);
++      if (s != NULL || pi->type != nir_instr_type_alu)
++         return false;
++      s = nir_instr_as_alu(pi);
++   }
++   if (s == NULL || s->instr.block->index < header->index)
++      return false;
++   bool reads_phi = false;
++   for (unsigned i = 0; i < nir_op_infos[s->op].num_inputs; i++)
++      reads_phi |= s->src[i].src.ssa == &phi->def;
++   if (!reads_phi)
++      return false;
++
++   nir_block *b = s->instr.block;
++   const nir_def *alias[8];
++   unsigned n_alias = 0;
++   alias[n_alias++] = &phi->def;
++
++   nir_instr *target = &s->instr;
++   bool past_s = false, if_use = false;
++   nir_foreach_instr(instr, b) {
++      if (instr == &s->instr) {
++         past_s = true;
++         continue;
++      }
++      bool uses = false;
++      for (unsigned a = 0; a < n_alias; a++)
++         uses |= nak_cg_reads(instr, alias[a]);
++      if (uses && nak_cg_sink_is_alias(instr, alias[0]) && n_alias < 8) {
++         alias[n_alias++] = nir_instr_def(instr);
++      } else if (uses) {
++         for (unsigned a = 1; a < n_alias; a++)
++            if (nak_cg_sink_is_alias(instr, alias[a]) && n_alias < 8) {
++               alias[n_alias++] = nir_instr_def(instr);
++               break;
++            }
++      }
++      if (past_s && uses)
++         target = instr;
++   }
++
++   for (unsigned a = 0; a < n_alias; a++) {
++      nir_foreach_use_including_if(use, (nir_def *)alias[a]) {
++         if (nir_src_is_if(use)) {
++            nir_if *nif = nir_src_use_if(use);
++            if (nir_cf_node_prev(&nif->cf_node) != &b->cf_node)
++               return false;
++            if_use = true;
++            continue;
++         }
++         nir_instr *ui = nir_src_use_instr(use);
++         if (ui == &s->instr)
++            continue;
++         if (ui->block != b || ui->type == nir_instr_type_phi)
++            return false;
++      }
++   }
++   if (if_use)
++      target = nir_block_last_instr(b);
++   if (target == &s->instr)
++      return false;
++
++   bool past_target = false;
++   nir_foreach_instr(instr, b) {
++      if (past_target)
++         break;
++      if (instr != &s->instr && instr->type != nir_instr_type_phi &&
++          nak_cg_reads(instr, &s->def))
++         return false;
++      if (instr == target)
++         past_target = true;
++   }
++   nir_instr_move(nir_after_instr(target), &s->instr);
++   return true;
++}
++
++static bool
++nak_cg_ldsink_enabled(void)
++{
++   static int enabled = -1;
++   if (enabled < 0) {
++      const char *e = getenv("NVMTL_NAK_NO_LDSINK");
++      enabled = !(e != NULL && e[0] == '1');
++   }
++   return enabled;
++}
++
++static bool
++nak_cg_is_global_load(const nir_instr *instr)
++{
++   if (instr->type != nir_instr_type_intrinsic)
++      return false;
++   switch (nir_instr_as_intrinsic(instr)->intrinsic) {
++   case nir_intrinsic_load_global:
++   case nir_intrinsic_load_global_constant:
++   case nir_intrinsic_load_global_constant_offset:
++   case nir_intrinsic_load_global_constant_bounded:
++   case nir_intrinsic_load_global_bounded:
++   case nir_intrinsic_load_shared:
++   case nir_intrinsic_load_global_nv:
++   case nir_intrinsic_load_shared_nv:
++      return true;
++   default:
++      return false;
++   }
++}
++
++struct nak_cg_ld_state { nir_block *b; bool hit; };
++static bool
++nak_cg_ld_src_cb(nir_src *src, void *data)
++{
++   struct nak_cg_ld_state *st = data;
++   nir_instr *p = nir_def_instr(src->ssa);
++   if (p->block == st->b && p->pass_flags == 1)
++      st->hit = true;
++   return true;
++}
++
++static bool
++nak_cg_ldsink_block(nir_block *b)
++{
++   nir_foreach_instr(instr, b) {
++      instr->pass_flags = 0;
++      if (nak_cg_is_global_load(instr)) {
++         instr->pass_flags = 1;
++      } else if (instr->type == nir_instr_type_alu) {
++         struct nak_cg_ld_state st = { b, false };
++         nir_foreach_src(instr, nak_cg_ld_src_cb, &st);
++         instr->pass_flags = st.hit;
++      }
++   }
++
++   bool progress = false;
++   nir_foreach_instr_reverse_safe(instr, b) {
++      if (instr->type != nir_instr_type_alu || instr->pass_flags != 1)
++         continue;
++      nir_def *def = &nir_instr_as_alu(instr)->def;
++      nir_instr *last_ld = NULL;
++      for (nir_instr *n = nir_instr_next(instr); n != NULL; n = nir_instr_next(n)) {
++         if (nak_cg_reads(n, def))
++            break;
++         if (nak_cg_is_global_load(n))
++            last_ld = n;
++      }
++      if (last_ld == NULL)
++         continue;
++      nir_instr_move(nir_after_instr(last_ld), instr);
++      progress = true;
++   }
++   return progress;
++}
++
++static bool
++nak_cg_ldsink(nir_shader *nir)
++{
++   if (!nak_cg_ldsink_enabled())
++      return false;
++   bool progress = false;
++   nir_foreach_function_impl(impl, nir) {
++      bool p = false;
++      nir_foreach_block(block, impl)
++         p |= nak_cg_ldsink_block(block);
++      progress |= nir_progress(p, impl, nir_metadata_control_flow);
++   }
++   return progress;
++}
++
++static bool
++nak_cg_sink_loop_incs(nir_shader *nir)
++{
++   if (!nak_cg_sink_enabled())
++      return false;
++   bool progress = false;
++   nir_foreach_function_impl(impl, nir) {
++      nir_metadata_require(impl, nir_metadata_block_index);
++      bool p = false;
++      nir_foreach_block(block, impl) {
++         nir_cf_node *parent = block->cf_node.parent;
++         if (parent->type != nir_cf_node_loop ||
++             nir_loop_first_block(nir_cf_node_as_loop(parent)) != block)
++            continue;
++         nir_foreach_phi(phi, block)
++            p |= nak_cg_sink_one(phi, block);
++      }
++      progress |= nir_progress(p, impl, nir_metadata_control_flow);
++   }
++   return progress;
++}
++
++static bool
++nak_cg_punroll_enabled(void)
++{
++   static int enabled = -1;
++   if (enabled < 0) {
++      const char *e = getenv("NVMTL_NAK_NO_PUNROLL");
++      enabled = !(e != NULL && e[0] == '1');
++   }
++   return enabled;
++}
++
++struct nak_cg_punroll_plan {
++   nir_loop *loop;
++   nir_block *a, *z;
++   nir_phi_instr *iv;
++   unsigned d;
++   nir_def *n;
++   nir_op exit_op;
++   unsigned f;
++   unsigned step;
++};
++
++static bool
++nak_cg_punroll_is_load(nir_intrinsic_instr *intr)
++{
++   switch (intr->intrinsic) {
++   case nir_intrinsic_load_global:
++   case nir_intrinsic_load_global_constant:
++   case nir_intrinsic_load_shared:
++   case nir_intrinsic_load_ubo:
++   case nir_intrinsic_load_ssbo:
++   case nir_intrinsic_load_global_nv:
++      return true;
++   default:
++      return false;
++   }
++}
++
++static int
++nak_cg_punroll_block_cost(nir_block *block, bool allow_phis, bool allow_continue, unsigned *loads)
++{
++   int n = 0;
++   nir_foreach_instr(instr, block) {
++      switch (instr->type) {
++      case nir_instr_type_phi:
++         if (!allow_phis)
++            return -1;
++         continue;
++      case nir_instr_type_alu:
++      case nir_instr_type_load_const:
++      case nir_instr_type_undef:
++         break;
++      case nir_instr_type_intrinsic: {
++         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++         if (nak_cg_punroll_is_load(intr)) {
++            (*loads)++;
++         } else if (intr->intrinsic == nir_intrinsic_store_global ||
++                    intr->intrinsic == nir_intrinsic_store_shared ||
++                    intr->intrinsic == nir_intrinsic_store_ssbo) {
++         } else if (!nir_intrinsic_can_reorder(intr)) {
++            return -1;
++         }
++         break;
++      }
++      case nir_instr_type_jump:
++         if (allow_continue && nir_instr_as_jump(instr)->type == nir_jump_continue &&
++             instr == nir_block_last_instr(block))
++            continue;
++         return -1;
++      default:
++         return -1;
++      }
++      n++;
++   }
++   return n;
++}
++
++static bool
++nak_cg_punroll_lone_break(nir_block *block)
++{
++   nir_instr *last = nir_block_last_instr(block);
++   return last != NULL && last == nir_block_first_instr(block) &&
++          last->type == nir_instr_type_jump &&
++          nir_instr_as_jump(last)->type == nir_jump_break;
++}
++
++static nir_op
++nak_cg_punroll_invert(nir_op op)
++{
++   switch (op) {
++   case nir_op_ieq: return nir_op_ine;
++   case nir_op_ine: return nir_op_ieq;
++   case nir_op_ilt: return nir_op_ige;
++   case nir_op_ige: return nir_op_ilt;
++   case nir_op_ult: return nir_op_uge;
++   case nir_op_uge: return nir_op_ult;
++   default: return nir_num_opcodes;
++   }
++}
++
++static bool nak_cg_predload_enabled(void);
++
++static nir_phi_instr *
++nak_cg_punroll_counter(nir_block *a, nir_block *z, nir_def *def, unsigned *d, unsigned *step)
++{
++   nir_foreach_phi(phi, a) {
++      if (phi->def.bit_size != 32 || phi->def.num_components != 1)
++         continue;
++      nir_phi_src *back = nir_phi_get_src_from_block(phi, z);
++      if (back == NULL)
++         continue;
++      nir_instr *u = nir_def_instr(back->src.ssa);
++      if (u->type != nir_instr_type_alu)
++         continue;
++      nir_alu_instr *add = nir_instr_as_alu(u);
++      if (add->op != nir_op_iadd || add->def.num_components != 1)
++         continue;
++      bool ok = false;
++      uint64_t st = 0;
++      for (unsigned s = 0; s < 2; s++) {
++         if (add->src[s].src.ssa == &phi->def && add->src[s].swizzle[0] == 0 &&
++             nir_src_is_const(add->src[1 - s].src)) {
++            st = nir_alu_src_as_uint(add->src[1 - s]);
++            if (st == 1 || (nak_cg_predload_enabled() && st >= 2 && st <= 4096))
++               ok = true;
++         }
++      }
++      if (!ok)
++         continue;
++      if (def == &phi->def) {
++         *d = 0;
++         *step = st;
++         return phi;
++      }
++      if (def == &add->def) {
++         *d = 1;
++         *step = st;
++         return phi;
++      }
++   }
++   return NULL;
++}
++
++static bool
++nak_cg_punroll2_enabled(void)
++{
++   static int enabled = -1;
++   if (enabled < 0) {
++      const char *e = getenv("NVMTL_NAK_NO_PUNROLL2");
++      enabled = !(e != NULL && e[0] == '1');
++   }
++   return enabled;
++}
++
++static bool
++nak_cg_punroll_plan_loop(nir_loop *loop, struct nak_cg_punroll_plan *p)
++{
++   if (loop->control == nir_loop_control_dont_unroll || nir_loop_has_continue_construct(loop))
++      return false;
++   if (exec_list_length(&loop->body) != 3)
++      return false;
++   nir_cf_node *n0 = exec_node_data(nir_cf_node, exec_list_get_head(&loop->body), node);
++   nir_cf_node *n1 = nir_cf_node_next(n0), *n2 = nir_cf_node_next(n1);
++   if (n0->type != nir_cf_node_block || n1->type != nir_cf_node_if || n2->type != nir_cf_node_block)
++      return false;
++   nir_block *a = nir_cf_node_as_block(n0), *z = nir_cf_node_as_block(n2);
++   nir_if *t = nir_cf_node_as_if(n1);
++   nir_block *tb = nir_if_first_then_block(t), *eb = nir_if_first_else_block(t);
++   if (tb != nir_if_last_then_block(t) || eb != nir_if_last_else_block(t))
++      return false;
++   bool brk_then;
++   if (nak_cg_punroll_lone_break(tb) && exec_list_is_empty(&eb->instr_list))
++      brk_then = true;
++   else if (nak_cg_punroll_lone_break(eb) && exec_list_is_empty(&tb->instr_list))
++      brk_then = false;
++   else
++      return false;
++
++   unsigned loads = 0;
++   int ca = nak_cg_punroll_block_cost(a, true, false, &loads);
++   int cz = nak_cg_punroll_block_cost(z, false, true, &loads);
++   if (ca < 0 || cz < 0 || loads == 0)
++      return false;
++   unsigned cost = ca + cz;
++   unsigned f = cost <= 24 ? 8 : cost <= 48 ? 4 : 0;
++   while (f > 1 && f * loads > (nak_cg_punroll2_enabled() ? 8 : 16))
++      f /= 2;
++   if (f < 2)
++      return false;
++
++   nir_block *pre = nir_cf_node_as_block(nir_cf_node_prev(&loop->cf_node));
++   nir_foreach_phi(phi, a) {
++      if (exec_list_length(&phi->srcs) != 2 || nir_phi_get_src_from_block(phi, pre) == NULL ||
++          nir_phi_get_src_from_block(phi, z) == NULL)
++         return false;
++   }
++
++   nir_instr *ci = nir_def_instr(t->condition.ssa);
++   if (ci->type != nir_instr_type_alu || ci->block != a)
++      return false;
++   nir_alu_instr *cmp = nir_instr_as_alu(ci);
++   nir_op op = brk_then ? cmp->op : nak_cg_punroll_invert(cmp->op);
++   if (op != nir_op_ieq && op != nir_op_ige && op != nir_op_uge)
++      return false;
++   if (cmp->def.num_components != 1 || cmp->src[0].swizzle[0] != 0 || cmp->src[1].swizzle[0] != 0)
++      return false;
++
++   unsigned d = 0, step = 1;
++   nir_phi_instr *iv = NULL;
++   nir_def *n = NULL;
++   for (unsigned s = 0; s < 2 && iv == NULL; s++) {
++      if (s == 1 && op != nir_op_ieq)
++         break;
++      iv = nak_cg_punroll_counter(a, z, cmp->src[s].src.ssa, &d, &step);
++      n = cmp->src[1 - s].src.ssa;
++   }
++   if (iv == NULL || n->bit_size != 32 || n->num_components != 1)
++      return false;
++   if (step != 1 && op == nir_op_ieq)
++      return false;
++   if (nir_def_block(n)->index >= nir_loop_first_block(loop)->index)
++      return false;
++
++   *p = (struct nak_cg_punroll_plan){ loop, a, z, iv, d, n, op, f, step };
++   return true;
++}
++
++static nir_def *
++nak_cg_punroll_remap(struct hash_table *remap, nir_def *def)
++{
++   struct hash_entry *e = _mesa_hash_table_search(remap, def);
++   return e ? e->data : def;
++}
++
++static void
++nak_cg_punroll_apply(nir_shader *nir, struct nak_cg_punroll_plan *p)
++{
++   nir_loop *loop = p->loop;
++   nir_block *pre = nir_cf_node_as_block(nir_cf_node_prev(&loop->cf_node));
++
++   unsigned nphi = 0;
++   nir_foreach_phi(phi, p->a)
++      nphi++;
++   nir_phi_instr **lphi = ralloc_array(NULL, nir_phi_instr *, nphi);
++   nir_phi_instr **mphi = ralloc_array(lphi, nir_phi_instr *, nphi);
++   nir_def **init = ralloc_array(lphi, nir_def *, nphi);
++   nir_def **back = ralloc_array(lphi, nir_def *, nphi);
++   nir_def **cur = ralloc_array(lphi, nir_def *, nphi);
++   unsigned k = 0, ivk = 0;
++   nir_foreach_phi(phi, p->a) {
++      lphi[k] = phi;
++      init[k] = nir_phi_get_src_from_block(phi, pre)->src.ssa;
++      back[k] = nir_phi_get_src_from_block(phi, p->z)->src.ssa;
++      if (phi == p->iv)
++         ivk = k;
++      k++;
++   }
++
++   nir_loop *m = nir_loop_create(nir_cf_node_get_function(&loop->cf_node));
++   m->control = nir_loop_control_dont_unroll;
++   loop->control = nir_loop_control_dont_unroll;
++   nir_cf_node_insert(nir_before_cf_node(&loop->cf_node), &m->cf_node);
++   nir_block *mpre = nir_cf_node_as_block(nir_cf_node_prev(&m->cf_node));
++   nir_block *lpre = nir_cf_node_as_block(nir_cf_node_prev(&loop->cf_node));
++   nir_block *mh = nir_loop_first_block(m);
++
++   for (k = 0; k < nphi; k++) {
++      mphi[k] = nir_phi_instr_create(nir);
++      nir_def_init(&mphi[k]->instr, &mphi[k]->def, lphi[k]->def.num_components, lphi[k]->def.bit_size);
++      nir_instr_insert(nir_after_phis(mh), &mphi[k]->instr);
++      cur[k] = &mphi[k]->def;
++   }
++
++   nir_builder b = nir_builder_at(nir_after_block(mh));
++   nir_def *t0 = p->d ? nir_iadd_imm(&b, &mphi[ivk]->def, p->step) : &mphi[ivk]->def;
++   nir_def *g = nir_uge(&b, nir_isub(&b, p->n, t0), nir_imm_int(&b, p->f * p->step));
++   if (p->exit_op == nir_op_ige)
++      g = nir_iand(&b, nir_ilt(&b, t0, p->n), g);
++   else if (p->exit_op == nir_op_uge)
++      g = nir_iand(&b, nir_ult(&b, t0, p->n), g);
++   nir_push_if(&b, nir_inot(&b, g));
++   nir_jump(&b, nir_jump_break);
++   nir_pop_if(&b, NULL);
++
++   struct hash_table *remap = _mesa_pointer_hash_table_create(lphi);
++   for (unsigned c = 0; c < p->f; c++) {
++      _mesa_hash_table_clear(remap, NULL);
++      for (k = 0; k < nphi; k++)
++         _mesa_hash_table_insert(remap, &lphi[k]->def, cur[k]);
++      nir_block *blocks[2] = { p->a, p->z };
++      for (unsigned bi = 0; bi < 2; bi++) {
++         nir_foreach_instr(instr, blocks[bi]) {
++            if (instr->type == nir_instr_type_phi || instr->type == nir_instr_type_jump)
++               continue;
++            nir_builder_instr_insert(&b, nir_instr_clone_deep(nir, instr, remap));
++         }
++      }
++      for (k = 0; k < nphi; k++)
++         cur[k] = nak_cg_punroll_remap(remap, back[k]);
++   }
++
++   nir_block *mlast = nir_loop_last_block(m);
++   for (k = 0; k < nphi; k++) {
++      nir_phi_src *ps = nir_phi_instr_add_src(mphi[k], mpre, init[k]);
++      list_addtail(&ps->src.use_link, &init[k]->uses);
++      ps = nir_phi_instr_add_src(mphi[k], mlast, cur[k]);
++      list_addtail(&ps->src.use_link, &cur[k]->uses);
++      nir_phi_src *ls = nir_phi_get_src_from_block(lphi[k], lpre);
++      if (ls == NULL) {
++         nir_foreach_phi_src(s, lphi[k]) {
++            if (s->pred != p->z)
++               ls = s;
++         }
++      }
++      nir_src_rewrite(&ls->src, &mphi[k]->def);
++   }
++   ralloc_free(lphi);
++}
++
++static bool
++nak_cg_predload_enabled(void)
++{
++   static int enabled = -1;
++   if (enabled < 0) {
++      const char *e = getenv("NVMTL_NAK_NO_PREDLOAD");
++      enabled = !(e != NULL && e[0] == '1');
++   }
++   return enabled;
++}
++
++static int
++nak_cg_predload_side(nir_block *blk, unsigned *loads)
++{
++   int n = 0;
++   nir_foreach_instr(instr, blk) {
++      switch (instr->type) {
++      case nir_instr_type_alu:
++         n++;
++         break;
++      case nir_instr_type_load_const:
++      case nir_instr_type_undef:
++         break;
++      case nir_instr_type_intrinsic: {
++         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++         if (intr->intrinsic != nir_intrinsic_load_global &&
++             intr->intrinsic != nir_intrinsic_load_global_constant)
++            return -1;
++         if (nir_intrinsic_access(intr) & (ACCESS_VOLATILE | ACCESS_COHERENT))
++            return -1;
++         /* Require a 64-bit address; wide/unaligned or vec3 loads are legalized by
++          * nak_nir_split_wide_global_loads before NAK instruction selection. */
++         const unsigned size_B = (intr->def.bit_size / 8u) * intr->def.num_components;
++         if (intr->src[0].ssa->bit_size != 64 || size_B == 0 || size_B > 16)
++            return -1;
++         (*loads)++;
++         n++;
++         break;
++      }
++      default:
++         return -1;
++      }
++   }
++   return n;
++}
++
++static unsigned
++nak_cg_predload_max(void)
++{
++   static int max = -1;
++   if (max < 0) {
++      const char *e = getenv("NVMTL_NAK_PREDLOAD_MAX");
++      max = e && *e ? atoi(e) : 32;
++      if (max < 0)
++         max = 0;
++   }
++   return max;
++}
++
++static void
++nak_cg_predload_hoist(nir_shader *nir, nir_block *side, nir_block *dest, nir_def *pred)
++{
++   nir_builder b = nir_builder_create(nir_cf_node_get_function(&dest->cf_node));
++   nir_foreach_instr_safe(instr, side) {
++      if (instr->type != nir_instr_type_intrinsic) {
++         nir_instr_move(nir_after_block(dest), instr);
++         continue;
++      }
++      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++      b.cursor = nir_after_block(dest);
++      nir_def *addr = intr->src[0].ssa;
++      nir_def *res = nir_load_global_nv(&b, intr->def.num_components, intr->def.bit_size, addr,
++                                        nir_imm_zero(&b, 1, addr->bit_size), pred);
++      nir_intrinsic_instr *nv = nir_def_as_intrinsic(res);
++      enum gl_access_qualifier access = nir_intrinsic_access(intr);
++      if (intr->intrinsic == nir_intrinsic_load_global_constant)
++         access |= ACCESS_CAN_REORDER;
++      nir_intrinsic_set_access(nv, access);
++      nir_intrinsic_set_align_mul(nv, nir_intrinsic_align_mul(intr));
++      nir_intrinsic_set_align_offset(nv, nir_intrinsic_align_offset(intr));
++      if (nir_intrinsic_has_base(intr))
++         nir_intrinsic_set_base(nv, nir_intrinsic_base(intr));
++      nir_def_rewrite_uses(&intr->def, res);
++      nir_instr_remove(instr);
++   }
++}
++
++static bool
++nak_cg_predload_once(nir_shader *nir)
++{
++   bool progress = false;
++   nir_divergence_analysis(nir);
++   nir_foreach_function_impl(impl, nir) {
++      bool p = false;
++      nir_foreach_block(block, impl) {
++         nir_if *nif = nir_block_get_following_if(block);
++         if (nif == NULL || !nir_src_is_divergent(&nif->condition))
++            continue;
++         nir_block *tb = nir_if_first_then_block(nif), *eb = nir_if_first_else_block(nif);
++         if (tb != nir_if_last_then_block(nif) || eb != nir_if_last_else_block(nif))
++            continue;
++         const bool t_empty = exec_list_is_empty(&tb->instr_list);
++         const bool e_empty = exec_list_is_empty(&eb->instr_list);
++         if (t_empty == e_empty)
++            continue;
++         nir_block *side = t_empty ? eb : tb;
++         unsigned loads = 0;
++         const int n = nak_cg_predload_side(side, &loads);
++         if (n < 0 || n > (int)nak_cg_predload_max() || loads > 2)
++            continue;
++         nir_def *pred = nif->condition.ssa;
++         if (t_empty) {
++            nir_builder b = nir_builder_at(nir_after_block(block));
++            pred = nir_inot(&b, pred);
++         }
++         nak_cg_predload_hoist(nir, side, block, pred);
++         p = true;
++      }
++      progress |= nir_progress(p, impl, nir_metadata_control_flow);
++   }
++   return progress;
++}
++
++static bool
++nak_cg_predload(nir_shader *nir)
++{
++   if (!nak_cg_predload_enabled() ||
++       (nir->info.stage != MESA_SHADER_COMPUTE && nir->info.stage != MESA_SHADER_KERNEL))
++      return false;
++   const nir_opt_peephole_select_options sel = { .limit = 0 };
++   bool progress = false;
++   for (unsigned it = 0; it < 4; it++) {
++      if (!nak_cg_predload_once(nir))
++         break;
++      progress = true;
++      nir_opt_peephole_select(nir, &sel);
++      nir_opt_dce(nir);
++   }
++   return progress;
++}
++
++static bool
++nak_cg_punroll(nir_shader *nir)
++{
++   if (!nak_cg_punroll_enabled() || (nir->info.stage != MESA_SHADER_COMPUTE && nir->info.stage != MESA_SHADER_KERNEL))
++      return false;
++   bool progress = false;
++   nir_foreach_function_impl(impl, nir) {
++      nir_metadata_require(impl, nir_metadata_block_index);
++      struct nak_cg_punroll_plan plans[32];
++      unsigned np = 0;
++      nir_foreach_block(block, impl) {
++         nir_cf_node *parent = block->cf_node.parent;
++         if (np < ARRAY_SIZE(plans) && parent->type == nir_cf_node_loop &&
++             nir_loop_first_block(nir_cf_node_as_loop(parent)) == block &&
++             nak_cg_punroll_plan_loop(nir_cf_node_as_loop(parent), &plans[np]))
++            np++;
++      }
++      for (unsigned i = 0; i < np; i++) {
++         nak_cg_punroll_apply(nir, &plans[i]);
++         if (nak_cg_punroll2_enabled() && plans[i].f >= 4) {
++            plans[i].f /= 2;
++            nak_cg_punroll_apply(nir, &plans[i]);
++         }
++      }
++      progress |= nir_progress(np > 0, impl, nir_metadata_none);
++   }
++   return progress;
++}
++
++static bool
++split_wide_global_load(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
++{
++   if (intr->intrinsic != nir_intrinsic_load_global_nv)
++      return false;
++   if (intr->def.bit_size < 8u)
++      return false;
++   const unsigned comp_bytes = intr->def.bit_size / 8u;
++   const unsigned bytes = comp_bytes * intr->def.num_components;
++   const unsigned align = nir_intrinsic_align(intr);
++   if (bytes == 0u || bytes > NIR_MAX_VEC_COMPONENTS * 8u ||
++       (bytes <= align && bytes <= 16u && util_is_power_of_two_nonzero(bytes)))
++      return false;
++
++   b->cursor = nir_before_instr(&intr->instr);
++   const int base = nir_intrinsic_has_base(intr) ? nir_intrinsic_base(intr) : 0;
++
++   /* Fast path: 16B load (4x32, 8x16, 16x8) with 8B alignment -> two 2x32 (LDG.E.64) predicated loads. */
++   if (bytes == 16u && align >= 8u) {
++      nir_def *lo = nir_load_global_nv(b, 2, 32, intr->src[0].ssa, intr->src[1].ssa, intr->src[2].ssa);
++      nir_intrinsic_instr *ilo = nir_def_as_intrinsic(lo);
++      if (nir_intrinsic_has_base(ilo))
++         nir_intrinsic_set_base(ilo, base);
++      nir_intrinsic_set_access(ilo, nir_intrinsic_access(intr));
++      nir_intrinsic_set_align_mul(ilo, 8u);
++      nir_intrinsic_set_align_offset(ilo, 0u);
++
++      nir_def *hi_addr = intr->src[0].ssa;
++      int hi_base = base;
++      if (nir_intrinsic_has_base(intr) && base >= -0x800000 && base <= 0x7fffff - 8)
++         hi_base = base + 8;
++      else
++         hi_addr = nir_iadd_imm(b, hi_addr, 8);
++      nir_def *hi = nir_load_global_nv(b, 2, 32, hi_addr, intr->src[1].ssa, intr->src[2].ssa);
++      nir_intrinsic_instr *ihi = nir_def_as_intrinsic(hi);
++      if (nir_intrinsic_has_base(ihi))
++         nir_intrinsic_set_base(ihi, hi_base);
++      nir_intrinsic_set_access(ihi, nir_intrinsic_access(intr));
++      nir_intrinsic_set_align_mul(ihi, 8u);
++      nir_intrinsic_set_align_offset(ihi, 0u);
++
++      nir_def *pieces[2] = { lo, hi };
++      nir_def_replace(&intr->def, nir_extract_bits(b, pieces, 2, 0, intr->def.num_components, intr->def.bit_size));
++      return true;
++   }
++
++   /* Use up to 4B pieces (LDG.E.32) even for sub-32-bit vectors (e.g. u8x16/u16x8 with align>=4). */
++   unsigned piece_bytes = MIN2(align, 4u);
++   while (piece_bytes > 1u && (!util_is_power_of_two_nonzero(piece_bytes) || (bytes % piece_bytes) != 0u))
++      piece_bytes >>= 1;
++   if (piece_bytes == 0u)
++      piece_bytes = 1u;
++   const unsigned piece_count = bytes / piece_bytes;
++   nir_def *pieces[NIR_MAX_VEC_COMPONENTS * 8];
++   for (unsigned i = 0; i < piece_count; i++) {
++      const unsigned delta = i * piece_bytes;
++      nir_def *piece_addr = intr->src[0].ssa;
++      int piece_base = base;
++      if (delta != 0u) {
++         if (nir_intrinsic_has_base(intr) && base >= -0x800000 && base <= 0x7fffff - (int)delta)
++            piece_base = base + (int)delta;
++         else
++            piece_addr = nir_iadd_imm(b, piece_addr, (int64_t)delta);
++      }
++      nir_def *v = nir_load_global_nv(b, 1, piece_bytes * 8u, piece_addr, intr->src[1].ssa,
++                                      intr->src[2].ssa);
++      nir_intrinsic_instr *one = nir_def_as_intrinsic(v);
++      if (nir_intrinsic_has_base(one))
++         nir_intrinsic_set_base(one, piece_base);
++      nir_intrinsic_set_access(one, nir_intrinsic_access(intr));
++      nir_intrinsic_set_align_mul(one, piece_bytes);
++      nir_intrinsic_set_align_offset(one, 0u);
++      pieces[i] = v;
++   }
++   nir_def_replace(&intr->def, nir_extract_bits(b, pieces, piece_count, 0, intr->def.num_components,
++                                                intr->def.bit_size));
++   return true;
++}
++
++static bool
++nak_nir_split_wide_global_loads(nir_shader *nir)
++{
++   return nir_shader_intrinsics_pass(nir, split_wide_global_load, nir_metadata_control_flow, NULL);
++}
++
+ void
+ nak_postprocess_nir(nir_shader *nir,
+                     const struct nak_compiler *nak,
+@@ -1645,6 +2928,9 @@ nak_postprocess_nir(nir_shader *nir,
+ 
+    nak_optimize_nir(nir, nak);
+ 
++   if (OPT(nir, nak_cg_punroll))
++      nak_optimize_nir(nir, nak);
++
+    const nir_lower_subgroups_options subgroups_options = {
+       .subgroup_size = NAK_SUBGROUP_SIZE,
+       .ballot_bit_size = 32,
+@@ -1692,6 +2978,12 @@ nak_postprocess_nir(nir_shader *nir,
+    vectorize_opts.robust_modes = robust2_modes;
+    OPT(nir, nir_opt_load_store_vectorize, &vectorize_opts);
+ 
++   if (nak->sm >= 73 && OPT(nir, nak_cg_predload)) {
++      nak_optimize_nir(nir, nak);
++      if (OPT(nir, nak_cg_punroll))
++         nak_optimize_nir(nir, nak);
++   }
++
+    nir_lower_mem_access_bit_sizes_options mem_bit_size_options = {
+       .modes = nir_var_mem_constant | nir_var_mem_ubo | nir_var_mem_generic |
+                nir_var_mem_task_payload,
+@@ -1699,6 +2991,7 @@ nak_postprocess_nir(nir_shader *nir,
+                                                              : nak_mem_access_size_align,
+    };
+    OPT(nir, nir_lower_mem_access_bit_sizes, &mem_bit_size_options);
++   OPT(nir, nak_nir_split_wide_global_loads);
+    OPT(nir, nir_lower_bit_size, lower_bit_size_cb, (void *)nak);
+ 
+    OPT(nir, nir_opt_combine_barriers, NULL, NULL);
+@@ -1791,8 +3084,20 @@ nak_postprocess_nir(nir_shader *nir,
+       UNREACHABLE("Unsupported shader stage");
+    }
+ 
++   /* Split any memory accesses wider than their alignment before lowering to NAK loads. */
++   nir_lower_mem_access_bit_sizes_options late_split_options = {
++      .modes = nir_var_mem_global | nir_var_mem_ssbo | nir_var_mem_shared | nir_var_shader_temp |
++               nir_var_function_temp | nir_var_mem_constant | nir_var_mem_ubo,
++      .callback = mesa_shader_stage_is_mesh(nir->info.stage) ? nak_mesh_mem_access_size_align
++                                                             : nak_mem_access_size_align,
++   };
++   bool late_split = OPT(nir, nir_lower_mem_access_bit_sizes, &late_split_options);
++
+    if (OPT(nir, nak_nir_lower_load_store, nak))
+       OPT(nir, nir_opt_constant_folding);
++   late_split |= OPT(nir, nak_nir_split_wide_global_loads);
++   if (late_split)
++      OPT(nir, nir_lower_bit_size, lower_bit_size_cb, (void *)nak);
+ 
+    struct nir_opt_offsets_options nak_offset_options = {
+       .max_offset_cb = nak_nir_max_imm_offset,
+@@ -1820,8 +3125,24 @@ nak_postprocess_nir(nir_shader *nir,
+       OPT(nir, nir_normalize_sin_cos);
+ 
+    OPT(nir, nir_opt_fp_math_ctrl);
++   OPT(nir, nak_cg_u2f_magic);
+    nak_optimize_nir(nir, nak);
+ 
++   {
++      static int licm = -1;
++      if (licm < 0) {
++         const char *e = getenv("NAK_NO_LICM");
++         licm = !(e && e[0] == '1');
++      }
++      if (licm && OPT(nir, nir_opt_licm, NULL))
++         nak_optimize_nir(nir, nak);
++   }
++
++   for (int i = 0; i < 2 && OPT(nir, nir_opt_reassociate_matrix_mul); i++)
++      nak_optimize_nir(nir, nak);
++   if (nir->info.stage != MESA_SHADER_VERTEX || nir->info.next_stage == MESA_SHADER_FRAGMENT)
++      OPT(nir, nir_opt_reassociate_for_fma);
++
+    do {
+       progress = false;
+       OPT(nir, nir_opt_algebraic_late);
+@@ -1872,6 +3193,9 @@ nak_postprocess_nir(nir_shader *nir,
+       }
+    }
+ 
++   OPT(nir, nak_cg_sink_loop_incs);
++   OPT(nir, nak_cg_ldsink);
++
+    OPT(nir, nak_nir_remove_barriers);
+ 
+    if (NAK_CAN_PRINTF)

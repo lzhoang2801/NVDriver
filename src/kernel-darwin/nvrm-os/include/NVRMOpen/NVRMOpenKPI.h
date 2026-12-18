@@ -20,7 +20,7 @@ extern "C" {
 #define NVRM_EXPORT __attribute__((visibility("default")))
 #endif
 
-#define NVRM_OPEN_KPI_VERSION 12U
+#define NVRM_OPEN_KPI_VERSION 13U
 
 #define NVRM_EVENT_MASK_FIFO_COMPLETE (1U << 0)
 #define NVRM_EVENT_MASK_RC_ERROR (1U << 31)
@@ -83,6 +83,9 @@ typedef struct NVRMGpuInfo {
     NVRMGpuClassTable classes;
     char chipName[64];
     uint16_t chipset;
+    uint8_t zcullInfoValid;
+    uint8_t zcullNoCtxswSupported;
+    uint32_t zcullInfo[10]; // NV2080_CTRL_GR_GET_ZCULL_INFO_PARAMS (matches nv_zcull_device_info[0..9])
 } NVRMGpuInfo;
 
 typedef struct NVRMOpenAdapter NVRMOpenAdapter;
@@ -230,7 +233,8 @@ typedef struct NVRMDisplayLutUpdate {
     uint32_t entryCount;
     uint32_t bitWidth;
     uint8_t enabled;
-    uint8_t reserved[3];
+    uint8_t isFp16;
+    uint8_t reserved[2];
 } NVRMDisplayLutUpdate;
 
 typedef struct NVRMDisplayLayerFlip {
@@ -340,6 +344,10 @@ NVRM_EXPORT IOReturn nvrm_kpi_channel_alloc(NVRMOpenAdapter *adapter,
 NVRM_EXPORT void nvrm_kpi_channel_free(NVRMOpenAdapter *adapter, NVRMChannelHandle *channel);
 
 NVRM_EXPORT void nvrm_kpi_channel_kick_doorbell(NVRMOpenAdapter *adapter, NVRMChannelHandle *channel, uint32_t gpPut);
+NVRM_EXPORT void nvrm_kpi_channel_kick_doorbell_ex(NVRMOpenAdapter *adapter,
+                                                   NVRMChannelHandle *channel,
+                                                   uint32_t gpPut,
+                                                   bool flushBar1);
 
 // Offline means synchronous preemption succeeded but the replacement is unavailable.
 // Any other failure leaves the previous channel's access unresolved.

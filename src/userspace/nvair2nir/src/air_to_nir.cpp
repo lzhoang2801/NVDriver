@@ -43,7 +43,11 @@ bool is_handle_pointer_type(const AirModule &mod, uint32_t ty_id) {
     const AirType &t = mod.types[ty_id];
     if (t.kind == TypeKind::Pointer && t.elem_type < mod.types.size()) {
         const std::string &n = mod.types[t.elem_type].name;
-        if (n.find("texture") != std::string::npos || n.find("sampler") != std::string::npos) {
+        if (n.find("texture") != std::string::npos ||
+            n.find("sampler") != std::string::npos ||
+            n.find("depth2d") != std::string::npos ||
+            n.find("depthcube") != std::string::npos ||
+            n.find("_depth_") != std::string::npos) {
             return true;
         }
     }
@@ -689,7 +693,8 @@ nir_def *coerce_for_var(nir_builder *b, nir_variable *var, nir_def *val) {
     }
     nir_def *out = resize_vec(b, val, want_comps);
     if (out->bit_size != want_bits) {
-        if (glsl_type_is_float(var->type) &&
+        if ((var->type->base_type == GLSL_TYPE_FLOAT16 || var->type->base_type == GLSL_TYPE_FLOAT ||
+             var->type->base_type == GLSL_TYPE_DOUBLE) &&
             (out->bit_size == 16 || out->bit_size == 32 || out->bit_size == 64) &&
             (want_bits == 16 || want_bits == 32 || want_bits == 64)) {
             out = nir_f2fN(b, out, want_bits);
@@ -746,12 +751,16 @@ NVAirInlineSampler decode_air_inline_sampler(uint64_t bits) {
     s.addr_u = static_cast<uint8_t>(bits & 0x7u);
     s.addr_v = static_cast<uint8_t>((bits >> 3) & 0x7u);
     s.addr_w = static_cast<uint8_t>((bits >> 6) & 0x7u);
-    s.mag_filter = static_cast<uint8_t>((bits >> 9) & 0x1u);
-    s.min_filter = static_cast<uint8_t>((bits >> 11) & 0x1u);
+    s.mag_filter = static_cast<uint8_t>((bits >> 9) & 0x3u);
+    s.min_filter = static_cast<uint8_t>((bits >> 11) & 0x3u);
     s.mip_filter = static_cast<uint8_t>((bits >> 13) & 0x3u);
     s.normalized_coords = ((bits >> 15) & 0x1u) == 0u;
-    const uint8_t aniso = static_cast<uint8_t>((bits >> 19) & 0x1Fu);
-    s.max_anisotropy = aniso ? aniso : 1u;
+    // Apple AIR @__air_sampler_state layout:
+    //   bits[19:16] = compare_func (0=never, 1=less, 2=less_equal, 3=greater,
+    //                               4=greater_equal, 5=equal, 6=not_equal, 7=always, 8=none)
+    //   bits[23:20] = max_anisotropy - 1 (0..15 -> 1..16)
+    s.compare_func = static_cast<uint8_t>((bits >> 16) & 0xFu);
+    s.max_anisotropy = static_cast<uint8_t>(((bits >> 20) & 0xFu) + 1u);
     s.lod_min_clamp = fp16_to_f32(static_cast<uint16_t>((bits >> 24) & 0xFFFFu));
     s.lod_max_clamp = fp16_to_f32(static_cast<uint16_t>((bits >> 40) & 0xFFFFu));
     s.border_color = static_cast<uint8_t>((bits >> 56) & 0x3u);
@@ -889,12 +898,19 @@ void AirToNirConverter::init_and_eval_const_globals() {
         auto fcit = mod.func_const_globals.find(gid);
         if (fcit != mod.func_const_globals.end()) {
             std::vector<uint8_t> bytes(sz, 0u);
+            auto fnit = mod.func_const_names.find(gid);
             if (opts && opts->function_constants) {
                 for (uint32_t i = 0; i < opts->num_function_constants; ++i) {
-                    if (opts->function_constants[i].index == fcit->second) {
-                        const size_t copy_n = std::min<size_t>(sz, opts->function_constants[i].byte_size);
+                    const NVAirFunctionConstant &fc = opts->function_constants[i];
+                    const bool matched = fc.is_named
+                                             ? (fnit != mod.func_const_names.end() &&
+                                                fnit->second.size() == strnlen(fc.name, sizeof(fc.name)) &&
+                                                std::memcmp(fnit->second.data(), fc.name, fnit->second.size()) == 0)
+                                             : (fc.index == fcit->second);
+                    if (matched) {
+                        const size_t copy_n = std::min<size_t>({sz, fc.byte_size, sizeof(fc.data)});
                         if (copy_n > 0) {
-                            std::memcpy(bytes.data(), opts->function_constants[i].data, copy_n);
+                            std::memcpy(bytes.data(), fc.data, copy_n);
                         }
                         defined_func_const_globals.insert(gid);
                         break;
@@ -914,11 +930,60 @@ void AirToNirConverter::init_and_eval_const_globals() {
     }
 
     // Evaluate global constructors (_GLOBAL__sub_I_*) that compute derived function-constant globals.
-    for (const AirFunction &ctor : mod.functions) {
-        if (ctor.is_declaration || ctor.blocks.empty() || ctor.name.find("_GLOBAL__sub_I_") != 0) {
-            continue;
+    struct EvalPtr {
+        uint32_t root_id = kInvalidId;
+        uint64_t byte_off = 0;
+        bool is_alloca = false;
+    };
+    auto eval_ctor_fn = [&](auto &&self,
+                            const AirFunction &cur_fn,
+                            const std::vector<std::vector<uint8_t>> &arg_vals,
+                            const std::vector<std::pair<bool, EvalPtr>> &arg_ptrs,
+                            std::unordered_map<uint32_t, std::vector<uint8_t>> &alloca_mem,
+                            uint32_t &next_alloca_id,
+                            uint32_t depth,
+                            std::vector<uint8_t> &ret_bytes,
+                            bool &ret_has_ptr,
+                            EvalPtr &ret_ptr) -> void {
+        if (cur_fn.is_declaration || cur_fn.blocks.empty() || depth > 8u) {
+            return;
         }
         std::unordered_map<uint32_t, std::vector<uint8_t>> regs;
+        std::unordered_map<uint32_t, EvalPtr> ptr_regs;
+        for (size_t ai = 0; ai < cur_fn.arg_vals.size(); ++ai) {
+            if (ai < arg_vals.size() && !arg_vals[ai].empty()) {
+                regs[cur_fn.arg_vals[ai]] = arg_vals[ai];
+            }
+            if (ai < arg_ptrs.size() && arg_ptrs[ai].first) {
+                ptr_regs[cur_fn.arg_vals[ai]] = arg_ptrs[ai].second;
+            }
+        }
+        auto resolve_ptr = [&](auto &&rself, uint32_t vid, EvalPtr &out) -> bool {
+            auto pit = ptr_regs.find(vid);
+            if (pit != ptr_regs.end()) {
+                out = pit->second;
+                return true;
+            }
+            if (vid < mod.values.size() && mod.values[vid].kind == ValueKind::GlobalVar) {
+                out = EvalPtr {vid, 0ULL, false};
+                return true;
+            }
+            const AirValue *av = get_value(mod, &cur_fn, vid);
+            if (av && av->kind == ValueKind::ConstExpr) {
+                if (av->expr_op == 11 && av->expr_operands.size() >= 3) {
+                    return rself(rself, av->expr_operands[2], out);
+                }
+                uint32_t base_vid = kInvalidId;
+                uint64_t boff = 0ULL;
+                if (decode_const_gep(*av, base_vid, boff)) {
+                    if (rself(rself, base_vid, out)) {
+                        out.byte_off += boff;
+                        return true;
+                    }
+                }
+            }
+            return false;
+        };
         auto get_bytes = [&](uint32_t vid, size_t want_sz) -> std::vector<uint8_t> {
             auto it = regs.find(vid);
             if (it != regs.end()) {
@@ -928,7 +993,7 @@ void AirToNirConverter::init_and_eval_const_globals() {
                 return out;
             }
             std::vector<uint8_t> out(want_sz, 0u);
-            const AirValue *av = get_value(mod, &ctor, vid);
+            const AirValue *av = get_value(mod, &cur_fn, vid);
             if (av) {
                 serialize_const_val(vid, av->type_id, out.data(), want_sz);
             }
@@ -952,17 +1017,59 @@ void AirToNirConverter::init_and_eval_const_globals() {
             std::memcpy(out.data(), &val, std::min<size_t>(out.size(), sizeof(val)));
             regs[dst_vid] = std::move(out);
         };
+        auto get_mem_for_read = [&](const EvalPtr &ep) -> const std::vector<uint8_t> * {
+            if (ep.is_alloca) {
+                auto ait = alloca_mem.find(ep.root_id);
+                return (ait != alloca_mem.end()) ? &ait->second : nullptr;
+            }
+            auto git = const_global_bytes.find(ep.root_id);
+            return (git != const_global_bytes.end()) ? &git->second : nullptr;
+        };
+        auto get_mem_for_write = [&](const EvalPtr &ep, size_t min_end) -> std::vector<uint8_t> * {
+            if (ep.is_alloca) {
+                auto &buf = alloca_mem[ep.root_id];
+                if (buf.size() < min_end) {
+                    buf.resize(min_end, 0u);
+                }
+                return &buf;
+            }
+            if (ep.root_id < mod.values.size() && mod.values[ep.root_id].kind == ValueKind::GlobalVar) {
+                auto git = const_global_bytes.find(ep.root_id);
+                if (git == const_global_bytes.end()) {
+                    const size_t gsz = std::max<size_t>(
+                        min_end, static_cast<size_t>(mod.type_size_bytes(mod.values[ep.root_id].global_elem_type)));
+                    git = const_global_bytes.emplace(ep.root_id, std::vector<uint8_t>(std::max<size_t>(1u, gsz), 0u))
+                              .first;
+                }
+                if (git->second.size() < min_end) {
+                    git->second.resize(min_end, 0u);
+                }
+                return &git->second;
+            }
+            return nullptr;
+        };
 
         uint32_t cur_bb = 0;
         uint32_t prev_bb = kInvalidId;
-        for (uint32_t step = 0; step < 4096u && cur_bb < ctor.blocks.size(); ++step) {
+        for (uint32_t step = 0; step < 8192u && cur_bb < cur_fn.blocks.size(); ++step) {
             uint32_t next_bb = kInvalidId;
-            for (uint32_t ii : ctor.blocks[cur_bb].insts) {
-                const AirInst &ins = ctor.insts[ii];
+            for (uint32_t ii : cur_fn.blocks[cur_bb].insts) {
+                const AirInst &ins = cur_fn.insts[ii];
                 const unsigned rbits = scalar_bit_size(mod, ins.type_id);
                 const unsigned rcomps = value_num_components(mod, ins.type_id);
-                const size_t rbytes = std::max<size_t>(1u, static_cast<size_t>(rcomps) * ((rbits + 7u) / 8u));
+                const uint64_t type_sz = (ins.type_id < mod.types.size()) ? mod.type_size_bytes(ins.type_id) : 0ULL;
+                const size_t rbytes = std::max<size_t>(
+                    1u,
+                    type_sz > 0ULL ? static_cast<size_t>(type_sz)
+                                   : static_cast<size_t>(rcomps) * ((rbits + 7u) / 8u));
                 if (ins.op == InstOp::Ret || ins.op == InstOp::Unreachable) {
+                    if (ins.op == InstOp::Ret && !ins.operands.empty()) {
+                        const AirValue *rv = get_value(mod, &cur_fn, ins.operands[0]);
+                        const size_t rsz =
+                            rv ? std::max<size_t>(1u, static_cast<size_t>(mod.type_size_bytes(rv->type_id))) : 8u;
+                        ret_bytes = get_bytes(ins.operands[0], rsz);
+                        ret_has_ptr = resolve_ptr(resolve_ptr, ins.operands[0], ret_ptr);
+                    }
                     next_bb = kInvalidId;
                     break;
                 } else if (ins.op == InstOp::Br) {
@@ -986,143 +1093,339 @@ void AirToNirConverter::init_and_eval_const_globals() {
                 } else if (ins.op == InstOp::Phi) {
                     for (size_t k = 0; k < ins.phi_bbs.size() && k < ins.operands.size(); ++k) {
                         if (ins.phi_bbs[k] == prev_bb) {
+                            EvalPtr ep;
+                            if (resolve_ptr(resolve_ptr, ins.operands[k], ep)) {
+                                ptr_regs[ins.result_val] = ep;
+                            }
                             regs[ins.result_val] = get_bytes(ins.operands[k], rbytes);
                             break;
                         }
                     }
-                } else if (ins.op == InstOp::Load && !ins.operands.empty()) {
-                    const uint32_t ptr_vid = ins.operands[0];
-                    auto git = const_global_bytes.find(ptr_vid);
-                    if (git != const_global_bytes.end()) {
-                        std::vector<uint8_t> out(rbytes, 0u);
-                        const size_t n = std::min(rbytes, git->second.size());
-                        if (n > 0)
-                            std::memcpy(out.data(), git->second.data(), n);
-                        regs[ins.result_val] = std::move(out);
-                    } else {
-                        regs[ins.result_val] = std::vector<uint8_t>(rbytes, 0u);
-                    }
-                } else if (ins.op == InstOp::Store && ins.operands.size() >= 2) {
-                    const uint32_t ptr_vid = ins.operands[0];
-                    const AirValue *sv = get_value(mod, &ctor, ins.operands[1]);
-                    const size_t ssz =
-                        sv ? std::max<size_t>(1u, static_cast<size_t>(mod.type_size_bytes(sv->type_id))) : 4u;
-                    auto val_bytes = get_bytes(ins.operands[1], ssz);
-                    auto git = const_global_bytes.find(ptr_vid);
-                    if (git != const_global_bytes.end()) {
-                        if (git->second.size() < val_bytes.size()) {
-                            git->second.resize(val_bytes.size(), 0u);
+                } else if (ins.op == InstOp::Alloca) {
+                    uint64_t count = 1ULL;
+                    if (!ins.operands.empty()) {
+                        const uint64_t cnt = read_u64(ins.operands[0], 64u, false);
+                        if (cnt > 0ULL && cnt < 4096ULL) {
+                            count = cnt;
                         }
-                        std::memcpy(git->second.data(), val_bytes.data(), val_bytes.size());
-                    } else if (ptr_vid < mod.values.size() && mod.values[ptr_vid].kind == ValueKind::GlobalVar) {
-                        const_global_bytes[ptr_vid] = std::move(val_bytes);
+                    }
+                    const size_t asz =
+                        std::max<size_t>(1u, static_cast<size_t>(mod.type_size_bytes(ins.explicit_type_id) * count));
+                    const uint32_t aid = next_alloca_id++;
+                    alloca_mem[aid] = std::vector<uint8_t>(asz, 0u);
+                    ptr_regs[ins.result_val] = EvalPtr {aid, 0ULL, true};
+                } else if (ins.op == InstOp::Gep && !ins.operands.empty()) {
+                    EvalPtr base;
+                    if (resolve_ptr(resolve_ptr, ins.operands[0], base)) {
+                        uint32_t cur_ty = ins.explicit_type_id;
+                        if (cur_ty >= mod.types.size()) {
+                            const AirValue *bv = get_value(mod, &cur_fn, ins.operands[0]);
+                            if (bv && bv->type_id < mod.types.size() &&
+                                mod.types[bv->type_id].kind == TypeKind::Pointer) {
+                                cur_ty = mod.types[bv->type_id].elem_type;
+                            }
+                        }
+                        uint64_t boff = 0ULL;
+                        for (size_t oi = 1; oi < ins.operands.size(); ++oi) {
+                            const AirValue *iv = get_value(mod, &cur_fn, ins.operands[oi]);
+                            const unsigned ibits = iv ? scalar_bit_size(mod, iv->type_id) : 64u;
+                            const int64_t idx = static_cast<int64_t>(read_u64(ins.operands[oi], ibits, true));
+                            if (oi == 1) {
+                                if (cur_ty < mod.types.size()) {
+                                    boff += static_cast<uint64_t>(idx) * mod.type_size_bytes(cur_ty);
+                                }
+                            } else if (cur_ty < mod.types.size()) {
+                                const AirType &t = mod.types[cur_ty];
+                                if (t.kind == TypeKind::Struct) {
+                                    const uint32_t f = static_cast<uint32_t>(idx);
+                                    boff += mod.struct_field_offset(cur_ty, f);
+                                    cur_ty = (f < t.fields.size()) ? t.fields[f] : kInvalidId;
+                                } else if (t.kind == TypeKind::Array || t.kind == TypeKind::Vector) {
+                                    boff += static_cast<uint64_t>(idx) * mod.type_size_bytes(t.elem_type);
+                                    cur_ty = t.elem_type;
+                                }
+                            }
+                        }
+                        base.byte_off += boff;
+                        ptr_regs[ins.result_val] = base;
+                    }
+                } else if (ins.op == InstOp::Load && !ins.operands.empty()) {
+                    EvalPtr ep;
+                    std::vector<uint8_t> out(rbytes, 0u);
+                    if (resolve_ptr(resolve_ptr, ins.operands[0], ep)) {
+                        const std::vector<uint8_t> *mem = get_mem_for_read(ep);
+                        if (mem && ep.byte_off < mem->size()) {
+                            const size_t avail = mem->size() - static_cast<size_t>(ep.byte_off);
+                            const size_t n = std::min(rbytes, avail);
+                            if (n > 0u) {
+                                std::memcpy(out.data(), mem->data() + ep.byte_off, n);
+                            }
+                        }
+                    }
+                    regs[ins.result_val] = std::move(out);
+                } else if (ins.op == InstOp::Store && ins.operands.size() >= 2) {
+                    EvalPtr ep;
+                    if (resolve_ptr(resolve_ptr, ins.operands[0], ep)) {
+                        const AirValue *sv = get_value(mod, &cur_fn, ins.operands[1]);
+                        const size_t ssz =
+                            sv ? std::max<size_t>(1u, static_cast<size_t>(mod.type_size_bytes(sv->type_id))) : 4u;
+                        auto val_bytes = get_bytes(ins.operands[1], ssz);
+                        if (ep.byte_off <= 65536ULL) {
+                            std::vector<uint8_t> *mem =
+                                get_mem_for_write(ep, static_cast<size_t>(ep.byte_off) + val_bytes.size());
+                            if (mem) {
+                                std::memcpy(mem->data() + ep.byte_off, val_bytes.data(), val_bytes.size());
+                            }
+                        }
                     }
                 } else if (ins.op == InstOp::BinOp && ins.operands.size() >= 2) {
                     const auto bop = static_cast<BinOpKind>(ins.subop);
-                    const uint64_t a = read_u64(ins.operands[0], rbits, false);
-                    const uint64_t bv = read_u64(ins.operands[1], rbits, false);
-                    const int64_t sa = static_cast<int64_t>(read_u64(ins.operands[0], rbits, true));
-                    const int64_t sb = static_cast<int64_t>(read_u64(ins.operands[1], rbits, true));
-                    uint64_t res = 0;
-                    switch (bop) {
-                    case BinOpKind::Add:
-                        res = a + bv;
-                        break;
-                    case BinOpKind::Sub:
-                        res = a - bv;
-                        break;
-                    case BinOpKind::Mul:
-                        res = a * bv;
-                        break;
-                    case BinOpKind::UDiv:
-                        res = bv ? (a / bv) : 0ULL;
-                        break;
-                    case BinOpKind::SDiv:
-                        res = sb ? static_cast<uint64_t>(sa / sb) : 0ULL;
-                        break;
-                    case BinOpKind::URem:
-                        res = bv ? (a % bv) : 0ULL;
-                        break;
-                    case BinOpKind::SRem:
-                        res = sb ? static_cast<uint64_t>(sa % sb) : 0ULL;
-                        break;
-                    case BinOpKind::Shl:
-                        res = (bv < 64u) ? (a << bv) : 0ULL;
-                        break;
-                    case BinOpKind::LShr:
-                        res = (bv < 64u) ? (a >> bv) : 0ULL;
-                        break;
-                    case BinOpKind::AShr:
-                        res = (bv < 64u) ? static_cast<uint64_t>(sa >> bv) : 0ULL;
-                        break;
-                    case BinOpKind::And:
-                        res = a & bv;
-                        break;
-                    case BinOpKind::Or:
-                        res = a | bv;
-                        break;
-                    case BinOpKind::Xor:
-                        res = a ^ bv;
-                        break;
-                    default:
-                        break;
+                    const bool is_fp = (bop == BinOpKind::FAdd || bop == BinOpKind::FSub ||
+                                        bop == BinOpKind::FMul || bop == BinOpKind::FDiv);
+                    const size_t ebytes = std::max<size_t>(1u, (rbits + 7u) / 8u);
+                    if (is_fp && (rbits == 32u || rbits == 64u)) {
+                        auto ba = get_bytes(ins.operands[0], rbytes);
+                        auto bb = get_bytes(ins.operands[1], rbytes);
+                        std::vector<uint8_t> out(rbytes, 0u);
+                        for (unsigned c = 0; c < rcomps; ++c) {
+                            const size_t co = static_cast<size_t>(c) * ebytes;
+                            if (rbits == 32u) {
+                                float fa = 0.0f, fb = 0.0f, fr = 0.0f;
+                                std::memcpy(&fa, ba.data() + co, 4u);
+                                std::memcpy(&fb, bb.data() + co, 4u);
+                                if (bop == BinOpKind::FAdd)
+                                    fr = fa + fb;
+                                else if (bop == BinOpKind::FSub)
+                                    fr = fa - fb;
+                                else if (bop == BinOpKind::FMul)
+                                    fr = fa * fb;
+                                else if (bop == BinOpKind::FDiv)
+                                    fr = fa / fb;
+                                std::memcpy(out.data() + co, &fr, 4u);
+                            } else {
+                                double da = 0.0, db = 0.0, dr = 0.0;
+                                std::memcpy(&da, ba.data() + co, 8u);
+                                std::memcpy(&db, bb.data() + co, 8u);
+                                if (bop == BinOpKind::FAdd)
+                                    dr = da + db;
+                                else if (bop == BinOpKind::FSub)
+                                    dr = da - db;
+                                else if (bop == BinOpKind::FMul)
+                                    dr = da * db;
+                                else if (bop == BinOpKind::FDiv)
+                                    dr = da / db;
+                                std::memcpy(out.data() + co, &dr, 8u);
+                            }
+                        }
+                        regs[ins.result_val] = std::move(out);
+                    } else if (rcomps > 1u && ebytes <= 8u) {
+                        auto ba = get_bytes(ins.operands[0], rbytes);
+                        auto bb = get_bytes(ins.operands[1], rbytes);
+                        std::vector<uint8_t> out(rbytes, 0u);
+                        const uint64_t mask = (rbits < 64u) ? ((1ULL << rbits) - 1ULL) : ~0ULL;
+                        for (unsigned c = 0; c < rcomps; ++c) {
+                            const size_t co = static_cast<size_t>(c) * ebytes;
+                            uint64_t a = 0, bv = 0;
+                            std::memcpy(&a, ba.data() + co, ebytes);
+                            std::memcpy(&bv, bb.data() + co, ebytes);
+                            a &= mask;
+                            bv &= mask;
+                            int64_t sa = static_cast<int64_t>(a);
+                            int64_t sb = static_cast<int64_t>(bv);
+                            if (rbits < 64u && rbits > 0u) {
+                                if (a & (1ULL << (rbits - 1u)))
+                                    sa = static_cast<int64_t>(a | ~mask);
+                                if (bv & (1ULL << (rbits - 1u)))
+                                    sb = static_cast<int64_t>(bv | ~mask);
+                            }
+                            uint64_t res = 0;
+                            switch (bop) {
+                            case BinOpKind::Add: res = a + bv; break;
+                            case BinOpKind::Sub: res = a - bv; break;
+                            case BinOpKind::Mul: res = a * bv; break;
+                            case BinOpKind::UDiv: res = bv ? (a / bv) : 0ULL; break;
+                            case BinOpKind::SDiv: res = sb ? static_cast<uint64_t>(sa / sb) : 0ULL; break;
+                            case BinOpKind::URem: res = bv ? (a % bv) : 0ULL; break;
+                            case BinOpKind::SRem: res = sb ? static_cast<uint64_t>(sa % sb) : 0ULL; break;
+                            case BinOpKind::Shl: res = (bv < 64u) ? (a << bv) : 0ULL; break;
+                            case BinOpKind::LShr: res = (bv < 64u) ? (a >> bv) : 0ULL; break;
+                            case BinOpKind::AShr: res = (bv < 64u) ? static_cast<uint64_t>(sa >> bv) : 0ULL; break;
+                            case BinOpKind::And: res = a & bv; break;
+                            case BinOpKind::Or: res = a | bv; break;
+                            case BinOpKind::Xor: res = a ^ bv; break;
+                            default: break;
+                            }
+                            std::memcpy(out.data() + co, &res, ebytes);
+                        }
+                        regs[ins.result_val] = std::move(out);
+                    } else {
+                        const uint64_t a = read_u64(ins.operands[0], rbits, false);
+                        const uint64_t bv = read_u64(ins.operands[1], rbits, false);
+                        const int64_t sa = static_cast<int64_t>(read_u64(ins.operands[0], rbits, true));
+                        const int64_t sb = static_cast<int64_t>(read_u64(ins.operands[1], rbits, true));
+                        uint64_t res = 0;
+                        switch (bop) {
+                        case BinOpKind::Add: res = a + bv; break;
+                        case BinOpKind::Sub: res = a - bv; break;
+                        case BinOpKind::Mul: res = a * bv; break;
+                        case BinOpKind::UDiv: res = bv ? (a / bv) : 0ULL; break;
+                        case BinOpKind::SDiv: res = sb ? static_cast<uint64_t>(sa / sb) : 0ULL; break;
+                        case BinOpKind::URem: res = bv ? (a % bv) : 0ULL; break;
+                        case BinOpKind::SRem: res = sb ? static_cast<uint64_t>(sa % sb) : 0ULL; break;
+                        case BinOpKind::Shl: res = (bv < 64u) ? (a << bv) : 0ULL; break;
+                        case BinOpKind::LShr: res = (bv < 64u) ? (a >> bv) : 0ULL; break;
+                        case BinOpKind::AShr: res = (bv < 64u) ? static_cast<uint64_t>(sa >> bv) : 0ULL; break;
+                        case BinOpKind::And: res = a & bv; break;
+                        case BinOpKind::Or: res = a | bv; break;
+                        case BinOpKind::Xor: res = a ^ bv; break;
+                        default: break;
+                        }
+                        write_u64(ins.result_val, res, rbytes);
                     }
-                    write_u64(ins.result_val, res, rbytes);
                 } else if (ins.op == InstOp::Cast && !ins.operands.empty()) {
                     const auto ck = static_cast<CastKind>(ins.subop);
-                    const AirValue *sv = get_value(mod, &ctor, ins.operands[0]);
+                    EvalPtr ep;
+                    if ((ck == CastKind::BitCast || ck == CastKind::AddrSpaceCast) &&
+                        resolve_ptr(resolve_ptr, ins.operands[0], ep)) {
+                        ptr_regs[ins.result_val] = ep;
+                    }
+                    if (ck == CastKind::BitCast) {
+                        regs[ins.result_val] = get_bytes(ins.operands[0], rbytes);
+                    } else if (ck == CastKind::UIToFP || ck == CastKind::SIToFP) {
+                        const AirValue *sv = get_value(mod, &cur_fn, ins.operands[0]);
+                        const unsigned sbits = sv ? scalar_bit_size(mod, sv->type_id) : 32u;
+                        const double dv = (ck == CastKind::SIToFP)
+                                              ? static_cast<double>(static_cast<int64_t>(read_u64(ins.operands[0], sbits, true)))
+                                              : static_cast<double>(read_u64(ins.operands[0], sbits, false));
+                        if (rbits == 32u) {
+                            const float fv = static_cast<float>(dv);
+                            uint32_t raw = 0;
+                            std::memcpy(&raw, &fv, 4u);
+                            write_u64(ins.result_val, raw, 4u);
+                        } else if (rbits == 64u) {
+                            uint64_t raw = 0;
+                            std::memcpy(&raw, &dv, 8u);
+                            write_u64(ins.result_val, raw, 8u);
+                        } else {
+                            write_u64(ins.result_val, 0ULL, rbytes);
+                        }
+                    } else if (ck == CastKind::FPToUI || ck == CastKind::FPToSI) {
+                        const AirValue *sv = get_value(mod, &cur_fn, ins.operands[0]);
+                        const unsigned sbits = sv ? scalar_bit_size(mod, sv->type_id) : 32u;
+                        double dv = 0.0;
+                        if (sbits == 32u) {
+                            uint32_t raw = static_cast<uint32_t>(read_u64(ins.operands[0], 32u, false));
+                            float fv = 0.0f;
+                            std::memcpy(&fv, &raw, 4u);
+                            dv = static_cast<double>(fv);
+                        } else if (sbits == 64u) {
+                            uint64_t raw = read_u64(ins.operands[0], 64u, false);
+                            std::memcpy(&dv, &raw, 8u);
+                        }
+                        const uint64_t iv = (ck == CastKind::FPToSI) ? static_cast<uint64_t>(static_cast<int64_t>(dv))
+                                                                     : static_cast<uint64_t>(dv);
+                        write_u64(ins.result_val, iv, rbytes);
+                    } else if (ck == CastKind::FPTrunc || ck == CastKind::FPExt) {
+                        const AirValue *sv = get_value(mod, &cur_fn, ins.operands[0]);
+                        const unsigned sbits = sv ? scalar_bit_size(mod, sv->type_id) : 32u;
+                        double dv = 0.0;
+                        if (sbits == 32u) {
+                            uint32_t raw = static_cast<uint32_t>(read_u64(ins.operands[0], 32u, false));
+                            float fv = 0.0f;
+                            std::memcpy(&fv, &raw, 4u);
+                            dv = static_cast<double>(fv);
+                        } else if (sbits == 64u) {
+                            uint64_t raw = read_u64(ins.operands[0], 64u, false);
+                            std::memcpy(&dv, &raw, 8u);
+                        }
+                        if (rbits == 32u) {
+                            const float fv = static_cast<float>(dv);
+                            uint32_t raw = 0;
+                            std::memcpy(&raw, &fv, 4u);
+                            write_u64(ins.result_val, raw, 4u);
+                        } else if (rbits == 64u) {
+                            uint64_t raw = 0;
+                            std::memcpy(&raw, &dv, 8u);
+                            write_u64(ins.result_val, raw, 8u);
+                        } else {
+                            write_u64(ins.result_val, 0ULL, rbytes);
+                        }
+                    } else {
+                        const AirValue *sv = get_value(mod, &cur_fn, ins.operands[0]);
+                        const unsigned sbits = sv ? scalar_bit_size(mod, sv->type_id) : 32u;
+                        const bool sext = (ck == CastKind::SExt);
+                        const uint64_t v = read_u64(ins.operands[0], sbits, sext);
+                        write_u64(ins.result_val, v, rbytes);
+                    }
+                } else if (ins.op == InstOp::Cmp && ins.operands.size() >= 2) {
+                    const AirValue *sv = get_value(mod, &cur_fn, ins.operands[0]);
                     const unsigned sbits = sv ? scalar_bit_size(mod, sv->type_id) : 32u;
-                    const bool sext = (ck == CastKind::SExt);
-                    const uint64_t v = read_u64(ins.operands[0], sbits, sext);
-                    write_u64(ins.result_val, v, rbytes);
-                } else if (ins.op == InstOp::Cmp && ins.operands.size() >= 2 && !ins.is_fcmp) {
-                    const AirValue *sv = get_value(mod, &ctor, ins.operands[0]);
-                    const unsigned sbits = sv ? scalar_bit_size(mod, sv->type_id) : 32u;
-                    const uint64_t ua = read_u64(ins.operands[0], sbits, false);
-                    const uint64_t ub = read_u64(ins.operands[1], sbits, false);
-                    const int64_t sa = static_cast<int64_t>(read_u64(ins.operands[0], sbits, true));
-                    const int64_t sb = static_cast<int64_t>(read_u64(ins.operands[1], sbits, true));
                     bool c = false;
-                    switch (ins.subop) {
-                    case 32:
-                        c = (ua == ub);
-                        break;
-                    case 33:
-                        c = (ua != ub);
-                        break;
-                    case 34:
-                        c = (ua > ub);
-                        break;
-                    case 35:
-                        c = (ua >= ub);
-                        break;
-                    case 36:
-                        c = (ua < ub);
-                        break;
-                    case 37:
-                        c = (ua <= ub);
-                        break;
-                    case 38:
-                        c = (sa > sb);
-                        break;
-                    case 39:
-                        c = (sa >= sb);
-                        break;
-                    case 40:
-                        c = (sa < sb);
-                        break;
-                    case 41:
-                        c = (sa <= sb);
-                        break;
-                    default:
-                        break;
+                    if (!ins.is_fcmp) {
+                        const uint64_t ua = read_u64(ins.operands[0], sbits, false);
+                        const uint64_t ub = read_u64(ins.operands[1], sbits, false);
+                        const int64_t sa = static_cast<int64_t>(read_u64(ins.operands[0], sbits, true));
+                        const int64_t sb = static_cast<int64_t>(read_u64(ins.operands[1], sbits, true));
+                        switch (ins.subop) {
+                        case 32: c = (ua == ub); break;
+                        case 33: c = (ua != ub); break;
+                        case 34: c = (ua > ub); break;
+                        case 35: c = (ua >= ub); break;
+                        case 36: c = (ua < ub); break;
+                        case 37: c = (ua <= ub); break;
+                        case 38: c = (sa > sb); break;
+                        case 39: c = (sa >= sb); break;
+                        case 40: c = (sa < sb); break;
+                        case 41: c = (sa <= sb); break;
+                        default: break;
+                        }
+                    } else if (sbits == 32u || sbits == 64u) {
+                        double da = 0.0, db = 0.0;
+                        if (sbits == 32u) {
+                            uint32_t ra = static_cast<uint32_t>(read_u64(ins.operands[0], 32u, false));
+                            uint32_t rb = static_cast<uint32_t>(read_u64(ins.operands[1], 32u, false));
+                            float fa = 0.0f, fb = 0.0f;
+                            std::memcpy(&fa, &ra, 4u);
+                            std::memcpy(&fb, &rb, 4u);
+                            da = fa;
+                            db = fb;
+                        } else {
+                            uint64_t ra = read_u64(ins.operands[0], 64u, false);
+                            uint64_t rb = read_u64(ins.operands[1], 64u, false);
+                            std::memcpy(&da, &ra, 8u);
+                            std::memcpy(&db, &rb, 8u);
+                        }
+                        const bool unord = (da != da) || (db != db);
+                        switch (ins.subop) {
+                        case 1: c = !unord && (da == db); break;
+                        case 2: c = !unord && (da > db); break;
+                        case 3: c = !unord && (da >= db); break;
+                        case 4: c = !unord && (da < db); break;
+                        case 5: c = !unord && (da <= db); break;
+                        case 6: c = !unord && (da != db); break;
+                        case 7: c = !unord; break;
+                        case 8: c = unord; break;
+                        case 9: c = unord || (da == db); break;
+                        case 10: c = unord || (da > db); break;
+                        case 11: c = unord || (da >= db); break;
+                        case 12: c = unord || (da < db); break;
+                        case 13: c = unord || (da <= db); break;
+                        case 14: c = unord || (da != db); break;
+                        case 15: c = true; break;
+                        default: break;
+                        }
                     }
                     write_u64(ins.result_val, c ? 1ULL : 0ULL, rbytes);
                 } else if (ins.op == InstOp::Select && ins.operands.size() >= 3) {
                     const uint64_t c = read_u64(ins.operands[0], 1u, false);
-                    regs[ins.result_val] = get_bytes(c ? ins.operands[1] : ins.operands[2], rbytes);
+                    const uint32_t chosen = c ? ins.operands[1] : ins.operands[2];
+                    EvalPtr ep;
+                    if (resolve_ptr(resolve_ptr, chosen, ep)) {
+                        ptr_regs[ins.result_val] = ep;
+                    }
+                    regs[ins.result_val] = get_bytes(chosen, rbytes);
                 } else if (ins.op == InstOp::ExtractElt && ins.operands.size() >= 2) {
-                    const AirValue *vv = get_value(mod, &ctor, ins.operands[0]);
+                    const AirValue *vv = get_value(mod, &cur_fn, ins.operands[0]);
                     const size_t vsz =
                         vv ? std::max<size_t>(1u, static_cast<size_t>(mod.type_size_bytes(vv->type_id))) : 16u;
                     auto vb = get_bytes(ins.operands[0], vsz);
@@ -1133,18 +1436,185 @@ void AirToNirConverter::init_and_eval_const_globals() {
                         std::memcpy(out.data(), vb.data() + off, rbytes);
                     }
                     regs[ins.result_val] = std::move(out);
+                } else if (ins.op == InstOp::InsertElt && ins.operands.size() >= 3) {
+                    const size_t ebytes = std::max<size_t>(1u, (rbits + 7u) / 8u);
+                    auto vb = get_bytes(ins.operands[0], rbytes);
+                    auto eb = get_bytes(ins.operands[1], ebytes);
+                    const uint64_t idx = read_u64(ins.operands[2], 32u, false);
+                    const size_t off = static_cast<size_t>(idx) * ebytes;
+                    if (off + ebytes <= vb.size()) {
+                        std::memcpy(vb.data() + off, eb.data(), ebytes);
+                    }
+                    regs[ins.result_val] = std::move(vb);
+                } else if (ins.op == InstOp::ShuffleVec && ins.operands.size() >= 3) {
+                    const size_t ebytes = std::max<size_t>(1u, (rbits + 7u) / 8u);
+                    const AirValue *v0 = get_value(mod, &cur_fn, ins.operands[0]);
+                    const AirValue *v1 = get_value(mod, &cur_fn, ins.operands[1]);
+                    const unsigned n0 = v0 ? value_num_components(mod, v0->type_id) : rcomps;
+                    const unsigned n1 = v1 ? value_num_components(mod, v1->type_id) : rcomps;
+                    auto b0 = get_bytes(ins.operands[0], static_cast<size_t>(n0) * ebytes);
+                    auto b1 = get_bytes(ins.operands[1], static_cast<size_t>(n1) * ebytes);
+                    const AirValue *mv = get_value(mod, &cur_fn, ins.operands[2]);
+                    std::vector<uint8_t> out(static_cast<size_t>(rcomps) * ebytes, 0u);
+                    for (unsigned i = 0; i < rcomps; ++i) {
+                        uint64_t lane = 0;
+                        if (mv) {
+                            if (mv->kind == ValueKind::ConstData && i < mv->data_elems.size()) {
+                                lane = mv->data_elems[i];
+                            } else if (mv->kind == ValueKind::ConstAggregate && i < mv->elements.size()) {
+                                const AirValue *ev = get_value(mod, &cur_fn, mv->elements[i]);
+                                if (ev && ev->kind == ValueKind::ConstInt) {
+                                    lane = ev->int_val;
+                                }
+                            }
+                        }
+                        if (lane < n0 && (lane + 1u) * ebytes <= b0.size()) {
+                            std::memcpy(out.data() + i * ebytes, b0.data() + lane * ebytes, ebytes);
+                        } else if (lane >= n0 && lane < static_cast<uint64_t>(n0) + n1 &&
+                                   (lane - n0 + 1u) * ebytes <= b1.size()) {
+                            std::memcpy(out.data() + i * ebytes, b1.data() + (lane - n0) * ebytes, ebytes);
+                        }
+                    }
+                    regs[ins.result_val] = std::move(out);
+                } else if (ins.op == InstOp::ExtractVal && !ins.operands.empty()) {
+                    const AirValue *av = get_value(mod, &cur_fn, ins.operands[0]);
+                    uint32_t cur_ty = av ? av->type_id : kInvalidId;
+                    const size_t asz =
+                        cur_ty < mod.types.size() ? std::max<size_t>(1u, static_cast<size_t>(mod.type_size_bytes(cur_ty))) : rbytes;
+                    auto ab = get_bytes(ins.operands[0], asz);
+                    uint64_t boff = 0ULL;
+                    for (uint32_t idx : ins.indices) {
+                        if (cur_ty >= mod.types.size())
+                            break;
+                        const AirType &t = mod.types[cur_ty];
+                        if (t.kind == TypeKind::Struct && idx < t.fields.size()) {
+                            boff += mod.struct_field_offset(cur_ty, idx);
+                            cur_ty = t.fields[idx];
+                        } else if (t.kind == TypeKind::Array || t.kind == TypeKind::Vector) {
+                            boff += static_cast<uint64_t>(idx) * mod.type_size_bytes(t.elem_type);
+                            cur_ty = t.elem_type;
+                        }
+                    }
+                    std::vector<uint8_t> out(rbytes, 0u);
+                    if (boff < ab.size()) {
+                        std::memcpy(out.data(), ab.data() + boff, std::min(rbytes, ab.size() - static_cast<size_t>(boff)));
+                    }
+                    regs[ins.result_val] = std::move(out);
+                } else if (ins.op == InstOp::InsertVal && ins.operands.size() >= 2) {
+                    auto ab = get_bytes(ins.operands[0], rbytes);
+                    uint32_t cur_ty = ins.type_id;
+                    uint64_t boff = 0ULL;
+                    for (uint32_t idx : ins.indices) {
+                        if (cur_ty >= mod.types.size())
+                            break;
+                        const AirType &t = mod.types[cur_ty];
+                        if (t.kind == TypeKind::Struct && idx < t.fields.size()) {
+                            boff += mod.struct_field_offset(cur_ty, idx);
+                            cur_ty = t.fields[idx];
+                        } else if (t.kind == TypeKind::Array || t.kind == TypeKind::Vector) {
+                            boff += static_cast<uint64_t>(idx) * mod.type_size_bytes(t.elem_type);
+                            cur_ty = t.elem_type;
+                        }
+                    }
+                    const AirValue *ev = get_value(mod, &cur_fn, ins.operands[1]);
+                    const size_t esz =
+                        ev ? std::max<size_t>(1u, static_cast<size_t>(mod.type_size_bytes(ev->type_id))) : 4u;
+                    auto eb = get_bytes(ins.operands[1], esz);
+                    if (boff + esz <= ab.size()) {
+                        std::memcpy(ab.data() + boff, eb.data(), esz);
+                    }
+                    regs[ins.result_val] = std::move(ab);
                 } else if (ins.op == InstOp::Call && !ins.operands.empty()) {
-                    const AirValue *cv = get_value(mod, &ctor, ins.operands[0]);
+                    const AirValue *cv = get_value(mod, &cur_fn, ins.operands[0]);
                     const std::string cname = cv ? cv->name : "";
                     if (cname.find("air.is_function_constant_defined") == 0 && ins.operands.size() >= 2) {
-                        const bool def = defined_func_const_globals.count(ins.operands[1]) > 0;
+                        bool def = defined_func_const_globals.count(ins.operands[1]) > 0;
+                        if (!def) {
+                            EvalPtr ep;
+                            if (resolve_ptr(resolve_ptr, ins.operands[1], ep) && !ep.is_alloca) {
+                                def = defined_func_const_globals.count(ep.root_id) > 0;
+                            }
+                        }
                         write_u64(ins.result_val, def ? 1ULL : 0ULL, rbytes);
                     } else if (cname.find("air.normalize_function_constant_predicate") == 0 &&
                                ins.operands.size() >= 2) {
                         const uint64_t v = read_u64(ins.operands[1], 8u, false);
                         write_u64(ins.result_val, v != 0 ? 1ULL : 0ULL, rbytes);
-                    } else if (cname.find("air.is_uniform") == 0 && ins.operands.size() >= 2) {
+                    } else if ((cname.find("air.is_uniform") == 0 || cname.find("llvm.expect.") == 0) &&
+                               ins.operands.size() >= 2) {
+                        EvalPtr ep;
+                        if (resolve_ptr(resolve_ptr, ins.operands[1], ep)) {
+                            ptr_regs[ins.result_val] = ep;
+                        }
                         regs[ins.result_val] = get_bytes(ins.operands[1], rbytes);
+                    } else if ((cname.find("llvm.memcpy.") == 0 || cname.find("llvm.memmove.") == 0) &&
+                               ins.operands.size() >= 4) {
+                        EvalPtr dst_p, src_p;
+                        const uint64_t len = read_u64(ins.operands[3], 64u, false);
+                        if (len > 0ULL && len <= 65536ULL &&
+                            resolve_ptr(resolve_ptr, ins.operands[1], dst_p) &&
+                            resolve_ptr(resolve_ptr, ins.operands[2], src_p) &&
+                            dst_p.byte_off <= 65536ULL) {
+                            std::vector<uint8_t> tmp(static_cast<size_t>(len), 0u);
+                            const std::vector<uint8_t> *smem = get_mem_for_read(src_p);
+                            if (smem && src_p.byte_off < smem->size()) {
+                                const size_t avail = smem->size() - static_cast<size_t>(src_p.byte_off);
+                                std::memcpy(tmp.data(), smem->data() + src_p.byte_off, std::min<size_t>(tmp.size(), avail));
+                            }
+                            std::vector<uint8_t> *dmem =
+                                get_mem_for_write(dst_p, static_cast<size_t>(dst_p.byte_off) + tmp.size());
+                            if (dmem) {
+                                std::memcpy(dmem->data() + dst_p.byte_off, tmp.data(), tmp.size());
+                            }
+                        }
+                    } else if (cname.find("llvm.memset.") == 0 && ins.operands.size() >= 4) {
+                        EvalPtr dst_p;
+                        const uint8_t fill = static_cast<uint8_t>(read_u64(ins.operands[2], 8u, false));
+                        const uint64_t len = read_u64(ins.operands[3], 64u, false);
+                        if (len > 0ULL && len <= 65536ULL &&
+                            resolve_ptr(resolve_ptr, ins.operands[1], dst_p) &&
+                            dst_p.byte_off <= 65536ULL) {
+                            std::vector<uint8_t> *dmem =
+                                get_mem_for_write(dst_p, static_cast<size_t>(dst_p.byte_off + len));
+                            if (dmem) {
+                                std::memset(dmem->data() + dst_p.byte_off, fill, static_cast<size_t>(len));
+                            }
+                        }
+                    } else if (cv && cv->kind == ValueKind::Function && cv->func_index < mod.functions.size() &&
+                               !mod.functions[cv->func_index].is_declaration) {
+                        const AirFunction &callee = mod.functions[cv->func_index];
+                        std::vector<std::vector<uint8_t>> cargs;
+                        std::vector<std::pair<bool, EvalPtr>> cptrs;
+                        for (size_t oi = 1; oi < ins.operands.size(); ++oi) {
+                            const AirValue *av = get_value(mod, &cur_fn, ins.operands[oi]);
+                            const size_t asz =
+                                av ? std::max<size_t>(1u, static_cast<size_t>(mod.type_size_bytes(av->type_id))) : 8u;
+                            cargs.push_back(get_bytes(ins.operands[oi], asz));
+                            EvalPtr ap;
+                            const bool has_p = resolve_ptr(resolve_ptr, ins.operands[oi], ap);
+                            cptrs.push_back({has_p, ap});
+                        }
+                        std::vector<uint8_t> sub_ret;
+                        bool sub_ret_has_ptr = false;
+                        EvalPtr sub_ret_ptr;
+                        self(self,
+                             callee,
+                             cargs,
+                             cptrs,
+                             alloca_mem,
+                             next_alloca_id,
+                             depth + 1u,
+                             sub_ret,
+                             sub_ret_has_ptr,
+                             sub_ret_ptr);
+                        if (ins.result_val != kInvalidId) {
+                            if (!sub_ret.empty()) {
+                                regs[ins.result_val] = std::move(sub_ret);
+                            }
+                            if (sub_ret_has_ptr) {
+                                ptr_regs[ins.result_val] = sub_ret_ptr;
+                            }
+                        }
                     }
                 }
             }
@@ -1154,6 +1624,17 @@ void AirToNirConverter::init_and_eval_const_globals() {
             prev_bb = cur_bb;
             cur_bb = next_bb;
         }
+    };
+    for (const AirFunction &ctor : mod.functions) {
+        if (ctor.is_declaration || ctor.blocks.empty() || ctor.name.find("_GLOBAL__sub_I_") != 0) {
+            continue;
+        }
+        std::unordered_map<uint32_t, std::vector<uint8_t>> alloca_mem;
+        uint32_t next_alloca_id = 1u;
+        std::vector<uint8_t> ret_bytes;
+        bool ret_has_ptr = false;
+        EvalPtr ret_ptr;
+        eval_ctor_fn(eval_ctor_fn, ctor, {}, {}, alloca_mem, next_alloca_id, 0u, ret_bytes, ret_has_ptr, ret_ptr);
     }
 }
 
@@ -1164,7 +1645,7 @@ nir_def *AirToNirConverter::ensure_const_global_backing(uint32_t gid, bool &out_
         return nir_imm_int(&b, 0);
     }
     const auto &bytes = git->second;
-    if (bytes.size() <= 64u) {
+    if (!const_global_force_rodata.count(gid) && bytes.size() <= 64u) {
         out_is_temp_var = true;
         if (!const_global_temp_vars.count(gid)) {
             const unsigned nwords = static_cast<unsigned>((bytes.size() + 3u) / 4u);
@@ -1256,9 +1737,7 @@ nir_def *AirToNirConverter::load_from_const_temp_var(
         } else if (bits == 32u) {
             ch[c] = (align >= 4u) ? read_u32(co) : read_unaligned_u32(co);
         } else if (bits == 16u) {
-            if (align >= 4u) {
-                ch[c] = coerce_bits(&b, read_u32(co), 16, false);
-            } else if (align >= 2u) {
+            if (align >= 2u) {
                 nir_def *w = read_u32(co);
                 nir_def *shift = nir_ishl_imm(&b, nir_iand_imm(&b, co, 2), 3);
                 ch[c] = coerce_bits(&b, nir_ushr(&b, w, shift), 16, false);
@@ -1487,10 +1966,26 @@ nir_def *AirToNirConverter::lookup_function_constant(uint32_t fc_index, uint32_t
     const unsigned bits = scalar_bit_size(mod, elem_ty);
     nir_const_value cv[16] {};
     if (opts && opts->function_constants) {
+        std::string idx_name;
+        for (const auto &kv : mod.func_const_globals) {
+            if (kv.second == fc_index) {
+                auto nit = mod.func_const_names.find(kv.first);
+                if (nit != mod.func_const_names.end()) {
+                    idx_name = nit->second;
+                    break;
+                }
+            }
+        }
         for (uint32_t i = 0; i < opts->num_function_constants; ++i) {
-            if (opts->function_constants[i].index == fc_index) {
-                const uint8_t *p = opts->function_constants[i].data;
-                const uint32_t sz = opts->function_constants[i].byte_size;
+            const NVAirFunctionConstant &fc = opts->function_constants[i];
+            const bool matched = fc.is_named
+                                     ? (!idx_name.empty() &&
+                                        idx_name.size() == strnlen(fc.name, sizeof(fc.name)) &&
+                                        std::memcmp(idx_name.data(), fc.name, idx_name.size()) == 0)
+                                     : (fc.index == fc_index);
+            if (matched) {
+                const uint8_t *p = fc.data;
+                const uint32_t sz = fc.byte_size;
                 const unsigned elem_bytes = (bits + 7u) / 8u;
                 for (unsigned c = 0; c < comps && c < 16; ++c) {
                     uint64_t raw = 0;
@@ -1538,6 +2033,11 @@ AggLeafMeta AirToNirConverter::capture_leaf_meta(uint32_t vid) const {
     auto sit = handle_samp_slot.find(vid);
     if (sit != handle_samp_slot.end()) {
         m.samp_slot = sit->second;
+    }
+    auto rhait = root_handle_array_ptrs.find(vid);
+    if (rhait != root_handle_array_ptrs.end()) {
+        m.is_root_handle_array = true;
+        m.root_handle_array_is_sampler = rhait->second.is_sampler;
     }
     auto svit = stage_in_vars.find(vid);
     if (svit != stage_in_vars.end()) {
@@ -1746,7 +2246,15 @@ nir_def *AirToNirConverter::lower_binop(BinOpKind op, nir_def *lhs, nir_def *rhs
         res = nir_fmul(&b, lhs, rhs);
         break;
     case BinOpKind::FDiv:
-        if (((flags & (0x01u | 0x10u)) != 0u) && lhs->bit_size <= 32u) {
+        // Promote f16 FDiv through f32: NIR's lower_fdiv=true otherwise lowers 16-bit fdiv back
+        // to 16-bit fmul(a, frcp(b)), where |rhs| < 1.53e-5 overflows half frcp to +INF (0 * +INF = NaN).
+        if (lhs->bit_size == 16u) {
+            nir_def *l32 = nir_f2f32(&b, lhs);
+            nir_def *r32 = nir_f2f32(&b, rhs);
+            nir_def *q32 = ((flags & (0x01u | 0x10u)) != 0u) ? nir_fmul(&b, l32, nir_frcp(&b, r32))
+                                                             : nir_fdiv(&b, l32, r32);
+            res = nir_f2f16(&b, q32);
+        } else if (((flags & (0x01u | 0x10u)) != 0u) && lhs->bit_size == 32u) {
             res = nir_fmul(&b, lhs, nir_frcp(&b, rhs));
         } else {
             res = nir_fdiv(&b, lhs, rhs);
@@ -1811,7 +2319,18 @@ nir_def *AirToNirConverter::lower_cast(CastKind ck, nir_def *src, uint32_t dst_t
             nir_def *f32 = (fsrc->bit_size == 32u) ? fsrc : nir_f2f32(&b, fsrc);
             return f32_to_bf16(f32);
         }
-        return (fsrc->bit_size == dst_bits) ? fsrc : nir_f2fN(&b, fsrc, dst_bits);
+        if (fsrc->bit_size == dst_bits) {
+            return fsrc;
+        }
+        // Preserve explicit narrowing+widening quantization (e.g. float(half(x))) against
+        // nir_opt_algebraic's (~f2f32 (f2f a)) -> a fold.
+        const uint32_t saved_fp = b.fp_math_ctrl;
+        if (fsrc->bit_size < dst_bits) {
+            b.fp_math_ctrl |= nir_fp_exact;
+        }
+        nir_def *conv = nir_f2fN(&b, fsrc, dst_bits);
+        b.fp_math_ctrl = saved_fp;
+        return conv;
     }
     case CastKind::PtrToInt:
     case CastKind::IntToPtr:
@@ -1932,6 +2451,40 @@ bool AirToNirConverter::resolve_const_global_ptr(uint32_t vid, ConstGlobalPtr &o
     return false;
 }
 
+nir_def *AirToNirConverter::emit_load_root_handle_array(const RootHandleArrayPtr &ha,
+                                                        nir_def *llvm_off,
+                                                        unsigned comps,
+                                                        unsigned bits,
+                                                        uint32_t result_val,
+                                                        uint32_t *out_const_slot) {
+    const uint32_t max_slot = ha.is_sampler ? (NV_ROOT_CBUF_MAX_SAMPLERS - 1u) : (NV_ROOT_CBUF_MAX_TEXTURES - 1u);
+    const uint32_t cbuf_base = ha.is_sampler ? NV_ROOT_CBUF_SAMPLERS_OFFSET : NV_ROOT_CBUF_TEXTURES_OFFSET;
+    nir_def *off32 = coerce_bits(&b, llvm_off, 32u, false);
+    nir_def *cbuf_off = nullptr;
+    nir_instr *oi = nir_def_instr(off32);
+    if (oi && oi->type == nir_instr_type_load_const) {
+        const uint32_t cslot =
+            std::min<uint32_t>(static_cast<uint32_t>(nir_instr_as_load_const(oi)->value[0].u32 >> 3u), max_slot);
+        cbuf_off = nir_imm_int(&b, static_cast<int>(cbuf_base + cslot * 4u));
+        if (out_const_slot) {
+            *out_const_slot = cslot;
+        }
+        if (result_val != kInvalidId) {
+            if (ha.is_sampler) {
+                handle_samp_slot[result_val] = cslot;
+            } else {
+                handle_tex_slot[result_val] = cslot;
+            }
+        }
+    } else {
+        nir_def *slot = nir_umin(&b, nir_ushr_imm(&b, off32, 3), nir_imm_int(&b, static_cast<int>(max_slot)));
+        cbuf_off = nir_iadd_imm(&b, nir_ishl_imm(&b, slot, 2), static_cast<int>(cbuf_base));
+    }
+    nir_def *h32 = emit_ldc(&b, 1u, 32u, NV_ROOT_CBUF_INDEX, cbuf_off, 4u);
+    nir_def *res = (bits == 32u) ? h32 : coerce_bits(&b, h32, bits, false);
+    return (comps == 1u) ? res : resize_vec(&b, res, comps);
+}
+
 nir_def *AirToNirConverter::lower_gep(const AirInst &inst) {
     const uint32_t base_vid = inst.operands[0];
     const uint32_t aspace = get_ptr_space(base_vid);
@@ -1944,7 +2497,9 @@ nir_def *AirToNirConverter::lower_gep(const AirInst &inst) {
     const bool is_const_temp = is_const_global && is_const_global_temp(cg_info.root_gid);
     auto hcit = hw_cbuf_ptrs.find(base_vid);
     const bool is_hw_cbuf = (hcit != hw_cbuf_ptrs.end());
-    const unsigned ptr_bits = (is_32bit_addrspace(aspace) || is_const_temp || is_hw_cbuf) ? 32u : 64u;
+    auto rhait = root_handle_array_ptrs.find(base_vid);
+    const bool is_root_ha = (rhait != root_handle_array_ptrs.end());
+    const unsigned ptr_bits = (is_32bit_addrspace(aspace) || is_const_temp || is_hw_cbuf || is_root_ha) ? 32u : 64u;
 
     nir_def *addr = coerce_bits(&b, get_val(base_vid), ptr_bits, false);
     uint32_t cur_ty = inst.explicit_type_id;
@@ -2171,6 +2726,15 @@ nir_def *AirToNirConverter::lower_gep(const AirInst &inst) {
             }
         }
     }
+    if (is_root_ha) {
+        root_handle_array_ptrs[inst.result_val] = rhait->second;
+        if (multi_block) {
+            auto vit = cross_vars.find(inst.result_val);
+            if (vit != cross_vars.end()) {
+                addr = coerce_bits(&b, addr, glsl_get_bit_size(vit->second->type), false);
+            }
+        }
+    }
     if (smask != 0ULL) {
         scratch_ptr_mask[inst.result_val] = smask;
         if (gep_has_dynamic_idx) {
@@ -2332,6 +2896,18 @@ void AirToNirConverter::lower_instruction(const AirInst &inst) {
             if (hcit != hw_cbuf_ptrs.end()) {
                 hw_cbuf_ptrs[inst.result_val] = hcit->second;
             }
+            auto rhait = root_handle_array_ptrs.find(src_vid);
+            if (rhait != root_handle_array_ptrs.end()) {
+                root_handle_array_ptrs[inst.result_val] = rhait->second;
+            }
+            auto tit = handle_tex_slot.find(src_vid);
+            if (tit != handle_tex_slot.end()) {
+                handle_tex_slot[inst.result_val] = tit->second;
+            }
+            auto sit = handle_samp_slot.find(src_vid);
+            if (sit != handle_samp_slot.end()) {
+                handle_samp_slot[inst.result_val] = sit->second;
+            }
         } else if (ck == CastKind::IntToPtr) {
             uint32_t dst_as = kAddrSpaceDevice;
             if (inst.type_id < mod.types.size()) {
@@ -2341,6 +2917,14 @@ void AirToNirConverter::lower_instruction(const AirInst &inst) {
                 }
             }
             ptr_addrspace[inst.result_val] = dst_as;
+            auto tit = handle_tex_slot.find(src_vid);
+            if (tit != handle_tex_slot.end()) {
+                handle_tex_slot[inst.result_val] = tit->second;
+            }
+            auto sit = handle_samp_slot.find(src_vid);
+            if (sit != handle_samp_slot.end()) {
+                handle_samp_slot[inst.result_val] = sit->second;
+            }
             const uint32_t ka = compute_int_align(src_vid);
             if (ka > 0u) {
                 ptr_known_align[inst.result_val] = ka;
@@ -2377,6 +2961,54 @@ void AirToNirConverter::lower_instruction(const AirInst &inst) {
         break;
     }
     case InstOp::Select: {
+        nir_def *cond = coerce_bits(&b, get_val(inst.operands[0]), 1, false);
+        if (inst.operands.size() >= 3 && cond->num_components == 1u &&
+            nir_def_instr(cond)->type == nir_instr_type_load_const) {
+            const bool cval = nir_instr_as_load_const(nir_def_instr(cond))->value[0].b;
+            const uint32_t chosen = cval ? inst.operands[1] : inst.operands[2];
+            ptr_addrspace[inst.result_val] = get_ptr_space(chosen);
+            if (readonly_ptrs.count(chosen)) {
+                readonly_ptrs.insert(inst.result_val);
+            }
+            auto hcit = hw_cbuf_ptrs.find(chosen);
+            if (hcit != hw_cbuf_ptrs.end()) {
+                hw_cbuf_ptrs[inst.result_val] = hcit->second;
+            }
+            auto rhait = root_handle_array_ptrs.find(chosen);
+            if (rhait != root_handle_array_ptrs.end()) {
+                root_handle_array_ptrs[inst.result_val] = rhait->second;
+            }
+            ConstGlobalPtr cgp;
+            if (resolve_const_global_ptr(chosen, cgp)) {
+                const_global_ptrs[inst.result_val] = cgp;
+            }
+            auto smit = scratch_ptr_mask.find(chosen);
+            if (smit != scratch_ptr_mask.end()) {
+                scratch_ptr_mask[inst.result_val] = smit->second;
+            }
+            const uint32_t ka = get_known_ptr_align(chosen);
+            if (ka > 0u) {
+                ptr_known_align[inst.result_val] = ka;
+            }
+            const uint32_t ma = get_ptr_max_align(chosen);
+            if (ma < 16u) {
+                ptr_max_align[inst.result_val] = ma;
+            }
+            auto tit = handle_tex_slot.find(chosen);
+            if (tit != handle_tex_slot.end()) {
+                handle_tex_slot[inst.result_val] = tit->second;
+            }
+            auto sit = handle_samp_slot.find(chosen);
+            if (sit != handle_samp_slot.end()) {
+                handle_samp_slot[inst.result_val] = sit->second;
+            }
+            if (is_aggregate_type(mod, inst.type_id)) {
+                bind_agg(inst.result_val, get_agg_val(chosen));
+            } else {
+                bind_val(inst.result_val, get_val(chosen));
+            }
+            break;
+        }
         if (inst.operands.size() >= 3) {
             if (readonly_ptrs.count(inst.operands[1]) && readonly_ptrs.count(inst.operands[2])) {
                 readonly_ptrs.insert(inst.result_val);
@@ -2385,6 +3017,20 @@ void AirToNirConverter::lower_instruction(const AirInst &inst) {
             auto hc2 = hw_cbuf_ptrs.find(inst.operands[2]);
             if (hc1 != hw_cbuf_ptrs.end() && hc2 != hw_cbuf_ptrs.end() && hc1->second.bank == hc2->second.bank) {
                 hw_cbuf_ptrs[inst.result_val] = hc1->second;
+            }
+            auto rha1 = root_handle_array_ptrs.find(inst.operands[1]);
+            auto rha2 = root_handle_array_ptrs.find(inst.operands[2]);
+            if (rha1 != root_handle_array_ptrs.end() &&
+                rha2 != root_handle_array_ptrs.end() &&
+                rha1->second.is_sampler == rha2->second.is_sampler) {
+                root_handle_array_ptrs[inst.result_val] = rha1->second;
+            }
+            ConstGlobalPtr cg1, cg2;
+            const bool has_cg1 = resolve_const_global_ptr(inst.operands[1], cg1);
+            const bool has_cg2 = resolve_const_global_ptr(inst.operands[2], cg2);
+            if (has_cg1 && has_cg2 && cg1.root_gid == cg2.root_gid) {
+                cg1.is_static = false;
+                const_global_ptrs[inst.result_val] = cg1;
             }
             auto sm1 = scratch_ptr_mask.find(inst.operands[1]);
             auto sm2 = scratch_ptr_mask.find(inst.operands[2]);
@@ -2396,7 +3042,6 @@ void AirToNirConverter::lower_instruction(const AirInst &inst) {
                 mark_scratch_untracked();
             }
         }
-        nir_def *cond = coerce_bits(&b, get_val(inst.operands[0]), 1, false);
         if (is_aggregate_type(mod, inst.type_id)) {
             AggValue tav = get_agg_val(inst.operands[1]);
             AggValue fav = get_agg_val(inst.operands[2]);
@@ -2644,15 +3289,56 @@ void AirToNirConverter::lower_instruction(const AirInst &inst) {
                     break;
                 }
             }
+            ConstGlobalPtr agg_cgp;
+            if (resolve_const_global_ptr(ptr_vid, agg_cgp)) {
+                auto git = const_global_bytes.find(agg_cgp.root_gid);
+                if (git != const_global_bytes.end()) {
+                    nir_variable *lut = nullptr;
+                    nir_def *base = agg_cgp.is_static ? nullptr : const_global_address(ptr_vid, agg_cgp, lut);
+                    const uint32_t base_align =
+                        inst.align ? std::min<uint32_t>(inst.align, get_ptr_max_align(ptr_vid)) : 1u;
+                    std::vector<uint32_t> leaf_tys;
+                    std::vector<uint64_t> leaf_offs;
+                    flatten_agg_leaves(mod, inst.type_id, leaf_tys, &leaf_offs);
+                    AggValue av;
+                    av.fields.reserve(leaf_tys.size());
+                    av.meta.resize(leaf_tys.size());
+                    for (size_t i = 0; i < leaf_tys.size(); ++i) {
+                        const unsigned lcomps = value_num_components(mod, leaf_tys[i]);
+                        const unsigned lbits = scalar_bit_size(mod, leaf_tys[i]);
+                        const uint32_t lalign = align_for_byte_offset(base_align, leaf_offs[i]);
+                        nir_def *lv = nullptr;
+                        if (agg_cgp.is_static) {
+                            const size_t boff = static_cast<size_t>(agg_cgp.static_byte_off + leaf_offs[i]);
+                            lv = (boff < git->second.size())
+                                     ? bytes_to_nir_imm(
+                                           git->second.data() + boff, git->second.size() - boff, lcomps, lbits)
+                                     : make_zero_def(&b, mod, leaf_tys[i]);
+                        } else {
+                            nir_def *laddr = (leaf_offs[i] > 0ULL)
+                                                 ? nir_iadd_imm(&b, base, static_cast<int64_t>(leaf_offs[i]))
+                                                 : base;
+                            lv = lut ? load_from_const_temp_var(lut, laddr, lcomps, lbits, lalign)
+                                     : emit_load_global(
+                                           &b, lcomps, lbits, coerce_bits(&b, laddr, 64u, false), lalign, true);
+                        }
+                        av.fields.push_back(lv);
+                    }
+                    bind_agg(inst.result_val, av);
+                    break;
+                }
+            }
             const uint32_t aspace = get_ptr_space(ptr_vid);
             auto hcit = hw_cbuf_ptrs.find(ptr_vid);
-            const bool is_hw_cbuf = (hcit != hw_cbuf_ptrs.end()) && !is_vol && !is_atomic_ld;
+            const bool is_hw_cbuf = (hcit != hw_cbuf_ptrs.end());
+            auto rhait = root_handle_array_ptrs.find(ptr_vid);
+            const bool is_root_ha = (rhait != root_handle_array_ptrs.end());
             const bool is_ro =
                 !is_vol && !is_atomic_ld && ((aspace == kAddrSpaceConstant) || (readonly_ptrs.count(ptr_vid) > 0));
-            const unsigned pbits = (is_32bit_addrspace(aspace) || is_hw_cbuf) ? 32u : 64u;
+            const unsigned pbits = (is_32bit_addrspace(aspace) || is_hw_cbuf || is_root_ha) ? 32u : 64u;
             nir_def *base = coerce_bits(&b, get_val(ptr_vid), pbits, false);
             const uint32_t base_align = inst.align ? std::min<uint32_t>(inst.align, get_ptr_max_align(ptr_vid)) : 1u;
-            if (agg_leaf_count(mod, inst.type_id) >= kMaxAggLeaves) {
+            if (!is_root_ha && agg_leaf_count(mod, inst.type_id) >= kMaxAggLeaves) {
                 const uint32_t sz = static_cast<uint32_t>(mod.type_size_bytes(inst.type_id));
                 const uint32_t soff = alloc_scratch_temp(sz, 4u);
                 emit_mem_copy_loop(kAddrSpacePrivate,
@@ -2681,7 +3367,17 @@ void AirToNirConverter::lower_instruction(const AirInst &inst) {
                 nir_def *laddr =
                     (leaf_offs[i] > 0ULL) ? nir_iadd_imm(&b, base, static_cast<int64_t>(leaf_offs[i])) : base;
                 nir_def *lv = nullptr;
-                if (is_hw_cbuf) {
+                if (is_root_ha) {
+                    uint32_t cslot = kInvalidId;
+                    lv = emit_load_root_handle_array(rhait->second, laddr, lcomps, lbits, kInvalidId, &cslot);
+                    if (cslot != kInvalidId) {
+                        if (rhait->second.is_sampler) {
+                            av.meta[i].samp_slot = cslot;
+                        } else {
+                            av.meta[i].tex_slot = cslot;
+                        }
+                    }
+                } else if (is_hw_cbuf) {
                     lv = emit_ldc(&b, lcomps, lbits, hcit->second.bank, laddr, lalign);
                 } else if (aspace == kAddrSpaceObjectPayload) {
                     lv = emit_load_task_payload(&b, lcomps, lbits, laddr, lalign);
@@ -2704,8 +3400,12 @@ void AirToNirConverter::lower_instruction(const AirInst &inst) {
         const uint32_t align = inst.align ? std::min<uint32_t>(inst.align, max_align)
                                           : (known_align ? std::min<uint32_t>(known_align, max_align) : 1u);
 
+        // Constant globals (const_global_bytes) are immutable read-only data and may be backed by a
+        // local temp var whose pointer value is a 0-based byte offset (not a GPU VA). Always resolve
+        // them here, including volatile loads emitted by Tint/MSL workarounds, so we never emit
+        // load_global(0x0).
         ConstGlobalPtr cgp;
-        if (!is_vol && !is_atomic_ld && resolve_const_global_ptr(ptr_vid, cgp)) {
+        if (resolve_const_global_ptr(ptr_vid, cgp)) {
             auto git = const_global_bytes.find(cgp.root_gid);
             if (git != const_global_bytes.end()) {
                 if (cgp.is_static) {
@@ -2744,8 +3444,11 @@ void AirToNirConverter::lower_instruction(const AirInst &inst) {
         }
         nir_def *addr = get_val(ptr_vid);
         nir_def *val = nullptr;
+        auto rhait = root_handle_array_ptrs.find(ptr_vid);
         auto hcit = hw_cbuf_ptrs.find(ptr_vid);
-        if (hcit != hw_cbuf_ptrs.end() && !is_vol && !is_atomic_ld) {
+        if (rhait != root_handle_array_ptrs.end()) {
+            val = emit_load_root_handle_array(rhait->second, addr, comps, bits, inst.result_val);
+        } else if (hcit != hw_cbuf_ptrs.end()) {
             val = emit_ldc(&b, comps, bits, hcit->second.bank, coerce_bits(&b, addr, 32, false), align);
         } else if (aspace == kAddrSpaceObjectPayload) {
             val = emit_load_task_payload(&b, comps, bits, coerce_bits(&b, addr, 32, false), align);
@@ -2867,10 +3570,19 @@ void AirToNirConverter::lower_instruction(const AirInst &inst) {
                 const unsigned dst_bits = glsl_get_bit_size(deref->type);
                 nir_def *sv_def = resize_vec(&b, val, dst_comps);
                 if (sv_def->bit_size != dst_bits) {
-                    sv_def = glsl_type_is_float(deref->type) ? nir_f2fN(&b, sv_def, dst_bits)
-                                                             : coerce_bits(&b, sv_def, dst_bits, false);
+                    const bool deref_fp = (deref->type->base_type == GLSL_TYPE_FLOAT16 ||
+                                           deref->type->base_type == GLSL_TYPE_FLOAT ||
+                                           deref->type->base_type == GLSL_TYPE_DOUBLE);
+                    sv_def = deref_fp ? nir_f2fN(&b, sv_def, dst_bits) : coerce_bits(&b, sv_def, dst_bits, false);
                 }
                 nir_store_deref(&b, deref, sv_def, (1u << dst_comps) - 1u);
+                if (deref->deref_type == nir_deref_type_var && deref->var &&
+                    deref->var->data.mode == nir_var_function_temp && dst_comps == 1u && dst_bits == 32u &&
+                    !escaped_allocas.count(ap->second.root_alloca)) {
+                    local_var_last_def[deref->var] = {nir_cursor_current_block(b.cursor), sv_def};
+                } else if (deref->var) {
+                    local_var_last_def.erase(deref->var);
+                }
                 break;
             }
         }
@@ -2888,6 +3600,7 @@ void AirToNirConverter::lower_instruction(const AirInst &inst) {
         } else if (aspace == kAddrSpaceThreadgroup) {
             emit_store_shared(&b, val, coerce_bits(&b, addr, 32, false), align, is_vol || is_atomic_st);
         } else if (aspace == kAddrSpacePrivate) {
+            local_var_last_def.clear();
             emit_store_scratch(&b, val, coerce_bits(&b, addr, 32, false), align);
         } else {
             emit_store_global(&b, val, coerce_bits(&b, addr, 64, false), align, is_atomic_st, is_vol);
@@ -3212,8 +3925,9 @@ void AirToNirConverter::store_alloca_agg(nir_deref_instr *d, uint32_t ty_id, con
     const unsigned dst_bits = glsl_get_bit_size(d->type);
     nir_def *sv_def = resize_vec(&b, lv, dst_comps);
     if (sv_def->bit_size != dst_bits) {
-        sv_def =
-            glsl_type_is_float(d->type) ? nir_f2fN(&b, sv_def, dst_bits) : coerce_bits(&b, sv_def, dst_bits, false);
+        const bool dst_fp = (d->type->base_type == GLSL_TYPE_FLOAT16 || d->type->base_type == GLSL_TYPE_FLOAT ||
+                             d->type->base_type == GLSL_TYPE_DOUBLE);
+        sv_def = dst_fp ? nir_f2fN(&b, sv_def, dst_bits) : coerce_bits(&b, sv_def, dst_bits, false);
     }
     nir_store_deref(&b, d, sv_def, (1u << dst_comps) - 1u);
 }
@@ -3327,6 +4041,7 @@ void AirToNirConverter::run_body() {
     if (scratch_layout && !scratch_layout->has_untracked_ptr) {
         for (const auto &inst : fn.insts) {
             if (inst.op == InstOp::Phi &&
+                !root_handle_array_ptrs.count(inst.result_val) &&
                 inst.type_id < mod.types.size() &&
                 (mod.types[inst.type_id].kind == TypeKind::Pointer ||
                  mod.types[inst.type_id].kind == TypeKind::OpaquePointer) &&
@@ -3407,15 +4122,15 @@ static bool promote_constant_read(nir_builder *b, nir_intrinsic_instr *load, voi
     return true;
 }
 
-void FixedCbufReads::lower(nir_shader *nir, const NVAirReflection &refl) {
+bool FixedCbufReads::lower(nir_shader *nir, const NVAirReflection &refl) {
     if (refl.num_hw_cbufs >= NV_MAX_HW_CBUFS) {
-        return;
+        return false;
     }
     FixedReadState state {*this, refl.num_hw_cbufs, {}};
     bool seen[NV_ROOT_CBUF_MAX_BUFFERS] {};
     for (uint32_t i = 0; i < refl.num_hw_cbufs; ++i) {
         if (refl.hw_cbuf_slots[i] >= NV_ROOT_CBUF_MAX_BUFFERS) {
-            return;
+            return false;
         }
         seen[refl.hw_cbuf_slots[i]] = true;
     }
@@ -3425,7 +4140,12 @@ void FixedCbufReads::lower(nir_shader *nir, const NVAirReflection &refl) {
             continue;
         }
         if (arg.slot >= NV_ROOT_CBUF_MAX_BUFFERS || arg.array_size != 1u) {
-            return;
+            const uint32_t cnt = (arg.array_size > 0u) ? arg.array_size : NV_ROOT_CBUF_MAX_BUFFERS;
+            for (uint32_t k = 0u; k < cnt && arg.slot < NV_ROOT_CBUF_MAX_BUFFERS && k < NV_ROOT_CBUF_MAX_BUFFERS - arg.slot; ++k) {
+                seen[arg.slot + k] = true;
+                state.eligible[arg.slot + k] = false;
+            }
+            continue;
         }
         state.eligible[arg.slot] = !seen[arg.slot] &&
                                    arg.kind == NVAIR_BINDING_BUFFER &&
@@ -3434,8 +4154,9 @@ void FixedCbufReads::lower(nir_shader *nir, const NVAirReflection &refl) {
         seen[arg.slot] = true;
     }
     if (std::find(std::begin(state.eligible), std::end(state.eligible), true) != std::end(state.eligible)) {
-        nir_shader_intrinsics_pass(nir, promote_constant_read, nir_metadata_control_flow, &state);
+        return nir_shader_intrinsics_pass(nir, promote_constant_read, nir_metadata_control_flow, &state);
     }
+    return false;
 }
 
 void FixedCbufReads::apply(NVAirReflection &refl) const {
@@ -3491,6 +4212,40 @@ NVAirStatus translate_air_to_nir(const AirModule &mod,
     nir->info.api_subgroup_size = NAK_SUBGROUP_SIZE;
     nir->info.min_subgroup_size = NAK_SUBGROUP_SIZE;
     nir->info.max_subgroup_size = NAK_SUBGROUP_SIZE;
+    {
+        bool denorms_disable = (mod.named_metadata.find("air.compile.denorms_disable") != mod.named_metadata.end());
+        if (!denorms_disable) {
+            auto co_it = mod.named_metadata.find("air.compile_options");
+            if (co_it != mod.named_metadata.end()) {
+                for (uint32_t md_id : co_it->second) {
+                    if (md_id < mod.metadata.size()) {
+                        const AirMetadata &m = mod.metadata[md_id];
+                        if (m.kind == MdKind::String && m.str == "air.compile.denorms_disable") {
+                            denorms_disable = true;
+                            break;
+                        }
+                        if (m.kind == MdKind::Tuple) {
+                            for (uint32_t op : m.operands) {
+                                if (op > 0u && (op - 1u) < mod.metadata.size()) {
+                                    const AirMetadata &sub = mod.metadata[op - 1u];
+                                    if (sub.kind == MdKind::String && sub.str == "air.compile.denorms_disable") {
+                                        denorms_disable = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (denorms_disable) {
+                        break;
+                    }
+                }
+            }
+        }
+        if (denorms_disable) {
+            nir->info.float_controls_execution_mode |= FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP32;
+        }
+    }
 
     if (stage == MESA_SHADER_COMPUTE || stage == MESA_SHADER_MESH || stage == MESA_SHADER_TASK) {
         uint16_t wg[3] {32, 1, 1};

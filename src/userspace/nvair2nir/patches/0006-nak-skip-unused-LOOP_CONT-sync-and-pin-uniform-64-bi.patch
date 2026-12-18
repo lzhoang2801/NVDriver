@@ -1,0 +1,328 @@
+From 38cdb3da9593f0c6b817d646571ed7148d3c7dcf Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Anh=20T=C3=A0i?= <263092882+xnpty@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 06:45:15 +0700
+Subject: [PATCH 6/7] nak: skip unused LOOP_CONT sync and pin uniform 64-bit
+ pointers
+
+- `nak_nir_lower_cf.c`: omit divergent-loop `LOOP_CONT` `bssy`/`bsync` when
+  the loop body has no `continue` jump (`NVMTL_NAK_LOOPCONT`).
+- `nak_nir_lower_non_uniform_ldcx.c`: pin uniform 64-bit pointer bases in
+  UGPRs across divergent sections so global ops use `[R.U32 + UR]`
+  (`NVMTL_NAK_NO_PIN_WHOLE`, `NVMTL_NAK_PIN_WHOLE_MIN`, `NAK_NO_PIN_ADDR`).
+
+Base Mesa commit: 237a6ae3ac5b6217c9011d62b8f04e042ec51674
+---
+ src/nouveau/compiler/nak_nir_lower_cf.c       |  29 ++-
+ .../compiler/nak_nir_lower_non_uniform_ldcx.c | 227 ++++++++++++++++++
+ 2 files changed, 255 insertions(+), 1 deletion(-)
+
+diff --git a/src/nouveau/compiler/nak_nir_lower_cf.c b/src/nouveau/compiler/nak_nir_lower_cf.c
+index 078ed9d..0952666 100644
+--- a/src/nouveau/compiler/nak_nir_lower_cf.c
++++ b/src/nouveau/compiler/nak_nir_lower_cf.c
+@@ -6,6 +6,8 @@
+ #include "nak_private.h"
+ #include "nir_builder.h"
+ 
++#include <stdlib.h>
++
+ static void
+ push_block(nir_builder *b, nir_block *block, bool divergent)
+ {
+@@ -249,6 +251,31 @@ block_is_merge(const nir_block *block)
+    return num_preds > 1;
+ }
+ 
++/* Divergent loop LOOP_CONT sync (bssy/bsync + escape compare/branch per iter)
++ * is only needed when the body holds a continue jump. */
++static bool
++nak_loop_cont_needs_sync(nir_loop *loop)
++{
++   if (!nir_loop_is_divergent(loop))
++      return false;
++
++   static int force_sync = -1;
++   if (force_sync < 0) {
++      const char *e = getenv("NVMTL_NAK_LOOPCONT");
++      force_sync = (e != NULL && e[0] == '1') ? 1 : 0;
++   }
++   if (force_sync)
++      return true;
++
++   nir_foreach_block_in_cf_node(block, &loop->cf_node) {
++      nir_instr *last = nir_block_last_instr(block);
++      if (last != NULL && last->type == nir_instr_type_jump &&
++          nir_instr_as_jump(last)->type == nir_jump_continue)
++         return true;
++   }
++   return false;
++}
++
+ static void
+ lower_cf_list(nir_builder *b, nir_def *esc_reg, struct scope *parent_scope,
+               struct exec_list *cf_list)
+@@ -350,7 +377,7 @@ lower_cf_list(nir_builder *b, nir_def *esc_reg, struct scope *parent_scope,
+          struct scope cont_scope = push_scope(b, SCOPE_TYPE_LOOP_CONT,
+                                               &break_scope,
+                                               nir_loop_is_divergent(loop),
+-                                              nir_loop_is_divergent(loop),
++                                              nak_loop_cont_needs_sync(loop),
+                                               cont_block);
+ 
+          lower_cf_list(b, esc_reg, &cont_scope, &loop->body);
+diff --git a/src/nouveau/compiler/nak_nir_lower_non_uniform_ldcx.c b/src/nouveau/compiler/nak_nir_lower_non_uniform_ldcx.c
+index cbba65c..92345af 100644
+--- a/src/nouveau/compiler/nak_nir_lower_non_uniform_ldcx.c
++++ b/src/nouveau/compiler/nak_nir_lower_non_uniform_ldcx.c
+@@ -7,6 +7,9 @@
+ #include "nir_builder.h"
+ #include "nir_vla.h"
+ 
++#include <stdlib.h>
++#include <string.h>
++
+ /*
+  * This pass relies on nak_nir_mark_lcssa_invariants being run first, because it
+  * assumes that convergent values used in convergent control flow can be
+@@ -430,6 +433,227 @@ lower_ldcx_block(nir_builder *b, nir_block *block,
+    return progress;
+ }
+ 
++/* Pin uniform 64-bit pointer bases in UGPRs across divergent sections (e.g.
++ * `if (gid >= n) return;`) so global memory ops address `[R.U32 + UR]` instead
++ * of rebuilding 64-bit addresses with iadd3 + iadd3.x + 2 movs per access. */
++static nir_src *
++pin_addr_offset_src(nir_intrinsic_instr *intr)
++{
++   switch (intr->intrinsic) {
++   case nir_intrinsic_load_global_nv:
++   case nir_intrinsic_store_global_nv:
++   case nir_intrinsic_global_atomic_nv:
++      return nir_get_io_offset_src(intr);
++   default:
++      return NULL;
++   }
++}
++
++#define PIN_ADDR_KEEP 2u
++#define PIN_ADDR_SWAP 3u
++
++static bool
++pin_addr_whole_enabled(void)
++{
++   static int enabled = -1;
++   if (enabled < 0) {
++      const char *e = getenv("NVMTL_NAK_NO_PIN_WHOLE");
++      enabled = !(e != NULL && e[0] == '1');
++   }
++   return enabled;
++}
++
++static unsigned
++pin_addr_whole_min(void)
++{
++   static int min = -1;
++   if (min < 0) {
++      const char *e = getenv("NVMTL_NAK_PIN_WHOLE_MIN");
++      min = e && *e ? atoi(e) : 2;
++      if (min < 1)
++         min = 1;
++   }
++   return min;
++}
++
++static nir_def *
++pin_addr_check_base(nir_def *base, nir_block *pred)
++{
++   if (base->bit_size != 64 || base->num_components != 1 || base->divergent)
++      return NULL;
++   if (!can_hoist_def(base, pred))
++      return NULL;
++   return base;
++}
++
++static nir_def *
++pin_addr_uniform_base(nir_intrinsic_instr *intr, nir_block *pred,
++                      unsigned *div_idx)
++{
++   nir_src *offset_src = pin_addr_offset_src(intr);
++   if (offset_src == NULL)
++      return NULL;
++
++   nir_src *uniform_src = nir_get_io_uniform_offset_src(intr);
++   if (uniform_src == NULL)
++      return NULL;
++
++   const bool uslot_zero = nir_src_is_const(*uniform_src) &&
++                           nir_src_as_uint(*uniform_src) == 0;
++   if (!uslot_zero) {
++      if (!pin_addr_whole_enabled() || !nir_src_is_const(*offset_src) ||
++          nir_src_as_uint(*offset_src) != 0)
++         return NULL;
++      *div_idx = PIN_ADDR_KEEP;
++      return pin_addr_check_base(uniform_src->ssa, pred);
++   }
++
++   if (offset_src->ssa->bit_size != 64)
++      return NULL;
++
++   if (pin_addr_whole_enabled() && !nir_src_is_const(*offset_src) &&
++       !nir_def_is_divergent_at_use_block(offset_src->ssa, intr->instr.block)) {
++      *div_idx = PIN_ADDR_SWAP;
++      return pin_addr_check_base(offset_src->ssa, pred);
++   }
++
++   nir_alu_instr *iadd = nir_def_as_alu_or_null(offset_src->ssa);
++   if (iadd == NULL || iadd->op != nir_op_iadd)
++      return NULL;
++
++   nir_block *use_block = intr->instr.block;
++   bool d0 = nir_def_is_divergent_at_use_block(iadd->src[0].src.ssa, use_block);
++   bool d1 = nir_def_is_divergent_at_use_block(iadd->src[1].src.ssa, use_block);
++   if (d0 == d1)
++      return NULL;
++
++   if (iadd->src[0].swizzle[0] != 0 || iadd->src[1].swizzle[0] != 0)
++      return NULL;
++
++   *div_idx = d0 ? 0 : 1;
++   nir_def *base = iadd->src[d0 ? 1 : 0].src.ssa;
++   if (base->bit_size != 64 || base->num_components != 1 || base->divergent)
++      return NULL;
++   if (!can_hoist_def(base, pred))
++      return NULL;
++   return base;
++}
++
++static bool
++pin_uniform_addrs_section(nir_builder *b, nir_cf_node *node,
++                          nir_block *pred, nir_block *succ,
++                          unsigned ldcx_pinned)
++{
++   static int off = -1;
++   if (off < 0) {
++      const char *e = getenv("NAK_NO_PIN_ADDR");
++      off = e && *e && strcmp(e, "0") ? 1 : 0;
++   }
++   if (off)
++      return false;
++
++   const unsigned max_bases = MIN2(8, ldcx_pinned >= 23 ? 0 : 23 - ldcx_pinned);
++   if (max_bases == 0)
++      return false;
++
++   struct hash_table *uses = _mesa_pointer_hash_table_create(NULL);
++   nir_foreach_block_in_cf_node(block, node) {
++      nir_foreach_instr(instr, block) {
++         if (instr->type != nir_instr_type_intrinsic)
++            continue;
++         unsigned div_idx;
++         nir_def *base = pin_addr_uniform_base(nir_instr_as_intrinsic(instr), pred, &div_idx);
++         if (base == NULL)
++            continue;
++         const uintptr_t inc = div_idx >= PIN_ADDR_KEEP ? 1 : 0x10000;
++         struct hash_entry *e = _mesa_hash_table_search(uses, base);
++         if (e)
++            e->data = (void *)((uintptr_t)e->data + inc);
++         else
++            _mesa_hash_table_insert(uses, base, (void *)inc);
++      }
++   }
++
++   const unsigned n = uses->entries;
++   if (n == 0) {
++      _mesa_hash_table_destroy(uses, NULL);
++      return false;
++   }
++
++   NIR_VLA(struct handle, bases, n);
++   unsigned i = 0;
++   hash_table_foreach(uses, e) {
++      nir_def *base = (nir_def *)e->key;
++      const uintptr_t d = (uintptr_t)e->data;
++      const uint32_t split = d >> 16, whole = d & 0xffff;
++      if (split == 0 && whole < pin_addr_whole_min())
++         continue;
++      bases[i++] = (struct handle) {
++         .handle = base,
++         .sort_key = ((uint64_t)(UINT32_MAX - (2 * split + whole)) << 32) | base->index,
++      };
++   }
++   if (i == 0) {
++      _mesa_hash_table_destroy(uses, NULL);
++      return false;
++   }
++   qsort(bases, i, sizeof(*bases), cmp_handles);
++   _mesa_hash_table_clear(uses, NULL);
++
++   const unsigned npin = MIN2(i, max_bases);
++   for (i = 0; i < npin; i++) {
++      hoist_def(bases[i].handle, pred);
++      _mesa_hash_table_insert(uses, bases[i].handle, bases[i].handle);
++   }
++
++   b->cursor = nir_after_block(pred);
++   for (i = 0; i < npin; i++)
++      nir_pin_cx_handle_nv(b, bases[i].handle);
++
++   nir_foreach_block_in_cf_node(block, node) {
++      nir_foreach_instr_safe(instr, block) {
++         if (instr->type != nir_instr_type_intrinsic)
++            continue;
++         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++         unsigned div_idx;
++         nir_def *base = pin_addr_uniform_base(intr, pred, &div_idx);
++         if (base == NULL || _mesa_hash_table_search(uses, base) == NULL)
++            continue;
++
++         if (div_idx == PIN_ADDR_KEEP)
++            continue;
++         if (div_idx == PIN_ADDR_SWAP) {
++            b->cursor = nir_before_instr(&intr->instr);
++            nir_src_rewrite(pin_addr_offset_src(intr), nir_imm_int64(b, 0));
++            nir_src_rewrite(nir_get_io_uniform_offset_src(intr), base);
++            continue;
++         }
++
++         nir_alu_instr *iadd = nir_def_as_alu(pin_addr_offset_src(intr)->ssa);
++         b->cursor = nir_before_instr(&intr->instr);
++         nir_def *addr = nir_ssa_for_alu_src(b, iadd, div_idx);
++         nir_alu_instr *u2u64 = nir_def_as_alu_or_null(addr);
++         if (u2u64 && u2u64->op == nir_op_u2u64 && nir_src_bit_size(u2u64->src[0].src) == 32)
++            addr = nir_ssa_for_alu_src(b, u2u64, 0);
++
++         nir_src_rewrite(pin_addr_offset_src(intr), addr);
++         nir_src_rewrite(nir_get_io_uniform_offset_src(intr), base);
++      }
++   }
++
++   const bool succ_is_end = succ->cf_node.parent->type == nir_cf_node_function &&
++                            nir_cf_node_is_last(&succ->cf_node) &&
++                            exec_list_is_empty(&succ->instr_list);
++   if (!succ_is_end || !pin_addr_whole_enabled()) {
++      b->cursor = nir_before_block_after_phis(succ);
++      for (i = 0; i < npin; i++)
++         nir_unpin_cx_handle_nv(b, bases[i].handle);
++   }
++
++   _mesa_hash_table_destroy(uses, NULL);
++   return true;
++}
++
+ static bool
+ lower_non_uniform_cf_node(nir_builder *b, nir_cf_node *node,
+                           nir_block *pred, nir_block *succ,
+@@ -445,10 +669,13 @@ lower_non_uniform_cf_node(nir_builder *b, nir_cf_node *node,
+       progress |= try_hoist_ldcx_handles_block(block, &nus);
+ 
+    progress |= sort_and_mark_live_handles(b, &nus);
++   const unsigned ldcx_pinned = nus.live_handles->entries;
+ 
+    nir_foreach_block_in_cf_node_safe(block, node)
+       progress |= lower_ldcx_block(b, block, &nus, nak);
+ 
++   progress |= pin_uniform_addrs_section(b, node, pred, succ, ldcx_pinned);
++
+    non_uniform_section_finish(&nus);
+ 
+    return progress;

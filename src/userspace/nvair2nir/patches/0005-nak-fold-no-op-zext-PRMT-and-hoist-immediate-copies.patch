@@ -1,0 +1,328 @@
+From aad28d2c83ba664b89ae748f89786362df2af37b Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Anh=20T=C3=A0i?= <263092882+xnpty@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 06:45:14 +0700
+Subject: [PATCH 5/7] nak: fold no-op zext PRMT and hoist immediate copies
+
+- `opt_prmt.rs`: replace no-op zero-extending `PRMT` on U8/U16 loads with
+  `Op::Copy`.
+- `legalize.rs`: add block-local CSE (`cse_block_imm_copies`) and loop
+  hoisting (`hoist_loop_imm_copies`) for immediate copies.
+
+Base Mesa commit: 237a6ae3ac5b6217c9011d62b8f04e042ec51674
+---
+ src/nouveau/compiler/nak/legalize.rs | 187 +++++++++++++++++++++++++++
+ src/nouveau/compiler/nak/opt_prmt.rs |  77 +++++++++++
+ 2 files changed, 264 insertions(+)
+
+diff --git a/src/nouveau/compiler/nak/legalize.rs b/src/nouveau/compiler/nak/legalize.rs
+index 137e00e..5bd1eb7 100644
+--- a/src/nouveau/compiler/nak/legalize.rs
++++ b/src/nouveau/compiler/nak/legalize.rs
+@@ -587,6 +587,191 @@ fn legalize_instr(
+     }
+ }
+ 
++const IMM_CSE_WINDOW: usize = 64;
++
++fn cse_block_imm_copies(f: &mut Function) {
++    if std::env::var_os("NVMTL_NAK_NOIMMCSE").is_some() {
++        return;
++    }
++    let mut vec_used: FxHashSet<SSAValue> = Default::default();
++    for b in &f.blocks {
++        for instr in &b.instrs {
++            for src in instr.srcs() {
++                if let SrcRef::SSA(v) = &src.src_ref {
++                    if v.comps() > 1 {
++                        for c in 0..usize::from(v.comps()) {
++                            vec_used.insert(v[c]);
++                        }
++                    }
++                }
++            }
++        }
++    }
++
++    let mut remap: rustc_hash::FxHashMap<SSAValue, SSAValue> = Default::default();
++    for b in &mut f.blocks {
++        let mut seen: rustc_hash::FxHashMap<(u32, RegFile), (SSAValue, usize)> =
++            Default::default();
++        let mut out = Vec::with_capacity(b.instrs.len());
++        for mut instr in b.instrs.drain(..) {
++            let ip = out.len();
++            instr.for_each_ssa_use_mut(|s| {
++                if let Some(n) = remap.get(s) {
++                    *s = *n;
++                }
++            });
++            let mut key = None;
++            if let Op::Copy(op) = &instr.op {
++                if let (Dst::SSA(d), SrcRef::Imm32(u)) =
++                    (&op.dst, &op.src.src_ref)
++                {
++                    if d.comps() == 1
++                        && op.src.is_unmodified()
++                        && instr.pred.is_true()
++                        && matches!(d[0].file(), RegFile::GPR | RegFile::UGPR)
++                        && !vec_used.contains(&d[0])
++                    {
++                        key = Some(((*u, d[0].file()), d[0]));
++                    }
++                }
++            }
++            if let Some((k, dv)) = key {
++                if let Some(&(keep, last)) = seen.get(&k) {
++                    if ip - last <= IMM_CSE_WINDOW {
++                        remap.insert(dv, keep);
++                        continue;
++                    }
++                }
++                seen.insert(k, (dv, ip));
++            } else {
++                let mut used = Vec::new();
++                instr.for_each_ssa_use(|s| used.push(*s));
++                for e in seen.values_mut() {
++                    if used.contains(&e.0) {
++                        e.1 = ip;
++                    }
++                }
++            }
++            out.push(instr);
++        }
++        b.instrs = out;
++    }
++    if remap.is_empty() {
++        return;
++    }
++    for b in &mut f.blocks {
++        for instr in &mut b.instrs {
++            instr.for_each_ssa_use_mut(|s| {
++                if let Some(n) = remap.get(s) {
++                    *s = *n;
++                }
++            });
++        }
++    }
++}
++
++const IMM_HOIST_MAX: usize = 4;
++
++fn hoist_loop_imm_copies(f: &mut Function) {
++    if std::env::var_os("NVMTL_NAK_NOIMMHOIST").is_some() || !f.blocks.has_loop() {
++        return;
++    }
++    let mut vec_used: FxHashSet<SSAValue> = Default::default();
++    for b in &f.blocks {
++        for instr in &b.instrs {
++            for src in instr.srcs() {
++                if let SrcRef::SSA(v) = &src.src_ref {
++                    if v.comps() > 1 {
++                        for c in 0..usize::from(v.comps()) {
++                            vec_used.insert(v[c]);
++                        }
++                    }
++                }
++            }
++        }
++    }
++
++    let mut hoisted: rustc_hash::FxHashMap<(usize, u32), SSAValue> = Default::default();
++    let mut per_loop: rustc_hash::FxHashMap<usize, usize> = Default::default();
++    let mut moves = Vec::new();
++    let mut remap: rustc_hash::FxHashMap<SSAValue, SSAValue> = Default::default();
++    for bi in 0..f.blocks.len() {
++        let Some(h) = f.blocks.loop_header_index(bi) else {
++            continue;
++        };
++        let Some(p) = f.blocks.dom_parent_index(h) else {
++            continue;
++        };
++        let every_iter = f.blocks.pred_indices(h).iter().all(|&l| {
++            !f.blocks.dominates(h, l) || f.blocks.dominates(bi, l)
++        });
++        if !every_iter {
++            continue;
++        }
++        let old = std::mem::take(&mut f.blocks[bi].instrs);
++        let mut keep = Vec::with_capacity(old.len());
++        for instr in old {
++            let mut key = None;
++            if let Op::Copy(op) = &instr.op {
++                if let (Dst::SSA(d), SrcRef::Imm32(u)) =
++                    (&op.dst, &op.src.src_ref)
++                {
++                    if d.comps() == 1
++                        && op.src.is_unmodified()
++                        && instr.pred.is_true()
++                        && d[0].file() == RegFile::GPR
++                        && !vec_used.contains(&d[0])
++                    {
++                        key = Some((*u, d[0]));
++                    }
++                }
++            }
++            if let Some((u, dv)) = key {
++                if let Some(&hv) = hoisted.get(&(h, u)) {
++                    remap.insert(dv, hv);
++                    continue;
++                }
++                let n = per_loop.entry(h).or_insert(0);
++                if *n < IMM_HOIST_MAX {
++                    *n += 1;
++                    hoisted.insert((h, u), dv);
++                    moves.push((p, instr));
++                    continue;
++                }
++            }
++            keep.push(instr);
++        }
++        f.blocks[bi].instrs = keep;
++    }
++    for (p, instr) in moves {
++        let instrs = &mut f.blocks[p].instrs;
++        let mut at = instrs.len();
++        while at > 0 {
++            let t = &instrs[at - 1];
++            if t.is_branch()
++                || matches!(&t.op, Op::PhiSrcs(_) | Op::Annotate(_))
++            {
++                at -= 1;
++            } else {
++                break;
++            }
++        }
++        instrs.insert(at, instr);
++    }
++    if remap.is_empty() {
++        return;
++    }
++    for b in &mut f.blocks {
++        for instr in &mut b.instrs {
++            instr.for_each_ssa_use_mut(|s| {
++                if let Some(n) = remap.get(s) {
++                    *s = *n;
++                }
++            });
++        }
++    }
++}
++
+ impl Shader<'_> {
+     pub fn legalize(&mut self) {
+         let sm = self.sm;
+@@ -624,6 +809,8 @@ impl Shader<'_> {
+                 }
+                 b.instrs = instrs;
+             }
++            cse_block_imm_copies(f);
++            hoist_loop_imm_copies(f);
+         }
+     }
+ }
+diff --git a/src/nouveau/compiler/nak/opt_prmt.rs b/src/nouveau/compiler/nak/opt_prmt.rs
+index 416452c..ac319c2 100644
+--- a/src/nouveau/compiler/nak/opt_prmt.rs
++++ b/src/nouveau/compiler/nak/opt_prmt.rs
+@@ -83,15 +83,84 @@ struct PrmtEntry {
+ 
+ struct PrmtPass {
+     ssa_prmt: FxHashMap<SSAValue, PrmtEntry>,
++    zext: FxHashMap<SSAValue, usize>,
+ }
+ 
+ impl PrmtPass {
+     fn new() -> PrmtPass {
+         PrmtPass {
+             ssa_prmt: Default::default(),
++            zext: Default::default(),
+         }
+     }
+ 
++    fn note_zext(&mut self, instr: &Instr) {
++        let low = match &instr.op {
++            Op::Ld(op) => match op.access.mem_type {
++                MemType::U8 => 1,
++                MemType::U16 => 2,
++                _ => return,
++            },
++            Op::LdSharedLock(op) => match op.mem_type {
++                MemType::U8 => 1,
++                MemType::U16 => 2,
++                _ => return,
++            },
++            Op::Ldc(op) => match op.mem_type {
++                MemType::U8 => 1,
++                MemType::U16 => 2,
++                _ => return,
++            },
++            _ => return,
++        };
++        if let Dst::SSA(vec) = &instr.dsts()[0] {
++            if vec.comps() == 1 {
++                self.zext.insert(vec[0], low);
++            }
++        }
++    }
++
++    fn zext_low_bytes(&self, src: &Src) -> Option<usize> {
++        if !src.is_unmodified() {
++            return None;
++        }
++        match &src.src_ref {
++            SrcRef::SSA(vec) if vec.comps() == 1 => self.zext.get(&vec[0]).copied(),
++            _ => None,
++        }
++    }
++
++    fn is_prmt_noop(&self, op: &OpPrmt) -> bool {
++        if !matches!(op.mode, PrmtMode::Index) {
++            return false;
++        }
++        let Some(sel) = op.get_sel() else {
++            return false;
++        };
++        let Some(low) = self.zext_low_bytes(&op.srcs[0]) else {
++            return false;
++        };
++        let src1_zero = op.srcs[1].is_zero();
++        for i in 0..4 {
++            let b = sel.get(i);
++            if b.msb() {
++                return false;
++            }
++            if i < low {
++                if b.src() != 0 || b.byte() != i {
++                    return false;
++                }
++            } else {
++                let zero_from_src0 = b.src() == 0 && b.byte() >= low;
++                let zero_from_src1 = b.src() == 1 && src1_zero;
++                if !zero_from_src0 && !zero_from_src1 {
++                    return false;
++                }
++            }
++        }
++        true
++    }
++
+     fn add_prmt(&mut self, op: &OpPrmt) {
+         let Dst::SSA(dst_ssa) = &op.dst else {
+             return;
+@@ -266,9 +335,17 @@ impl PrmtPass {
+ 
+     fn run(&mut self, f: &mut Function) {
+         for b in &mut f.blocks {
++            self.zext.clear();
+             for instr in &mut b.instrs {
+                 if let Op::Prmt(op) = &mut instr.op {
+                     self.opt_prmt(op);
++                    if self.is_prmt_noop(op) {
++                        let src = op.srcs[0].clone();
++                        let dst = op.dst.clone();
++                        instr.op = Op::Copy(Box::new(OpCopy { dst, src }));
++                    }
++                } else {
++                    self.note_zext(instr);
+                 }
+             }
+         }

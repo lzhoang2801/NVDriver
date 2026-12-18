@@ -237,6 +237,8 @@ struct NVHeadTeardownHandles {
     bool restorePanel = false;
 };
 
+struct NVRMOpenAdapter;
+
 struct NVRMHeadDisplayState {
     NVDADisplayFramebuffer *framebuffer;
     OSObject *readerOwner;
@@ -282,6 +284,24 @@ public:
     uint32_t ilutVssSegments;
     bool ilutEnabled;
     NVRMFlipState flip;
+    NVRMOpenAdapter *auxFlushAdapter;
+    uint32_t auxFlushHeadIndex;
+    thread_call_t auxFlushCall;
+    volatile uint32_t auxFlushEnterState;
+    volatile uint32_t auxFlushInFlight;
+    volatile bool auxFlushPending;
+    enum NvKmsInputColorSpace layerFp16ColorSpace[NVRM_DISPLAY_MAX_FLIP_LAYERS];
+    bool layerWasXrW30r;
+
+    struct LayerViewport {
+        NvU16 srcX, srcY, srcWidth, srcHeight;
+        NvS16 dstX, dstY;
+        NvU16 dstWidth, dstHeight;
+        enum NvKmsCompositionBlendingMode compMode;
+        NvU8 surfaceAlpha;
+    };
+    LayerViewport layerViewports[NVRM_DISPLAY_MAX_FLIP_LAYERS];
+    bool layerViewportValid[NVRM_DISPLAY_MAX_FLIP_LAYERS];
 
     struct PrimaryPlane {
         NvU16 srcX, srcY, srcWidth, srcHeight;
@@ -329,7 +349,9 @@ private:
         for (uint32_t i = 0; i < NVRM_DISPLAY_MAX_FLIP_LAYERS; ++i) {
             td.activeCachedSurf[i] = _layers[i].surface;
             _layers[i] = Layer {};
+            layerViewportValid[i] = false;
         }
+        layerWasXrW30r = false;
     }
 
 public:
@@ -494,6 +516,28 @@ public:
             _primaryPlane.dstWidth = c.dstWidth;
             _primaryPlane.dstHeight = c.dstHeight;
         }
+        for (uint32_t lIdx = 0U; lIdx < NVRM_DISPLAY_MAX_FLIP_LAYERS; ++lIdx) {
+            const auto &layer = hc.layerRequestedConfig[lIdx];
+            if (layer.flags.surfaceChanged) {
+                if (layer.config.surface) {
+                    const auto &lc = layer.config;
+                    auto &vp = layerViewports[lIdx];
+                    vp.srcX = lc.srcX;
+                    vp.srcY = lc.srcY;
+                    vp.srcWidth = lc.srcWidth;
+                    vp.srcHeight = lc.srcHeight;
+                    vp.dstX = lc.dstX;
+                    vp.dstY = lc.dstY;
+                    vp.dstWidth = lc.dstWidth;
+                    vp.dstHeight = lc.dstHeight;
+                    vp.compMode = lc.compParams.compMode;
+                    vp.surfaceAlpha = lc.compParams.surfaceAlpha;
+                    layerViewportValid[lIdx] = true;
+                } else {
+                    layerViewportValid[lIdx] = false;
+                }
+            }
+        }
         if (hc.flags.modeChanged || primary.flags.ilutChanged) {
             const auto &lut = primary.config.ilut;
             ilutEnabled = lut.enabled;
@@ -652,6 +696,7 @@ struct NVRMOpenAdapter {
     NvHandle rmRusd;
     void *rmRusdMap;
     IOLock *rmTelemetryLock;
+    IOLock *perfBoostLock;
     NVRMGpuTelemetry rmLiveTelemetryCache;
     IOLock *backlightLock;
     bool backlightBusy;
@@ -688,6 +733,24 @@ struct NVRMOpenAdapter {
 #ifdef DEBUG
     uint64_t bar1LastTransitionBytes;
 #endif
+    bool tgpBootEnabled;
+    int8_t tgpAppliedState; // -1 = none, 0 = off, 1 = on
+    uint8_t tgpFailCount;
+    thread_call_t perfBoostCall;
+    thread_call_t perfBoostIdleCall;
+    volatile uint64_t lastPerfBoostNs;
+    volatile uint32_t perfBoostInFlight;
+    volatile uint32_t perfBoostEnterState;
+    volatile bool perfBoostCallPending;
+    volatile bool perfBoostIdlePending;
+    volatile bool perfBoostEnabled;
+    bool perfBoostAppsOnly;
+    volatile bool perfBoostUnsupported;
+    volatile bool ratedTdpFloorActive;
+    volatile bool ratedTdpUnsupported;
+    volatile bool ratedTdpWakeImmediate;
+    volatile uint32_t ratedTdpVpstate;
+    volatile bool highInterleaveDenied;
     char vbiosVersion[32];
 };
 
@@ -741,9 +804,16 @@ void notifyAdapterEvents(NVRMOpenAdapter *adapter, uint32_t engineMask);
 
 void queryPowerSource(bool *outAcPlugged, bool *outBatteryPresent, bool forceRefresh = false);
 bool updatePowerSourceCache(bool acPlugged, bool batteryPresent);
+void syncNotebookTgp(NVRMOpenAdapter *adapter, bool acPlugged, bool batteryPresent, bool force = false);
 
 bool rmClientInit(NVRMOpenAdapter *adapter);
 void rmClientShutdown(NVRMOpenAdapter *adapter);
+void rmClearPerfBoostFloor(NVRMOpenAdapter *adapter);
+void rmQuiescePerfBoost(NVRMOpenAdapter *adapter, bool freeCalls);
+void rmResumePerfBoost(NVRMOpenAdapter *adapter);
+bool nvrmTaskHasHighInterleaveEntitlement();
+int nvrmPushNiceAccessOverride();
+void nvrmPopNiceAccessOverride(int slot);
 NvHandle rmAllocHandle(NVRMOpenAdapter *adapter);
 
 IOReturn rmVaspaceAlloc(NVRMOpenAdapter *adapter, uint64_t vaBase, uint64_t vaSize, NVRMVASpaceHandle **outVaspace);
@@ -841,6 +911,7 @@ IOReturn rmChannelAlloc(NVRMOpenAdapter *adapter,
                         NVRMChannelInfo *outInfo);
 void rmChannelFree(NVRMOpenAdapter *adapter, NVRMChannelHandle *channel);
 void rmChannelKickDoorbell(NVRMOpenAdapter *adapter, NVRMChannelHandle *channel, uint32_t gpPut);
+void rmChannelKickDoorbellEx(NVRMOpenAdapter *adapter, NVRMChannelHandle *channel, uint32_t gpPut, bool flushBar1);
 IOReturn rmChannelReset(NVRMOpenAdapter *adapter, NVRMChannelHandle *channel, uint32_t resetReason, uint32_t *outGpGet);
 IOReturn rmChannelSetPriority(NVRMOpenAdapter *adapter, NVRMChannelHandle *channel, uint32_t priorityLevel);
 bool rmChannelGetError(NVRMOpenAdapter *adapter, NVRMChannelHandle *channel, uint32_t *outErrorCode);
@@ -871,7 +942,12 @@ IOReturn nvkmsDisplaySurfaceCreate(NVRMOpenAdapter *adapter,
 void nvkmsDisplaySurfaceRetain(NVRMDisplaySurfaceHandle *surface);
 void nvkmsDisplaySurfaceDestroy(NVRMOpenAdapter *adapter, NVRMDisplaySurfaceHandle *surface);
 bool nvkmsConfigurePrimary(const NVRMHeadDisplayState &head, NvKmsKapiHeadRequestedConfig &hc, bool modeset);
-IOReturn nvkmsCommitAuxLocked(NVRMOpenAdapter *adapter, uint32_t headIndex, struct NvKmsKapiDevice *dev);
+IOReturn nvkmsCommitAuxLocked(NVRMOpenAdapter *adapter,
+                              uint32_t headIndex,
+                              struct NvKmsKapiDevice *dev,
+                              bool allowDefer = false);
+void nvkmsQuiesceAuxFlush(NVRMOpenAdapter *adapter, bool freeCalls);
+void nvkmsResumeAuxFlush(NVRMOpenAdapter *adapter);
 IOReturn nvkmsDisplayFlipEx(NVRMOpenAdapter *adapter, const NVRMDisplayFlipRequestEx *req);
 uint64_t nvkmsDisplayGetCompletedFlipSeq(NVRMOpenAdapter *adapter, uint32_t headIndex);
 IOReturn nvkmsDisplayRegisterHeadCb(NVRMOpenAdapter *adapter,
@@ -893,7 +969,9 @@ bool nvkmsUploadLutSurface(NVRMOpenAdapter *adapter,
                            bool enabled,
                            struct NvKmsKapiSurface **outSurf,
                            uint32_t *outVssSegments,
-                           uint32_t *outLutEntries);
+                           uint32_t *outLutEntries,
+                           bool isFp16Input = false,
+                           bool decodeXrW30r = false);
 void nvkmsFreeHeadAuxSurfaces(NVRMOpenAdapter *adapter,
                               uint32_t headIndex,
                               struct NvKmsKapiDevice *dev,
@@ -945,9 +1023,9 @@ static inline struct NvKmsCscMatrix makeIdentityCscMatrix() {
 }
 
 static inline struct NvKmsCscMatrix makeSwapRbCscMatrix(bool extendedRange) {
-    // w30r encodes black at 384 and white at 895. Convert UNORM to (code - 384) / 511 before the ILUT.
-    const int32_t scale = extendedRange ? 0x20080 : 0x10000;
-    const int32_t bias = extendedRange ? -0xC060 : 0;
+    // Apple w30r (BGRA10_XR) encodes 0.0 at 384 and 1.0 at 894 (span 510): (code - 384) / 510.
+    const int32_t scale = extendedRange ? 0x20182 : 0x10000;
+    const int32_t bias = extendedRange ? -0xC0C1 : 0;
     struct NvKmsCscMatrix mat {};
     for (uint32_t i = 0; i < 3U; ++i) {
         mat.m[i][2U - i] = scale;
