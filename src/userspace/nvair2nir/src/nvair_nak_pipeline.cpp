@@ -1526,7 +1526,7 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
                     low->intrinsic != nir_intrinsic_load_global_constant) {
                     return false;
                 }
-                if (bit_size != 32u && bit_size != 64u) {
+                if (bit_size != 8u && bit_size != 16u && bit_size != 32u && bit_size != 64u) {
                     return false;
                 }
                 if (num_components > 4u || !util_is_power_of_two_nonzero(num_components)) {
@@ -1541,12 +1541,12 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
                 if (max_buf_align != 0u) {
                     combined_align = std::min<unsigned>(combined_align, max_buf_align);
                 }
-                return combined_align >= 4u && byte_load <= combined_align;
+                return combined_align >= 2u && byte_load <= combined_align;
             };
             if (nir_opt_load_store_vectorize(cand, &vec_opts)) {
                 nir_opt_dce(cand);
             }
-            nvair_opt_bounds_check_frag_global_loads(cand);
+            nvair_opt_bounds_check_frag_global_loads(cand, rodata.size());
         }
 
         // Upstream nak_postprocess_nir's nir_lower_mem_access_bit_sizes does not cover

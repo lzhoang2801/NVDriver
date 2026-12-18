@@ -3369,9 +3369,11 @@ static inline bool nvmtlSameColorTexelFormat(MTLPixelFormat a, MTLPixelFormat b)
             nvmtl_emit_copy_barrier(_nvDevice.hwInfo, syncPb);
         }
         if (didComputeCopy) {
-            nvmtl_emit_compute_barrier_scoped(_nvDevice.hwInfo, syncPb, true, true, true, false);
+            nvmtl_emit_compute_barrier_scoped(_nvDevice.hwInfo, syncPb, true, true, false, false);
         }
-        nvmtl_emit_render_stage_barrier(_nvDevice.hwInfo, syncPb, 0u, dstStages);
+        // Prior 3D RT writes were already flushed before the copy; only invalidate 3D data/tex caches.
+        (void)dstStages;
+        nvmtl_emit_copy_to_render_barrier(_nvDevice.hwInfo, syncPb, false);
         _flushed3dToL2 = true;
         if (didComputeCopy && !didCeCopy) {
             _flushedForCompute = true;
@@ -11553,13 +11555,17 @@ static uint32_t toHwCopyAspect(MTLBlitOption options) {
         }
     }
 
+    bool needLevelBarrier = true;
     if (_lastEngine == NVMTLBlitLastEngine::Copy) {
-        NVMTLPushBuf *syncPb = [_cmdBuf ensurePushSpaceDwords:32u];
+        NVMTLPushBuf *syncPb = [_cmdBuf ensurePushSpaceDwords:24u];
         nvmtl_emit_copy_barrier(_nvDevice.hwInfo, syncPb);
-        nvmtl_emit_render_stage_barrier(_nvDevice.hwInfo, syncPb, 0u, NVMTL_STAGE_BIT_FRAGMENT);
+        nvmtl_emit_copy_to_render_barrier(_nvDevice.hwInfo, syncPb, false);
+        needLevelBarrier = false;
     } else if (_lastEngine == NVMTLBlitLastEngine::Compute) {
-        NVMTLPushBuf *syncPb = [_cmdBuf ensurePushSpaceDwords:32u];
-        nvmtl_emit_compute_barrier_scoped(_nvDevice.hwInfo, syncPb, true, true, true, false);
+        NVMTLPushBuf *syncPb = [_cmdBuf ensurePushSpaceDwords:24u];
+        nvmtl_emit_compute_barrier_scoped(_nvDevice.hwInfo, syncPb, true, true, false, false);
+        nvmtl_emit_copy_to_render_barrier(_nvDevice.hwInfo, syncPb, false);
+        needLevelBarrier = false;
     }
 
     const uint32_t baseLvl = static_cast<uint32_t>(nvTex.ticBaseLevel);
@@ -11573,6 +11579,94 @@ static uint32_t toHwCopyAspect(MTLBlitOption options) {
     const uint32_t maxSlices = layout->array_len ? layout->array_len : 1u;
     const uint32_t endSlice = (baseSlice + viewSlices <= maxSlices) ? (baseSlice + viewSlices) : maxSlices;
 
+    const bool fastMipBatch = !colorAttachmentNeedsLinearShadow(nvTex, false);
+    const NVMTLDeviceInfo *hw = _nvDevice.hwInfo;
+    bool mipStateEmitted = false;
+    if (fastMipBatch) {
+        [_cmdBuf trackResource:vs.backingBuffer access:kNVMTLResAccessRead];
+        [_cmdBuf trackResource:fs.backingBuffer access:kNVMTLResAccessRead];
+    }
+    auto emitMipSlice = [&](uint32_t lvl, uint32_t slice, uint32_t dstW, uint32_t dstH,
+                            uint32_t srcTic, uint32_t baseDraw0, bool &firstInLevel) {
+        if (!fastMipBatch) {
+            emitFullscreenBlitPass(
+                _nvDevice, _cmdBuf, vs, fs, nvTex, lvl, slice, dstW, dstH, srcTic, linearSampHandle, baseDraw0);
+            firstInLevel = false;
+            needLevelBarrier = true;
+            return;
+        }
+        NVMTLPushBuf *pb = [_cmdBuf ensurePushSpaceDwords:2048u];
+        if (firstInLevel && needLevelBarrier) {
+            nvmtl_emit_render_to_render_barrier(hw, pb, false);
+        }
+        NVMTLRenderPassDesc rp {};
+        rp.render_width = dstW;
+        rp.render_height = dstH;
+        rp.layer_count = 1u;
+        rp.sample_count = 1u;
+        rp.color_count = 1u;
+        rp.color[0].enabled = true;
+        rp.color[0].is_compressed = nvTex.isCompressedVram ? true : false;
+        rp.color[0].layout = layout;
+        rp.color[0].gpu_va = nvTex.textureGpuVa;
+        rp.color[0].mip_level = lvl;
+        rp.color[0].base_slice = slice;
+        rp.color[0].slice_count = 1u;
+        rp.color[0].load_action = NVMTL_LOAD_DONT_CARE;
+        nvmtl_emit_render_pass_begin(hw, pb, &rp);
+        if (!mipStateEmitted) {
+            NVMTLRenderPipelineHW pipe {};
+            pipe.vertex_shader.enabled = true;
+            pipe.vertex_shader.hdr_gpu_va = vs.gpuVa;
+            pipe.vertex_shader.total_size = vs.totalSize;
+            pipe.vertex_shader.num_gprs = vs.numGprs;
+            pipe.fragment_shader.enabled = true;
+            pipe.fragment_shader.hdr_gpu_va = fs.gpuVa;
+            pipe.fragment_shader.total_size = fs.totalSize;
+            pipe.fragment_shader.num_gprs = fs.numGprs;
+            pipe.rasterization_enabled = true;
+            pipe.sample_count = 1u;
+            pipe.color_count = 1u;
+            pipe.blend[0].write_mask = 0xfu;
+            nvmtl_emit_render_pipeline(hw, pb, &pipe);
+
+            NVMTLRasterState rs {};
+            rs.cull_mode = NVMTL_CULL_NONE;
+            rs.front_face = NVMTL_WINDING_CW;
+            rs.fill_mode = NVMTL_FILL_SOLID;
+            rs.depth_clip = false;
+            nvmtl_emit_raster_state(hw, pb, &rs);
+
+            NVMTLDepthStencilStateHW ds {};
+            ds.depth_compare = NVMTL_CMP_ALWAYS;
+            nvmtl_emit_depth_stencil_state(hw, pb, &ds, 0u, 0u, false, false);
+            for (uint32_t s = 1u; s < 16u; ++s) {
+                nvmtl_emit_scissor_disable(hw, pb, s);
+            }
+            mipStateEmitted = true;
+        }
+        if (firstInLevel) {
+            NVMTLViewport vp {0.0, 0.0, static_cast<double>(dstW), static_cast<double>(dstH), 0.0, 1.0};
+            NVMTLScissorRect sc {0u, 0u, dstW, dstH};
+            nvmtl_emit_viewport(hw, pb, 0u, &vp);
+            nvmtl_emit_scissor(hw, pb, 0u, &sc);
+            firstInLevel = false;
+        }
+        needLevelBarrier = true;
+        NVMTLRootCbuf fsCb {};
+        fsCb.textures[0] = srcTic;
+        fsCb.samplers[0] = linearSampHandle;
+        fsCb.base_draw[0] = baseDraw0;
+        NVMTLGpuSlabAlloc cbSlab = [_cmdBuf allocTransientBytes:NV_ROOT_CBUF_TOTAL_SIZE align:256u];
+        if (!cbSlab.valid || !cbSlab.cpuPtr) {
+            [_cmdBuf markPushBufferError];
+            return;
+        }
+        memcpy(cbSlab.cpuPtr, &fsCb, sizeof(fsCb));
+        nvmtl_emit_bind_root_cbuf_graphics(hw, pb, cbSlab.gpuVa, NVMTL_STAGE_BIT_FRAGMENT);
+        nvmtl_emit_draw_primitives(hw, pb, NVMTL_PRIM_TRIANGLE, 0u, 3u, 1u, 0u);
+    };
+
     for (uint32_t lvl = baseLvl + 1u; lvl < endLvl; ++lvl) {
         uint32_t dstW = layout->width >> lvl;
         uint32_t dstH = layout->height >> lvl;
@@ -11580,6 +11674,7 @@ static uint32_t toHwCopyAspect(MTLBlitOption options) {
             dstW = 1u;
         if (dstH == 0u)
             dstH = 1u;
+        bool firstInLevel = true;
 
         if (is3D) {
             uint32_t dstD = layout->depth >> lvl;
@@ -11598,7 +11693,7 @@ static uint32_t toHwCopyAspect(MTLBlitOption options) {
             view.swizzle[2] = NVMTL_SWIZZLE_B;
             view.swizzle[3] = NVMTL_SWIZZLE_A;
             NVMTLTicDesc tic {};
-            if (!nvmtl_texture_pack_tic(_nvDevice.hwInfo, layout, &view, nvTex.textureGpuVa, &tic)) {
+            if (!nvmtl_texture_pack_tic(hw, layout, &view, nvTex.textureGpuVa, &tic)) {
                 break;
             }
             uint32_t tmpTic = [_nvDevice allocTicSlotWithDescriptor:&tic];
@@ -11611,8 +11706,7 @@ static uint32_t toHwCopyAspect(MTLBlitOption options) {
                 float wCoord = (static_cast<float>(z) + 0.5f) / static_cast<float>(dstD);
                 uint32_t wBits = 0u;
                 memcpy(&wBits, &wCoord, sizeof(wBits));
-                emitFullscreenBlitPass(
-                    _nvDevice, _cmdBuf, vs, fs, nvTex, lvl, z, dstW, dstH, tmpTic, linearSampHandle, wBits);
+                emitMipSlice(lvl, z, dstW, dstH, tmpTic, wBits, firstInLevel);
             }
         } else {
             for (uint32_t slice = baseSlice; slice < endSlice; ++slice) {
@@ -11628,7 +11722,7 @@ static uint32_t toHwCopyAspect(MTLBlitOption options) {
                 view.swizzle[2] = NVMTL_SWIZZLE_B;
                 view.swizzle[3] = NVMTL_SWIZZLE_A;
                 NVMTLTicDesc tic {};
-                if (!nvmtl_texture_pack_tic(_nvDevice.hwInfo, layout, &view, nvTex.textureGpuVa, &tic)) {
+                if (!nvmtl_texture_pack_tic(hw, layout, &view, nvTex.textureGpuVa, &tic)) {
                     continue;
                 }
                 uint32_t tmpTic = [_nvDevice allocTicSlotWithDescriptor:&tic];
@@ -11637,8 +11731,7 @@ static uint32_t toHwCopyAspect(MTLBlitOption options) {
                 }
                 [_cmdBuf deferFreeTicSlot:tmpTic];
 
-                emitFullscreenBlitPass(
-                    _nvDevice, _cmdBuf, vs, fs, nvTex, lvl, slice, dstW, dstH, tmpTic, linearSampHandle, 0u);
+                emitMipSlice(lvl, slice, dstW, dstH, tmpTic, 0u, firstInLevel);
             }
         }
     }

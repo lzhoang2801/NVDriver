@@ -2214,7 +2214,200 @@ static RootBufTrace trace_root_buf_origin(nir_def *def,
 // (required for derivatives/R2UR, matching NVK). Metal shaders such as QuartzCore's
 // buffer_image_blit_frag_lpf can compute negative edge offsets on helper pixels (e.g. floor(uv) = -1),
 // faulting on the unmapped page before the buffer unless guarded by a predicated LDG (SM73+).
-bool nvair_opt_bounds_check_frag_global_loads(nir_shader *nir) {
+static bool extract_root_cbuf_field64(const nir_intrinsic_instr *intr,
+                                      uint32_t expected_comps,
+                                      uint32_t expected_bits,
+                                      uint32_t base_off,
+                                      uint32_t expected_rem) {
+    if (!intr || intr->intrinsic != nir_intrinsic_ldc_nv ||
+        intr->def.num_components != expected_comps ||
+        intr->def.bit_size != expected_bits ||
+        !nir_src_is_const(intr->src[0]) ||
+        nir_src_as_uint(intr->src[0]) != NV_ROOT_CBUF_INDEX ||
+        !nir_src_is_const(intr->src[1])) {
+        return false;
+    }
+    const uint64_t off = nir_src_as_uint(intr->src[1]) + static_cast<uint64_t>(nir_intrinsic_base(intr));
+    return off == static_cast<uint64_t>(base_off) + expected_rem;
+}
+
+static nir_def *strip_scalar_movs(nir_def *def) {
+    for (int d = 0; d < 8 && def; ++d) {
+        nir_instr *in = nir_def_instr(def);
+        if (!in || in->type != nir_instr_type_alu) {
+            break;
+        }
+        nir_alu_instr *alu = nir_instr_as_alu(in);
+        if (alu->op != nir_op_mov || alu->def.num_components != 1u ||
+            alu->src[0].src.ssa->num_components != 1u || alu->src[0].swizzle[0] != 0u) {
+            break;
+        }
+        def = alu->src[0].src.ssa;
+    }
+    return def;
+}
+
+static bool extract_direct_root_buf_slot(nir_def *def, uint32_t *out_slot) {
+    def = strip_scalar_movs(def);
+    if (!def || def->bit_size != 64u || def->num_components != 1u) {
+        return false;
+    }
+    const nir_instr *in = nir_def_instr(def);
+    if (in->type == nir_instr_type_intrinsic) {
+        return extract_root_buf_ldc_slot(nir_instr_as_intrinsic(in), 1u, 64u, 0u, out_slot);
+    }
+    if (in->type != nir_instr_type_alu) {
+        return false;
+    }
+    const nir_alu_instr *alu = nir_instr_as_alu(in);
+    if (alu->op == nir_op_pack_64_2x32) {
+        nir_def *s = alu->src[0].src.ssa;
+        if (nir_def_is_intrinsic(s) && extract_root_buf_ldc_slot(nir_def_as_intrinsic(s), 2u, 32u, 0u, out_slot)) {
+            return true;
+        }
+        if (nir_def_instr(s)->type == nir_instr_type_alu) {
+            const nir_alu_instr *va = nir_instr_as_alu(nir_def_instr(s));
+            uint32_t slo = 0u, shi = 0u;
+            if (va->op == nir_op_vec2 &&
+                nir_def_is_intrinsic(va->src[0].src.ssa) && nir_def_is_intrinsic(va->src[1].src.ssa) &&
+                extract_root_buf_ldc_slot(nir_def_as_intrinsic(va->src[0].src.ssa), 1u, 32u, 0u, &slo) &&
+                extract_root_buf_ldc_slot(nir_def_as_intrinsic(va->src[1].src.ssa), 1u, 32u, 4u, &shi) &&
+                slo == shi) {
+                *out_slot = slo;
+                return true;
+            }
+        }
+    } else if (alu->op == nir_op_pack_64_2x32_split) {
+        uint32_t slo = 0u, shi = 0u;
+        nir_def *lo = strip_scalar_movs(alu->src[0].src.ssa);
+        nir_def *hi = strip_scalar_movs(alu->src[1].src.ssa);
+        if (lo && hi && nir_def_is_intrinsic(lo) && nir_def_is_intrinsic(hi) &&
+            extract_root_buf_ldc_slot(nir_def_as_intrinsic(lo), 1u, 32u, 0u, &slo) &&
+            extract_root_buf_ldc_slot(nir_def_as_intrinsic(hi), 1u, 32u, 4u, &shi) &&
+            slo == shi) {
+            *out_slot = slo;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool is_direct_rodata_base(nir_def *def) {
+    def = strip_scalar_movs(def);
+    if (!def || def->bit_size != 64u || def->num_components != 1u) {
+        return false;
+    }
+    const nir_instr *in = nir_def_instr(def);
+    if (in->type == nir_instr_type_intrinsic) {
+        return extract_root_cbuf_field64(nir_instr_as_intrinsic(in), 1u, 64u, NV_ROOT_CBUF_RODATA_VA_OFFSET, 0u);
+    }
+    if (in->type == nir_instr_type_alu) {
+        const nir_alu_instr *alu = nir_instr_as_alu(in);
+        if (alu->op == nir_op_pack_64_2x32 && nir_def_is_intrinsic(alu->src[0].src.ssa)) {
+            return extract_root_cbuf_field64(
+                nir_def_as_intrinsic(alu->src[0].src.ssa), 2u, 32u, NV_ROOT_CBUF_RODATA_VA_OFFSET, 0u);
+        }
+        if (alu->op == nir_op_pack_64_2x32_split) {
+            nir_def *lo = strip_scalar_movs(alu->src[0].src.ssa);
+            nir_def *hi = strip_scalar_movs(alu->src[1].src.ssa);
+            return lo && hi && nir_def_is_intrinsic(lo) && nir_def_is_intrinsic(hi) &&
+                   extract_root_cbuf_field64(nir_def_as_intrinsic(lo), 1u, 32u, NV_ROOT_CBUF_RODATA_VA_OFFSET, 0u) &&
+                   extract_root_cbuf_field64(nir_def_as_intrinsic(hi), 1u, 32u, NV_ROOT_CBUF_RODATA_VA_OFFSET, 4u);
+        }
+    }
+    return false;
+}
+
+static bool extract_u32_scaled_offset(nir_def *canon_base, uint32_t slot, nir_def **out_idx32, uint32_t *out_stride) {
+    canon_base = strip_scalar_movs(canon_base);
+    if (!canon_base || canon_base->bit_size != 64u || canon_base->num_components != 1u) {
+        return false;
+    }
+    nir_instr *in = nir_def_instr(canon_base);
+    if (!in || in->type != nir_instr_type_alu) {
+        return false;
+    }
+    nir_alu_instr *add = nir_instr_as_alu(in);
+    if (add->op != nir_op_iadd) {
+        return false;
+    }
+    nir_def *off = nullptr;
+    for (int side = 0; side < 2; ++side) {
+        uint32_t s = 0u;
+        if (extract_direct_root_buf_slot(add->src[side].src.ssa, &s) && s == slot) {
+            off = strip_scalar_movs(add->src[1 - side].src.ssa);
+            break;
+        }
+    }
+    if (!off || off->bit_size != 64u || off->num_components != 1u) {
+        return false;
+    }
+    auto unwrap_u32 = [](nir_def *v) -> nir_def * {
+        v = strip_scalar_movs(v);
+        if (!v || v->bit_size != 64u || v->num_components != 1u) {
+            return nullptr;
+        }
+        nir_instr *vi = nir_def_instr(v);
+        if (!vi || vi->type != nir_instr_type_alu) {
+            return nullptr;
+        }
+        nir_alu_instr *va = nir_instr_as_alu(vi);
+        if (va->op == nir_op_u2u64 && va->src[0].src.ssa->bit_size == 32u &&
+            va->src[0].src.ssa->num_components == 1u && va->src[0].swizzle[0] == 0u) {
+            return va->src[0].src.ssa;
+        }
+        if (va->op == nir_op_pack_64_2x32_split && nir_src_is_const(va->src[1].src) &&
+            nir_src_comp_as_uint(va->src[1].src, va->src[1].swizzle[0]) == 0u &&
+            va->src[0].src.ssa->bit_size == 32u && va->src[0].src.ssa->num_components == 1u &&
+            va->src[0].swizzle[0] == 0u) {
+            return va->src[0].src.ssa;
+        }
+        return nullptr;
+    };
+    if (nir_def *x = unwrap_u32(off)) {
+        *out_idx32 = x;
+        *out_stride = 1u;
+        return true;
+    }
+    nir_instr *oi = nir_def_instr(off);
+    if (!oi || oi->type != nir_instr_type_alu) {
+        return false;
+    }
+    nir_alu_instr *oa = nir_instr_as_alu(oi);
+    if (oa->op == nir_op_ishl && nir_src_is_const(oa->src[1].src)) {
+        const uint64_t sh = nir_src_comp_as_uint(oa->src[1].src, oa->src[1].swizzle[0]);
+        if (sh >= 1u && sh <= 30u) {
+            if (nir_def *x = unwrap_u32(oa->src[0].src.ssa)) {
+                *out_idx32 = x;
+                *out_stride = 1u << sh;
+                return true;
+            }
+        }
+    } else if (oa->op == nir_op_imul || oa->op == nir_op_umul_2x32_64) {
+        for (int side = 0; side < 2; ++side) {
+            if (!nir_src_is_const(oa->src[side].src)) {
+                continue;
+            }
+            const uint64_t c = nir_src_comp_as_uint(oa->src[side].src, oa->src[side].swizzle[0]);
+            if (c < 1u || c > UINT32_MAX) {
+                continue;
+            }
+            nir_def *other = oa->src[1 - side].src.ssa;
+            nir_def *x = (oa->op == nir_op_umul_2x32_64 && other->bit_size == 32u &&
+                          other->num_components == 1u && oa->src[1 - side].swizzle[0] == 0u)
+                             ? other
+                             : unwrap_u32(other);
+            if (x) {
+                *out_idx32 = x;
+                *out_stride = static_cast<uint32_t>(c);
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool nvair_opt_bounds_check_frag_global_loads(nir_shader *nir, size_t rodata_size) {
     if (!nir || nir->info.stage != MESA_SHADER_FRAGMENT) {
         return false;
     }
@@ -2254,6 +2447,7 @@ bool nvair_opt_bounds_check_frag_global_loads(nir_shader *nir) {
 
     struct SlotInfo {
         nir_def *buf_base = nullptr;
+        nir_def *size32 = nullptr;
         nir_def *size64 = nullptr;
     };
     struct PredKey {
@@ -2299,13 +2493,38 @@ bool nvair_opt_bounds_check_frag_global_loads(nir_shader *nir) {
         }
     };
 
+    struct IdxBoundKey {
+        uint32_t slot;
+        uint32_t total_end;
+        uint32_t stride;
+        bool operator==(const IdxBoundKey &o) const {
+            return slot == o.slot && total_end == o.total_end && stride == o.stride;
+        }
+    };
+    struct IdxBoundKeyHash {
+        size_t operator()(const IdxBoundKey &k) const {
+            size_t h = std::hash<uint64_t> {}((static_cast<uint64_t>(k.slot) << 32) | k.total_end);
+            return h ^ (std::hash<uint32_t> {}(k.stride) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2));
+        }
+    };
+
     nir_foreach_function_impl(impl, nir) {
+        nir_metadata_require(impl, nir_metadata_dominance);
         nir_builder b = nir_builder_create(impl);
         nir_builder entry_b = nir_builder_at(nir_before_impl(impl));
         std::unordered_map<uint32_t, SlotInfo> slot_cache;
-        std::unordered_map<LimitKey, std::pair<nir_def *, nir_def *>, LimitKeyHash> limit_cache;
-        std::unordered_map<PredKey, nir_def *, PredKeyHash> block_preds;
-        std::unordered_map<BaseOffKey, nir_def *, BaseOffKeyHash> block_base_offs;
+        std::unordered_map<LimitKey, nir_def *, LimitKeyHash> bound32_cache;
+        std::unordered_map<LimitKey, nir_def *, LimitKeyHash> bound64_cache;
+        std::unordered_map<LimitKey, nir_def *, LimitKeyHash> const_ok_cache;
+        struct StrideDivInfo {
+            nir_def *q0 = nullptr;
+            nir_def *q1 = nullptr;
+            nir_def *r0 = nullptr;
+        };
+        std::unordered_map<LimitKey, StrideDivInfo, LimitKeyHash> stride_div_cache;
+        std::unordered_map<IdxBoundKey, nir_def *, IdxBoundKeyHash> idx_bound_cache;
+        std::unordered_map<PredKey, nir_def *, PredKeyHash> dom_preds;
+        std::unordered_map<BaseOffKey, nir_def *, BaseOffKeyHash> dom_base_offs;
         bool impl_progress = false;
 
         auto get_slot_info = [&](uint32_t slot) -> SlotInfo {
@@ -2331,27 +2550,86 @@ bool nvair_opt_bounds_check_frag_global_loads(nir_shader *nir) {
                 nir_imm_int(&entry_b, static_cast<int>(NV_ROOT_CBUF_BUFFER_SIZES_OFFSET + slot * 4u)),
                 size_idx);
 
-            SlotInfo info {buf_base, nir_u2u64(&entry_b, buf_size32)};
+            SlotInfo info {buf_base, buf_size32, nir_u2u64(&entry_b, buf_size32)};
             slot_cache.emplace(slot, info);
             return info;
         };
 
-        auto get_limit_info = [&](uint32_t slot, uint32_t access_bytes, const SlotInfo &si) -> std::pair<nir_def *, nir_def *> {
-            const LimitKey lk {slot, access_bytes};
-            auto it = limit_cache.find(lk);
-            if (it != limit_cache.end()) {
+        auto get_bound32 = [&](uint32_t slot, uint32_t total_end, const SlotInfo &si) -> nir_def * {
+            const LimitKey lk {slot, total_end};
+            if (auto it = bound32_cache.find(lk); it != bound32_cache.end()) {
                 return it->second;
             }
-            nir_def *size_ok = nir_uge_imm(&entry_b, si.size64, access_bytes);
-            nir_def *limit = nir_iadd_imm(&entry_b, si.size64, -static_cast<int64_t>(access_bytes));
-            auto pair = std::make_pair(size_ok, limit);
-            limit_cache.emplace(lk, pair);
-            return pair;
+            // Exact for all u32 size32, off32 and total_end >= 1: off32 < usub_sat(size32, total_end - 1)
+            // iff off32 + total_end <= size32 (without wraparound).
+            nir_def *bd = (total_end <= 1u)
+                              ? si.size32
+                              : nir_usub_sat(&entry_b, si.size32, nir_imm_int(&entry_b, static_cast<int>(total_end - 1u)));
+            bound32_cache.emplace(lk, bd);
+            return bd;
         };
 
-        nir_foreach_block(block, impl) {
-            block_preds.clear();
-            block_base_offs.clear();
+        auto get_bound64 = [&](uint32_t slot, uint32_t access_bytes, const SlotInfo &si) -> nir_def * {
+            const LimitKey lk {slot, access_bytes};
+            if (auto it = bound64_cache.find(lk); it != bound64_cache.end()) {
+                return it->second;
+            }
+            nir_def *bd = (access_bytes <= 1u) ? si.size64 : nir_u2u64(&entry_b, get_bound32(slot, access_bytes, si));
+            bound64_cache.emplace(lk, bd);
+            return bd;
+        };
+
+        auto get_const_ok = [&](uint32_t slot, uint32_t total_end, const SlotInfo &si) -> nir_def * {
+            const LimitKey lk {slot, total_end};
+            if (auto it = const_ok_cache.find(lk); it != const_ok_cache.end()) {
+                return it->second;
+            }
+            nir_def *ok = nir_uge_imm(&entry_b, si.size32, total_end);
+            const_ok_cache.emplace(lk, ok);
+            return ok;
+        };
+
+        auto get_stride_div = [&](uint32_t slot, uint32_t stride, const SlotInfo &si) -> StrideDivInfo {
+            const LimitKey sk {slot, stride};
+            if (auto it = stride_div_cache.find(sk); it != stride_div_cache.end()) {
+                return it->second;
+            }
+            const bool is_pow2 = (stride & (stride - 1u)) == 0u;
+            nir_def *q0 = is_pow2 ? nir_ushr_imm(&entry_b, si.size32, static_cast<unsigned>(__builtin_ctz(stride)))
+                                  : nir_udiv_imm(&entry_b, si.size32, stride);
+            nir_def *r0 = is_pow2 ? nir_iand_imm(&entry_b, si.size32, static_cast<int64_t>(stride - 1u))
+                                  : nir_isub(&entry_b, si.size32, nir_imul_imm(&entry_b, q0, stride));
+            // Caller guarantees stride >= 2, so q0 <= 0x7fffffff and q0 + 1 never overflows u32.
+            StrideDivInfo info {q0, nir_iadd_imm(&entry_b, q0, 1), r0};
+            stride_div_cache.emplace(sk, info);
+            return info;
+        };
+
+        auto get_idx_bound = [&](uint32_t slot, uint32_t total_end, uint32_t stride, const SlotInfo &si) -> nir_def * {
+            if (stride <= 1u) {
+                return get_bound32(slot, total_end, si);
+            }
+            const IdxBoundKey ik {slot, total_end, stride};
+            if (auto it = idx_bound_cache.find(ik); it != idx_bound_cache.end()) {
+                return it->second;
+            }
+            // Share one divmod(size32, stride) across all fields of the same struct array:
+            // size32 = q0*stride + r0 (0 <= r0 < stride), total_end = k*stride + rem (1 <= rem <= stride).
+            // idx*stride + total_end <= size32  iff  idx < usub_sat(q0 + (r0 >= rem ? 1 : 0), k).
+            const StrideDivInfo sd = get_stride_div(slot, stride, si);
+            const uint32_t k = (total_end - 1u) / stride;
+            const uint32_t rem = total_end - k * stride;
+            nir_def *num = (rem == stride)
+                               ? sd.q0
+                               : nir_bcsel(&entry_b, nir_uge_imm(&entry_b, sd.r0, rem), sd.q1, sd.q0);
+            nir_def *ib = (k == 0u) ? num : nir_usub_sat(&entry_b, num, nir_imm_int(&entry_b, static_cast<int>(k)));
+            idx_bound_cache.emplace(ik, ib);
+            return ib;
+        };
+
+        std::function<void(nir_block *)> visit_block = [&](nir_block *block) {
+            std::vector<PredKey> added_preds;
+            std::vector<BaseOffKey> added_base_offs;
             nir_foreach_instr_safe(instr, block) {
                 if (instr->type != nir_instr_type_intrinsic) {
                     continue;
@@ -2392,6 +2670,12 @@ bool nvair_opt_bounds_check_frag_global_loads(nir_shader *nir) {
 
                 int64_t const_off = 0;
                 nir_def *canon_base = has_uaddr ? nullptr : decompose_const_offset(addr, base_imm, const_off);
+                if (!has_uaddr && rodata_size > 0u && is_direct_rodata_base(canon_base) && const_off >= 0 &&
+                    static_cast<uint64_t>(const_off) <= rodata_size &&
+                    access_bytes <= rodata_size - static_cast<uint64_t>(const_off)) {
+                    // Compiler-emitted rodata load at a statically verified in-range offset.
+                    continue;
+                }
                 nir_def *in_bounds = nullptr;
                 const PredKey pkey {static_cast<uint8_t>(origin.kind == RootBufOrigin::Single ? 1u : 0u),
                                     origin.kind == RootBufOrigin::Single ? origin.slot : 0u,
@@ -2399,8 +2683,8 @@ bool nvair_opt_bounds_check_frag_global_loads(nir_shader *nir) {
                                     const_off,
                                     access_bytes};
                 if (!has_uaddr) {
-                    auto pit = block_preds.find(pkey);
-                    if (pit != block_preds.end()) {
+                    auto pit = dom_preds.find(pkey);
+                    if (pit != dom_preds.end()) {
                         in_bounds = pit->second;
                     }
                 }
@@ -2408,21 +2692,38 @@ bool nvair_opt_bounds_check_frag_global_loads(nir_shader *nir) {
                 if (!in_bounds) {
                     if (origin.kind == RootBufOrigin::Single) {
                         const SlotInfo si = get_slot_info(origin.slot);
-                        const BaseOffKey bok {origin.slot, canon_base};
-                        nir_def *base_off64 = nullptr;
-                        auto bit = block_base_offs.find(bok);
-                        if (bit != block_base_offs.end()) {
-                            base_off64 = bit->second;
+                        uint32_t direct_slot = 0u;
+                        nir_def *idx32 = nullptr;
+                        uint32_t stride = 0u;
+                        const bool nonneg_u32_end =
+                            !has_uaddr && const_off >= 0 &&
+                            static_cast<uint64_t>(const_off) <= static_cast<uint64_t>(UINT32_MAX) - access_bytes;
+                        if (!has_uaddr && extract_direct_root_buf_slot(canon_base, &direct_slot) &&
+                            direct_slot == origin.slot) {
+                            in_bounds = nonneg_u32_end
+                                            ? get_const_ok(origin.slot,
+                                                           static_cast<uint32_t>(static_cast<uint64_t>(const_off) + access_bytes),
+                                                           si)
+                                            : nir_imm_false(&entry_b);
+                        } else if (nonneg_u32_end &&
+                                   extract_u32_scaled_offset(canon_base, origin.slot, &idx32, &stride)) {
+                            const uint32_t total_end =
+                                static_cast<uint32_t>(static_cast<uint64_t>(const_off) + access_bytes);
+                            nir_def *ib = get_idx_bound(origin.slot, total_end, stride, si);
+                            in_bounds = nir_ult(&b, idx32, ib);
                         } else {
-                            base_off64 = nir_isub(&b, canon_base, si.buf_base);
-                            block_base_offs.emplace(bok, base_off64);
-                        }
-                        nir_def *off64 = (const_off != 0) ? nir_iadd_imm(&b, base_off64, const_off) : base_off64;
-                        if (access_bytes == 1u) {
-                            in_bounds = nir_ult(&b, off64, si.size64);
-                        } else {
-                            const auto [size_ok, limit] = get_limit_info(origin.slot, access_bytes, si);
-                            in_bounds = nir_iand(&b, size_ok, nir_uge(&b, limit, off64));
+                            const BaseOffKey bok {origin.slot, canon_base};
+                            nir_def *base_off64 = nullptr;
+                            auto bit = dom_base_offs.find(bok);
+                            if (bit != dom_base_offs.end()) {
+                                base_off64 = bit->second;
+                            } else {
+                                base_off64 = nir_isub(&b, canon_base, si.buf_base);
+                                dom_base_offs.emplace(bok, base_off64);
+                                added_base_offs.push_back(bok);
+                            }
+                            nir_def *off64 = (const_off != 0) ? nir_iadd_imm(&b, base_off64, const_off) : base_off64;
+                            in_bounds = nir_ult(&b, off64, get_bound64(origin.slot, access_bytes, si));
                         }
                     } else {
                         // Non-root pointers (e.g. argument buffers or device pointers loaded from memory):
@@ -2437,7 +2738,8 @@ bool nvair_opt_bounds_check_frag_global_loads(nir_shader *nir) {
                                              nir_ult_imm(&b, eff_addr, 0xffff000000000000ull));
                     }
                     if (!has_uaddr) {
-                        block_preds.emplace(pkey, in_bounds);
+                        dom_preds.emplace(pkey, in_bounds);
+                        added_preds.push_back(pkey);
                     }
                 }
 
@@ -2464,7 +2766,17 @@ bool nvair_opt_bounds_check_frag_global_loads(nir_shader *nir) {
                 }
                 impl_progress = true;
             }
-        }
+            for (unsigned ci = 0u; ci < block->num_dom_children; ++ci) {
+                visit_block(block->dom_children[ci]);
+            }
+            for (const auto &k : added_preds) {
+                dom_preds.erase(k);
+            }
+            for (const auto &k : added_base_offs) {
+                dom_base_offs.erase(k);
+            }
+        };
+        visit_block(nir_start_block(impl));
         progress |= nir_progress(impl_progress, impl, nir_metadata_control_flow);
     }
     return progress;
