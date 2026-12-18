@@ -63,7 +63,7 @@ int Driver::submitEncode(const Command &c, uint64_t &token) {
     NVEncodeResult result {};
     const uint8_t *data = nullptr;
     uint64_t ticket = 0;
-    auto *buffer = stream + frame.index * streamStride(bytes);
+    auto *buffer = stream + static_cast<size_t>(frame.index) * streamStride(bytes);
     auto request = p;
     request.capacity -= prefix + 1;
     if (!request.capacity ||

@@ -18,7 +18,8 @@ Completion *Driver::availableCompletion() {
 }
 
 int Driver::submit(const Picture &pic, const Output &out, uint64_t &token) {
-    if (pic.pool != 1 ||
+    if (!stream ||
+        pic.pool != 1 ||
         pic.index >= count ||
         pic.secondary != UINT64_MAX ||
         pic.field ||
@@ -143,14 +144,17 @@ int Driver::submitVp9(const Vp9Picture &pic, uint64_t &token) {
         if (!vp9Picture)
             return NoMemory;
     }
+    auto next = vp9;
     const uint8_t *frame = nullptr;
-    if (vp9::build(pic, stream, bytes, decodeWidth, decodeHeight, decodeDepth, *vp9Picture, frame) != vp9::Build::Ok)
+    if (vp9::build(next, pic, stream, bytes, decodeWidth, decodeHeight, decodeDepth, *vp9Picture, frame) !=
+        vp9::Build::Ok)
         return Invalid;
     CFRetain(pic.surface);
     if (!device->decodeVp9(*vp9Picture, frame, vp9Picture->frameBytes, pic.surface, entry->ticket)) {
         CFRelease(pic.surface);
         return Failed;
     }
+    vp9 = next;
     entry->surface = pic.surface;
     token = entry->token = ++serial;
     return Success;

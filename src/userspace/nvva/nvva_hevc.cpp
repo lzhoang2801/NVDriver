@@ -42,6 +42,18 @@ namespace scale_off {
 constexpr size_t coef = 0xac, dc = 0x18ac;
 }
 
+static_assert(sps_off::scaling + scale_off::dc + 32u <= sps_off::amp, "HEVC SPS scaling region overlap");
+static_assert(sps_off::stRps + kNVHEVCMaxSets * sps_off::stRpsStride <= sps_off::longTerm,
+              "HEVC SPS short-term RPS region overlap");
+static_assert(sps_off::ltLsb + 32u * 4u <= sps_off::ltUsed, "HEVC SPS long-term LSB region overlap");
+static_assert(sps_off::ltUsed + 32u <= sps_off::tmvp, "HEVC SPS long-term used region overlap");
+static_assert(rps_off::deltaS1 + 16u * 4u <= sps_off::stRpsStride, "HEVC short-term RPS stride overflow");
+static_assert(pps_off::colWidth + (kNVHEVCMaxCols - 1u) * 4u <= pps_off::rowHeight,
+              "HEVC PPS tile colWidth region overlap");
+static_assert(pps_off::rowHeight + (kNVHEVCMaxRows - 1u) * 4u <= pps_off::acrossTiles,
+              "HEVC PPS tile rowHeight region overlap");
+static_assert(pps_off::scaling + scale_off::dc + 32u <= pps_off::listsModification, "HEVC PPS scaling region overlap");
+
 template <typename T> static T rd(const uint8_t *base, size_t offset) {
     T value;
     memcpy(&value, base + offset, sizeof(value));
@@ -187,9 +199,12 @@ static bool tileSizes(const uint8_t *pps, bool enabled, uint32_t ctbW, uint32_t 
         uint32_t w;
         if (uniform)
             w = ((i + 1) * ctbW) / (cols + 1) - (i * ctbW) / (cols + 1);
-        else if (i < cols)
-            w = rd<uint32_t>(pps, pps_off::colWidth + 4 * i) + 1;
-        else
+        else if (i < cols) {
+            const uint32_t raw = rd<uint32_t>(pps, pps_off::colWidth + 4 * i);
+            if (raw >= ctbW)
+                return false;
+            w = raw + 1;
+        } else
             w = ctbW > sum ? ctbW - sum : 0;
         if (!w || w > ctbW)
             return false;
@@ -203,9 +218,12 @@ static bool tileSizes(const uint8_t *pps, bool enabled, uint32_t ctbW, uint32_t 
         uint32_t h;
         if (uniform)
             h = ((i + 1) * ctbH) / (rows + 1) - (i * ctbH) / (rows + 1);
-        else if (i < rows)
-            h = rd<uint32_t>(pps, pps_off::rowHeight + 4 * i) + 1;
-        else
+        else if (i < rows) {
+            const uint32_t raw = rd<uint32_t>(pps, pps_off::rowHeight + 4 * i);
+            if (raw >= ctbH)
+                return false;
+            h = raw + 1;
+        } else
             h = ctbH > sum ? ctbH - sum : 0;
         if (!h || h > ctbH)
             return false;
@@ -509,9 +527,13 @@ bool NVVAHEVC::build(const NVVAHevcInput &in, NVHEVCPicture &p, uint8_t *stream,
 
         int64_t cycle = 0;
         const unsigned numLtTotal = s0.numLtSps + s0.numLtPics;
+        if (numLtTotal > sizeof(s0.lt) / sizeof(s0.lt[0]))
+            return false;
         for (unsigned i = 0; i < numLtTotal; ++i) {
             const auto &lt = s0.lt[i];
             cycle = (i == 0 || i == s0.numLtSps) ? lt.msbDelta : cycle + lt.msbDelta;
+            if (lt.fromSps && lt.idx >= numLt)
+                return false;
             int64_t value = lt.fromSps ? rd<uint32_t>(sps, sps_off::ltLsb + 4 * lt.idx) : lt.pocLsb;
             const bool lsbOnly = !lt.msbPresent;
             if (!lsbOnly) {
