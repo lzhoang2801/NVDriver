@@ -453,17 +453,17 @@ protected:
 };
 static_assert(sizeof(IOAccelBlockFence) == 224, "ABI sizeof mismatch for IOAccelBlockFence");
 
-class IOAccelFenceMachine : public OSObject {
-    OSDeclareDefaultStructors(IOAccelFenceMachine);
-
+// Size varies across OS releases, so callers only use kernel-owned pointers.
+class IOAccelFenceMachine final : public OSObject {
 public:
+    IOAccelFenceMachine() = delete;
+    IOAccelFenceMachine(const IOAccelFenceMachine &) = delete;
+    IOAccelFenceMachine &operator=(const IOAccelFenceMachine &) = delete;
+    static void *operator new(size_t) = delete;
+
     void guiltyForHardwareReset(IOAccelCommandQueue *, unsigned int);
     void setErrorOnEventFenceWithID(IOAccelSubmitter2 *, unsigned long long, unsigned int);
-
-protected:
-    uint8_t _ioaccel_opaque_IOAccelFenceMachine[128];
 };
-static_assert(sizeof(IOAccelFenceMachine) == 144, "ABI sizeof mismatch for IOAccelFenceMachine");
 
 class IOAccelDisplayMachine : public IOService {
     OSDeclareAbstractStructors(IOAccelDisplayMachine);
