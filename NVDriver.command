@@ -373,23 +373,27 @@ prepare_target() {
 build_auxkc() {
     local root=$target_root relative="/Library/${stage_dir##*/}"
     local auxkc="$library/KernelCollections/AuxiliaryKernelExtensions.kc"
-    local options=(--authentication) entries name
+    local options=() entries name kmutil_help
     [[ ! -L "$auxkc" && ( ! -e "$auxkc" || -f "$auxkc" ) ]] || fail "Invalid AuxKC path."
     # kmutil strips the volume root from bundle paths resolved through APFS firmlinks.
     if [[ "$system_root$relative" -ef "$stage_dir" ]]; then
         root=$system_root
     fi
+    kmutil_help=$(kmutil help create 2>/dev/null || true)
+    if [[ "$kmutil_help" = *--authentication* ]]; then
+        options+=(--authentication)
+    fi
     if (( ! uninstall )); then
         options+=(-p "$root/Library/Extensions/NVRMOpen.kext" -p "$root/Library/Extensions/NVGeForce.kext")
     fi
-    if [[ "$(kmutil help create)" = *--allow-missing-kdk* ]]; then
+    if [[ "$kmutil_help" = *--allow-missing-kdk* ]]; then
         options+=(--allow-missing-kdk)
     fi
     ln -s "$collections" "$stage_dir/parents"
     kmutil create --new aux --arch x86_64 --volume-root "$root/" \
         --boot-path "$relative/parents/BootKernelExtensions.kc" \
         --system-path "$relative/parents/SystemKernelExtensions.kc" \
-        --auxiliary-path "$relative/new.kc" "${options[@]}" ||
+        --auxiliary-path "$relative/new.kc" ${options[@]+"${options[@]}"} ||
         fail "Cannot rebuild the AuxKC. Check the kmutil error above."
     entries=$(kmutil inspect -A "$stage_dir/new.kc") || fail "Cannot inspect the new AuxKC."
     [[ "$entries" != *$'\t/Volumes/'* ]] || fail "The new AuxKC contains Recovery mount paths."
