@@ -4512,7 +4512,11 @@ static NSData *openCLMetadata(id<MTLFunction> function, const NVAirReflection &r
                     }
                     unsigned size = 0;
                     const char *bytes = api.string(value, &size);
-                    NSString *item = [[NSString alloc] initWithBytes:bytes length:size encoding:NSUTF8StringEncoding];
+                    if (!bytes && size > 0u) {
+                        break;
+                    }
+                    NSString *item =
+                        size ? [[NSString alloc] initWithBytes:bytes length:size encoding:NSUTF8StringEncoding] : @"";
                     if (!item) {
                         break;
                     }

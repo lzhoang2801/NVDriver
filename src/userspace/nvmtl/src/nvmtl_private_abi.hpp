@@ -14,11 +14,18 @@
 #import <Metal/Metal.h>
 #import <objc/runtime.h>
 
+#include <dirent.h>
 #include <dlfcn.h>
 #include <limits.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <string>
+#include <vector>
 
 typedef struct __IOAccelDevice *IOAccelDeviceRef;
 typedef struct __IOAccelShared *IOAccelSharedRef;
@@ -736,6 +743,96 @@ static inline IOAccelResourceRef nvmtl_resolve_resource_ref(MTLIOAccelResource *
         return nullptr;
     }
     return [res resourceRef];
+}
+
+static inline bool nvmtl_is_glvm_version_token(const std::string &token) {
+    if (token.empty() || token.size() > 12u) {
+        return false;
+    }
+    for (char ch : token) {
+        if (ch < '0' || ch > '9') {
+            return false;
+        }
+    }
+    return true;
+}
+
+static inline std::vector<std::string> nvmtl_collect_glvm_plugin_candidates(const char *glLibDir,
+                                                                            const char *gpuCompilerVersionsDir) {
+    std::vector<std::string> candidates;
+    if (!glLibDir || !*glLibDir) {
+        return candidates;
+    }
+    const std::string glBase(glLibDir);
+    std::string currentVer;
+
+    if (gpuCompilerVersionsDir && *gpuCompilerVersionsDir) {
+        const std::string currentLink = std::string(gpuCompilerVersionsDir) + "/Current";
+        char targetBuf[PATH_MAX] {};
+        const ssize_t n = readlink(currentLink.c_str(), targetBuf, sizeof(targetBuf) - 1u);
+        if (n > 0) {
+            std::string target(targetBuf, static_cast<size_t>(n));
+            while (!target.empty() && target.back() == '/') {
+                target.pop_back();
+            }
+            const size_t slash = target.find_last_of('/');
+            const std::string base = (slash == std::string::npos) ? target : target.substr(slash + 1u);
+            if (nvmtl_is_glvm_version_token(base)) {
+                currentVer = base;
+                candidates.push_back(glBase + "/libGLVMPlugin" + currentVer + ".dylib");
+            }
+        }
+    }
+
+    std::vector<std::string> discovered;
+    if (DIR *dir = opendir(glLibDir)) {
+        static constexpr char kPrefix[] = "libGLVMPlugin";
+        static constexpr char kSuffix[] = ".dylib";
+        static constexpr size_t kPrefixLen = sizeof(kPrefix) - 1u;
+        static constexpr size_t kSuffixLen = sizeof(kSuffix) - 1u;
+        while (struct dirent *ent = readdir(dir)) {
+            const std::string name(ent->d_name);
+            if (name.size() > kPrefixLen + kSuffixLen &&
+                name.compare(0u, kPrefixLen, kPrefix) == 0 &&
+                name.compare(name.size() - kSuffixLen, kSuffixLen, kSuffix) == 0) {
+                const std::string ver = name.substr(kPrefixLen, name.size() - kPrefixLen - kSuffixLen);
+                if (nvmtl_is_glvm_version_token(ver)) {
+                    discovered.push_back(ver);
+                }
+            }
+        }
+        closedir(dir);
+    }
+
+    if (gpuCompilerVersionsDir && *gpuCompilerVersionsDir) {
+        if (DIR *dir = opendir(gpuCompilerVersionsDir)) {
+            while (struct dirent *ent = readdir(dir)) {
+                const std::string name(ent->d_name);
+                if (nvmtl_is_glvm_version_token(name)) {
+                    discovered.push_back(name);
+                }
+            }
+            closedir(dir);
+        }
+    }
+
+    std::sort(discovered.begin(), discovered.end(), [](const std::string &a, const std::string &b) {
+        const unsigned long long va = strtoull(a.c_str(), nullptr, 10);
+        const unsigned long long vb = strtoull(b.c_str(), nullptr, 10);
+        if (va != vb) {
+            return va > vb;
+        }
+        return a > b;
+    });
+    discovered.erase(std::unique(discovered.begin(), discovered.end()), discovered.end());
+
+    for (const std::string &ver : discovered) {
+        if (ver != currentVer) {
+            candidates.push_back(glBase + "/libGLVMPlugin" + ver + ".dylib");
+        }
+    }
+    candidates.push_back(glBase + "/libGLVMPlugin.dylib");
+    return candidates;
 }
 
 #endif

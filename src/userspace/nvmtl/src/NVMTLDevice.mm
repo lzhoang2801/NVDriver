@@ -2633,41 +2633,25 @@ static const NVMTLGLVMBridge &getGLVMBridge(void) {
     static NVMTLGLVMBridge sBridge {};
     static dispatch_once_t sOnce;
     dispatch_once(&sOnce, ^{
-        struct Pair {
-            const char *glvmPath;
-            const char *llvmPath;
-        };
-        static const Pair kPairs[] {
-            {
-                "/System/Library/Frameworks/OpenGL.framework/Versions/A/Libraries/libGLVMPlugin32023.dylib",
-                "/System/Library/PrivateFrameworks/GPUCompiler.framework/Versions/32023/Libraries/libLLVM.dylib",
-            },
-            {
-                "/System/Library/Frameworks/OpenGL.framework/Versions/A/Libraries/libGLVMPlugin.dylib",
-                "/System/Library/PrivateFrameworks/GPUCompiler.framework/Versions/A/Libraries/libLLVMContainer.dylib",
-            },
-        };
-        for (const Pair &p : kPairs) {
-            void *hGlvm = dlopen(p.glvmPath, RTLD_LAZY | RTLD_LOCAL);
-            void *hLlvm = hGlvm ? dlopen(p.llvmPath, RTLD_LAZY | RTLD_LOCAL) : nullptr;
-            if (!hGlvm || !hLlvm) {
-                if (hLlvm) {
-                    dlclose(hLlvm);
-                }
-                if (hGlvm) {
-                    dlclose(hGlvm);
-                }
+        static const char kGlLibDir[] = "/System/Library/Frameworks/OpenGL.framework/Versions/A/Libraries";
+        static const char kGpuCompilerVersDir[] = "/System/Library/PrivateFrameworks/GPUCompiler.framework/Versions";
+        const std::vector<std::string> candidates =
+            nvmtl_collect_glvm_plugin_candidates(kGlLibDir, kGpuCompilerVersDir);
+        for (const std::string &glvmPath : candidates) {
+            void *hGlvm = dlopen(glvmPath.c_str(), RTLD_LAZY | RTLD_LOCAL);
+            if (!hGlvm) {
                 continue;
             }
+            // Resolve LLVM symbols through hGlvm so dyld binds the plugin's own linked libLLVM ABI.
             NVMTLGLVMBridge b {};
-            b.contextCreate = reinterpret_cast<NVMTLGLVMBridge::ContextCreateFn>(dlsym(hLlvm, "LLVMContextCreate"));
-            b.contextDispose = reinterpret_cast<NVMTLGLVMBridge::ContextDisposeFn>(dlsym(hLlvm, "LLVMContextDispose"));
-            b.disposeModule = reinterpret_cast<NVMTLGLVMBridge::DisposeModuleFn>(dlsym(hLlvm, "LLVMDisposeModule"));
+            b.contextCreate = reinterpret_cast<NVMTLGLVMBridge::ContextCreateFn>(dlsym(hGlvm, "LLVMContextCreate"));
+            b.contextDispose = reinterpret_cast<NVMTLGLVMBridge::ContextDisposeFn>(dlsym(hGlvm, "LLVMContextDispose"));
+            b.disposeModule = reinterpret_cast<NVMTLGLVMBridge::DisposeModuleFn>(dlsym(hGlvm, "LLVMDisposeModule"));
             b.writeBitcode =
-                reinterpret_cast<NVMTLGLVMBridge::WriteBitcodeFn>(dlsym(hLlvm, "LLVMWriteBitcodeToMemoryBuffer"));
-            b.getBufStart = reinterpret_cast<NVMTLGLVMBridge::GetBufStartFn>(dlsym(hLlvm, "LLVMGetBufferStart"));
-            b.getBufSize = reinterpret_cast<NVMTLGLVMBridge::GetBufSizeFn>(dlsym(hLlvm, "LLVMGetBufferSize"));
-            b.disposeBuf = reinterpret_cast<NVMTLGLVMBridge::DisposeBufFn>(dlsym(hLlvm, "LLVMDisposeMemoryBuffer"));
+                reinterpret_cast<NVMTLGLVMBridge::WriteBitcodeFn>(dlsym(hGlvm, "LLVMWriteBitcodeToMemoryBuffer"));
+            b.getBufStart = reinterpret_cast<NVMTLGLVMBridge::GetBufStartFn>(dlsym(hGlvm, "LLVMGetBufferStart"));
+            b.getBufSize = reinterpret_cast<NVMTLGLVMBridge::GetBufSizeFn>(dlsym(hGlvm, "LLVMGetBufferSize"));
+            b.disposeBuf = reinterpret_cast<NVMTLGLVMBridge::DisposeBufFn>(dlsym(hGlvm, "LLVMDisposeMemoryBuffer"));
             b.generateIR = reinterpret_cast<NVMTLGLVMBridge::GenerateIRFn>(dlsym(hGlvm, "oglCodeGenServiceGenerateIR"));
             if (b.contextCreate &&
                 b.contextDispose &&
@@ -2681,7 +2665,6 @@ static const NVMTLGLVMBridge &getGLVMBridge(void) {
                 sBridge = b;
                 break;
             }
-            dlclose(hLlvm);
             dlclose(hGlvm);
         }
     });
