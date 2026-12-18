@@ -156,24 +156,6 @@ static NVMTLStencilOp toHwStencilOp(MTLStencilOperation op) {
     }
 }
 
-static IOAccelResourceRef resolveIOAccelResourceRef(MTLIOAccelResource *res) {
-    if (!res) {
-        return nullptr;
-    }
-    if ([res respondsToSelector:@selector(resourceRef)]) {
-        IOAccelResourceRef ref = [res resourceRef];
-        if (ref) {
-            return ref;
-        }
-    }
-    const NVMTLDynamicABI *abi = nvmtl_get_abi();
-    if (abi->ivarResourceRes >= 0) {
-        const uint8_t *raw = reinterpret_cast<const uint8_t *>((__bridge const void *)res);
-        return *reinterpret_cast<const IOAccelResourceRef *>(raw + abi->ivarResourceRes + kNVMTLResourcePrivateRefOff);
-    }
-    return nullptr;
-}
-
 @implementation NVMTLBuffer {
     __weak NVMTLDevice *_nvDevice;
     NVMTLHeap *_parentHeap;
@@ -250,7 +232,7 @@ static IOAccelResourceRef resolveIOAccelResourceRef(MTLIOAccelResource *res) {
         return nil;
     }
 
-    IOAccelResourceRef resRef = resolveIOAccelResourceRef(self);
+    IOAccelResourceRef resRef = nvmtl_resolve_resource_ref(self);
     NVResourceInfoReturn info {};
     if (!resRef ||
         !abi->resourceGetInfo(resRef, &info, sizeof(info)) ||
@@ -313,7 +295,7 @@ static IOAccelResourceRef resolveIOAccelResourceRef(MTLIOAccelResource *res) {
     _nvDevice = device;
     _bar1Charge = charge;
 
-    IOAccelResourceRef resRef = resolveIOAccelResourceRef(self);
+    IOAccelResourceRef resRef = nvmtl_resolve_resource_ref(self);
     NVResourceInfoReturn info {};
     if (!resRef ||
         !abi->resourceGetInfo(resRef, &info, sizeof(info)) ||
@@ -704,7 +686,9 @@ static bool validLockedSurfaceRegion(const NVMTLTextureLayout &layout,
 }
 
 - (void)didModifyData {
-    [super didModifyData];
+    if ([MTLIOAccelTexture instancesRespondToSelector:_cmd]) {
+        [super didModifyData];
+    }
     NVMTLTexture *root = self.rootTexture;
     if (root->_usesLinearShadow && root->_isDualBackedManaged) {
         [root notifyDirtyLinearShadowSlice:0u level:0u x:0u y:0u w:root->_layout.width h:root->_layout.height];
@@ -1140,7 +1124,7 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
     }
 
     const NVMTLDynamicABI *abi = nvmtl_get_abi();
-    IOAccelResourceRef resRef = resolveIOAccelResourceRef(self);
+    IOAccelResourceRef resRef = nvmtl_resolve_resource_ref(self);
     if (reqCompressed && resRef && abi->resourceGetInfo) {
         NVResourceInfoReturn info {};
         if (abi->resourceGetInfo(resRef, &info, sizeof(info)) &&
@@ -1312,7 +1296,7 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
     }
 
     const NVMTLDynamicABI *abi = nvmtl_get_abi();
-    IOAccelResourceRef resRef = resolveIOAccelResourceRef(self);
+    IOAccelResourceRef resRef = nvmtl_resolve_resource_ref(self);
     if (resRef && abi && abi->resourceGetInfo) {
         NVResourceInfoReturn info {};
         if (abi->resourceGetInfo(resRef, &info, sizeof(info)) &&
@@ -1490,7 +1474,7 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
     _baseGpuVa = [super gpuAddress];
     if (!_baseGpuVa) {
         const NVMTLDynamicABI *abi = nvmtl_get_abi();
-        IOAccelResourceRef resource = resolveIOAccelResourceRef(self);
+        IOAccelResourceRef resource = nvmtl_resolve_resource_ref(self);
         if (resource && abi->resourceGetGpuVa) {
             _baseGpuVa = abi->resourceGetGpuVa(resource);
         }
@@ -2291,7 +2275,7 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
             _backingCpuBase = [_backingResource virtualAddress];
         }
         if (!_backingCpuBase) {
-            IOAccelResourceRef ref = resolveIOAccelResourceRef(_backingResource);
+            IOAccelResourceRef ref = nvmtl_resolve_resource_ref(_backingResource);
             if (ref && abi->resourceGetDataBytes) {
                 _backingCpuBase = abi->resourceGetDataBytes(ref);
             }
@@ -4582,7 +4566,19 @@ static uint64_t resolveIcbBufferVa(id<MTLBuffer> _Nullable buffer, NSUInteger of
 }
 
 - (nullable NSData *)nvMetallibData {
-    return _nvMetallibData ? _nvMetallibData : ([self binaryData] ? [self binaryData] : [self airData]);
+    if (_nvMetallibData) {
+        return _nvMetallibData;
+    }
+    if ([self respondsToSelector:@selector(binaryData)]) {
+        NSData *bin = [self binaryData];
+        if (bin) {
+            return bin;
+        }
+    }
+    if ([self respondsToSelector:@selector(airData)]) {
+        return [self airData];
+    }
+    return nil;
 }
 
 - (nullable instancetype)initWithDevice:(NVMTLDevice *)device

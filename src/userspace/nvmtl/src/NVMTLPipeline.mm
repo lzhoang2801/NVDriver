@@ -2337,6 +2337,19 @@ struct NVMTLMeshVariantEntry {
         return nil;
     }
 
+    SEL meshInitSel = @selector(initWithDevice:
+             meshRenderPipelineStateDescriptor:objectThreadExecutionWidth:meshThreadExecutionWidth
+                                              :maxTotalThreadgroupsPerMeshGrid:);
+    if (![_MTLRenderPipelineState instancesRespondToSelector:meshInitSel]) {
+        if (error) {
+            *error = [NSError
+                errorWithDomain:@"NVMTLDriver"
+                           code:NVAIR_ERR_UNSUPPORTED_IR
+                       userInfo:@{NSLocalizedDescriptionKey : @"Mesh render pipeline base initializer unavailable"}];
+        }
+        return nil;
+    }
+
     self = [super initWithDevice:device
         meshRenderPipelineStateDescriptor:descriptor
                objectThreadExecutionWidth:32u

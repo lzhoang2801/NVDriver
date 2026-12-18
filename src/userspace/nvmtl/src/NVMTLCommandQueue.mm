@@ -17,45 +17,47 @@ static constexpr size_t kTransientSlabMid = 512u * 1024u;
 static constexpr size_t kTransientSlabLarge = 1024u * 1024u;
 
 static MTLIOAccelCommandBufferStorage *resolveCmdBufStorage(MTLIOAccelCommandBuffer *cb) {
-    const NVMTLDynamicABI *abi = nvmtl_get_abi();
-    if (abi->ivarCmdBufStorage >= 0) {
-        const uint8_t *raw = reinterpret_cast<const uint8_t *>((__bridge const void *)cb);
-        MTLIOAccelCommandBufferStorage *s =
-            *reinterpret_cast<MTLIOAccelCommandBufferStorage *const *>(raw + abi->ivarCmdBufStorage);
-        if (s) {
-            return s;
-        }
-    }
     if ([cb respondsToSelector:@selector(commandBufferStorage)]) {
-        MTLIOAccelCommandBufferStorage *s = [cb commandBufferStorage];
-        if (s) {
-            return s;
-        }
+        return [cb commandBufferStorage];
     }
     return nullptr;
 }
 
-static void *extractResourceInfoPtr(id resource) {
-    if (!resource) {
-        return nullptr;
+static bool extractResourceInfo(id resource, NVIOAccelResourceInfo *outInfo) {
+    if (!resource || !outInfo) {
+        return false;
     }
-    const NVMTLDynamicABI *abi = nvmtl_get_abi();
     static Class sResCls = objc_lookUpClass("MTLIOAccelResource");
-    if (abi->ivarResourceRes >= 0 && sResCls && [resource isKindOfClass:sResCls]) {
-        uint8_t *raw = reinterpret_cast<uint8_t *>((__bridge void *)resource);
-        return raw + abi->ivarResourceRes + kNVMTLResourceInfoOff;
+    if (!sResCls || ![resource isKindOfClass:sResCls]) {
+        return false;
     }
-    return nullptr;
+    MTLIOAccelResource *res = static_cast<MTLIOAccelResource *>(resource);
+    if (![res respondsToSelector:@selector(resourceID)]) {
+        return false;
+    }
+    const uint32_t resId = [res resourceID];
+    if (resId == 0u) {
+        return false;
+    }
+    const uint64_t size = [res respondsToSelector:@selector(resourceSize)] ? [res resourceSize] : [res allocatedSize];
+    IOSurfaceRef surface = [res respondsToSelector:@selector(iosurface)] ? [res iosurface] : nullptr;
+    NVIOAccelResourceInfo info {};
+    info.iosurface = surface;
+    info.resourceSize = size & 0x00FFFFFFFFFFFFFFull;
+    info.resourceID = resId;
+    *outInfo = info;
+    return true;
 }
 
 static uint32_t extractResourceId(id resource) {
-    void *resInfo = extractResourceInfoPtr(resource);
-    if (!resInfo) {
+    if (!resource) {
         return 0u;
     }
-    uint32_t resId = 0u;
-    memcpy(&resId, static_cast<const uint8_t *>(resInfo) + 0x10u, sizeof(resId));
-    return resId;
+    static Class sResCls = objc_lookUpClass("MTLIOAccelResource");
+    if (!sResCls || ![resource isKindOfClass:sResCls] || ![resource respondsToSelector:@selector(resourceID)]) {
+        return 0u;
+    }
+    return [static_cast<MTLIOAccelResource *>(resource) resourceID];
 }
 
 static size_t alignUpQueue(size_t val, size_t align) { return (val + align - 1u) & ~(align - 1u); }
@@ -458,6 +460,7 @@ static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
     uint32_t _reqCrsBytesPerWarp;
     NVMTLComputeHazardState _computeHazardState;
     uint64_t _blitByteVolume;
+    void *_segmentResourceList;
     NVMTLTrackedResSlot _trackedResCache[kNVMTLTrackedResCacheSize];
 }
 
@@ -727,10 +730,7 @@ static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
         }
         [_transientSlabs addObject:slab];
         if (_segmentActive) {
-            MTLIOAccelCommandBufferStorage *storage = resolveCmdBufStorage(self);
-            if (storage) {
-                [self addResourceToActiveSegment:slab storage:storage access:kNVMTLResAccessRead];
-            }
+            [self addResourceToActiveSegment:slab access:kNVMTLResAccessRead];
         }
         _curSlabCpu = static_cast<uint8_t *>([slab contents]);
         _curSlabGpu = [slab gpuAddress];
@@ -761,7 +761,7 @@ static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
         }
         [_transientSlabs addObject:slab];
         if (storage) {
-            [self addResourceToActiveSegment:slab storage:storage access:kNVMTLResAccessRead];
+            [self addResourceToActiveSegment:slab access:kNVMTLResAccessRead];
         }
     }
 }
@@ -781,10 +781,8 @@ static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
     }
 }
 
-- (void)addResourceToActiveSegment:(nullable id)resource
-                           storage:(MTLIOAccelCommandBufferStorage *)storage
-                            access:(uint32_t)access {
-    if (!resource || !storage) {
+- (void)addResourceToActiveSegment:(nullable id)resource access:(uint32_t)access {
+    if (!resource) {
         return;
     }
     const NVMTLDynamicABI *abi = nvmtl_get_abi();
@@ -794,15 +792,23 @@ static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
         _pbOverflowError = YES;
         return;
     }
-    void *resInfo = extractResourceInfoPtr(resource);
-    if (!resInfo) {
+    NVIOAccelResourceInfo resInfo {};
+    if (!extractResourceInfo(resource, &resInfo)) {
         _pbOverflowError = YES;
         return;
     }
-    void *resList = reinterpret_cast<uint8_t *>(storage) + kNVMTLStorageResourceListOff;
+    void *resList = _segmentResourceList;
+    if (!resList && [self respondsToSelector:@selector(ioAccelResourceList)]) {
+        resList = [self ioAccelResourceList];
+        _segmentResourceList = resList;
+    }
+    if (!resList) {
+        _pbOverflowError = YES;
+        return;
+    }
     // IOAccelResourceFlags: bit 0 = WRITE (0x1), bit 1 = READ (0x2).
     uint32_t usage = access ? (access & 0x3u) : kNVMTLResAccessRead;
-    (void)addFn(resList, resInfo, usage);
+    (void)addFn(resList, &resInfo, usage);
 }
 
 - (void)trackHeap:(nullable id<MTLHeap>)heap access:(uint32_t)access {
@@ -821,7 +827,7 @@ static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
     if ([heap isKindOfClass:[NVMTLHeap class]]) {
         NVMTLHeap *nvHeap = static_cast<NVMTLHeap *>(heap);
         if (nvHeap.backingResource) {
-            [self addResourceToActiveSegment:nvHeap.backingResource storage:storage access:access];
+            [self addResourceToActiveSegment:nvHeap.backingResource access:access];
             if (!nvHeap.isVramBacked) {
                 if ((access & kNVMTLResAccessRead)) {
                     _needSysmemRead = YES;
@@ -869,7 +875,7 @@ static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
         if (buf.parentHeap) {
             [self trackHeap:static_cast<id<MTLHeap>>(buf.parentHeap) access:reqAcc];
         } else {
-            [self addResourceToActiveSegment:buf storage:storage access:reqAcc];
+            [self addResourceToActiveSegment:buf access:reqAcc];
             if (!buf.isVramBacked) {
                 if ((reqAcc & kNVMTLResAccessRead)) {
                     _needSysmemRead = YES;
@@ -886,7 +892,7 @@ static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
         } else if (root.parentHeap) {
             [self trackHeap:static_cast<id<MTLHeap>>(root.parentHeap) access:reqAcc];
         } else {
-            [self addResourceToActiveSegment:root storage:storage access:reqAcc];
+            [self addResourceToActiveSegment:root access:reqAcc];
             if (!root.isVramBacked) {
                 if ((reqAcc & kNVMTLResAccessRead)) {
                     _needSysmemRead = YES;
@@ -913,7 +919,7 @@ static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
             [self trackResource:csb.backingBuffer access:reqAcc];
         }
     } else {
-        [self addResourceToActiveSegment:resource storage:storage access:reqAcc];
+        [self addResourceToActiveSegment:resource access:reqAcc];
         if (reqAcc & kNVMTLResAccessRead)
             _needSysmemRead = YES;
         if (reqAcc & kNVMTLResAccessWrite)
@@ -939,7 +945,7 @@ static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
         return;
     }
     [self ensureSegmentBegunWithStorage:storage];
-    [self addResourceToActiveSegment:resource storage:storage access:access];
+    [self addResourceToActiveSegment:resource access:access];
 }
 
 - (void)trackResource:(nullable id)resource {
@@ -955,9 +961,11 @@ static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
     void *end = nullptr;
     if ([self respondsToSelector:@selector(getCurrentKernelCommandBufferStart:current:end:)]) {
         [self getCurrentKernelCommandBufferStart:&start current:&cur end:&end];
+    } else if ([self respondsToSelector:@selector(getCurrentKernelCommandBufferPointer:end:)]) {
+        [self getCurrentKernelCommandBufferPointer:&cur end:&end];
     } else {
-        uint8_t *raw = reinterpret_cast<uint8_t *>(storage);
-        cur = *reinterpret_cast<void **>(raw + kNVMTLStorageKernelCmdCurOff);
+        _pbOverflowError = YES;
+        return;
     }
     if ([self respondsToSelector:@selector(beginSegment:)]) {
         [self beginSegment:cur];
@@ -970,8 +978,10 @@ static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
         }
     }
     if (_segmentActive) {
+        _segmentResourceList =
+            [self respondsToSelector:@selector(ioAccelResourceList)] ? [self ioAccelResourceList] : nullptr;
         for (NVMTLBuffer *slab in _transientSlabs) {
-            [self addResourceToActiveSegment:slab storage:storage access:kNVMTLResAccessRead];
+            [self addResourceToActiveSegment:slab access:kNVMTLResAccessRead];
         }
     }
 }
@@ -988,18 +998,29 @@ static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
             abi->endSegment(storage);
         }
     }
-    const NVMTLDynamicABI *abi = nvmtl_get_abi();
-    if (abi->getSegmentListPointers && abi->growSegmentList) {
-        void *segStart = nullptr;
-        void *segCur = nullptr;
-        void *segEnd = nullptr;
-        abi->getSegmentListPointers(storage, &segStart, &segCur, &segEnd);
+    void *segStart = nullptr;
+    void *segCur = nullptr;
+    void *segEnd = nullptr;
+    if ([self respondsToSelector:@selector(getSegmentListPointerStart:current:end:)] &&
+        [self respondsToSelector:@selector(growSegmentList)]) {
+        [self getSegmentListPointerStart:&segStart current:&segCur end:&segEnd];
         if (segCur &&
             segEnd &&
             static_cast<size_t>(static_cast<uint8_t *>(segEnd) - static_cast<uint8_t *>(segCur)) <= 0x3ffu) {
-            abi->growSegmentList(storage);
+            [self growSegmentList];
+        }
+    } else {
+        const NVMTLDynamicABI *abi = nvmtl_get_abi();
+        if (abi->getSegmentListPointers && abi->growSegmentList) {
+            abi->getSegmentListPointers(storage, &segStart, &segCur, &segEnd);
+            if (segCur &&
+                segEnd &&
+                static_cast<size_t>(static_cast<uint8_t *>(segEnd) - static_cast<uint8_t *>(segCur)) <= 0x3ffu) {
+                abi->growSegmentList(storage);
+            }
         }
     }
+    _segmentResourceList = nullptr;
     _segmentActive = NO;
     memset(_trackedResCache, 0, sizeof(_trackedResCache));
 }
@@ -1054,7 +1075,7 @@ static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
     }
 }
 
-- (void)getPacketStart:(uint8_t **)start current:(uint8_t **)cur storage:(MTLIOAccelCommandBufferStorage *)storage {
+- (void)getPacketStart:(uint8_t **)start current:(uint8_t **)cur {
     if ([self respondsToSelector:@selector(getCurrentKernelCommandBufferStart:current:end:)]) {
         void *first = nullptr;
         void *current = nullptr;
@@ -1063,9 +1084,8 @@ static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
         *start = static_cast<uint8_t *>(first);
         *cur = static_cast<uint8_t *>(current);
     } else {
-        auto *raw = reinterpret_cast<uint8_t *>(storage);
-        *start = *reinterpret_cast<uint8_t **>(raw + kNVMTLStorageKernelCmdStartOff);
-        *cur = *reinterpret_cast<uint8_t **>(raw + kNVMTLStorageKernelCmdCurOff);
+        *start = nullptr;
+        *cur = nullptr;
     }
 }
 
@@ -1084,19 +1104,28 @@ static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
     uint8_t *dst = nullptr;
     if ([self respondsToSelector:@selector(_reserveKernelCommandBufferSpace:)]) {
         dst = static_cast<uint8_t *>([self _reserveKernelCommandBufferSpace:size]);
-    } else {
-        auto *raw = reinterpret_cast<uint8_t *>(storage);
-        auto **cur = reinterpret_cast<uint8_t **>(raw + kNVMTLStorageKernelCmdCurOff);
-        auto **end = reinterpret_cast<uint8_t **>(raw + kNVMTLStorageKernelCmdEndOff);
-        const auto fits = [&] { return *cur && *end >= *cur && static_cast<size_t>(*end - *cur) >= size; };
+    } else if ([self respondsToSelector:@selector(getCurrentKernelCommandBufferPointer:end:)] &&
+               [self respondsToSelector:@selector(setCurrentKernelCommandBufferPointer:)]) {
+        void *curPtr = nullptr;
+        void *endPtr = nullptr;
+        [self getCurrentKernelCommandBufferPointer:&curPtr end:&endPtr];
+        const auto fits = [&] {
+            return curPtr &&
+                   endPtr >= curPtr &&
+                   static_cast<size_t>(static_cast<uint8_t *>(endPtr) - static_cast<uint8_t *>(curPtr)) >= size;
+        };
         if (!fits()) {
-            if (auto grow = nvmtl_get_abi()->growKernelCommandBuffer) {
-                grow(storage, static_cast<uint32_t>(size < 1024u ? 1024u : size));
+            const NSUInteger growBytes = static_cast<NSUInteger>(size < 1024u ? 1024u : size);
+            if ([self respondsToSelector:@selector(growKernelCommandBuffer:)]) {
+                [self growKernelCommandBuffer:growBytes];
+            } else if (auto grow = nvmtl_get_abi()->growKernelCommandBuffer) {
+                grow(storage, static_cast<uint32_t>(growBytes));
             }
+            [self getCurrentKernelCommandBufferPointer:&curPtr end:&endPtr];
         }
         if (fits()) {
-            dst = *cur;
-            *cur += size;
+            dst = static_cast<uint8_t *>(curPtr);
+            [self setCurrentKernelCommandBufferPointer:dst + size];
         }
     }
     if (!dst) {
@@ -1106,7 +1135,7 @@ static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
     memcpy(dst, bytes, size);
     uint8_t *start = nullptr;
     uint8_t *cur = nullptr;
-    [self getPacketStart:&start current:&cur storage:storage];
+    [self getPacketStart:&start current:&cur];
     if (!start || !cur || dst < start || cur < dst || static_cast<size_t>(cur - dst) < size) {
         _pbOverflowError = YES;
         return;
@@ -1131,7 +1160,7 @@ static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
         [_retainedObjects addObject:rawResource];
     }
     const uint32_t access = (op == NVMTL_SYNC_OP_SYS_TO_VID) ? kNVMTLResAccessWrite : kNVMTLResAccessRead;
-    [self addResourceToActiveSegment:rawResource storage:storage access:access];
+    [self addResourceToActiveSegment:rawResource access:access];
     const uint32_t resId = extractResourceId(rawResource);
     if (resId == 0u) {
         _pbOverflowError = YES;
@@ -1213,7 +1242,7 @@ static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
             _pbOverflowError = YES;
             return;
         }
-        [self addResourceToActiveSegment:descriptors storage:storage access:kNVMTLResAccessRead];
+        [self addResourceToActiveSegment:descriptors access:kNVMTLResAccessRead];
         if (!descriptors.isBar1Vram) {
             _needSysmemRead = YES;
         }
@@ -1223,7 +1252,7 @@ static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
                 _pbOverflowError = YES;
                 return;
             }
-            [self addResourceToActiveSegment:slm.buffer storage:storage access:kNVMTLResAccessWrite];
+            [self addResourceToActiveSegment:slm.buffer access:kNVMTLResAccessWrite];
         }
         prologue = [self allocTransientBytes:8192u align:256u];
         if (!prologue.valid || _pbOverflowError) {
@@ -1265,7 +1294,7 @@ static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
     }
     uint8_t *start = nullptr;
     uint8_t *cur = nullptr;
-    [self getPacketStart:&start current:&cur storage:storage];
+    [self getPacketStart:&start current:&cur];
     if (!start || !cur || cur <= start || !validatePendingPackets(start, static_cast<size_t>(cur - start), _packets)) {
         return NO;
     }
@@ -1460,7 +1489,9 @@ static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
 - (void)commitEncoder {
     [self flushPendingGpfifoToStorage];
     [self finishActiveSegmentWithStorage:resolveCmdBufStorage(self)];
-    [super commitEncoder];
+    if ([MTLIOAccelCommandBuffer instancesRespondToSelector:_cmd]) {
+        [super commitEncoder];
+    }
 }
 
 - (void)encodeSignalEvent:(id<MTLEvent>)event value:(uint64_t)value {
@@ -1481,14 +1512,20 @@ static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
     [self flushPendingGpfifoToStorage];
     [self finishActiveSegmentWithStorage:resolveCmdBufStorage(self)];
     _computeHazardState.resetAll();
-    [super encodeWaitForEvent:event value:value timeout:timeout];
+    if ([MTLIOAccelCommandBuffer instancesRespondToSelector:_cmd]) {
+        [super encodeWaitForEvent:event value:value timeout:timeout];
+    } else {
+        [super encodeWaitForEvent:event value:value];
+    }
 }
 
 - (void)encodeConditionalAbortEvent:(id<MTLEvent>)event {
     [self flushPendingGpfifoToStorage];
     [self finishActiveSegmentWithStorage:resolveCmdBufStorage(self)];
     _computeHazardState.resetAll();
-    [super encodeConditionalAbortEvent:event];
+    if ([MTLIOAccelCommandBuffer instancesRespondToSelector:_cmd]) {
+        [super encodeConditionalAbortEvent:event];
+    }
 }
 
 - (void)presentDrawable:(id<MTLDrawable>)drawable {
@@ -1502,7 +1539,11 @@ static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
 - (void)commitAndReset {
     [self flushPendingGpfifoToStorage];
     [self finishActiveSegmentWithStorage:resolveCmdBufStorage(self)];
-    [super commitAndReset];
+    if ([MTLIOAccelCommandBuffer instancesRespondToSelector:_cmd]) {
+        [super commitAndReset];
+    } else {
+        [super commit];
+    }
 }
 
 - (void)commit {

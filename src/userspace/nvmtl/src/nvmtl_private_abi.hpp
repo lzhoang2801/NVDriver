@@ -15,6 +15,7 @@
 #import <objc/runtime.h>
 
 #include <dlfcn.h>
+#include <limits.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
@@ -143,20 +144,25 @@ typedef struct NVResourceInfoReturn {
 } NVResourceInfoReturn;
 static_assert(sizeof(NVResourceInfoReturn) == 0x30, "NVResourceInfoReturn must be 0x30 bytes");
 
-static constexpr size_t kNVMTLStorageKernelCmdStartOff = 0x28u;
-static constexpr size_t kNVMTLStorageKernelCmdCurOff = 0x30u;
-static constexpr size_t kNVMTLStorageKernelCmdEndOff = 0x38u;
-static constexpr size_t kNVMTLStorageResourceListOff = 0x70u;
-static constexpr size_t kNVMTLResourceInfoOff = 0x20u;
-static constexpr size_t kNVMTLResourcePrivateRefOff = 0x70u;
+// Matches IOAccelerator.framework IOAccelResourceInfo passed by value to IOAccelResourceListAddResource*.
+typedef struct NVIOAccelResourceInfo {
+    IOSurfaceRef iosurface;
+    uint64_t resourceSize : 56;
+    uint64_t iosurfaceField : 7;
+    uint64_t isRemote : 1;
+    uint32_t resourceID;
+    uint32_t reserved;
+} NVIOAccelResourceInfo;
+static_assert(sizeof(NVIOAccelResourceInfo) == 0x18, "NVIOAccelResourceInfo must be 0x18 bytes");
+static_assert(offsetof(NVIOAccelResourceInfo, resourceID) == 0x10,
+              "NVIOAccelResourceInfo::resourceID must be at +0x10");
 
 typedef void (*NVMTLStorageBeginSegFn)(MTLIOAccelCommandBufferStorage *, void *);
 typedef void (*NVMTLStorageEndSegFn)(MTLIOAccelCommandBufferStorage *);
 typedef void (*NVMTLStorageGrowKCmdFn)(MTLIOAccelCommandBufferStorage *, uint32_t);
 typedef void (*NVMTLStorageGetSegListFn)(MTLIOAccelCommandBufferStorage *, void **, void **, void **);
 typedef void (*NVMTLStorageGrowSegListFn)(MTLIOAccelCommandBufferStorage *);
-// IOAccelResourceListAddResource* takes (&storage->resourceList, &res->_res.info, usage).
-typedef int32_t (*NVIOAccelResListAddFn)(void *, void *, uint32_t);
+typedef int32_t (*NVIOAccelResListAddFn)(void *, const NVIOAccelResourceInfo *, uint32_t);
 typedef uint64_t (*NVIOAccelResGpuVaFn)(IOAccelResourceRef);
 typedef void *(*NVIOAccelResDataBytesFn)(IOAccelResourceRef);
 typedef uint64_t (*NVIOAccelResDataSizeFn)(IOAccelResourceRef);
@@ -185,22 +191,15 @@ struct NVMTLDynamicABI {
     NVIOAccelResDirtyVendorFn resourceDirtyVendorCommand;
     NVIOAccelResGetInfoFn resourceGetInfo;
 
-    ptrdiff_t ivarCmdBufStorage;
-    ptrdiff_t ivarDeviceRef;
-    ptrdiff_t ivarSharedRef;
     ptrdiff_t ivarSegmentByteThreshold;
     ptrdiff_t ivarLimitsMaxComputeTgMem;
-    ptrdiff_t ivarResourceRes;
     ptrdiff_t ivarHeapResource;
     bool initialized;
 };
 
-static inline ptrdiff_t nvmtl_find_struct_u32_field(Ivar iv, const char *fieldName) {
-    if (!iv || !fieldName) {
-        return -1;
-    }
-    const char *enc = ivar_getTypeEncoding(iv);
-    if (!enc || *enc != '{') {
+// Avoids NSGetSizeAndAlignment, which throws on ObjC bitfield encodings.
+static inline ptrdiff_t nvmtl_find_limits_u32_field(const char *enc, const char *fieldName) {
+    if (!enc || !fieldName || *enc != '{') {
         return -1;
     }
     const char *p = strchr(enc, '=');
@@ -220,21 +219,59 @@ static inline ptrdiff_t nvmtl_find_struct_u32_field(Ivar iv, const char *fieldNa
             return -1;
         }
         p = nameEnd + 1;
-        NSUInteger fieldSize = 0u;
-        NSUInteger fieldAlign = 0u;
-        const char *next = NSGetSizeAndAlignment(p, &fieldSize, &fieldAlign);
-        if (!next || next == p || fieldAlign == 0u) {
+        while (*p == 'r' || *p == 'n' || *p == 'N' || *p == 'o' || *p == 'O' || *p == 'R' || *p == 'V' || *p == 'A') {
+            ++p;
+        }
+        size_t sz = 0u;
+        size_t al = 0u;
+        const char code = *p;
+        switch (code) {
+        case 'c':
+        case 'C':
+        case 'B':
+            sz = al = 1u;
+            ++p;
+            break;
+        case 's':
+        case 'S':
+            sz = al = 2u;
+            ++p;
+            break;
+        case 'i':
+        case 'I':
+        case 'l':
+        case 'L':
+        case 'f':
+            sz = al = 4u;
+            ++p;
+            break;
+        case 'q':
+        case 'Q':
+        case 'd':
+        case '*':
+        case '#':
+        case ':':
+            sz = al = 8u;
+            ++p;
+            break;
+        default:
             return -1;
         }
-        offset = (offset + fieldAlign - 1u) & ~(fieldAlign - 1u);
+        if (offset > SIZE_MAX - (al - 1u)) {
+            return -1;
+        }
+        offset = (offset + al - 1u) & ~(al - 1u);
         if (static_cast<size_t>(nameEnd - nameStart) == targetLen &&
             memcmp(nameStart, fieldName, targetLen) == 0 &&
-            fieldSize == sizeof(uint32_t) &&
-            *p == 'I') {
-            return ivar_getOffset(iv) + static_cast<ptrdiff_t>(offset);
+            sz == sizeof(uint32_t) &&
+            code == 'I' &&
+            offset <= static_cast<size_t>(PTRDIFF_MAX)) {
+            return static_cast<ptrdiff_t>(offset);
         }
-        offset += fieldSize;
-        p = next;
+        if (offset > SIZE_MAX - sz) {
+            return -1;
+        }
+        offset += sz;
     }
     return -1;
 }
@@ -281,32 +318,12 @@ static inline const NVMTLDynamicABI *nvmtl_get_abi(void) {
             reinterpret_cast<NVIOAccelResDirtyVendorFn>(dlsym(ioaScope, "IOAccelResourceDirtyVendorCommand"));
         gAbi.resourceGetInfo = reinterpret_cast<NVIOAccelResGetInfoFn>(dlsym(ioaScope, "IOAccelResourceGetInfo"));
 
-        // Resolve private ivar offsets dynamically so layout shifts across OS releases remain safe.
-        gAbi.ivarCmdBufStorage = -1;
-        gAbi.ivarDeviceRef = -1;
-        gAbi.ivarSharedRef = -1;
         gAbi.ivarSegmentByteThreshold = -1;
         gAbi.ivarLimitsMaxComputeTgMem = -1;
-        gAbi.ivarResourceRes = -1;
         gAbi.ivarHeapResource = -1;
 
-        Class clsCmdBuf = objc_lookUpClass("MTLIOAccelCommandBuffer");
-        if (clsCmdBuf) {
-            Ivar iv = class_getInstanceVariable(clsCmdBuf, "_storage");
-            if (iv) {
-                gAbi.ivarCmdBufStorage = ivar_getOffset(iv);
-            }
-        }
         Class clsDev = objc_lookUpClass("MTLIOAccelDevice");
         if (clsDev) {
-            Ivar iv = class_getInstanceVariable(clsDev, "_deviceRef");
-            if (iv) {
-                gAbi.ivarDeviceRef = ivar_getOffset(iv);
-            }
-            Ivar ivs = class_getInstanceVariable(clsDev, "_sharedRef");
-            if (ivs) {
-                gAbi.ivarSharedRef = ivar_getOffset(ivs);
-            }
             Ivar ivt = class_getInstanceVariable(clsDev, "_segmentByteThreshold");
             if (ivt) {
                 gAbi.ivarSegmentByteThreshold = ivar_getOffset(ivt);
@@ -315,13 +332,12 @@ static inline const NVMTLDynamicABI *nvmtl_get_abi(void) {
         Class clsBaseDev = objc_lookUpClass("_MTLDevice");
         if (clsBaseDev) {
             Ivar ivl = class_getInstanceVariable(clsBaseDev, "_limits");
-            gAbi.ivarLimitsMaxComputeTgMem = nvmtl_find_struct_u32_field(ivl, "maxComputeThreadgroupMemory");
-        }
-        Class clsRes = objc_lookUpClass("MTLIOAccelResource");
-        if (clsRes) {
-            Ivar iv = class_getInstanceVariable(clsRes, "_res");
-            if (iv) {
-                gAbi.ivarResourceRes = ivar_getOffset(iv);
+            if (ivl) {
+                const ptrdiff_t fieldOff =
+                    nvmtl_find_limits_u32_field(ivar_getTypeEncoding(ivl), "maxComputeThreadgroupMemory");
+                if (fieldOff >= 0) {
+                    gAbi.ivarLimitsMaxComputeTgMem = ivar_getOffset(ivl) + fieldOff;
+                }
             }
         }
         Class clsHeap = objc_lookUpClass("MTLIOAccelHeap");
@@ -404,13 +420,19 @@ static inline const NVMTLDynamicABI *nvmtl_get_abi(void) {
 - (void)getCurrentKernelCommandBufferStart:(void *_Nullable *_Nullable)start
                                    current:(void *_Nullable *_Nullable)current
                                        end:(void *_Nullable *_Nullable)end;
+- (void)getCurrentKernelCommandBufferPointer:(void *_Nullable *_Nullable)current end:(void *_Nullable *_Nullable)end;
 - (void)setCurrentKernelCommandBufferPointer:(void *)current;
 - (nullable void *)_reserveKernelCommandBufferSpace:(NSUInteger)size;
 - (void)growKernelCommandBuffer:(NSUInteger)size;
+- (void)getSegmentListPointerStart:(void *_Nullable *_Nullable)start
+                           current:(void *_Nullable *_Nullable)current
+                               end:(void *_Nullable *_Nullable)end;
+- (void)growSegmentList;
 - (void)beginSegment:(void *)kernelCommandPtr;
 - (void)endCurrentSegment;
 - (nullable void *)akResourceList;
 - (nullable void *)akPrivateResourceList;
+- (nullable void *)ioAccelResourceList;
 - (nullable MTLIOAccelCommandBufferStorage *)commandBufferStorage;
 @property(readonly) id device;
 @property(readonly) id commandQueue;
@@ -427,7 +449,9 @@ static inline const NVMTLDynamicABI *nvmtl_get_abi(void) {
 - (nullable void *)virtualAddress;
 - (uint64_t)gpuAddress;
 - (NSUInteger)allocatedSize;
-- (uint64_t)resourceID;
+- (uint64_t)resourceSize;
+- (uint32_t)resourceID;
+- (nullable IOSurfaceRef)iosurface;
 - (BOOL)isWriteComplete;
 - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state;
 @property(readonly) id device;
@@ -706,5 +730,12 @@ typedef struct {
 - (BOOL)serializeToURL:(NSURL *)url error:(NSError *_Nullable *_Nullable)error;
 - (BOOL)serializeToURL:(NSURL *)url options:(NSUInteger)options error:(NSError *_Nullable *_Nullable)error;
 @end
+
+static inline IOAccelResourceRef nvmtl_resolve_resource_ref(MTLIOAccelResource *res) {
+    if (!res || ![res respondsToSelector:@selector(resourceRef)]) {
+        return nullptr;
+    }
+    return [res resourceRef];
+}
 
 #endif

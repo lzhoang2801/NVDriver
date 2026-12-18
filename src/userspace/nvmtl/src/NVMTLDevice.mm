@@ -434,18 +434,28 @@ struct NVMTLComputeUpload {
     if (tdaCls) {
         id tda = [[tdaCls alloc] init];
         if (tda) {
-            reinterpret_cast<void (*)(id, SEL, uint32_t)>(objc_msgSend)(
-                tda, sel_registerName("setCpuType:"), 0x100004Eu);
-            reinterpret_cast<void (*)(id, SEL, uint32_t)>(objc_msgSend)(
-                tda, sel_registerName("setSubType:"), static_cast<uint32_t>(_hwInfo.sm));
-            struct {
-                uint16_t major;
-                uint8_t minor;
-                uint8_t update;
-            } ver {1u, 0u, 0u};
-            reinterpret_cast<void (*)(id, SEL, decltype(ver))>(objc_msgSend)(tda, sel_registerName("setVersion:"), ver);
-            reinterpret_cast<void (*)(id, SEL, uint64_t)>(objc_msgSend)(
-                tda, sel_registerName("setDriverVersion:"), 1ull);
+            SEL setCpuTypeSel = sel_registerName("setCpuType:");
+            if ([tda respondsToSelector:setCpuTypeSel]) {
+                reinterpret_cast<void (*)(id, SEL, uint32_t)>(objc_msgSend)(tda, setCpuTypeSel, 0x100004Eu);
+            }
+            SEL setSubTypeSel = sel_registerName("setSubType:");
+            if ([tda respondsToSelector:setSubTypeSel]) {
+                reinterpret_cast<void (*)(id, SEL, uint32_t)>(objc_msgSend)(
+                    tda, setSubTypeSel, static_cast<uint32_t>(_hwInfo.sm));
+            }
+            SEL setVersionSel = sel_registerName("setVersion:");
+            if ([tda respondsToSelector:setVersionSel]) {
+                struct {
+                    uint16_t major;
+                    uint8_t minor;
+                    uint8_t update;
+                } ver {1u, 0u, 0u};
+                reinterpret_cast<void (*)(id, SEL, decltype(ver))>(objc_msgSend)(tda, setVersionSel, ver);
+            }
+            SEL setDriverVersionSel = sel_registerName("setDriverVersion:");
+            if ([tda respondsToSelector:setDriverVersionSel]) {
+                reinterpret_cast<void (*)(id, SEL, uint64_t)>(objc_msgSend)(tda, setDriverVersionSel, 1ull);
+            }
             _targetDeviceArchitecture = tda;
         }
     }
@@ -522,24 +532,6 @@ struct NVMTLComputeUpload {
     return self;
 }
 
-static IOAccelResourceRef resolveDeviceResourceRef(MTLIOAccelResource *res) {
-    if (!res) {
-        return nullptr;
-    }
-    if ([res respondsToSelector:@selector(resourceRef)]) {
-        IOAccelResourceRef ref = [res resourceRef];
-        if (ref) {
-            return ref;
-        }
-    }
-    const NVMTLDynamicABI *abi = nvmtl_get_abi();
-    if (abi->ivarResourceRes >= 0) {
-        const uint8_t *raw = reinterpret_cast<const uint8_t *>((__bridge const void *)res);
-        return *reinterpret_cast<const IOAccelResourceRef *>(raw + abi->ivarResourceRes + kNVMTLResourcePrivateRefOff);
-    }
-    return nullptr;
-}
-
 - (BOOL)ensureDirtyRingReady {
     if (_dirtyRingReady.load(std::memory_order_acquire)) {
         return YES;
@@ -552,14 +544,7 @@ static IOAccelResourceRef resolveDeviceResourceRef(MTLIOAccelResource *res) {
     if (_dirtyRingReady.load(std::memory_order_relaxed)) {
         return YES;
     }
-    IOAccelSharedRef sr = nullptr;
-    if ([self respondsToSelector:@selector(sharedRef)]) {
-        sr = [self sharedRef];
-    }
-    if (!sr && abi->ivarSharedRef >= 0) {
-        const uint8_t *raw = reinterpret_cast<const uint8_t *>((__bridge const void *)self);
-        sr = *reinterpret_cast<const IOAccelSharedRef *>(raw + abi->ivarSharedRef);
-    }
+    IOAccelSharedRef sr = [self respondsToSelector:@selector(sharedRef)] ? [self sharedRef] : nullptr;
     if (!sr) {
         return NO;
     }
@@ -581,7 +566,7 @@ static IOAccelResourceRef resolveDeviceResourceRef(MTLIOAccelResource *res) {
         return;
     }
     const NVMTLDynamicABI *abi = nvmtl_get_abi();
-    IOAccelResourceRef resRef = resolveDeviceResourceRef(resource);
+    IOAccelResourceRef resRef = nvmtl_resolve_resource_ref(resource);
     if (!resRef || !abi->resourceDirtyBufferRange) {
         return;
     }
@@ -596,7 +581,7 @@ static IOAccelResourceRef resolveDeviceResourceRef(MTLIOAccelResource *res) {
         return;
     }
     const NVMTLDynamicABI *abi = nvmtl_get_abi();
-    IOAccelResourceRef resRef = resolveDeviceResourceRef(resource);
+    IOAccelResourceRef resRef = nvmtl_resolve_resource_ref(resource);
     if (!resRef || !abi->resourceDirtyFaceLevels) {
         return;
     }
@@ -611,7 +596,7 @@ static IOAccelResourceRef resolveDeviceResourceRef(MTLIOAccelResource *res) {
         return;
     }
     const NVMTLDynamicABI *abi = nvmtl_get_abi();
-    IOAccelResourceRef resRef = resolveDeviceResourceRef(resource);
+    IOAccelResourceRef resRef = nvmtl_resolve_resource_ref(resource);
     if (!resRef || !abi->resourceDirtyVendorCommand) {
         return;
     }
@@ -1990,7 +1975,7 @@ static bool copySurfaceRows(IOSurfaceRef surface,
     return MTLSizeMake(1024u, 1024u, 64u);
 }
 - (NSUInteger)maxBufferLength {
-    NSUInteger superMax = [super maxBufferLength];
+    NSUInteger superMax = [MTLIOAccelDevice instancesRespondToSelector:_cmd] ? [super maxBufferLength] : 0u;
     return superMax ? superMax : static_cast<NSUInteger>(1024ull * 1024ull * 1024ull);
 }
 - (NSUInteger)minimumLinearTextureAlignmentForPixelFormat:(MTLPixelFormat)format {
@@ -2232,20 +2217,25 @@ static bool copySurfaceRows(IOSurfaceRef surface,
     if (!descriptor || (descriptor.resourceOptions & MTLResourceStorageModeMask) == MTLResourceStorageModeMemoryless) {
         return nil;
     }
-    if (descriptor.iosurface) {
-        return [self newBufferWithIOSurface:descriptor.iosurface];
+    IOSurfaceRef surface = [descriptor respondsToSelector:@selector(iosurface)] ? descriptor.iosurface : nullptr;
+    if (surface) {
+        return [self newBufferWithIOSurface:surface];
     }
-    if (!descriptor.noCopy && !descriptor.deallocator) {
-        return [self newOwnedBufferWithLength:descriptor.length
-                                      options:descriptor.resourceOptions
-                                        bytes:descriptor.contents];
+    const BOOL noCopy = [descriptor respondsToSelector:@selector(noCopy)] ? descriptor.noCopy : NO;
+    void (^deallocator)(void *, NSUInteger) = nil;
+    if ([descriptor respondsToSelector:@selector(deallocator)]) {
+        deallocator = descriptor.deallocator;
+    }
+    void *contents = [descriptor respondsToSelector:@selector(contents)] ? descriptor.contents : nullptr;
+    if (!noCopy && !deallocator) {
+        return [self newOwnedBufferWithLength:descriptor.length options:descriptor.resourceOptions bytes:contents];
     }
     return static_cast<id<MTLBuffer>>([[NVMTLBuffer alloc] initWithDevice:self
                                                                    length:descriptor.length
                                                                   options:descriptor.resourceOptions
-                                                                    bytes:descriptor.contents
-                                                                   noCopy:descriptor.noCopy
-                                                              deallocator:descriptor.deallocator]);
+                                                                    bytes:contents
+                                                                   noCopy:noCopy
+                                                              deallocator:deallocator]);
 }
 
 - (nullable id<MTLBuffer>)newBufferWithIOSurface:(IOSurfaceRef)iosurface {
