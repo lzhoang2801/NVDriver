@@ -720,6 +720,8 @@ bool nvmtl_emit_compute_barrier(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb);
 bool nvmtl_emit_compute_barrier_scoped(
     const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, bool flush_data, bool inv_data, bool inv_tex, bool inv_const);
 
+bool nvmtl_emit_compute_wfi(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, bool inv_const);
+
 bool nvmtl_emit_copy_barrier(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb);
 
 bool nvmtl_emit_render_pass_begin(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, const NVMTLRenderPassDesc *rp);

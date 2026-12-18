@@ -608,6 +608,7 @@ struct NVMTLLinearShadowLayout {
 @property(nonatomic, readonly) BOOL isDualBackedManaged;
 @property(nonatomic, readonly) BOOL isCompressedVram;
 @property(nonatomic, readonly, nullable) NVMTLHeap *parentHeap;
+@property(nonatomic, readonly) BOOL isPooledTexture;
 @property(nonatomic, readonly) NSUInteger heapOffset;
 @property(nonatomic, readonly) NVMTLTexture *rootTexture;
 @property(nonatomic, readonly, nullable) void *mappedCpuBase;

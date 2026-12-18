@@ -584,6 +584,9 @@ uint64_t nvmtlSubRectBackingKey(NVMTLTexture *root) {
     if (root.subRectBackingGpuVa != 0ull) {
         return (2ull << 62) | (root.subRectBackingGpuVa & ((1ull << 62) - 1ull));
     }
+    if (root.isPooledTexture && root.textureGpuVa != 0ull) {
+        return (3ull << 62) | (root.textureGpuVa & ((1ull << 62) - 1ull));
+    }
     return reinterpret_cast<uintptr_t>((__bridge const void *)root);
 }
 
@@ -837,7 +840,8 @@ static constexpr uint32_t kNVMTLMaxPendingRtKeys = 16u;
     NVMTLTexture *tex = static_cast<NVMTLTexture *>(texture);
     NVMTLTexture *root = tex.rootTexture;
     const BOOL hasZeroSid = (root.surfaceRef != nullptr && IOSurfaceGetID(root.surfaceRef) == 0u);
-    if (root.parentHeap || root.backingBuffer || hasZeroSid) {
+    const BOOL isUserHeapTex = (root.parentHeap != nil && !root.isPooledTexture);
+    if (isUserHeapTex || root.backingBuffer || hasZeroSid) {
         const BOOL flushed = [self flushPendingRenderBarrierIfNeeded];
         _pendingRtHazardUnknown = YES;
         return flushed;

@@ -1186,8 +1186,9 @@ static void prepareRenderPassOnCommandBuffer(NVMTLDevice *dev,
             NVMTLTexture *tex = static_cast<NVMTLTexture *>(raw);
             NVMTLTexture *root = tex.rootTexture;
             const BOOL zeroSid = (root.surfaceRef != nullptr && IOSurfaceGetID(root.surfaceRef) == 0u);
+            const BOOL isUserHeapTex = (root.parentHeap != nil && !root.isPooledTexture);
             if (root.usesLinearShadow || root.subRectShadowTex || (root.hwLayout && root.hwLayout->is_linear) ||
-                isXrPixelFormat(tex.pixelFormat) || root.backingBuffer || root.parentHeap || zeroSid) {
+                isXrPixelFormat(tex.pixelFormat) || root.backingBuffer || isUserHeapTex || zeroSid) {
                 curUnknown = YES;
                 return;
             }
@@ -8862,7 +8863,7 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
                 savedChainLen = hz->gdqChainLen;
             } else {
                 // Write-after-read only needs prior dispatches to finish reading before overwriting (no L1/L2 flush).
-                nvmtl_emit_compute_barrier_scoped(_nvDevice.hwInfo, pb, true, false, false, hwCbufDirty);
+                nvmtl_emit_compute_wfi(_nvDevice.hwInfo, pb, hwCbufDirty);
                 hz->readBufRanges.clear();
                 hz->readTexRanges.clear();
                 hz->clearQmdChain();

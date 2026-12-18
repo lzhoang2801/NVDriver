@@ -1357,6 +1357,9 @@ static bool nvmtlTextureIsIdlePred(void *ctx) {
 - (nullable NVMTLHeap *)parentHeap {
     return _parentHeap;
 }
+- (BOOL)isPooledTexture {
+    return _isPooledTexture;
+}
 - (NSUInteger)heapOffset {
     return _isPooledTexture ? 0u : _heapOffset;
 }
