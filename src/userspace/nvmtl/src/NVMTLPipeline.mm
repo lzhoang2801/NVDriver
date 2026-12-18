@@ -1134,7 +1134,9 @@ static NVAirShaderResult *compileFunctionToAirEx(NVMTLDevice *device,
                                                  BOOL nonuniform = NO,
                                                  BOOL openCL = NO,
                                                  uint8_t maxBufferAlign = 0u,
-                                                 BOOL disableUnwrittenRo = NO) {
+                                                 BOOL disableUnwrittenRo = NO,
+                                                 uint64_t openclWriteFmtBits = 0ull,
+                                                 BOOL openclInlineDispatch = NO) {
     if (!device || !fn) {
         return nullptr;
     }
@@ -1150,8 +1152,10 @@ static NVAirShaderResult *compileFunctionToAirEx(NVMTLDevice *device,
     opts.disable_smem_scratch = sNoSmemScratch;
     opts.nonuniform_dispatch = nonuniform;
     opts.opencl_mode = openCL;
+    opts.opencl_inline_dispatch = (openCL && openclInlineDispatch) ? true : false;
     opts.disable_unwritten_readonly_opt = disableUnwrittenRo ? true : false;
     opts.max_buffer_align = maxBufferAlign;
+    opts.opencl_write_fmt_bits = openCL ? openclWriteFmtBits : 0ull;
     opts.has_object_shader = hasObjectShader ? true : false;
     opts.prev_stage_outputs = prevStageOutputs;
     opts.num_prev_stage_outputs = numPrevStageOutputs;
@@ -1399,7 +1403,9 @@ static NVAirShaderResult *compileFunctionToAir(NVMTLDevice *device,
                                                BOOL openCL = NO,
                                                const uint16_t *_Nullable requiredSize = nullptr,
                                                uint8_t maxBufferAlign = 0u,
-                                               BOOL disableUnwrittenRo = NO) {
+                                               BOOL disableUnwrittenRo = NO,
+                                               uint64_t openclWriteFmtBits = 0ull,
+                                               BOOL openclInlineDispatch = NO) {
     return compileFunctionToAirEx(device,
                                   fn,
                                   linkedFunctions,
@@ -1419,7 +1425,9 @@ static NVAirShaderResult *compileFunctionToAir(NVMTLDevice *device,
                                   nonuniform,
                                   openCL,
                                   maxBufferAlign,
-                                  disableUnwrittenRo);
+                                  disableUnwrittenRo,
+                                  openclWriteFmtBits,
+                                  openclInlineDispatch);
 }
 
 static bool reflectionHasStorageWrites(const NVAirReflection &refl) {
@@ -3252,6 +3260,8 @@ static void buildComputeBindingSummary(const NVAirShaderResult *res, NVMTLComput
         }
     }
     out->unwrittenRoBufMask = res->reflection.unwritten_ro_buf_mask;
+    out->openclWriteImgMask = res->reflection.opencl_write_img_mask;
+    out->usesOpenclDispatch = res->reflection.uses_opencl_dispatch;
     const uint8_t nhw =
         res->reflection.num_hw_cbufs > NV_MAX_HW_CBUFS ? NV_MAX_HW_CBUFS : res->reflection.num_hw_cbufs;
     for (uint8_t hi = 0u; hi < nhw; ++hi) {
@@ -3329,6 +3339,17 @@ struct NVMTLComputeVariant {
     }
 };
 
+struct NVMTLClSpecKey {
+    uint64_t fmtBits;
+    uint32_t flags;
+    bool operator==(const NVMTLClSpecKey &o) const { return fmtBits == o.fmtBits && flags == o.flags; }
+};
+struct NVMTLClSpecKeyHash {
+    size_t operator()(const NVMTLClSpecKey &k) const {
+        return std::hash<uint64_t> {}(k.fmtBits) ^ (std::hash<uint32_t> {}(k.flags) * 0x9e3779b97f4a7c15ull);
+    }
+};
+
 @implementation NVMTLComputePipelineState {
     __weak NVMTLDevice *_nvDevice;
     NVMTLDevice *_ownedDevice;
@@ -3351,6 +3372,9 @@ struct NVMTLComputeVariant {
     uint64_t _lastWgKey;
     const NVMTLComputeVariant *_lastWgVar;
     std::unordered_map<uint64_t, std::unique_ptr<NVMTLComputeVariant>> _fixedWgVariants;
+    NVMTLClSpecKey _lastClSpecKey;
+    const NVMTLComputeVariant *_lastClSpecVar;
+    std::unordered_map<NVMTLClSpecKey, std::unique_ptr<NVMTLComputeVariant>, NVMTLClSpecKeyHash> _clSpecVariants;
     BOOL _disableHwCbufs;
     BOOL _openCL;
     uint64_t _icbTemplateGpuVa;
@@ -3556,6 +3580,29 @@ static bool computeVariantInlineSamplersMatch(const NVAirShaderResult *base, con
                    outCodeSlice:(NVMTLShaderCodeSlice *)outSlice
                 outShaderBuffer:(NVMTLBuffer *__autoreleasing _Nullable *_Nullable)outBuffer
               outBindingSummary:(const NVMTLComputeBindingSummary *_Nullable *_Nullable)outSummary {
+    return [self airResultForThreadsPerGroup:threads
+                                  nonuniform:nonuniform
+                                     partial:partial
+                              maxBufferAlign:maxBufferAlign
+                          disableUnwrittenRo:disableUnwrittenRo
+                          openclWriteFmtBits:0ull
+                        openclInlineDispatch:NO
+                                outCodeSlice:outSlice
+                             outShaderBuffer:outBuffer
+                           outBindingSummary:outSummary];
+}
+
+- (const NVAirShaderResult *_Nullable)
+    airResultForThreadsPerGroup:(MTLSize)threads
+                     nonuniform:(BOOL)nonuniform
+                        partial:(BOOL)partial
+                 maxBufferAlign:(uint8_t)maxBufferAlign
+             disableUnwrittenRo:(BOOL)disableUnwrittenRo
+             openclWriteFmtBits:(uint64_t)clWriteFmtBits
+           openclInlineDispatch:(BOOL)clInlineDispatch
+                   outCodeSlice:(NVMTLShaderCodeSlice *)outSlice
+                outShaderBuffer:(NVMTLBuffer *__autoreleasing _Nullable *_Nullable)outBuffer
+              outBindingSummary:(const NVMTLComputeBindingSummary *_Nullable *_Nullable)outSummary {
     if (!_airResult || !nvair_workgroup_fits(&_airResult->reflection, threads.width, threads.height, threads.depth)) {
         return nullptr;
     }
@@ -3567,7 +3614,64 @@ static bool computeVariantInlineSamplersMatch(const NVAirShaderResult *base, con
     const BOOL needNoUro =
         disableUnwrittenRo && !_disableHwCbufs && (_airResult->reflection.unwritten_ro_buf_mask != 0u);
     const NVMTLComputeVariant *variant = nullptr;
-    if (needNoUro) {
+    const BOOL wantClSpec =
+        _openCL && !_disableHwCbufs && _computeFunction != nil && (clInlineDispatch || clWriteFmtBits != 0ull);
+    if (wantClSpec) {
+        const uint32_t alignIdx = (normAlign == 0u) ? 0u : (normAlign == 4u ? 1u : 2u);
+        const NVMTLClSpecKey key {clWriteFmtBits,
+                                  (clInlineDispatch ? 1u : 0u) | (nonuniform ? 2u : 0u) | (needNoUro ? 4u : 0u) |
+                                      (alignIdx << 3u)};
+        std::lock_guard<std::mutex> lock(_unalignedLock);
+        if (_lastClSpecVar && _lastClSpecKey == key) {
+            if (_lastClSpecVar->result && _lastClSpecVar->slice.valid &&
+                totalThreads <= computeMaxThreadsForResult(_lastClSpecVar->result, [_nvDevice maxThreadgroupMemoryLength])) {
+                variant = _lastClSpecVar;
+            }
+        } else {
+            auto it = _clSpecVariants.find(key);
+            if (it == _clSpecVariants.end() && _clSpecVariants.size() < 16u) {
+                auto v = std::make_unique<NVMTLComputeVariant>();
+                v->attempted = true;
+                v->result = compileFunctionToAir(
+                    _nvDevice,
+                    _computeFunction,
+                    _linkedFunctions,
+                    _preloadedLibraries,
+                    nil,
+                    MTLPipelineOptionNone,
+                    static_cast<uint16_t>(_maxTotalThreadsPerThreadgroup),
+                    nullptr,
+                    nullptr,
+                    nil,
+                    _disableHwCbufs,
+                    nonuniform,
+                    YES,
+                    (!nonuniform && _airResult->reflection.has_fixed_workgroup_size)
+                        ? _airResult->reflection.workgroup_size
+                        : nullptr,
+                    normAlign,
+                    needNoUro,
+                    clWriteFmtBits,
+                    clInlineDispatch);
+                if (v->result && computeVariantInlineSamplersMatch(_airResult, v->result)) {
+                    v->slice = [_nvDevice uploadShaderResult:v->result includeSph:NO];
+                    if (v->slice.valid) {
+                        buildComputeBindingSummary(v->result, &v->bindings);
+                        v->buffer = v->slice.backingBuffer;
+                    }
+                }
+                it = _clSpecVariants.emplace(key, std::move(v)).first;
+            }
+            if (it != _clSpecVariants.end() && it->second && it->second->result && it->second->slice.valid) {
+                _lastClSpecKey = key;
+                _lastClSpecVar = it->second.get();
+                if (totalThreads <= computeMaxThreadsForResult(it->second->result, [_nvDevice maxThreadgroupMemoryLength])) {
+                    variant = it->second.get();
+                }
+            }
+        }
+    }
+    if (!variant && needNoUro) {
         const uint32_t alignIdx = (normAlign == 0u) ? 0u : (normAlign == 4u ? 1u : 2u);
         std::lock_guard<std::mutex> lock(_unalignedLock);
         NVMTLComputeVariant &avar = _aliasedRo[(nonuniform ? 3u : 0u) + alignIdx];
@@ -3608,7 +3712,7 @@ static bool computeVariantInlineSamplersMatch(const NVAirShaderResult *base, con
             return nullptr;
         }
         variant = &avar;
-    } else if (normAlign != 0u) {
+    } else if (!variant && normAlign != 0u) {
         std::lock_guard<std::mutex> lock(_unalignedLock);
         NVMTLComputeVariant &uvar = _unaligned[(nonuniform ? 2u : 0u) | (normAlign == 1u ? 1u : 0u)];
         if (!uvar.attempted) {
@@ -3648,7 +3752,7 @@ static bool computeVariantInlineSamplersMatch(const NVAirShaderResult *base, con
             return nullptr;
         }
         variant = &uvar;
-    } else if (!nonuniform && !partial &&
+    } else if (!variant && !nonuniform && !partial &&
                !_airResult->reflection.has_fixed_workgroup_size &&
                _computeFunction != nil &&
                totalThreads >= 32u &&

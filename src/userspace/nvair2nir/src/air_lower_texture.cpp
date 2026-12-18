@@ -177,13 +177,38 @@ void AirToNirConverter::lower_texture_call(const AirInst &inst, const std::strin
         }
         nir_def *val4 = resize_vec(&b, val, 4);
         if (opts && opts->opencl_mode) {
-            constexpr uint32_t clRA = 0x10b3, clUNorm8 = 0x10d2, clUNorm16 = 0x10d3, clHalf = 0x10dd;
-            nir_def *order = opencl_channel(inst.operands[1], true);
-            // The formatted store applies the view permutation, except for RA backed by RG.
-            constexpr unsigned raChannels[] {0, 3, 2, 1};
-            nir_def *ra = nir_swizzle(&b, val4, raChannels, 4);
-            val4 = nir_bcsel(&b, nir_ieq_imm(&b, order, clRA), ra, val4);
-            if (val_fp) {
+            uint8_t fmt_code = NVAIR_CL_IMG_FMT_GENERIC;
+            if (auto hit = handle_tex_slot.find(inst.operands[1]); hit != handle_tex_slot.end() && hit->second < 16u) {
+                refl.opencl_write_img_mask |= static_cast<uint16_t>(1u << hit->second);
+                fmt_code = static_cast<uint8_t>((opts->opencl_write_fmt_bits >> (hit->second * 4u)) & 0xfu);
+            }
+            if (fmt_code == NVAIR_CL_IMG_FMT_PASSTHROUGH || !val_fp) {
+                if (fmt_code == NVAIR_CL_IMG_FMT_GENERIC) {
+                    constexpr uint32_t clRA = 0x10b3;
+                    nir_def *order = opencl_channel(inst.operands[1], true);
+                    constexpr unsigned raChannels[] {0, 3, 2, 1};
+                    val4 = nir_bcsel(&b, nir_ieq_imm(&b, order, clRA), nir_swizzle(&b, val4, raChannels, 4), val4);
+                }
+            } else if (fmt_code == NVAIR_CL_IMG_FMT_UNORM8 || fmt_code == NVAIR_CL_IMG_FMT_UNORM16) {
+                const float scale_v = (fmt_code == NVAIR_CL_IMG_FMT_UNORM8) ? 255.0f : 65535.0f;
+                const uint32_t saved_fp = b.fp_math_ctrl;
+                b.fp_math_ctrl = nir_fp_no_fast_math;
+                nir_def *code = nir_fround_even(&b, nir_fmul_imm(&b, nir_fsat(&b, val4), scale_v));
+                // A quarter step stays inside the same code for both truncating and nearest UNORM stores.
+                val4 = nir_fsat(&b, nir_fmul_imm(&b, nir_fadd_imm(&b, code, 0.25f), 1.0f / scale_v));
+                b.fp_math_ctrl = saved_fp;
+            } else if (fmt_code == NVAIR_CL_IMG_FMT_HALF) {
+                const uint32_t saved_fp = b.fp_math_ctrl;
+                b.fp_math_ctrl = nir_fp_no_fast_math;
+                val4 = nir_f2f32(&b, nir_f2f16_rtne(&b, val4));
+                b.fp_math_ctrl = saved_fp;
+            } else {
+                constexpr uint32_t clRA = 0x10b3, clUNorm8 = 0x10d2, clUNorm16 = 0x10d3, clHalf = 0x10dd;
+                nir_def *order = opencl_channel(inst.operands[1], true);
+                // The formatted store applies the view permutation, except for RA backed by RG.
+                constexpr unsigned raChannels[] {0, 3, 2, 1};
+                nir_def *ra = nir_swizzle(&b, val4, raChannels, 4);
+                val4 = nir_bcsel(&b, nir_ieq_imm(&b, order, clRA), ra, val4);
                 nir_def *type = opencl_channel(inst.operands[1], false);
                 const uint32_t saved_fp = b.fp_math_ctrl;
                 b.fp_math_ctrl = nir_fp_no_fast_math;

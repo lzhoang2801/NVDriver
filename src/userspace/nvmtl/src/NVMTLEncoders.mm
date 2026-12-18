@@ -7925,6 +7925,40 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
     return true;
 }
 
+static uint8_t openclWriteFmtCode(MTLPixelFormat pf) {
+    switch (pf) {
+        case MTLPixelFormatR32Float:
+        case MTLPixelFormatRGBA32Float:
+        case MTLPixelFormatR8Uint:
+        case MTLPixelFormatR8Sint:
+        case MTLPixelFormatR16Uint:
+        case MTLPixelFormatR16Sint:
+        case MTLPixelFormatR32Uint:
+        case MTLPixelFormatR32Sint:
+        case MTLPixelFormatRGBA8Uint:
+        case MTLPixelFormatRGBA8Sint:
+        case MTLPixelFormatRGBA16Uint:
+        case MTLPixelFormatRGBA16Sint:
+        case MTLPixelFormatRGBA32Uint:
+        case MTLPixelFormatRGBA32Sint:
+            return NVAIR_CL_IMG_FMT_PASSTHROUGH;
+        case MTLPixelFormatR8Unorm:
+        case MTLPixelFormatA8Unorm:
+        case MTLPixelFormatRGBA8Unorm:
+        case MTLPixelFormatBGRA8Unorm:
+            return NVAIR_CL_IMG_FMT_UNORM8;
+        case MTLPixelFormatR16Unorm:
+        case MTLPixelFormatRGBA16Unorm:
+            return NVAIR_CL_IMG_FMT_UNORM16;
+        case MTLPixelFormatR16Float:
+        case MTLPixelFormatRGBA16Float:
+            return NVAIR_CL_IMG_FMT_HALF;
+        default:
+            // Keep RG* (shared by CL_RG and CL_RA) and all other formats generic.
+            return NVAIR_CL_IMG_FMT_GENERIC;
+    }
+}
+
 @implementation NVMTLComputeCommandEncoder {
     NVMTLCommandBuffer *_cmdBuf;
     NVMTLDevice *_nvDevice;
@@ -7941,6 +7975,8 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
     uint32_t _nvcKPLen;
     uint8_t _nvcCP[272];
     uint32_t _nvcCPLen;
+    uint32_t _clDispatchInline[4];
+    bool _clDispatchInlineValid;
     BOOL _nvcIn;
     uint32_t _boundBufMask;
     uint32_t _rawVaBufMask;
@@ -8045,6 +8081,9 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
     } else {
         _rawVaBufMask &= ~(1u << index);
     }
+    if (index == NVAIR_CL_DISPATCH_SLOT) {
+        _clDispatchInlineValid = false;
+    }
     _cbuf.buffers[index] = inSlot->cbufVa;
     _cbuf.buffer_sizes[index] = inSlot->cbufSize;
     _dirtyBufSlotsMask |= (1u << index);
@@ -8084,6 +8123,7 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
     memset(_tgMemLengths, 0, sizeof(_tgMemLengths));
     _nvcKPLen = 0u;
     _nvcCPLen = 0u;
+    _clDispatchInlineValid = false;
     _nvcIn = NO;
     return self;
 }
@@ -8151,6 +8191,9 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
     if (index >= NV_ROOT_CBUF_MAX_BUFFERS) {
         return;
     }
+    if (index == NVAIR_CL_DISPATCH_SLOT) {
+        _clDispatchInlineValid = false;
+    }
     if (index == 23u) {
         _nvcKPLen = 0u;
     } else if (index == 29u) {
@@ -8195,6 +8238,9 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
 - (void)setBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index {
     if (index >= NV_ROOT_CBUF_MAX_BUFFERS) {
         return;
+    }
+    if (index == NVAIR_CL_DISPATCH_SLOT) {
+        _clDispatchInlineValid = false;
     }
     if (index == 23u) {
         _nvcKPLen = 0u;
@@ -8300,6 +8346,14 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
     _rawVaBufMask &= ~(1u << index);
     _csBufBaseVa[index] = 0u;
     _csBufLen[index] = 0u;
+    if (index == NVAIR_CL_DISPATCH_SLOT) {
+        if (length >= sizeof(_clDispatchInline)) {
+            memcpy(_clDispatchInline, bytes, sizeof(_clDispatchInline));
+            _clDispatchInlineValid = true;
+        } else {
+            _clDispatchInlineValid = false;
+        }
+    }
     if (index == 23u) {
         if (length <= sizeof(_nvcKP)) {
             memcpy(_nvcKP, bytes, length);
@@ -8590,9 +8644,9 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
     }
     const NVMTLDispatchPlan plan(gridThreads, threadsPerGroup, groups);
     const NSUInteger totalTgThreads = threadsPerGroup.width * threadsPerGroup.height * threadsPerGroup.depth;
+    const NVMTLComputeBindingSummary *baseSum = _pipeline.bindingSummary;
     uint8_t reqBufAlign = 0u;
     {
-        const NVMTLComputeBindingSummary *baseSum = _pipeline.bindingSummary;
         const uint32_t allBufMask = _boundBufMask | _rawVaBufMask;
         uint32_t cm = (baseSum && baseSum->numBindings > 0u)
                           ? (allBufMask & baseSum->activeBufMask & ~baseSum->hwCbufOnlySlotMask)
@@ -8609,7 +8663,21 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
             }
         }
     }
-    const BOOL needDisableUnwrittenRo = [self computeHasUnwrittenRoOverlap:_pipeline.bindingSummary];
+    const BOOL needDisableUnwrittenRo = [self computeHasUnwrittenRoOverlap:baseSum];
+    uint64_t clWriteFmtBits = 0ull;
+    BOOL clInlineDispatch = NO;
+    if (_pipeline.isOpenCL && baseSum) {
+        uint32_t wmask = baseSum->openclWriteImgMask;
+        while (wmask != 0u) {
+            const uint32_t s = static_cast<uint32_t>(__builtin_ctz(wmask));
+            wmask &= wmask - 1u;
+            if ((_boundTexMask[0] & (1ull << s)) != 0ull && _csTexObjs[s] != nil) {
+                const uint8_t code = openclWriteFmtCode(_csTexObjs[s].pixelFormat);
+                clWriteFmtBits |= static_cast<uint64_t>(code) << (s * 4u);
+            }
+        }
+        clInlineDispatch = (_clDispatchInlineValid && baseSum->usesOpenclDispatch) ? YES : NO;
+    }
     NVMTLShaderCodeSlice slice {};
     NVMTLBuffer *shBuf = nil;
     const NVMTLComputeBindingSummary *summary = nullptr;
@@ -8618,6 +8686,8 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
                                                                   partial:(plan.partial ? YES : NO)
                                                            maxBufferAlign:reqBufAlign
                                                        disableUnwrittenRo:needDisableUnwrittenRo
+                                                       openclWriteFmtBits:clWriteFmtBits
+                                                     openclInlineDispatch:clInlineDispatch
                                                              outCodeSlice:&slice
                                                           outShaderBuffer:&shBuf
                                                         outBindingSummary:&summary];
@@ -8774,6 +8844,11 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
     const uint32_t tg0 = static_cast<uint32_t>(threadsPerGroup.width);
     const uint32_t tg1 = static_cast<uint32_t>(threadsPerGroup.height);
     const uint32_t tg2 = static_cast<uint32_t>(threadsPerGroup.depth);
+    if (_pipeline.isOpenCL && _clDispatchInlineValid &&
+        memcmp(_cbuf.sample_masks, _clDispatchInline, sizeof(_clDispatchInline)) != 0) {
+        memcpy(_cbuf.sample_masks, _clDispatchInline, sizeof(_clDispatchInline));
+        _cbufDirty = true;
+    }
     if (_cbuf.rodata_va != slice.rodataGpuVa ||
         _cbuf.grid_groups[0] != gg0 || _cbuf.grid_groups[1] != gg1 || _cbuf.grid_groups[2] != gg2 ||
         _cbuf.grid_threads[0] != gt0 || _cbuf.grid_threads[1] != gt1 || _cbuf.grid_threads[2] != gt2 ||
@@ -9844,6 +9919,9 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
     if (index >= NV_ROOT_CBUF_MAX_BUFFERS) {
         return;
     }
+    if (index == NVAIR_CL_DISPATCH_SLOT) {
+        _clDispatchInlineValid = false;
+    }
     if (index == 23u) {
         _nvcKPLen = 0u;
     } else if (index == 29u) {
@@ -10000,6 +10078,7 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
     }
     _boundBufMask = 0u;
     _rawVaBufMask = 0u;
+    _clDispatchInlineValid = false;
     for (uint32_t word = 0u; word < 2u; ++word) {
         for (uint64_t mask = _boundTexMask[word]; mask != 0ull; mask &= mask - 1ull) {
             const uint32_t bit = static_cast<uint32_t>(__builtin_ctzll(mask));
