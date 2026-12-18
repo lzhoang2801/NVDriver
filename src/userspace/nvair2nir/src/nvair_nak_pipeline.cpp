@@ -926,8 +926,11 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
     NVAirStatus preflight_err_st = NVAIR_OK;
     std::string preflight_err_msg;
 
-    auto scan_root_cbuf_used_bufs = [](nir_shader *s) -> uint32_t {
+    auto scan_root_cbuf_used_bufs = [](nir_shader *s, bool *out_uses_base_draw = nullptr) -> uint32_t {
         uint32_t used = 0u;
+        if (out_uses_base_draw) {
+            *out_uses_base_draw = false;
+        }
         nir_foreach_function_impl(impl, s) {
             nir_foreach_block(block, impl) {
                 nir_foreach_instr(instr, block) {
@@ -941,17 +944,29 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
                         continue;
                     }
                     if (!nir_src_is_const(intrin->src[0])) {
+                        if (out_uses_base_draw) {
+                            *out_uses_base_draw = true;
+                        }
                         return 0xffffffffu;
                     }
                     if (nir_src_as_uint(intrin->src[0]) != NV_ROOT_CBUF_INDEX) {
                         continue;
                     }
                     if (!nir_src_is_const(intrin->src[1])) {
+                        if (out_uses_base_draw) {
+                            *out_uses_base_draw = true;
+                        }
                         return 0xffffffffu;
                     }
                     const uint64_t off64 = nir_src_as_uint(intrin->src[1]) +
                                            static_cast<uint64_t>(
                                                nir_intrinsic_has_base(intrin) ? nir_intrinsic_base(intrin) : 0);
+                    const uint32_t raw_bytes = (intrin->num_components * intrin->def.bit_size + 7u) / 8u;
+                    const uint64_t end64 = off64 + (raw_bytes ? raw_bytes : 4u);
+                    if (out_uses_base_draw && off64 < NV_ROOT_CBUF_BASE_DRAW_OFFSET + 8u &&
+                        end64 > NV_ROOT_CBUF_BASE_DRAW_OFFSET) {
+                        *out_uses_base_draw = true;
+                    }
                     if (off64 >= NV_ROOT_CBUF_TEXTURES_OFFSET) {
                         continue;
                     }
@@ -1185,9 +1200,14 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
                                  uint32_t *out_root_buf_used = nullptr,
                                  uint32_t *stack_accesses = nullptr,
                                  bool split_stack = false,
-                                 uint64_t *out_same_pixel_tex_mask = nullptr) -> struct nak_shader_bin * {
+                                 uint64_t *out_same_pixel_tex_mask = nullptr,
+                                 std::vector<uint8_t> *out_rodata = nullptr,
+                                 bool *out_uses_base_draw = nullptr) -> struct nak_shader_bin * {
         if (out_root_buf_used) {
             *out_root_buf_used = 0xffffffffu;
+        }
+        if (out_uses_base_draw) {
+            *out_uses_base_draw = true;
         }
         if (out_same_pixel_tex_mask) {
             out_same_pixel_tex_mask[0] = 0ull;
@@ -1210,8 +1230,10 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
             cand->options = &custom_opts;
         }
 
+        std::vector<uint8_t> cand_rodata = rodata;
         nvair::ScratchLayoutInfo cand_scratch_layout = scratch_layout;
         nvair_opt_promote_scratch(cand, &cand_scratch_layout, pol.allow_partial_scratch_promote);
+        nvair_opt_promote_const_scratch_to_rodata(cand, &cand_scratch_layout, &cand_rodata);
 
         nir_function_impl *cimpl = nir_shader_get_entrypoint(cand);
         if (cimpl && !exec_list_is_empty(&cimpl->locals)) {
@@ -1277,6 +1299,10 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
         bool post_promote = false;
         if (cand->scratch_size > 0u &&
             nvair_opt_promote_scratch(cand, &cand_scratch_layout, pol.allow_partial_scratch_promote)) {
+            post_promote = true;
+        }
+        if (cand->scratch_size > 0u &&
+            nvair_opt_promote_const_scratch_to_rodata(cand, &cand_scratch_layout, &cand_rodata)) {
             post_promote = true;
         }
         if (cimpl && !exec_list_is_empty(&cimpl->locals)) {
@@ -1387,7 +1413,8 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
 
         auto finish_candidate = [&](nir_shader *cand,
                                     uint32_t *out_root_buf_used,
-                                    uint64_t *out_same_pixel_tex_mask) -> struct nak_shader_bin * {
+                                    uint64_t *out_same_pixel_tex_mask,
+                                    bool *out_base_draw) -> struct nak_shader_bin * {
 
         // Fold uniform tile addresses before subgroup ID becomes arithmetic on the local thread index.
         if (cand->info.stage == MESA_SHADER_COMPUTE &&
@@ -1425,8 +1452,11 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
             nir_opt_dce(cand);
         }
 
-        if (out_root_buf_used) {
-            *out_root_buf_used = scan_root_cbuf_used_bufs(cand);
+        if (out_root_buf_used || out_base_draw) {
+            const uint32_t rbu = scan_root_cbuf_used_bufs(cand, out_base_draw);
+            if (out_root_buf_used) {
+                *out_root_buf_used = rbu;
+            }
         }
         if (out_same_pixel_tex_mask) {
             scan_root_cbuf_same_pixel_tex_mask(cand, out_same_pixel_tex_mask);
@@ -1546,7 +1576,7 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
             if (nir_opt_load_store_vectorize(cand, &vec_opts)) {
                 nir_opt_dce(cand);
             }
-            nvair_opt_bounds_check_frag_global_loads(cand, rodata.size());
+            nvair_opt_bounds_check_frag_global_loads(cand, cand_rodata.size());
         }
 
         // Upstream nak_postprocess_nir's nir_lower_mem_access_bit_sizes does not cover
@@ -1567,14 +1597,17 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
         return out_bin;
         };
 
-        struct nak_shader_bin *final_bin = finish_candidate(cand, out_root_buf_used, out_same_pixel_tex_mask);
+        struct nak_shader_bin *final_bin =
+            finish_candidate(cand, out_root_buf_used, out_same_pixel_tex_mask, out_uses_base_draw);
         if (pre_ldsm_nir) {
             uint32_t base_rbu = out_root_buf_used ? *out_root_buf_used : 0xffffffffu;
+            bool base_bd = out_uses_base_draw ? *out_uses_base_draw : true;
             uint64_t base_sptm[2] = {0ull, 0ull};
             struct nak_shader_bin *base_bin = finish_candidate(
                 pre_ldsm_nir,
                 out_root_buf_used ? &base_rbu : nullptr,
-                out_same_pixel_tex_mask ? base_sptm : nullptr);
+                out_same_pixel_tex_mask ? base_sptm : nullptr,
+                out_uses_base_draw ? &base_bd : nullptr);
             ralloc_free(pre_ldsm_nir);
             // Keep LDSM.X2/X4 coalescing only when it preserves occupancy/registers/spills and
             // does not raise static cycles beyond the MIO issue savings (~20 loop-weighted cycles/op).
@@ -1600,11 +1633,17 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
                 if (out_root_buf_used) {
                     *out_root_buf_used = base_rbu;
                 }
+                if (out_uses_base_draw) {
+                    *out_uses_base_draw = base_bd;
+                }
                 if (out_same_pixel_tex_mask) {
                     out_same_pixel_tex_mask[0] = base_sptm[0];
                     out_same_pixel_tex_mask[1] = base_sptm[1];
                 }
             }
+        }
+        if (final_bin && out_rodata) {
+            *out_rodata = std::move(cand_rodata);
         }
         return final_bin;
     };
@@ -1612,9 +1651,11 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
     std::string nir_dump;
     uint16_t smem_scratch_per_thread = 0u;
     uint32_t root_buf_used_mask = 0xffffffffu;
+    bool uses_base_draw = true;
     uint64_t same_pixel_tex_mask[2] = {0ull, 0ull};
     uint32_t stack_accesses = 0u;
     nvair::FixedCbufReads reads {};
+    std::vector<uint8_t> chosen_rodata;
     const CompilePolicy primary_pol {true, 8u, true, 0u, false};
     struct nak_shader_bin *bin = compile_candidate(nir,
                                                    primary_pol,
@@ -1625,7 +1666,9 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
                                                    &root_buf_used_mask,
                                                    &stack_accesses,
                                                    false,
-                                                   same_pixel_tex_mask);
+                                                   same_pixel_tex_mask,
+                                                   &chosen_rodata,
+                                                   &uses_base_draw);
     ralloc_free(nir);
 
     // Multi-generation occupancy, spill, and L1I cost model:
@@ -1682,7 +1725,9 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
             }
             uint16_t alt_smem_scratch = 0u;
             uint32_t alt_root_buf_used = 0xffffffffu;
+            bool alt_uses_base_draw = true;
             uint64_t alt_same_pixel_tex_mask[2] = {0ull, 0ull};
+            std::vector<uint8_t> alt_rodata;
             nvair::FixedCbufReads alt_reads {};
             struct nak_shader_bin *alt_bin = compile_candidate(cand,
                                                                tiers[ti],
@@ -1693,7 +1738,9 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
                                                                &alt_root_buf_used,
                                                                nullptr,
                                                                false,
-                                                               alt_same_pixel_tex_mask);
+                                                               alt_same_pixel_tex_mask,
+                                                               &alt_rodata,
+                                                               &alt_uses_base_draw);
             ralloc_free(cand);
             if (!alt_bin) {
                 continue;
@@ -1732,6 +1779,8 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
                 reads = alt_reads;
                 smem_scratch_per_thread = alt_smem_scratch;
                 root_buf_used_mask = alt_root_buf_used;
+                uses_base_draw = alt_uses_base_draw;
+                chosen_rodata = std::move(alt_rodata);
                 same_pixel_tex_mask[0] = alt_same_pixel_tex_mask[0];
                 same_pixel_tex_mask[1] = alt_same_pixel_tex_mask[1];
             } else {
@@ -1774,7 +1823,9 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
                 uint32_t split_accesses = 0u;
                 uint16_t split_frame = 0u;
                 uint32_t split_root_buf_used = 0xffffffffu;
+                bool split_uses_base_draw = true;
                 uint64_t split_same_pixel_tex_mask[2] = {0ull, 0ull};
+                std::vector<uint8_t> split_rodata;
                 nvair::FixedCbufReads split_reads {};
                 nak_shader_bin *alt = compile_candidate(split_cand,
                                                         primary_pol,
@@ -1785,7 +1836,9 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
                                                         &split_root_buf_used,
                                                         &split_accesses,
                                                         true,
-                                                        split_same_pixel_tex_mask);
+                                                        split_same_pixel_tex_mask,
+                                                        &split_rodata,
+                                                        &split_uses_base_draw);
                 const bool accept_split =
                     alt && split_frame && alt->info.slm_size == 0u &&
                     alt->info.num_spills_to_mem <= bin->info.num_spills_to_mem &&
@@ -1799,6 +1852,8 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
                     reads = split_reads;
                     smem_scratch_per_thread = split_frame;
                     root_buf_used_mask = split_root_buf_used;
+                    uses_base_draw = split_uses_base_draw;
+                    chosen_rodata = std::move(split_rodata);
                     same_pixel_tex_mask[0] = split_same_pixel_tex_mask[0];
                     same_pixel_tex_mask[1] = split_same_pixel_tex_mask[1];
                     prefer_unsplit_single_warp = block_limited;
@@ -1899,7 +1954,7 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
     if (bin->asm_str) {
         h->asm_str = bin->asm_str;
     }
-    h->rodata = std::move(rodata);
+    h->rodata = std::move(chosen_rodata);
     h->nir_str = std::move(nir_dump);
 
     nak_shader_bin_destroy(bin);
@@ -1925,6 +1980,7 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
     refl.hw_cbuf_only_bits = only_bits;
     refl.same_pixel_tex_mask[0] = same_pixel_tex_mask[0];
     refl.same_pixel_tex_mask[1] = same_pixel_tex_mask[1];
+    refl.uses_base_draw = uses_base_draw;
     h->pub.reflection = refl;
 
     const bool store_disk_cache = opts && opts->cache_dir && opts->cache_dir[0] && !opts->skip_cache;

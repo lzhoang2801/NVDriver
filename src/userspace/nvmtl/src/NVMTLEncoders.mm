@@ -42,12 +42,13 @@ static NVMTLPrimitiveType toHwPrimitiveType(MTLPrimitiveType p) {
     }
 }
 
-static uint64_t resolveBufferGpuVa(id<MTLBuffer> buf, NSUInteger offset) {
-    id raw = nvmtlUnwrapProxy(buf);
+static __attribute__((always_inline)) inline uint64_t resolveBufferGpuVa(__unsafe_unretained id<MTLBuffer> buf,
+                                                                         NSUInteger offset) {
+    __unsafe_unretained id raw = nvmtlUnwrapProxyUnretained(buf);
     if (!raw) {
         return 0u;
     }
-    if ([raw respondsToSelector:@selector(gpuAddress)]) {
+    if (__builtin_expect(object_getClass(raw) == gNVMTLBufClass, 1) || [raw respondsToSelector:@selector(gpuAddress)]) {
         return [static_cast<id<MTLBuffer>>(raw) gpuAddress] + static_cast<uint64_t>(offset);
     }
     return 0u;
@@ -1146,12 +1147,12 @@ static void prepareRenderPassOnCommandBuffer(NVMTLDevice *dev,
     MTLRenderPassDepthAttachmentDescriptor *datt = descriptor.depthAttachment;
     MTLRenderPassStencilAttachmentDescriptor *satt = descriptor.stencilAttachment;
     id<MTLTexture> dsTex = datt.texture ? datt.texture : satt.texture;
-    id unwrappedDs = nvmtlUnwrapProxy(dsTex);
+    __unsafe_unretained id unwrappedDs = nvmtlUnwrapProxyUnretained(dsTex);
     bool passHasBlockLinear = (unwrappedDs && [unwrappedDs isKindOfClass:[NVMTLTexture class]]);
     for (uint32_t i = 0u; i < NVMTL_MAX_COLOR_TARGETS; ++i) {
         MTLRenderPassColorAttachmentDescriptor *att = colorArr ? colorArr[i] : nil;
         cachedColorAtt[i] = att;
-        id rawAtt = (att && att.texture) ? nvmtlUnwrapProxy(att.texture) : nil;
+        id rawAtt = (att && att.texture) ? nvmtlUnwrapProxyUnretained(att.texture) : nil;
         cachedColorRaw[i] = rawAtt;
         if (!passHasBlockLinear && rawAtt && [rawAtt isKindOfClass:[NVMTLTexture class]]) {
             const NVMTLTextureLayout *lay = static_cast<NVMTLTexture *>(rawAtt).hwLayout;
@@ -1162,14 +1163,14 @@ static void prepareRenderPassOnCommandBuffer(NVMTLDevice *dev,
     }
 
     MTLRenderPassSampleBufferAttachmentDescriptorArray *cachedSba = nil;
-    if ([descriptor respondsToSelector:@selector(sampleBufferAttachments)]) {
+    if ([dev hasCounterSampleBuffers] && [descriptor respondsToSelector:@selector(sampleBufferAttachments)]) {
         cachedSba = descriptor.sampleBufferAttachments;
     }
     if (recordHazards) {
         NVMTLPendingRtKey curWritten[10u] {};
         uint32_t curWrittenCount = 0u;
         BOOL curUnknown = (descriptor.visibilityResultBuffer != nil || [cmdBuf hasAnyResidencySets]) ? YES : NO;
-        auto recordAtt = [&](MTLRenderPassAttachmentDescriptor *att, id raw) {
+        auto recordAtt = [&](MTLRenderPassAttachmentDescriptor *att, __unsafe_unretained id raw) {
             if (!att) {
                 return;
             }
@@ -1209,8 +1210,8 @@ static void prepareRenderPassOnCommandBuffer(NVMTLDevice *dev,
         for (uint32_t i = 0u; i < NVMTL_MAX_COLOR_TARGETS; ++i) {
             recordAtt(cachedColorAtt[i], cachedColorRaw[i]);
         }
-        id dattRaw = (datt && datt.texture) ? nvmtlUnwrapProxy(datt.texture) : nil;
-        id sattRaw = (satt && satt.texture) ? nvmtlUnwrapProxy(satt.texture) : nil;
+        __unsafe_unretained id dattRaw = (datt && datt.texture) ? nvmtlUnwrapProxyUnretained(datt.texture) : nil;
+        __unsafe_unretained id sattRaw = (satt && satt.texture) ? nvmtlUnwrapProxyUnretained(satt.texture) : nil;
         recordAtt(datt, dattRaw);
         recordAtt(satt, sattRaw);
         if (!curUnknown && cachedSba) {
@@ -1793,6 +1794,12 @@ static NVMTLCbufBinding resolveHwCbuf(const NVMTLDeviceInfo *hwInfo,
     uint32_t _fsHwCbufDirtyMask;
     uint32_t _vsCbufPendingMask;
     uint32_t _fsCbufPendingMask;
+    bool _vsBaseDrawPending;
+    id<MTLBuffer> _lastIndexBuf;
+    __unsafe_unretained id _lastIndexBufRaw;
+    uint64_t _lastIndexBufBaseVa;
+    uint64_t _lastIndexBufLen;
+    uint32_t _lastIndexBufSegGen;
     uint64_t _fragAliasesRtMask[2];
     uint64_t _vertAliasesRtMask[2];
     uint8_t _fsAliasRtAttach[NV_ROOT_CBUF_MAX_TEXTURES];
@@ -2011,6 +2018,12 @@ static NVMTLCbufBinding resolveHwCbuf(const NVMTLDeviceInfo *hwInfo,
     _fsHwCbufDirtyMask = 0u;
     _vsCbufPendingMask = 0u;
     _fsCbufPendingMask = 0u;
+    _vsBaseDrawPending = false;
+    _lastIndexBuf = nil;
+    _lastIndexBufRaw = nil;
+    _lastIndexBufBaseVa = 0u;
+    _lastIndexBufLen = 0u;
+    _lastIndexBufSegGen = 0u;
     _fragAliasesRtMask[0] = 0ull;
     _fragAliasesRtMask[1] = 0ull;
     _vertAliasesRtMask[0] = 0ull;
@@ -2166,7 +2179,7 @@ static NVMTLCbufBinding resolveHwCbuf(const NVMTLDeviceInfo *hwInfo,
     return out;
 }
 
-- (void)trackRes:(nullable id)resource access:(uint32_t)access {
+- (void)trackRes:(nullable __unsafe_unretained id)resource access:(uint32_t)access {
     if (!resource) {
         return;
     }
@@ -2243,6 +2256,8 @@ static NVMTLCbufBinding resolveHwCbuf(const NVMTLDeviceInfo *hwInfo,
 }
 
 - (void)dealloc {
+    _lastIndexBuf = nil;
+    _lastIndexBufRaw = nil;
     if (_isDetached && !_detachedMerged && _nvDevice) {
         if (_detachedSlabs.count > 0u) {
             [_nvDevice recycleTransientSlabs:_detachedSlabs];
@@ -2320,7 +2335,7 @@ static NVMTLCbufBinding resolveHwCbuf(const NVMTLDeviceInfo *hwInfo,
     _colorAttachMask = 0u;
     for (uint32_t i = 0u; i < NVMTL_MAX_COLOR_TARGETS; ++i) {
         MTLRenderPassColorAttachmentDescriptor *att = descriptor.colorAttachments[i];
-        id rawAtt = att ? nvmtlUnwrapProxy(att.texture) : nil;
+        __unsafe_unretained id rawAtt = att ? nvmtlUnwrapProxyUnretained(att.texture) : nil;
         if (rawAtt && [rawAtt isKindOfClass:[NVMTLTexture class]]) {
             _colorAttachTex[i] = static_cast<NVMTLTexture *>(rawAtt);
             if (!_colorAttachEffectiveTex[i]) {
@@ -2344,7 +2359,7 @@ static NVMTLCbufBinding resolveHwCbuf(const NVMTLDeviceInfo *hwInfo,
         }
     }
     MTLRenderPassDepthAttachmentDescriptor *datt = descriptor.depthAttachment;
-    id rawDatt = datt ? nvmtlUnwrapProxy(datt.texture) : nil;
+    __unsafe_unretained id rawDatt = datt ? nvmtlUnwrapProxyUnretained(datt.texture) : nil;
     if (rawDatt && [rawDatt isKindOfClass:[NVMTLTexture class]]) {
         _depthAttachTex = static_cast<NVMTLTexture *>(rawDatt);
         _depthAttachLevel = rp.depth_stencil.mip_level;
@@ -3910,7 +3925,11 @@ static inline bool nvmtlSameColorTexelFormat(MTLPixelFormat a, MTLPixelFormat b)
     if (_vsCbuf.base_draw[0] != bv || _vsCbuf.base_draw[1] != baseInstance) {
         _vsCbuf.base_draw[0] = bv;
         _vsCbuf.base_draw[1] = baseInstance;
-        _vsCbufDirty = true;
+        if (!_pipeline || _pipeline.vsUsesBaseDraw) {
+            _vsCbufDirty = true;
+        } else {
+            _vsBaseDrawPending = true;
+        }
     }
     _vsCbuf.base_draw[2] = _drawId;
     _vsCbuf.base_draw[3] = 0u;
@@ -3967,6 +3986,7 @@ static inline bool nvmtlSameColorTexelFormat(MTLPixelFormat a, MTLPixelFormat b)
         }
         _vsCbufDirty = false;
         _vsCbufPendingMask = 0u;
+        _vsBaseDrawPending = false;
     }
     if (_vsHwCbufDirtyMask != 0u && _pipeline) {
         [self bindStageHwCbufs:_pipeline.vsHwCbufs
@@ -4513,10 +4533,12 @@ static inline bool nvmtlSameColorTexelFormat(MTLPixelFormat a, MTLPixelFormat b)
     const uint64_t newFsRodata = _pipeline.hwPipeline->fragment_shader.rodata_gpu_va;
     const uint32_t newVsHwOnly = _pipeline.vsHwCbufs ? _pipeline.vsHwCbufs->hw_cbuf_only_slot_mask : 0u;
     const uint32_t newFsHwOnly = _pipeline.fsHwCbufs ? _pipeline.fsHwCbufs->hw_cbuf_only_slot_mask : 0u;
+    const uint32_t newVsNeedMask = _pipeline.hasIndirectArgBuf ? ~newVsHwOnly : _pipeline.vsActiveBufMask;
     if (_vsCbuf.rodata_va != newVsRodata ||
         memcmp(_vsCbuf.inline_samplers, _pipeline.vsInlineSamplers, sizeof(_vsCbuf.inline_samplers)) != 0 ||
         _lastVsCbVa == 0u ||
-        (_vsCbufPendingMask & ~newVsHwOnly) != 0u) {
+        (_vsCbufPendingMask & newVsNeedMask) != 0u ||
+        (_vsBaseDrawPending && _pipeline.vsUsesBaseDraw)) {
         _vsCbuf.rodata_va = newVsRodata;
         memcpy(_vsCbuf.inline_samplers, _pipeline.vsInlineSamplers, sizeof(_vsCbuf.inline_samplers));
         _vsCbufDirty = true;
@@ -4807,15 +4829,18 @@ static inline bool nvmtlSameColorTexelFormat(MTLPixelFormat a, MTLPixelFormat b)
     }
 }
 
-- (void)setVertexBuffer:(nullable id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
+- (void)setVertexBuffer:(nullable __unsafe_unretained id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
     if (index >= NV_ROOT_CBUF_MAX_BUFFERS) {
         return;
     }
-    buffer = static_cast<id<MTLBuffer>>(nvmtlUnwrapProxy(buffer));
-    [self trackRes:buffer access:kNVMTLResAccessRead];
-    _vsBufObjs[index] = buffer;
-    const uint64_t baseVa = resolveBufferGpuVa(buffer, 0u);
-    const uint64_t totalLen = buffer ? static_cast<uint64_t>(buffer.length) : 0u;
+    __unsafe_unretained id<MTLBuffer> rawBuf = static_cast<id<MTLBuffer>>(nvmtlUnwrapProxyUnretained(buffer));
+    const uint64_t baseVa = (rawBuf && (__builtin_expect(object_getClass(rawBuf) == gNVMTLBufClass, 1) ||
+                                        [rawBuf respondsToSelector:@selector(gpuAddress)]))
+                                ? rawBuf.gpuAddress
+                                : 0u;
+    const uint64_t totalLen = rawBuf ? static_cast<uint64_t>(rawBuf.length) : 0u;
+    [self trackRes:rawBuf access:kNVMTLResAccessRead];
+    _vsBufObjs[index] = rawBuf;
     const bool prevBound = (_vsBufBaseVa[index] != 0u || _vsCbuf.buffer_sizes[index] != 0u);
     _vsBufBaseVa[index] = baseVa;
     _vsBufLen[index] = totalLen;
@@ -4824,16 +4849,23 @@ static inline bool nvmtlSameColorTexelFormat(MTLPixelFormat a, MTLPixelFormat b)
     const uint64_t len = (baseVa && totalLen > offset) ? (totalLen - offset) : 0u;
     const uint32_t len32 = static_cast<uint32_t>(len > 0xffffffffull ? 0xffffffffu : len);
     if (_vsCbuf.buffers[index] != va || _vsCbuf.buffer_sizes[index] != len32 || (baseVa == 0u && prevBound)) {
+        const uint32_t bit = 1u << index;
         _vsCbuf.buffers[index] = va;
         _vsCbuf.buffer_sizes[index] = len32;
-        _vsHwCbufDirtyMask |= (1u << index);
-        if (!(_pipeline && (_pipeline.vsHwCbufs->hw_cbuf_only_slot_mask & (1u << index)) != 0u)) {
+        _vsHwCbufDirtyMask |= bit;
+        const bool vsNeedsRoot =
+            !_pipeline || _pipeline.isMeshPipeline ||
+            (_pipeline.hasIndirectArgBuf ? (_pipeline.vsHwCbufs->hw_cbuf_only_slot_mask & bit) == 0u
+                                         : (_pipeline.vsActiveBufMask & bit) != 0u);
+        if (vsNeedsRoot) {
             _vsCbufDirty = true;
         } else {
-            _vsCbufPendingMask |= (1u << index);
+            _vsCbufPendingMask |= bit;
         }
-        _vsStreamDirtyMask |= (1u << index);
-        _bufAlignDirty = true;
+        _vsStreamDirtyMask |= bit;
+        if (!_basePipeline || _basePipeline.isMeshPipeline || (_basePipeline.vsActiveBufMask & bit) != 0u) {
+            _bufAlignDirty = true;
+        }
     }
 }
 
@@ -4898,16 +4930,23 @@ static inline bool nvmtlSameColorTexelFormat(MTLPixelFormat a, MTLPixelFormat b)
     const uint64_t len = (baseVa && totalLen > offset) ? (totalLen - offset) : 0u;
     const uint32_t len32 = static_cast<uint32_t>(len > 0xffffffffull ? 0xffffffffu : len);
     if (_vsCbuf.buffers[index] != va || _vsCbuf.buffer_sizes[index] != len32) {
+        const uint32_t bit = 1u << index;
         _vsCbuf.buffers[index] = va;
         _vsCbuf.buffer_sizes[index] = len32;
-        _vsHwCbufDirtyMask |= (1u << index);
-        if (!(_pipeline && (_pipeline.vsHwCbufs->hw_cbuf_only_slot_mask & (1u << index)) != 0u)) {
+        _vsHwCbufDirtyMask |= bit;
+        const bool vsNeedsRoot =
+            !_pipeline || _pipeline.isMeshPipeline ||
+            (_pipeline.hasIndirectArgBuf ? (_pipeline.vsHwCbufs->hw_cbuf_only_slot_mask & bit) == 0u
+                                         : (_pipeline.vsActiveBufMask & bit) != 0u);
+        if (vsNeedsRoot) {
             _vsCbufDirty = true;
         } else {
-            _vsCbufPendingMask |= (1u << index);
+            _vsCbufPendingMask |= bit;
         }
-        _vsStreamDirtyMask |= (1u << index);
-        _bufAlignDirty = true;
+        _vsStreamDirtyMask |= bit;
+        if (!_basePipeline || _basePipeline.isMeshPipeline || (_basePipeline.vsActiveBufMask & bit) != 0u) {
+            _bufAlignDirty = true;
+        }
     }
 }
 
@@ -4952,18 +4991,24 @@ static inline bool nvmtlSameColorTexelFormat(MTLPixelFormat a, MTLPixelFormat b)
     _vsBufBaseVa[index] = 0u;
     _vsBufLen[index] = 0u;
     memcpy(slab.cpuPtr, bytes, length);
-    if ((_vsCbuf.buffers[index] & 15ull) != 0ull) {
+    const uint32_t bit = 1u << index;
+    if ((_vsCbuf.buffers[index] & 15ull) != 0ull &&
+        (!_basePipeline || _basePipeline.isMeshPipeline || (_basePipeline.vsActiveBufMask & bit) != 0u)) {
         _bufAlignDirty = true;
     }
     _vsCbuf.buffers[index] = slab.gpuVa;
     _vsCbuf.buffer_sizes[index] = static_cast<uint32_t>(length);
-    _vsHwCbufDirtyMask |= (1u << index);
-    if (!(_pipeline && (_pipeline.vsHwCbufs->hw_cbuf_only_slot_mask & (1u << index)) != 0u)) {
+    _vsHwCbufDirtyMask |= bit;
+    const bool vsNeedsRoot =
+        !_pipeline || _pipeline.isMeshPipeline ||
+        (_pipeline.hasIndirectArgBuf ? (_pipeline.vsHwCbufs->hw_cbuf_only_slot_mask & bit) == 0u
+                                     : (_pipeline.vsActiveBufMask & bit) != 0u);
+    if (vsNeedsRoot) {
         _vsCbufDirty = true;
     } else {
-        _vsCbufPendingMask |= (1u << index);
+        _vsCbufPendingMask |= bit;
     }
-    _vsStreamDirtyMask |= (1u << index);
+    _vsStreamDirtyMask |= bit;
 }
 
 - (void)setVertexTexture:(nullable id<MTLTexture>)texture atIndex:(NSUInteger)index {
@@ -5544,7 +5589,7 @@ static inline bool nvmtlSameColorTexelFormat(MTLPixelFormat a, MTLPixelFormat b)
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)primitiveType
                    indexCount:(NSUInteger)indexCount
                     indexType:(MTLIndexType)indexType
-                  indexBuffer:(id<MTLBuffer>)indexBuffer
+                  indexBuffer:(__unsafe_unretained id<MTLBuffer>)indexBuffer
             indexBufferOffset:(NSUInteger)indexBufferOffset
                 instanceCount:(NSUInteger)instanceCount
                    baseVertex:(NSInteger)baseVertex
@@ -5552,11 +5597,41 @@ static inline bool nvmtlSameColorTexelFormat(MTLPixelFormat a, MTLPixelFormat b)
     if (!_pipeline || _pipeline.isMeshPipeline || indexCount == 0u || instanceCount == 0u || !indexBuffer) {
         return;
     }
-    indexBuffer = static_cast<id<MTLBuffer>>(nvmtlUnwrapProxy(indexBuffer));
-    [self trackRes:indexBuffer access:kNVMTLResAccessRead];
-    uint64_t idxVa = resolveBufferGpuVa(indexBuffer, indexBufferOffset);
-    uint64_t idxSz =
-        (indexBuffer && indexBuffer.length > indexBufferOffset) ? (indexBuffer.length - indexBufferOffset) : 0u;
+    uint64_t baseVa = 0u;
+    uint64_t totalLen = 0u;
+    if (__builtin_expect((__bridge const void *)indexBuffer == (__bridge const void *)_lastIndexBuf, 1)) {
+        if (!_isDetached && _cmdBuf) {
+            const uint32_t gen = _cmdBuf->_segmentGen;
+            if (__builtin_expect(gen == 0u || gen != _lastIndexBufSegGen, 0)) {
+                [_cmdBuf trackResource:_lastIndexBufRaw access:kNVMTLResAccessRead];
+                _lastIndexBufSegGen = _cmdBuf->_segmentGen;
+            }
+        }
+        baseVa = _lastIndexBufBaseVa;
+        totalLen = _lastIndexBufLen;
+    } else {
+        id<MTLBuffer> strongIdx = indexBuffer;
+        __unsafe_unretained id<MTLBuffer> unwrapped =
+            static_cast<id<MTLBuffer>>(nvmtlUnwrapProxyUnretained(strongIdx));
+        if (!unwrapped) {
+            return;
+        }
+        [self trackRes:unwrapped access:kNVMTLResAccessRead];
+        baseVa = (__builtin_expect(object_getClass(unwrapped) == gNVMTLBufClass, 1) ||
+                  [unwrapped respondsToSelector:@selector(gpuAddress)])
+                     ? unwrapped.gpuAddress
+                     : 0u;
+        totalLen = static_cast<uint64_t>(unwrapped.length);
+        if (baseVa != 0u && totalLen != 0u) {
+            _lastIndexBuf = strongIdx;
+            _lastIndexBufRaw = unwrapped;
+            _lastIndexBufBaseVa = baseVa;
+            _lastIndexBufLen = totalLen;
+            _lastIndexBufSegGen = (!_isDetached && _cmdBuf) ? _cmdBuf->_segmentGen : 0u;
+        }
+    }
+    const uint64_t idxVa = baseVa ? (baseVa + static_cast<uint64_t>(indexBufferOffset)) : 0u;
+    const uint64_t idxSz = (totalLen > indexBufferOffset) ? (totalLen - indexBufferOffset) : 0u;
     if (idxVa == 0u || idxSz == 0u) {
         return;
     }
@@ -7366,6 +7441,11 @@ static inline bool nvmtlSameColorTexelFormat(MTLPixelFormat a, MTLPixelFormat b)
         _basePipeline = nil;
         _pipeline = nil;
         _depthStencil = nil;
+        _lastIndexBuf = nil;
+        _lastIndexBufRaw = nil;
+        _lastIndexBufBaseVa = 0u;
+        _lastIndexBufLen = 0u;
+        _lastIndexBufSegGen = 0u;
         return;
     }
     for (const NVMTLEndSampleOp &op : _endSampleOps) {
@@ -7471,6 +7551,11 @@ static inline bool nvmtlSameColorTexelFormat(MTLPixelFormat a, MTLPixelFormat b)
     _basePipeline = nil;
     _pipeline = nil;
     _depthStencil = nil;
+    _lastIndexBuf = nil;
+    _lastIndexBufRaw = nil;
+    _lastIndexBufBaseVa = 0u;
+    _lastIndexBufLen = 0u;
+    _lastIndexBufSegGen = 0u;
     [_resolveTexRefs removeAllObjects];
     _resolveTexRefs = nil;
     [_shadowTexRefs removeAllObjects];
@@ -8135,7 +8220,8 @@ static uint8_t openclWriteFmtCode(MTLPixelFormat pf) {
     if (!self) {
         return nil;
     }
-    if (descriptor && [descriptor respondsToSelector:@selector(sampleBufferAttachments)]) {
+    if (descriptor && [commandBuffer.nvDevice hasCounterSampleBuffers] &&
+        [descriptor respondsToSelector:@selector(sampleBufferAttachments)]) {
         MTLComputePassSampleBufferAttachmentDescriptorArray *sba = descriptor.sampleBufferAttachments;
         for (NSUInteger i = 0u; i < 4u; ++i) {
             MTLComputePassSampleBufferAttachmentDescriptor *sa = sba[i];
@@ -10147,7 +10233,8 @@ struct NVMTLBlitVaRange {
     _copyUnknownWrite = NO;
     _copyReadCount = 0u;
     _copyUnknownRead = NO;
-    if (descriptor && [descriptor respondsToSelector:@selector(sampleBufferAttachments)]) {
+    if (descriptor && [commandBuffer.nvDevice hasCounterSampleBuffers] &&
+        [descriptor respondsToSelector:@selector(sampleBufferAttachments)]) {
         MTLBlitPassSampleBufferAttachmentDescriptorArray *sba = descriptor.sampleBufferAttachments;
         for (NSUInteger i = 0u; i < 4u; ++i) {
             MTLBlitPassSampleBufferAttachmentDescriptor *sa = sba[i];

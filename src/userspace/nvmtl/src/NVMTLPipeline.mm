@@ -7,6 +7,7 @@
 
 #import "nvmtl_internal.hpp"
 #import <objc/message.h>
+#import <objc/runtime.h>
 
 #include <cstring>
 #include <dlfcn.h>
@@ -1015,23 +1016,35 @@ static NSData *extractNSDataFromBitcodeObj(id obj) {
     return buf;
 }
 
+@interface NVMTLCachedForeignFnPayload : NSObject {
+  @public
+    NSData *_payload;
+    std::vector<NVAirFunctionConstant> _consts;
+}
+@end
+
+@implementation NVMTLCachedForeignFnPayload
+@end
+
+static const char kNVMTLForeignFnPayloadKey = 0;
+
 static void extractFunctionPayload(id<MTLFunction> fn,
                                    NSData *_Nullable *outPayload,
                                    BOOL *outIsMetallib,
                                    NSString *_Nullable *outEntryName,
                                    std::vector<NVAirFunctionConstant> &outConsts,
                                    NSString *_Nullable *outSourceEntryName = nullptr) {
-    fn = static_cast<id<MTLFunction>>(nvmtlUnwrapProxy(fn));
-    if (!fn) {
+    __unsafe_unretained id<MTLFunction> rawFn = static_cast<id<MTLFunction>>(nvmtlUnwrapProxyUnretained(fn));
+    if (!rawFn) {
         return;
     }
     NSData *payload = nil;
     BOOL isMetallib = NO;
-    NSString *entryName = [fn name];
+    NSString *entryName = [rawFn name];
     NSString *sourceEntryName = entryName;
 
-    if ([fn isKindOfClass:[NVMTLFunction class]]) {
-        NVMTLFunction *nvfn = static_cast<NVMTLFunction *>(fn);
+    if ([rawFn isKindOfClass:[NVMTLFunction class]]) {
+        NVMTLFunction *nvfn = static_cast<NVMTLFunction *>(rawFn);
         payload = nvfn.bitcodeData;
         isMetallib = nvfn.isMetallib;
         entryName = nvfn.name;
@@ -1040,17 +1053,32 @@ static void extractFunctionPayload(id<MTLFunction> fn,
             outConsts = *nvfn.functionConstants;
         }
     } else {
-        id<NVMTLFunctionBitcodeSPI> spi = static_cast<id<NVMTLFunctionBitcodeSPI>>(fn);
-        if ([fn respondsToSelector:@selector(bitcodeData)]) {
-            payload = extractNSDataFromBitcodeObj([spi bitcodeData]);
-        }
-        if ((!payload || payload.length == 0u) && [fn respondsToSelector:@selector(precompiledOutput)]) {
-            payload = extractNSDataFromBitcodeObj([spi precompiledOutput]);
-        }
-        if ([fn respondsToSelector:@selector(functionConstantValues)]) {
-            id fcvObj = [spi functionConstantValues];
-            if ([fcvObj isKindOfClass:[MTLFunctionConstantValues class]]) {
-                outConsts = extractFunctionConstants(static_cast<MTLFunctionConstantValues *>(fcvObj), fn);
+        NVMTLCachedForeignFnPayload *cached = objc_getAssociatedObject(rawFn, &kNVMTLForeignFnPayloadKey);
+        if (cached) {
+            payload = cached->_payload;
+            if (!cached->_consts.empty()) {
+                outConsts = cached->_consts;
+            }
+        } else {
+            id<NVMTLFunctionBitcodeSPI> spi = static_cast<id<NVMTLFunctionBitcodeSPI>>(rawFn);
+            if ([rawFn respondsToSelector:@selector(bitcodeData)]) {
+                payload = extractNSDataFromBitcodeObj([spi bitcodeData]);
+            }
+            if ((!payload || payload.length == 0u) && [rawFn respondsToSelector:@selector(precompiledOutput)]) {
+                payload = extractNSDataFromBitcodeObj([spi precompiledOutput]);
+            }
+            if ([rawFn respondsToSelector:@selector(functionConstantValues)]) {
+                id fcvObj = [spi functionConstantValues];
+                if ([fcvObj isKindOfClass:[MTLFunctionConstantValues class]]) {
+                    outConsts = extractFunctionConstants(static_cast<MTLFunctionConstantValues *>(fcvObj), rawFn);
+                }
+            }
+            if (payload && payload.length > 0u && payload.length <= (8u << 20)) {
+                NVMTLCachedForeignFnPayload *entry = [[NVMTLCachedForeignFnPayload alloc] init];
+                entry->_payload = [payload copy];
+                entry->_consts = outConsts;
+                objc_setAssociatedObject(rawFn, &kNVMTLForeignFnPayloadKey, entry, OBJC_ASSOCIATION_RETAIN);
+                payload = entry->_payload;
             }
         }
     }
@@ -1194,30 +1222,29 @@ static NVAirShaderResult *compileFunctionToAirEx(NVMTLDevice *device,
         opts.num_function_constants = static_cast<uint32_t>(fconsts.size());
     }
 
-    NSMutableArray<NSData *> *linkedPayloads = [NSMutableArray array];
-    NSMutableArray<NSString *> *linkedNames = [NSMutableArray array];
-    NSMutableArray<NSString *> *linkedEntryNames = [NSMutableArray array];
+    NSMutableArray<NSData *> *linkedPayloads = nil;
+    NSMutableArray<NSString *> *linkedNames = nil;
+    NSMutableArray<NSString *> *linkedEntryNames = nil;
     std::vector<std::vector<NVAirFunctionConstant>> linkedConsts;
     std::vector<NVAirLinkedFunction> linkedEntries;
     std::unordered_set<uint64_t> seenFuncIds;
 
     if (linkedFunctions) {
-        NSMutableArray<id<MTLFunction>> *allLinked = [NSMutableArray array];
-        if (linkedFunctions.functions.count > 0u) {
-            [allLinked addObjectsFromArray:linkedFunctions.functions];
-        }
-        if (linkedFunctions.privateFunctions.count > 0u) {
-            [allLinked addObjectsFromArray:linkedFunctions.privateFunctions];
-        }
-        if (linkedFunctions.binaryFunctions.count > 0u) {
-            [allLinked addObjectsFromArray:linkedFunctions.binaryFunctions];
-        }
+        NSMutableArray<id<MTLFunction>> *allLinked = nil;
+        auto appendLinked = [&](NSArray<id<MTLFunction>> *arr) {
+            if (arr.count > 0u) {
+                if (!allLinked) {
+                    allLinked = [NSMutableArray array];
+                }
+                [allLinked addObjectsFromArray:arr];
+            }
+        };
+        appendLinked(linkedFunctions.functions);
+        appendLinked(linkedFunctions.privateFunctions);
+        appendLinked(linkedFunctions.binaryFunctions);
         if (linkedFunctions.groups.count > 0u) {
             for (NSString *gkey in linkedFunctions.groups) {
-                NSArray<id<MTLFunction>> *garr = linkedFunctions.groups[gkey];
-                if (garr.count > 0u) {
-                    [allLinked addObjectsFromArray:garr];
-                }
+                appendLinked(linkedFunctions.groups[gkey]);
             }
         }
         for (id<MTLFunction> lf in allLinked) {
@@ -1242,6 +1269,13 @@ static NVAirShaderResult *compileFunctionToAirEx(NVMTLDevice *device,
             }
             if (outLinkedNameToId && cname[0] != '\0' && outLinkedNameToId->find(cname) == outLinkedNameToId->end()) {
                 (*outLinkedNameToId)[cname] = fid;
+            }
+            if (!linkedPayloads) {
+                linkedPayloads = [NSMutableArray array];
+                linkedNames = [NSMutableArray array];
+            }
+            if (!linkedEntryNames) {
+                linkedEntryNames = [NSMutableArray array];
             }
             [linkedPayloads addObject:lpayload];
             [linkedNames addObject:(lname ? lname : @"")];
@@ -1273,6 +1307,10 @@ static NVAirShaderResult *compileFunctionToAirEx(NVMTLDevice *device,
                 continue;
             }
             slices.resize(readCount);
+            if (!linkedPayloads) {
+                linkedPayloads = [NSMutableArray array];
+                linkedNames = [NSMutableArray array];
+            }
             [linkedPayloads addObject:mtlb];
             for (const NVAirMetallibEntry &sl : slices) {
                 if (sl.name[0] == '\0' || sl.bitcode_offset > mtlb.length ||
@@ -1304,6 +1342,10 @@ static NVAirShaderResult *compileFunctionToAirEx(NVMTLDevice *device,
     if (isGLIR && payloadMayReferenceGLDBuiltins(payload)) {
         NSData *gldBc = loadGLDBuiltinsBitcode();
         if (gldBc && gldBc.length >= 4u) {
+            if (!linkedPayloads) {
+                linkedPayloads = [NSMutableArray array];
+                linkedNames = [NSMutableArray array];
+            }
             [linkedPayloads addObject:gldBc];
             [linkedNames addObject:@"__gld_builtins"];
             linkedConsts.emplace_back();
@@ -1516,6 +1558,11 @@ static void computeReadTexMask(const NVAirReflection &refl, uint64_t outMask[2])
 }
 
 static uint32_t computeActiveNonHwCbufMask(const NVAirReflection &refl, const NVMTLStageHwCbufs &hwCbufs) {
+    if (refl.num_bindings >= NVAIR_MAX_BINDINGS) {
+        const uint32_t allSlots =
+            (NV_ROOT_CBUF_MAX_BUFFERS >= 32u) ? ~0u : ((1u << NV_ROOT_CBUF_MAX_BUFFERS) - 1u);
+        return allSlots & ~hwCbufs.hw_cbuf_only_slot_mask;
+    }
     uint32_t mask = 0u;
     for (uint32_t bi = 0u; bi < refl.num_bindings; ++bi) {
         const NVAirBinding &b = refl.bindings[bi];
@@ -1977,6 +2024,7 @@ struct NVMTLMeshVariantEntry {
     BOOL _hasObjectShader;
     BOOL _hasStorageWrites;
     BOOL _hasIndirectArgBuf;
+    BOOL _vsUsesBaseDraw;
     std::mutex _meshVariantLock;
     std::vector<std::unique_ptr<NVMTLMeshVariantEntry>> _meshVariants;
     uint32_t _vsInlineSamplers[NV_ROOT_CBUF_MAX_INLINE_SAMPLERS];
@@ -2110,6 +2158,9 @@ struct NVMTLMeshVariantEntry {
 }
 - (BOOL)hasIndirectArgBuf {
     return _hasIndirectArgBuf;
+}
+- (BOOL)vsUsesBaseDraw {
+    return _vsUsesBaseDraw;
 }
 - (uint32_t)maxSlmBytesPerLane {
     return _maxSlmBytesPerLane;
@@ -2472,6 +2523,7 @@ struct NVMTLMeshVariantEntry {
         }
         copyReflectionHwCbufs(vs->reflection, &_vsHwCbufs);
         _vsActiveBufMask = computeActiveNonHwCbufMask(vs->reflection, _vsHwCbufs);
+        _vsUsesBaseDraw = vs->reflection.uses_base_draw ? YES : NO;
         _vsWriteBufMask = computeWriteBufMask(vs->reflection);
         computeWriteTexMask(vs->reflection, _vsWriteTexMask);
         computeReadTexMask(vs->reflection, _vsReadTexMask);

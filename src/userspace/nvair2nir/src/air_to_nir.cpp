@@ -1667,7 +1667,9 @@ nir_def *AirToNirConverter::ensure_const_global_backing(uint32_t gid, bool &out_
         return nir_imm_int(&b, 0);
     }
     const auto &bytes = git->second;
-    if (!const_global_force_rodata.count(gid) && bytes.size() <= 64u) {
+    // Keep temp-var LUTs within the 8-word if-else-tree limit (32 B) so larger dynamically-indexed
+    // constant arrays (e.g. 48-64 B) go to shared rodata instead of spilling to per-thread SLM.
+    if (!const_global_force_rodata.count(gid) && bytes.size() <= 32u) {
         out_is_temp_var = true;
         if (!const_global_temp_vars.count(gid)) {
             const unsigned nwords = static_cast<unsigned>((bytes.size() + 3u) / 4u);
@@ -2512,7 +2514,7 @@ nir_def *AirToNirConverter::lower_gep(const AirInst &inst) {
     const uint32_t aspace = get_ptr_space(base_vid);
     ptr_addrspace[inst.result_val] = aspace;
     auto smit = scratch_ptr_mask.find(base_vid);
-    const uint64_t smask = (smit != scratch_ptr_mask.end()) ? smit->second : 0ULL;
+    const ScratchRegionMask smask = (smit != scratch_ptr_mask.end()) ? smit->second : ScratchRegionMask {};
     bool gep_has_dynamic_idx = false;
     ConstGlobalPtr cg_info;
     const bool is_const_global = resolve_const_global_ptr(base_vid, cg_info);
@@ -2757,7 +2759,7 @@ nir_def *AirToNirConverter::lower_gep(const AirInst &inst) {
             }
         }
     }
-    if (smask != 0ULL) {
+    if (!smask.empty()) {
         scratch_ptr_mask[inst.result_val] = smask;
         if (gep_has_dynamic_idx) {
             mark_scratch_regions_dynamic(smask);
@@ -3057,7 +3059,7 @@ void AirToNirConverter::lower_instruction(const AirInst &inst) {
             auto sm1 = scratch_ptr_mask.find(inst.operands[1]);
             auto sm2 = scratch_ptr_mask.find(inst.operands[2]);
             if (sm1 != scratch_ptr_mask.end() && sm2 != scratch_ptr_mask.end()) {
-                const uint64_t combined = sm1->second | sm2->second;
+                const ScratchRegionMask combined = sm1->second | sm2->second;
                 scratch_ptr_mask[inst.result_val] = combined;
                 mark_scratch_regions_dynamic(combined);
             } else if (sm1 != scratch_ptr_mask.end() || sm2 != scratch_ptr_mask.end()) {
@@ -3235,11 +3237,7 @@ void AirToNirConverter::lower_instruction(const AirInst &inst) {
             if (scratch_layout) {
                 const size_t ridx = scratch_layout->regions.size();
                 scratch_layout->regions.push_back({off, scratch_cursor, false});
-                if (ridx < 64u) {
-                    scratch_ptr_mask[inst.result_val] = (1ULL << ridx);
-                } else {
-                    scratch_layout->has_untracked_ptr = true;
-                }
+                scratch_ptr_mask[inst.result_val].set(ridx);
             }
             const uint32_t clamped_align = static_cast<uint32_t>(align > 16ULL ? 16ULL : align);
             ptr_known_align[inst.result_val] = clamped_align;

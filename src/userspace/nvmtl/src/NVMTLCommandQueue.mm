@@ -468,8 +468,9 @@ static void publishPackets(uint8_t *start, const std::vector<NVMTLPendingPacket>
 - (void)submitCommandBuffers:(const id<MTLCommandBuffer> _Nonnull *_Nonnull)commandBuffers count:(NSUInteger)count {
     std::lock_guard<std::mutex> lock(_queueLock);
     for (NSUInteger i = 0u; i < count; ++i) {
-        id cb = nvmtlUnwrapProxy(commandBuffers[i]);
-        if (cb && [cb isKindOfClass:[NVMTLCommandBuffer class]]) {
+        __unsafe_unretained id cb = nvmtlUnwrapProxyUnretained(commandBuffers[i]);
+        if (cb && (__builtin_expect(object_getClass(cb) == gNVMTLCbClass, 1) ||
+                   [cb isKindOfClass:[NVMTLCommandBuffer class]])) {
             NVMTLCommandBuffer *nvCb = static_cast<NVMTLCommandBuffer *>(cb);
             if (![nvCb prepareForHardwareSubmissionLockedOnQueue:self flushFence:NO]) {
                 // A failed later segment also discards any earlier prologue in this command buffer.
@@ -597,6 +598,7 @@ static constexpr uint32_t kNVMTLMaxPendingRtKeys = 16u;
     NVMTLCommandQueue *_nvQueue;
     BOOL _retainedRefs;
     BOOL _segmentActive;
+    uint32_t _nextSegmentGen;
     BOOL _hasEncodedWork;
     BOOL _needEndOfSegmentFlush;
     BOOL _hadRenderStorageWrites;
@@ -1067,6 +1069,8 @@ static constexpr uint32_t kNVMTLMaxPendingRtKeys = 16u;
     _computePipelineError = NO;
     _replayErrorMessage = nil;
     _blitByteVolume = 0u;
+    _segmentGen = 0u;
+    _nextSegmentGen = 0u;
     memset(_trackedResCache, 0, sizeof(_trackedResCache));
 
     return self;
@@ -1220,6 +1224,7 @@ static constexpr uint32_t kNVMTLMaxPendingRtKeys = 16u;
         _curSlabGpu = 0u;
         _curSlabCap = 0u;
         _curSlabCursor = 0u;
+        _segmentGen = 0u;
         memset(_trackedResCache, 0, sizeof(_trackedResCache));
     }
     if (releaseBusyRefs) {
@@ -1895,23 +1900,24 @@ static constexpr uint32_t kNVMTLMaxPendingRtKeys = 16u;
     }
 }
 
-- (void)trackResource:(nullable id)resource access:(uint32_t)access {
-    resource = nvmtlUnwrapProxy(resource);
-    if (!resource) {
+- (void)trackResource:(nullable __unsafe_unretained id)resource access:(uint32_t)access {
+    __unsafe_unretained id raw = nvmtlUnwrapProxyUnretained(resource);
+    if (!raw) {
         return;
     }
     const uint8_t reqAcc = static_cast<uint8_t>(access ? (access & 0x3u) : kNVMTLResAccessRead);
-    const void *rawPtr = (__bridge const void *)resource;
+    const void *rawPtr = (__bridge const void *)raw;
     const uintptr_t bits = reinterpret_cast<uintptr_t>(rawPtr);
     const uint32_t slot = static_cast<uint32_t>(((bits >> 4) ^ (bits >> 11)) & (kNVMTLTrackedResCacheSize - 1u));
     const bool sameSlotPtr = (_segmentActive && _trackedResCache[slot].ptr == rawPtr);
     if (sameSlotPtr && (_trackedResCache[slot].access & reqAcc) == reqAcc) {
         return;
     }
+    id strongRes = raw;
     const uint8_t mergedAcc = sameSlotPtr ? static_cast<uint8_t>(_trackedResCache[slot].access | reqAcc) : reqAcc;
 
     if (_retainedRefs && _retainedObjects && !sameSlotPtr) {
-        [_retainedObjects addObject:resource];
+        [_retainedObjects addObject:strongRes];
     }
     MTLIOAccelCommandBufferStorage *storage = resolveCmdBufStorage(self);
     if (!storage) {
@@ -1920,7 +1926,7 @@ static constexpr uint32_t kNVMTLMaxPendingRtKeys = 16u;
     }
     [self ensureSegmentBegunWithStorage:storage];
 
-    Class resCls = object_getClass(resource);
+    Class resCls = object_getClass(strongRes);
     static Class sClsBuf = [NVMTLBuffer class];
     static Class sClsTex = [NVMTLTexture class];
     static Class sClsHeap = [NVMTLHeap class];
@@ -1929,8 +1935,8 @@ static constexpr uint32_t kNVMTLMaxPendingRtKeys = 16u;
     static Class sClsCsb = [NVMTLCounterSampleBuffer class];
 
     const BOOL isWrite = (reqAcc & kNVMTLResAccessWrite) != 0u;
-    if (resCls == sClsBuf || [resource isKindOfClass:sClsBuf]) {
-        NVMTLBuffer *buf = static_cast<NVMTLBuffer *>(resource);
+    if (resCls == sClsBuf || [strongRes isKindOfClass:sClsBuf]) {
+        NVMTLBuffer *buf = static_cast<NVMTLBuffer *>(strongRes);
         [self recordGpuBusyBuffer:buf isWrite:isWrite];
         if (buf.parentHeap) {
             [self trackHeap:static_cast<id<MTLHeap>>(buf.parentHeap) access:reqAcc];
@@ -1944,8 +1950,8 @@ static constexpr uint32_t kNVMTLMaxPendingRtKeys = 16u;
                     _needSysmemWrite = YES;
             }
         }
-    } else if (resCls == sClsTex || [resource isKindOfClass:sClsTex]) {
-        NVMTLTexture *tex = static_cast<NVMTLTexture *>(resource);
+    } else if (resCls == sClsTex || [strongRes isKindOfClass:sClsTex]) {
+        NVMTLTexture *tex = static_cast<NVMTLTexture *>(strongRes);
         NVMTLTexture *root = tex.rootTexture;
         if (!_retainedRefs && !sameSlotPtr && tex != root) {
             [self retainDriverObject:tex];
@@ -1974,25 +1980,25 @@ static constexpr uint32_t kNVMTLMaxPendingRtKeys = 16u;
                     _needSysmemWrite = YES;
             }
         }
-    } else if ([resource isKindOfClass:sClsHeap]) {
-        [self trackHeap:static_cast<id<MTLHeap>>(resource) access:reqAcc];
-    } else if ([resource isKindOfClass:sClsIcb]) {
-        NVMTLIndirectCommandBuffer *icb = static_cast<NVMTLIndirectCommandBuffer *>(resource);
+    } else if ([strongRes isKindOfClass:sClsHeap]) {
+        [self trackHeap:static_cast<id<MTLHeap>>(strongRes) access:reqAcc];
+    } else if ([strongRes isKindOfClass:sClsIcb]) {
+        NVMTLIndirectCommandBuffer *icb = static_cast<NVMTLIndirectCommandBuffer *>(strongRes);
         if (icb.backingBuffer) {
             [self trackResource:icb.backingBuffer access:reqAcc];
         }
-    } else if ([resource isKindOfClass:sClsVft]) {
-        NVMTLVisibleFunctionTable *vft = static_cast<NVMTLVisibleFunctionTable *>(resource);
+    } else if ([strongRes isKindOfClass:sClsVft]) {
+        NVMTLVisibleFunctionTable *vft = static_cast<NVMTLVisibleFunctionTable *>(strongRes);
         if (vft.backingBuffer) {
             [self trackResource:vft.backingBuffer access:reqAcc];
         }
-    } else if ([resource isKindOfClass:sClsCsb]) {
-        NVMTLCounterSampleBuffer *csb = static_cast<NVMTLCounterSampleBuffer *>(resource);
+    } else if ([strongRes isKindOfClass:sClsCsb]) {
+        NVMTLCounterSampleBuffer *csb = static_cast<NVMTLCounterSampleBuffer *>(strongRes);
         if (csb.backingBuffer) {
             [self trackResource:csb.backingBuffer access:reqAcc];
         }
     } else {
-        [self addResourceToActiveSegment:resource storage:storage access:reqAcc];
+        [self addResourceToActiveSegment:strongRes storage:storage access:reqAcc];
         if (reqAcc & kNVMTLResAccessRead)
             _needSysmemRead = YES;
         if (reqAcc & kNVMTLResAccessWrite)
@@ -2081,6 +2087,10 @@ static constexpr uint32_t kNVMTLMaxPendingRtKeys = 16u;
         }
     }
     if (_segmentActive) {
+        if (++_nextSegmentGen == 0u) {
+            _nextSegmentGen = 1u;
+        }
+        _segmentGen = _nextSegmentGen;
         for (NVMTLBuffer *slab in _transientSlabs) {
             [self addResourceToActiveSegment:slab storage:storage access:kNVMTLResAccessRead];
         }
@@ -2112,6 +2122,7 @@ static constexpr uint32_t kNVMTLMaxPendingRtKeys = 16u;
         }
     }
     _segmentActive = NO;
+    _segmentGen = 0u;
     memset(_trackedResCache, 0, sizeof(_trackedResCache));
 }
 
@@ -2561,7 +2572,9 @@ static constexpr uint32_t kNVMTLMaxPendingRtKeys = 16u;
                                                                               hadEntryBarrier:hadEntryBarrier
                                                                                 recordHazards:recordHazards
                                                                               checkPrevRender:checkPrevRender];
-    if (enc && [self respondsToSelector:@selector(setCurrentCommandEncoder:)]) {
+    static const BOOL sHasSetCurEnc =
+        [MTLIOAccelCommandBuffer instancesRespondToSelector:@selector(setCurrentCommandEncoder:)];
+    if (enc && sHasSetCurEnc) {
         [self setCurrentCommandEncoder:enc];
     }
     return static_cast<id<MTLRenderCommandEncoder>>(enc);
@@ -2612,7 +2625,9 @@ static constexpr uint32_t kNVMTLMaxPendingRtKeys = 16u;
     _lastEncoderKind = NVMTLEncoderKind::Compute;
     NVMTLComputeCommandEncoder *enc = [[NVMTLComputeCommandEncoder alloc] initWithCommandBuffer:self
                                                                                    dispatchType:dispatchType];
-    if (enc && [self respondsToSelector:@selector(setCurrentCommandEncoder:)]) {
+    static const BOOL sHasSetCurEnc =
+        [MTLIOAccelCommandBuffer instancesRespondToSelector:@selector(setCurrentCommandEncoder:)];
+    if (enc && sHasSetCurEnc) {
         [self setCurrentCommandEncoder:enc];
     }
     return static_cast<id<MTLComputeCommandEncoder>>(enc);
@@ -2631,7 +2646,9 @@ static constexpr uint32_t kNVMTLMaxPendingRtKeys = 16u;
     _lastEncoderKind = NVMTLEncoderKind::Compute;
     NVMTLComputeCommandEncoder *enc = [[NVMTLComputeCommandEncoder alloc] initWithCommandBuffer:self
                                                                                      descriptor:computePassDescriptor];
-    if (enc && [self respondsToSelector:@selector(setCurrentCommandEncoder:)]) {
+    static const BOOL sHasSetCurEnc =
+        [MTLIOAccelCommandBuffer instancesRespondToSelector:@selector(setCurrentCommandEncoder:)];
+    if (enc && sHasSetCurEnc) {
         [self setCurrentCommandEncoder:enc];
     }
     return static_cast<id<MTLComputeCommandEncoder>>(enc);
@@ -2662,7 +2679,9 @@ static constexpr uint32_t kNVMTLMaxPendingRtKeys = 16u;
     _lastEncoderKind = NVMTLEncoderKind::Blit;
     NVMTLBlitCommandEncoder *enc = [[NVMTLBlitCommandEncoder alloc] initWithCommandBuffer:self
                                                                                descriptor:blitPassDescriptor];
-    if (enc && [self respondsToSelector:@selector(setCurrentCommandEncoder:)]) {
+    static const BOOL sHasSetCurEnc =
+        [MTLIOAccelCommandBuffer instancesRespondToSelector:@selector(setCurrentCommandEncoder:)];
+    if (enc && sHasSetCurEnc) {
         [self setCurrentCommandEncoder:enc];
     }
     return static_cast<id<MTLBlitCommandEncoder>>(enc);
@@ -2701,7 +2720,9 @@ static constexpr uint32_t kNVMTLMaxPendingRtKeys = 16u;
     NVMTLParallelRenderCommandEncoder *enc =
         [[NVMTLParallelRenderCommandEncoder alloc] initWithCommandBuffer:self
                                                     renderPassDescriptor:renderPassDescriptor];
-    if (enc && [self respondsToSelector:@selector(setCurrentCommandEncoder:)]) {
+    static const BOOL sHasSetCurEnc =
+        [MTLIOAccelCommandBuffer instancesRespondToSelector:@selector(setCurrentCommandEncoder:)];
+    if (enc && sHasSetCurEnc) {
         [self setCurrentCommandEncoder:enc];
     }
     return static_cast<id<MTLParallelRenderCommandEncoder>>(enc);
@@ -2800,6 +2821,7 @@ static constexpr uint32_t kNVMTLMaxPendingRtKeys = 16u;
     _resourcesReleased = NO;
     _preparedForCommit = NO;
     _segmentActive = NO;
+    _segmentGen = 0u;
     _hasEncodedWork = NO;
     _needEndOfSegmentFlush = NO;
     _hadRenderStorageWrites = NO;

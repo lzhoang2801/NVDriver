@@ -363,6 +363,7 @@ typedef struct NVAirReflection {
     uint32_t unwritten_ro_buf_mask;
     uint16_t opencl_write_img_mask;
     bool uses_opencl_dispatch;
+    bool uses_base_draw;
 } NVAirReflection;
 
 static inline uint32_t nvair_workgroup_threads(uint64_t x, uint64_t y, uint64_t z) {

@@ -79,6 +79,9 @@ NVAirStatus nvair_validate_sph_for_nak(const struct nv_device_info *dev, const n
 
 bool nvair_opt_compact_scratch(nir_shader *nir, ScratchLayoutInfo *layout);
 bool nvair_opt_promote_scratch(nir_shader *nir, ScratchLayoutInfo *layout, bool allow_partial = true);
+bool nvair_opt_promote_const_scratch_to_rodata(nir_shader *nir,
+                                               ScratchLayoutInfo *layout,
+                                               std::vector<uint8_t> *rodata);
 bool nvair_opt_lower_scratch_to_smem(nir_shader *nir,
                                      const struct nv_device_info &dev,
                                      const NVAirReflection &refl,
