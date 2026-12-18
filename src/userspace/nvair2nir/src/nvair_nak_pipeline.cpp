@@ -70,7 +70,9 @@ static void preprocess_air_nir(nir_shader *nir, const nak_compiler *nak) {
 
     // AIR already addresses memory explicitly. NAK's two deref-based barrier passes must precede explicit I/O.
     nir_function_impl *entry = nir_shader_get_entrypoint(nir);
+#ifndef NDEBUG
     nir_validate_ssa_dominance(nir, "before AIR preprocessing");
+#endif
     nir_lower_io_vars_to_temporaries(nir, entry, nir_var_shader_out);
     nir_lower_tex_options tex {};
     tex.lower_txd_3d = true;

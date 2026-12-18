@@ -1,4 +1,4 @@
-From aad28d2c83ba664b89ae748f89786362df2af37b Mon Sep 17 00:00:00 2001
+From e1caf8e104c411810ee4e2efb519ad8429c52096 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Anh=20T=C3=A0i?= <263092882+xnpty@users.noreply.github.com>
 Date: Fri, 18 Dec 2026 06:45:14 +0700
 Subject: [PATCH 5/7] nak: fold no-op zext PRMT and hoist immediate copies
@@ -11,8 +11,8 @@ Subject: [PATCH 5/7] nak: fold no-op zext PRMT and hoist immediate copies
 Base Mesa commit: 237a6ae3ac5b6217c9011d62b8f04e042ec51674
 ---
  src/nouveau/compiler/nak/legalize.rs | 187 +++++++++++++++++++++++++++
- src/nouveau/compiler/nak/opt_prmt.rs |  77 +++++++++++
- 2 files changed, 264 insertions(+)
+ src/nouveau/compiler/nak/opt_prmt.rs |  80 ++++++++++++
+ 2 files changed, 267 insertions(+)
 
 diff --git a/src/nouveau/compiler/nak/legalize.rs b/src/nouveau/compiler/nak/legalize.rs
 index 137e00e..5bd1eb7 100644
@@ -220,10 +220,10 @@ index 137e00e..5bd1eb7 100644
      }
  }
 diff --git a/src/nouveau/compiler/nak/opt_prmt.rs b/src/nouveau/compiler/nak/opt_prmt.rs
-index 416452c..ac319c2 100644
+index 416452c..1fdb60c 100644
 --- a/src/nouveau/compiler/nak/opt_prmt.rs
 +++ b/src/nouveau/compiler/nak/opt_prmt.rs
-@@ -83,15 +83,84 @@ struct PrmtEntry {
+@@ -83,15 +83,87 @@ struct PrmtEntry {
  
  struct PrmtPass {
      ssa_prmt: FxHashMap<SSAValue, PrmtEntry>,
@@ -239,6 +239,9 @@ index 416452c..ac319c2 100644
      }
  
 +    fn note_zext(&mut self, instr: &Instr) {
++        if !instr.pred.is_true() {
++            return;
++        }
 +        let low = match &instr.op {
 +            Op::Ld(op) => match op.access.mem_type {
 +                MemType::U8 => 1,
@@ -308,7 +311,7 @@ index 416452c..ac319c2 100644
      fn add_prmt(&mut self, op: &OpPrmt) {
          let Dst::SSA(dst_ssa) = &op.dst else {
              return;
-@@ -266,9 +335,17 @@ impl PrmtPass {
+@@ -266,9 +338,17 @@ impl PrmtPass {
  
      fn run(&mut self, f: &mut Function) {
          for b in &mut f.blocks {

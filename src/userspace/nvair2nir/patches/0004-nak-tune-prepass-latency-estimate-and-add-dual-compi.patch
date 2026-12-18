@@ -1,4 +1,4 @@
-From adafd04b58b3a74c189b05014e9347a0862bda41 Mon Sep 17 00:00:00 2001
+From 8bb82da180a282d05f859268e00fd58bc97fa859 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Anh=20T=C3=A0i?= <263092882+xnpty@users.noreply.github.com>
 Date: Fri, 18 Dec 2026 06:45:13 +0700
 Subject: [PATCH 4/7] nak: tune prepass latency estimate and add dual-compile
@@ -12,21 +12,21 @@ Subject: [PATCH 4/7] nak: tune prepass latency estimate and add dual-compile
   `estimate_prepass_variable_latency`.
 - `api.rs`: compare prepass vs. no-prepass for compute shaders and large
   spilling or low-occupancy fragment shaders (`NVMTL_NAK_PREPASS_PICK`,
-  `NVMTL_NAK_NO_PREPASS`), keeping no-prepass when occupancy is >=, spills
-  are <=, and static cycles are lower.
+  `NVMTL_NAK_NO_PREPASS`), preferring lower local-memory spills, then higher
+  occupancy (within +12.5% static cycles), then lower static cycles.
 
 Base Mesa commit: 237a6ae3ac5b6217c9011d62b8f04e042ec51674
 ---
- src/nouveau/compiler/nak/api.rs               | 105 +++++++++++++-----
- .../compiler/nak/opt_instr_sched_common.rs    |  40 ++++++-
+ src/nouveau/compiler/nak/api.rs               | 114 +++++++++++++-----
+ .../compiler/nak/opt_instr_sched_common.rs    |  40 +++++-
  .../compiler/nak/opt_instr_sched_prepass.rs   |   6 +-
- 3 files changed, 116 insertions(+), 35 deletions(-)
+ 3 files changed, 125 insertions(+), 35 deletions(-)
 
 diff --git a/src/nouveau/compiler/nak/api.rs b/src/nouveau/compiler/nak/api.rs
-index 93aa771..2ef688e 100644
+index 93aa771..15a5b45 100644
 --- a/src/nouveau/compiler/nak/api.rs
 +++ b/src/nouveau/compiler/nak/api.rs
-@@ -516,43 +516,88 @@ fn nak_compile_shader_internal(
+@@ -516,43 +516,97 @@ fn nak_compile_shader_internal(
      };
  
      let sm = ShaderModelInfo::new(nak.sm, nak.warps_per_sm);
@@ -127,13 +127,22 @@ index 93aa771..2ef688e 100644
 +                        || a.info.max_warps_per_sm < u32::from(nak.warps_per_sm))));
 +        if try_no_prepass {
 +            let b = build(false);
-+            let spills = |x: &ShaderInfo| {
-+                x.num_spills_to_mem + x.num_fills_from_mem + x.num_spills_to_reg
-+            };
-+            if b.info.max_warps_per_sm >= a.info.max_warps_per_sm
-+                && spills(&b.info) <= spills(&a.info)
-+                && b.info.num_static_cycles < a.info.num_static_cycles
-+            {
++            // Weight local-memory spills/fills strictly above UGPR/Pred->GPR spills,
++            // and allow genuine spill-reduction or occupancy-cliff wins without requiring
++            // strictly lower single-warp static cycles.
++            let mem_spills = |x: &ShaderInfo| x.num_spills_to_mem + x.num_fills_from_mem;
++            let a_mem = mem_spills(&a.info);
++            let b_mem = mem_spills(&b.info);
++            let a_reg = a.info.num_spills_to_reg;
++            let b_reg = b.info.num_spills_to_reg;
++            let a_warps = a.info.max_warps_per_sm;
++            let b_warps = b.info.max_warps_per_sm;
++            let a_cyc = u64::from(a.info.num_static_cycles);
++            let b_cyc = u64::from(b.info.num_static_cycles);
++            let pick_b = (b_mem < a_mem && b_warps >= a_warps && b_cyc <= a_cyc + a_cyc / 2)
++                || (b_mem == a_mem && b_warps > a_warps && b_cyc <= a_cyc + a_cyc / 8)
++                || (b_mem == a_mem && b_warps == a_warps && b_reg <= a_reg && b_cyc < a_cyc);
++            if pick_b {
 +                b
 +            } else {
 +                a

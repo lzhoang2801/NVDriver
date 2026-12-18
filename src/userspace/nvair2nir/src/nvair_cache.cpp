@@ -43,7 +43,7 @@ namespace nvair {
 
 static constexpr uint32_t kCacheMagic = 0x4E565343u;
 static constexpr uint32_t kCacheFormatVersion = 45u;
-static constexpr uint32_t kDiskCacheVersion = 114u;
+static constexpr uint32_t kDiskCacheVersion = 115u;
 
 #ifdef __APPLE__
 using Sha256Ctx = CC_SHA256_CTX;
