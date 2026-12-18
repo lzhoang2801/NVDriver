@@ -549,6 +549,7 @@ public:
     virtual IOAccelTask *createKernelGPUTask() APPLE_KEXT_OVERRIDE;
     virtual void systemWillSleep() APPLE_KEXT_OVERRIDE;
     virtual void systemDidWake() APPLE_KEXT_OVERRIDE;
+    virtual void systemWillShutdown(IOOptionBits specifier) APPLE_KEXT_OVERRIDE;
     virtual IOAccelDisplayMachine *newDisplayMachine() APPLE_KEXT_OVERRIDE;
     virtual IOAccelGLContext2 *newGLContext() APPLE_KEXT_OVERRIDE;
     virtual IOAccelCLContext2 *newCLContext() APPLE_KEXT_OVERRIDE;

@@ -24,6 +24,7 @@
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSString.h>
 #include <kern/clock.h>
+#include <kern/thread.h>
 #include <kern/thread_call.h>
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
@@ -42,13 +43,76 @@ struct nv_nano_timer {
     nv_state_t *nv;
     void *pTmrEvent;
     thread_call_t call;
+    IOSimpleLock *lock;
+    uint32_t refs;
+    uint32_t running;
+    thread_t runner;
+    bool canceled;
+    bool destroyed;
 };
+
+static void destroyNanoTimerObj(nv_nano_timer *timer, bool canSleep) {
+    if (timer == nullptr) {
+        return;
+    }
+    if (timer->call != nullptr) {
+        boolean_t freed = thread_call_free(timer->call);
+        if (!freed && canSleep) {
+            for (uint32_t i = 0; i < 100U && !freed; ++i) {
+                IOSleep(1);
+                freed = thread_call_free(timer->call);
+            }
+        }
+        if (!freed) {
+            NVRM_LOG("nv_nano_timer: thread_call_free busy; leaving call intact");
+        }
+    }
+    if (timer->lock != nullptr) {
+        IOSimpleLockFree(timer->lock);
+    }
+    IOFree(timer, sizeof(nv_nano_timer_t));
+}
 
 static void nvrmNanoTimerTrampoline(thread_call_param_t p0, thread_call_param_t p1) {
     (void)p1;
     auto *timer = static_cast<nv_nano_timer *>(p0);
-    if (timer != nullptr && timer->nv != nullptr && timer->pTmrEvent != nullptr) {
-        rm_run_nano_timer_callback(nullptr, timer->nv, timer->pTmrEvent);
+    if (timer == nullptr || timer->lock == nullptr) {
+        return;
+    }
+    bool run = false;
+    nv_state_t *nv = nullptr;
+    void *ev = nullptr;
+    {
+        const IOInterruptState s = IOSimpleLockLockDisableInterrupt(timer->lock);
+        if (!timer->destroyed && !timer->canceled && timer->nv != nullptr && timer->pTmrEvent != nullptr) {
+            run = true;
+            nv = timer->nv;
+            ev = timer->pTmrEvent;
+            ++timer->running;
+            timer->runner = current_thread();
+        }
+        IOSimpleLockUnlockEnableInterrupt(timer->lock, s);
+    }
+    if (run) {
+        rm_run_nano_timer_callback(nullptr, nv, ev);
+    }
+    bool freeNow = false;
+    {
+        const IOInterruptState s = IOSimpleLockLockDisableInterrupt(timer->lock);
+        if (run && timer->running > 0U) {
+            --timer->running;
+            if (timer->running == 0U) {
+                timer->runner = nullptr;
+            }
+        }
+        if (timer->refs > 0U) {
+            --timer->refs;
+        }
+        freeNow = (timer->refs == 0U);
+        IOSimpleLockUnlockEnableInterrupt(timer->lock, s);
+    }
+    if (freeNow) {
+        destroyNanoTimerObj(timer, false);
     }
 }
 
@@ -401,16 +465,18 @@ void NV_API_CALL nv_create_nano_timer(nv_state_t *nv, void *pTmrEvent, nv_nano_t
     if (ppTimer == nullptr) {
         return;
     }
-    auto *timer = static_cast<nv_nano_timer_t *>(IOMalloc(sizeof(nv_nano_timer_t)));
+    auto *timer = static_cast<nv_nano_timer_t *>(IOMallocZero(sizeof(nv_nano_timer_t)));
     if (timer == nullptr) {
         *ppTimer = nullptr;
         return;
     }
     timer->nv = nv;
     timer->pTmrEvent = pTmrEvent;
+    timer->refs = 1U;
+    timer->lock = IOSimpleLockAlloc();
     timer->call = thread_call_allocate(nvrmNanoTimerTrampoline, timer);
-    if (timer->call == nullptr) {
-        IOFree(timer, sizeof(nv_nano_timer_t));
+    if (timer->lock == nullptr || timer->call == nullptr) {
+        destroyNanoTimerObj(timer, false);
         *ppTimer = nullptr;
         return;
     }
@@ -419,20 +485,56 @@ void NV_API_CALL nv_create_nano_timer(nv_state_t *nv, void *pTmrEvent, nv_nano_t
 
 void NV_API_CALL nv_start_nano_timer(nv_state_t *nv, nv_nano_timer_t *timer, NvU64 timens) {
     (void)nv;
-    if (timer == nullptr || timer->call == nullptr) {
+    if (timer == nullptr || timer->call == nullptr || timer->lock == nullptr) {
         return;
     }
     uint64_t now = 0;
     uint64_t deltaAbs = 0;
     clock_get_uptime(&now);
     nanoseconds_to_absolutetime(timens, &deltaAbs);
-    thread_call_enter_delayed(timer->call, now + deltaAbs);
+    {
+        const IOInterruptState s = IOSimpleLockLockDisableInterrupt(timer->lock);
+        if (timer->destroyed) {
+            IOSimpleLockUnlockEnableInterrupt(timer->lock, s);
+            return;
+        }
+        timer->canceled = false;
+        ++timer->refs;
+        IOSimpleLockUnlockEnableInterrupt(timer->lock, s);
+    }
+    if (thread_call_enter_delayed(timer->call, now + deltaAbs)) {
+        const IOInterruptState s = IOSimpleLockLockDisableInterrupt(timer->lock);
+        if (timer->refs > 0U) {
+            --timer->refs;
+        }
+        const bool freeNow = (timer->refs == 0U);
+        IOSimpleLockUnlockEnableInterrupt(timer->lock, s);
+        if (freeNow) {
+            destroyNanoTimerObj(timer, !ml_at_interrupt_context() && ml_get_interrupts_enabled());
+        }
+    }
 }
 
 void NV_API_CALL nv_cancel_nano_timer(nv_state_t *nv, nv_nano_timer_t *timer) {
     (void)nv;
-    if (timer != nullptr && timer->call != nullptr) {
-        thread_call_cancel(timer->call);
+    if (timer == nullptr || timer->lock == nullptr) {
+        return;
+    }
+    {
+        const IOInterruptState s = IOSimpleLockLockDisableInterrupt(timer->lock);
+        timer->canceled = true;
+        IOSimpleLockUnlockEnableInterrupt(timer->lock, s);
+    }
+    if (timer->call != nullptr && thread_call_cancel(timer->call)) {
+        const IOInterruptState s = IOSimpleLockLockDisableInterrupt(timer->lock);
+        if (timer->refs > 0U) {
+            --timer->refs;
+        }
+        const bool freeNow = (timer->refs == 0U);
+        IOSimpleLockUnlockEnableInterrupt(timer->lock, s);
+        if (freeNow) {
+            destroyNanoTimerObj(timer, !ml_at_interrupt_context() && ml_get_interrupts_enabled());
+        }
     }
 }
 
@@ -441,11 +543,52 @@ void NV_API_CALL nv_destroy_nano_timer(nv_state_t *nv, nv_nano_timer_t *timer) {
     if (timer == nullptr) {
         return;
     }
-    if (timer->call != nullptr) {
-        thread_call_cancel(timer->call);
-        thread_call_free(timer->call);
+    if (timer->lock == nullptr) {
+        destroyNanoTimerObj(timer, !ml_at_interrupt_context() && ml_get_interrupts_enabled());
+        return;
     }
-    IOFree(timer, sizeof(nv_nano_timer_t));
+    {
+        const IOInterruptState s = IOSimpleLockLockDisableInterrupt(timer->lock);
+        timer->destroyed = true;
+        timer->canceled = true;
+        IOSimpleLockUnlockEnableInterrupt(timer->lock, s);
+    }
+    if (timer->call != nullptr && thread_call_cancel(timer->call)) {
+        const IOInterruptState s = IOSimpleLockLockDisableInterrupt(timer->lock);
+        if (timer->refs > 1U) {
+            --timer->refs;
+        }
+        IOSimpleLockUnlockEnableInterrupt(timer->lock, s);
+    }
+    const bool canSleep = !ml_at_interrupt_context() && ml_get_interrupts_enabled();
+    const thread_t self = current_thread();
+    const uint32_t maxWait = canSleep ? 1000U : 200U;
+    for (uint32_t i = 0; i < maxWait; ++i) {
+        const IOInterruptState s = IOSimpleLockLockDisableInterrupt(timer->lock);
+        const bool idle = (timer->refs <= 1U && timer->running == 0U);
+        const bool isSelf = (timer->running > 0U && timer->runner == self);
+        IOSimpleLockUnlockEnableInterrupt(timer->lock, s);
+        if (idle || isSelf) {
+            break;
+        }
+        if (canSleep) {
+            IOSleep(1);
+        } else {
+            IODelay(50);
+        }
+    }
+    bool freeNow = false;
+    {
+        const IOInterruptState s = IOSimpleLockLockDisableInterrupt(timer->lock);
+        if (timer->refs > 0U) {
+            --timer->refs;
+        }
+        freeNow = (timer->refs == 0U);
+        IOSimpleLockUnlockEnableInterrupt(timer->lock, s);
+    }
+    if (freeNow) {
+        destroyNanoTimerObj(timer, canSleep);
+    }
 }
 
 void NV_API_CALL nv_get_screen_info(nv_state_t *nv,

@@ -798,6 +798,7 @@ IOReturn resumeAdapter(NVRMOpenAdapter *adapter) {
             adapter->pciDevice->setMemoryEnable(true);
             adapter->pciDevice->setBusMasterEnable(true);
             adapter->pciDevice->enablePCIPowerManagement(kPCIPMCSPowerStateD0);
+            bar1Reapply(adapter->pciDevice);
         }
         // Re-enable interrupts before resume so GSP-RM boot/resume RPCs complete.
         for (uint32_t i = 0; i < adapter->intrCount; ++i) {
@@ -812,6 +813,11 @@ IOReturn resumeAdapter(NVRMOpenAdapter *adapter) {
 
         const NV_STATUS st = rm_power_management(nullptr, &adapter->nv, NV_PM_ACTION_RESUME);
         if (st != NV_OK) {
+            for (uint32_t i = 0; i < adapter->intrCount; ++i) {
+                if (adapter->intrSources[i]) {
+                    adapter->intrSources[i]->disable();
+                }
+            }
             NVRM_LOG("resumeAdapter: rm_power_management(RESUME) failed (0x%x)", st);
             return kIOReturnIOError;
         }
@@ -1210,19 +1216,17 @@ bool NVRMOpen::start(IOService *provider) {
     }
 
     if (_powerSourceService != nullptr) {
-        refreshPowerSourceFromService(_powerSourceService, true);
+        refreshPowerSourceFromService(_powerSourceService, false);
+    }
+    {
         bool acPlugged = true, batteryPresent = false;
-        NVRMOpenRegistry::queryPowerSource(&acPlugged, &batteryPresent);
-        if (_adapter->pmTransitionLock != nullptr) {
-            NVScopedLock pmGuard(_adapter->pmTransitionLock);
-            NVRMOpenRegistry::syncNotebookTgp(_adapter, acPlugged, batteryPresent, true);
-        }
-    } else {
-        bool acPlugged = true, batteryPresent = false;
-        NVRMOpenRegistry::queryPowerSource(&acPlugged, &batteryPresent);
+        NVRMOpenRegistry::queryPowerSource(&acPlugged, &batteryPresent, _powerSourceService == nullptr);
         if (batteryPresent && _adapter->pmTransitionLock != nullptr) {
             NVScopedLock pmGuard(_adapter->pmTransitionLock);
             rm_power_source_change_event(nullptr, acPlugged ? 0U : 1U);
+            if (!acPlugged) {
+                NVRMOpenRegistry::rmClearPerfBoostFloor(_adapter);
+            }
             NVRMOpenRegistry::syncNotebookTgp(_adapter, acPlugged, batteryPresent, true);
         }
     }
@@ -1369,14 +1373,15 @@ IOReturn NVRMOpen::setPowerState(unsigned long powerStateOrdinal, IOService *wha
         if (powerStateOrdinal == 0) {
             (void)NVRMOpenRegistry::suspendAdapter(_adapter);
         } else {
-            bar1Reapply(_pciDevice);
-            if (NVRMOpenRegistry::resumeAdapter(_adapter) == kIOReturnSuccess &&
-                !__atomic_load_n(&_adapter->numHeads, __ATOMIC_ACQUIRE) &&
-                __atomic_load_n(&_adapter->numHwHeads, __ATOMIC_ACQUIRE)) {
-                startDisplayClients(false);
-            }
-            if (_powerSourceService != nullptr) {
-                refreshPowerSourceFromService(_powerSourceService, true);
+            const IOReturn resumeRc = NVRMOpenRegistry::resumeAdapter(_adapter);
+            if (resumeRc == kIOReturnSuccess) {
+                if (!__atomic_load_n(&_adapter->numHeads, __ATOMIC_ACQUIRE) &&
+                    __atomic_load_n(&_adapter->numHwHeads, __ATOMIC_ACQUIRE)) {
+                    startDisplayClients(false);
+                }
+                if (_powerSourceService != nullptr) {
+                    refreshPowerSourceFromService(_powerSourceService, true);
+                }
             }
         }
     }
