@@ -991,8 +991,8 @@ static inline __attribute__((always_inline)) void nvconv_f64x32f_pp_body(
     if (k0 < K) NVC_HMMA_LOOP(2u, 4u, As0, Bs0, SA, SB);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     threadgroup float *Cs = reinterpret_cast<threadgroup float *>(As0);
-    const uint lane = lid & 31u, wBase = sg * 256u, stRow = lane >> 2u, stCol = (lane & 3u) * 8u;
-    const uint co0 = n0 + stCol, co1 = co0 + 4u;
+    const uint lane = lid & 31u, wBase = sg * 256u, stRow = lane >> 2u, stCol = (lane & 3u) * 4u;
+    const uint co0 = n0 + stCol, co1 = co0 + 16u;
     #pragma unroll
     for (uint mi = 0; mi < 2u; ++mi) {
         #pragma unroll
@@ -1002,7 +1002,7 @@ static inline __attribute__((always_inline)) void nvconv_f64x32f_pp_body(
         if (m < M) {
             const uint ox = m % dw, t2 = m / dw, oy = t2 % dh, n = t2 / dh;
             if (co0 < N) nvc_store4(dst, nvc_epilogue4(*((threadgroup float4 *)(Cs + wBase + stRow * 32u + stCol)), src, bias, res, kp, ep, co0, cin, ox, oy, n, sw, sh, sW, sH, sN), co0, ox, oy, n, oC, oW, oH, oN, shuf, shC);
-            if (co1 < N) nvc_store4(dst, nvc_epilogue4(*((threadgroup float4 *)(Cs + wBase + stRow * 32u + stCol + 4u)), src, bias, res, kp, ep, co1, cin, ox, oy, n, sw, sh, sW, sH, sN), co1, ox, oy, n, oC, oW, oH, oN, shuf, shC);
+            if (co1 < N) nvc_store4(dst, nvc_epilogue4(*((threadgroup float4 *)(Cs + wBase + stRow * 32u + stCol + 16u)), src, bias, res, kp, ep, co1, cin, ox, oy, n, sw, sh, sW, sH, sN), co1, ox, oy, n, oC, oW, oH, oN, shuf, shC);
         }
         simdgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -1276,8 +1276,8 @@ static inline __attribute__((always_inline)) void nvconv_f64x128h_pp_body(
     if (k0 < K) NVC_HMMA_LOOP(4u, 4u, As0, Bs0, SA, SB);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     threadgroup half *Ch = As0; // 8 * 256 * 2 = 4,096 B <= 5,120 B
-    const uint lane = lid & 31u, wBase = sg * 256u, stRow = lane >> 2u, stCol = (lane & 3u) * 8u;
-    const uint co0 = n0 + wn + stCol, co1 = co0 + 4u;
+    const uint lane = lid & 31u, wBase = sg * 256u, stRow = lane >> 2u, stCol = (lane & 3u) * 4u;
+    const uint co0 = n0 + wn + stCol, co1 = co0 + 16u;
     #pragma unroll
     for (uint mi = 0; mi < 4u; ++mi) {
         #pragma unroll
@@ -1287,7 +1287,552 @@ static inline __attribute__((always_inline)) void nvconv_f64x128h_pp_body(
         if (m < M) {
             const uint ox = m % dw, t2 = m / dw, oy = t2 % dh, n = t2 / dh;
             if (co0 < N) nvc_store4(dst, nvc_epilogue4(float4(*((threadgroup half4 *)(Ch + wBase + stRow * 32u + stCol))), src, bias, res, kp, ep, co0, cin, ox, oy, n, sw, sh, sW, sH, sN), co0, ox, oy, n, oC, oW, oH, oN, shuf, shC);
-            if (co1 < N) nvc_store4(dst, nvc_epilogue4(float4(*((threadgroup half4 *)(Ch + wBase + stRow * 32u + stCol + 4u))), src, bias, res, kp, ep, co1, cin, ox, oy, n, sw, sh, sW, sH, sN), co1, ox, oy, n, oC, oW, oH, oN, shuf, shC);
+            if (co1 < N) nvc_store4(dst, nvc_epilogue4(float4(*((threadgroup half4 *)(Ch + wBase + stRow * 32u + stCol + 16u))), src, bias, res, kp, ep, co1, cin, ox, oy, n, sw, sh, sW, sH, sN), co1, ox, oy, n, oC, oW, oH, oN, shuf, shC);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+// FAST32 (cin % 32 == 0) static ping-pong 64x64x32 FP16-accumulate, 256 threads = 4x2 warps of 16x32 (19,456 B smem).
+// Only selected when element-wise verification against MPS FP32 passes at NVMTL_NVCONV_FP16=3 with NVMTL_NVCONV_F16ACC=1 (strict FP32 epilogue).
+static inline __attribute__((always_inline)) void nvconv_f64x64h_pp_body(
+    device const float *src, device const float *wts, device float *dst,
+    device const float *bias, device const float *res, uint epi,
+    constant uint *kp, constant uint *cp, uint3 tgp, uint lid, uint sg,
+    threadgroup half *As0, threadgroup half *As1, threadgroup half *Bs0, threadgroup half *Bs1)
+{
+    constexpr uint BM = 64u, BN = 64u, BK = 32u, SA = 40u, SB = 72u;
+    const uint cin = cp[32], cout = cp[33], kw = cp[34], kh = cp[35], batch = cp[37];
+    const uint sw = cp[38], sh = cp[39], dw = cp[40], dh = cp[41];
+    const int offx = as_type<int>(cp[44]), offy = as_type<int>(cp[45]);
+    const uint strx = cp[46], stry = cp[47], dilx = cp[48], dily = cp[49];
+    const uint sW = kp[9], sH = kp[10], sN = kp[11];
+    const uint wCi = kp[29], wKw = kp[30], wKh = kp[31];
+    const uint ob0 = res ? 80u : bias ? 60u : 40u;
+    const uint oC = kp[ob0 + 8], oW = kp[ob0 + 9], oH = kp[ob0 + 10], oN = kp[ob0 + 11];
+    const uint M = batch * dh * dw, N = cout, K = kh * kw * cin;
+    const uint shuf = max(epi >> 8, 1u), shC = cout / (shuf * shuf), ep = epi & 0xffu;
+    const uint m0 = tgp.x * BM, n0 = tgp.y * BN;
+    const uint a_k4 = (lid & 7u) * 4u, a_m0 = lid >> 3u;
+    const uint b_k0 = lid >> 4u, b_n4 = (lid & 15u) * 4u;
+    uint nA0, nA1; int bx0, by0, bx1, by1; bool ok0, ok1;
+    {
+        uint am = m0 + a_m0; ok0 = am < M; uint ox = am % dw, t = am / dw; nA0 = t / dh; bx0 = int(ox * strx) + offx; by0 = int((t % dh) * stry) + offy;
+        am = m0 + a_m0 + 32u; ok1 = am < M; ox = am % dw; t = am / dw; nA1 = t / dh; bx1 = int(ox * strx) + offx; by1 = int((t % dh) * stry) + offy;
+    }
+    const uint coB = n0 + b_n4; const bool cokB = coB < N;
+    const uint wm = (sg >> 1u) * 16u, wn = (sg & 1u) * 32u;
+    simdgroup_half8x8 acc[2][4];
+    #pragma unroll
+    for (uint i = 0; i < 2u; ++i) for (uint j = 0; j < 4u; ++j) acc[i][j] = simdgroup_half8x8(0.0h);
+
+    uint ci = 0u, ix = 0u, iy = 0u;
+    *((threadgroup half4 *)(As0 + a_m0 * SA + a_k4)) = NVC_LD_A(ok0, bx0, by0, nA0, 0u, 0u, 0u);
+    *((threadgroup half4 *)(As0 + (a_m0 + 32u) * SA + a_k4)) = NVC_LD_A(ok1, bx1, by1, nA1, 0u, 0u, 0u);
+    *((threadgroup half4 *)(Bs0 + b_k0 * SB + b_n4)) =
+        cokB ? half4(*((device const float4 *)(wts + coB + b_k0 * wCi))) : half4(0.0h);
+    *((threadgroup half4 *)(Bs0 + (b_k0 + 16u) * SB + b_n4)) =
+        cokB ? half4(*((device const float4 *)(wts + coB + (b_k0 + 16u) * wCi))) : half4(0.0h);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint k0 = 0u;
+    for (; k0 + 64u <= K; k0 += 64u) {
+        ci += BK; if (ci == cin) { ci = 0u; if (++ix == kw) { ix = 0u; ++iy; } }
+        half4 a0 = NVC_LD_A(ok0, bx0, by0, nA0, ci, ix, iy);
+        half4 a1 = NVC_LD_A(ok1, bx1, by1, nA1, ci, ix, iy);
+        uint wb = coB + ix * wKw + iy * wKh + (ci + b_k0) * wCi;
+        half4 b0 = cokB ? half4(*((device const float4 *)(wts + wb))) : half4(0.0h);
+        half4 b1 = cokB ? half4(*((device const float4 *)(wts + wb + 16u * wCi))) : half4(0.0h);
+        NVC_HMMA_LOOP(2u, 4u, As0, Bs0, SA, SB);
+        *((threadgroup half4 *)(As1 + a_m0 * SA + a_k4)) = a0;
+        *((threadgroup half4 *)(As1 + (a_m0 + 32u) * SA + a_k4)) = a1;
+        *((threadgroup half4 *)(Bs1 + b_k0 * SB + b_n4)) = b0;
+        *((threadgroup half4 *)(Bs1 + (b_k0 + 16u) * SB + b_n4)) = b1;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const bool more = (k0 + 64u < K);
+        if (more) {
+            ci += BK; if (ci == cin) { ci = 0u; if (++ix == kw) { ix = 0u; ++iy; } }
+            a0 = NVC_LD_A(ok0, bx0, by0, nA0, ci, ix, iy);
+            a1 = NVC_LD_A(ok1, bx1, by1, nA1, ci, ix, iy);
+            wb = coB + ix * wKw + iy * wKh + (ci + b_k0) * wCi;
+            b0 = cokB ? half4(*((device const float4 *)(wts + wb))) : half4(0.0h);
+            b1 = cokB ? half4(*((device const float4 *)(wts + wb + 16u * wCi))) : half4(0.0h);
+        }
+        NVC_HMMA_LOOP(2u, 4u, As1, Bs1, SA, SB);
+        if (more) {
+            *((threadgroup half4 *)(As0 + a_m0 * SA + a_k4)) = a0;
+            *((threadgroup half4 *)(As0 + (a_m0 + 32u) * SA + a_k4)) = a1;
+            *((threadgroup half4 *)(Bs0 + b_k0 * SB + b_n4)) = b0;
+            *((threadgroup half4 *)(Bs0 + (b_k0 + 16u) * SB + b_n4)) = b1;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+    if (k0 < K) NVC_HMMA_LOOP(2u, 4u, As0, Bs0, SA, SB);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup half *Ch = As0; // 8 * 256 * 2 = 4,096 B <= 5,120 B
+    const uint lane = lid & 31u, wBase = sg * 256u, stRow = lane >> 2u, stCol = (lane & 3u) * 4u;
+    const uint co0 = n0 + wn + stCol, co1 = co0 + 16u;
+    #pragma unroll
+    for (uint mi = 0; mi < 2u; ++mi) {
+        #pragma unroll
+        for (uint j = 0; j < 4u; ++j) simdgroup_store(acc[mi][j], Ch + wBase + j * 8u, 32u);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        const uint m = m0 + wm + mi * 8u + stRow;
+        if (m < M) {
+            const uint ox = m % dw, t2 = m / dw, oy = t2 % dh, n = t2 / dh;
+            if (co0 < N) nvc_store4(dst, nvc_epilogue4(float4(*((threadgroup half4 *)(Ch + wBase + stRow * 32u + stCol))), src, bias, res, kp, ep, co0, cin, ox, oy, n, sw, sh, sW, sH, sN), co0, ox, oy, n, oC, oW, oH, oN, shuf, shC);
+            if (co1 < N) nvc_store4(dst, nvc_epilogue4(float4(*((threadgroup half4 *)(Ch + wBase + stRow * 32u + stCol + 16u))), src, bias, res, kp, ep, co1, cin, ox, oy, n, sw, sh, sW, sH, sN), co1, ox, oy, n, oC, oW, oH, oN, shuf, shC);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+// FAST32 (cin % 32 == 0) single-buffered 128x128x32 FP16-accumulate, 512 threads = 4x4 warps of 32x32 (18,944 B smem).
+// Fits inside 32 KB threadgroup memory while leaving ample L1 for input/weight reuse and hoisting channel-shuffle offsets.
+// Gated on NVMTL_NVCONV_FP16=3 + NVMTL_NVCONV_F16ACC=1.
+static inline __attribute__((always_inline)) void nvconv_f128x128h_sb_body(
+    device const float *src, device const float *wts, device float *dst,
+    device const float *bias, device const float *res, uint epi,
+    constant uint *kp, constant uint *cp, uint3 tgp, uint lid, uint sg,
+    threadgroup half *As, threadgroup half *Bs)
+{
+    constexpr uint BM = 128u, BN = 128u, BK = 32u, SA = 40u, SB = 136u;
+    const uint cin = cp[32], cout = cp[33], kw = cp[34], kh = cp[35], batch = cp[37];
+    const uint sw = cp[38], sh = cp[39], dw = cp[40], dh = cp[41];
+    const int offx = as_type<int>(cp[44]), offy = as_type<int>(cp[45]);
+    const uint strx = cp[46], stry = cp[47], dilx = cp[48], dily = cp[49];
+    const uint sW = kp[9], sH = kp[10], sN = kp[11];
+    const uint wCi = kp[29], wKw = kp[30], wKh = kp[31];
+    const uint ob0 = res ? 80u : bias ? 60u : 40u;
+    const uint oC = kp[ob0 + 8], oW = kp[ob0 + 9], oH = kp[ob0 + 10], oN = kp[ob0 + 11];
+    const uint M = batch * dh * dw, N = cout, K = kh * kw * cin;
+    const uint shuf = max(epi >> 8, 1u), shC = cout / (shuf * shuf), ep = epi & 0xffu;
+    const uint m0 = tgp.x * BM, n0 = tgp.y * BN;
+    const uint a_k4 = (lid & 7u) * 4u, a_m0 = lid >> 3u;
+    const uint b_k0 = lid >> 5u, b_n4 = (lid & 31u) * 4u;
+    uint nA0, nA1; int bx0, by0, bx1, by1; bool ok0, ok1;
+    {
+        uint am = m0 + a_m0; ok0 = am < M; uint ox = am % dw, t = am / dw; nA0 = t / dh; bx0 = int(ox * strx) + offx; by0 = int((t % dh) * stry) + offy;
+        am = m0 + a_m0 + 64u; ok1 = am < M; ox = am % dw; t = am / dw; nA1 = t / dh; bx1 = int(ox * strx) + offx; by1 = int((t % dh) * stry) + offy;
+    }
+    const uint coB = n0 + b_n4; const bool cokB = coB < N;
+    const uint wm = (sg >> 2u) * 32u, wn = (sg & 3u) * 32u;
+    simdgroup_half8x8 acc[4][4];
+    #pragma unroll
+    for (uint i = 0; i < 4u; ++i) for (uint j = 0; j < 4u; ++j) acc[i][j] = simdgroup_half8x8(0.0h);
+
+    uint ci = 0u, ix = 0u, iy = 0u;
+    for (uint k0 = 0u; k0 < K; k0 += BK) {
+        *((threadgroup half4 *)(As + a_m0 * SA + a_k4)) = NVC_LD_A(ok0, bx0, by0, nA0, ci, ix, iy);
+        *((threadgroup half4 *)(As + (a_m0 + 64u) * SA + a_k4)) = NVC_LD_A(ok1, bx1, by1, nA1, ci, ix, iy);
+        const uint wb = coB + ix * wKw + iy * wKh + (ci + b_k0) * wCi;
+        *((threadgroup half4 *)(Bs + b_k0 * SB + b_n4)) =
+            cokB ? half4(*((device const float4 *)(wts + wb))) : half4(0.0h);
+        *((threadgroup half4 *)(Bs + (b_k0 + 16u) * SB + b_n4)) =
+            cokB ? half4(*((device const float4 *)(wts + wb + 16u * wCi))) : half4(0.0h);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        NVC_HMMA_LOOP(4u, 4u, As, Bs, SA, SB);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        ci += BK; if (ci == cin) { ci = 0u; if (++ix == kw) { ix = 0u; ++iy; } }
+    }
+    threadgroup half *Ch = As; // 16 * 256 * 2 = 8,192 B <= 10,240 B
+    const uint lane = lid & 31u, wBase = sg * 256u, stRow = lane >> 2u, stCol = (lane & 3u) * 4u;
+    const uint co0 = n0 + wn + stCol, co1 = co0 + 16u;
+    const bool cok0 = co0 < N, cok1 = co1 < N;
+    const bool fastVec = (shuf == 1u) || (((shC & 3u) == 0u) && (((oW | oH | oN) & 3u) == 0u));
+    const uint sOW = oW * shuf, sOH = oH * shuf;
+    uint off0 = co0, off1 = co1;
+    if (shuf > 1u && fastVec) {
+        if (cok0) { const uint q0 = co0 / shC; off0 = (co0 - q0 * shC) + (q0 % shuf) * oW + (q0 / shuf) * oH; }
+        if (cok1) { const uint q1 = co1 / shC; off1 = (co1 - q1 * shC) + (q1 % shuf) * oW + (q1 / shuf) * oH; }
+    }
+    #pragma unroll
+    for (uint mi = 0; mi < 4u; ++mi) {
+        #pragma unroll
+        for (uint j = 0; j < 4u; ++j) simdgroup_store(acc[mi][j], Ch + wBase + j * 8u, 32u);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        const uint m = m0 + wm + mi * 8u + stRow;
+        if (m < M) {
+            const uint ox = m % dw, t2 = m / dw, oy = t2 % dh, n = t2 / dh;
+            const uint rb = ox * sOW + oy * sOH + n * oN;
+            if (cok0) {
+                const float4 v0 = nvc_epilogue4(float4(*((threadgroup half4 *)(Ch + wBase + stRow * 32u + stCol))), src, bias, res, kp, ep, co0, cin, ox, oy, n, sw, sh, sW, sH, sN);
+                if (fastVec) *((device float4 *)(dst + rb + off0)) = v0;
+                else nvc_store4(dst, v0, co0, ox, oy, n, oC, oW, oH, oN, shuf, shC);
+            }
+            if (cok1) {
+                const float4 v1 = nvc_epilogue4(float4(*((threadgroup half4 *)(Ch + wBase + stRow * 32u + stCol + 16u))), src, bias, res, kp, ep, co1, cin, ox, oy, n, sw, sh, sW, sH, sN);
+                if (fastVec) *((device float4 *)(dst + rb + off1)) = v1;
+                else nvc_store4(dst, v1, co1, ox, oy, n, oC, oW, oH, oN, shuf, shC);
+            }
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+// FAST32 (cin % 32 == 0) static ping-pong 64x32x32 FP16-accumulate, 256 threads = 4x2 warps of 16x16 (15,360 B smem).
+static inline __attribute__((always_inline)) void nvconv_f64x32h_pp_body(
+    device const float *src, device const float *wts, device float *dst,
+    device const float *bias, device const float *res, uint epi,
+    constant uint *kp, constant uint *cp, uint3 tgp, uint lid, uint sg,
+    threadgroup half *As0, threadgroup half *As1, threadgroup half *Bs0, threadgroup half *Bs1)
+{
+    constexpr uint BM = 64u, BN = 32u, BK = 32u, SA = 40u, SB = 40u;
+    const uint cin = cp[32], cout = cp[33], kw = cp[34], kh = cp[35], batch = cp[37];
+    const uint sw = cp[38], sh = cp[39], dw = cp[40], dh = cp[41];
+    const int offx = as_type<int>(cp[44]), offy = as_type<int>(cp[45]);
+    const uint strx = cp[46], stry = cp[47], dilx = cp[48], dily = cp[49];
+    const uint sW = kp[9], sH = kp[10], sN = kp[11];
+    const uint wCi = kp[29], wKw = kp[30], wKh = kp[31];
+    const uint ob0 = res ? 80u : bias ? 60u : 40u;
+    const uint oC = kp[ob0 + 8], oW = kp[ob0 + 9], oH = kp[ob0 + 10], oN = kp[ob0 + 11];
+    const uint M = batch * dh * dw, N = cout, K = kh * kw * cin;
+    const uint shuf = max(epi >> 8, 1u), shC = cout / (shuf * shuf), ep = epi & 0xffu;
+    const uint m0 = tgp.x * BM, n0 = tgp.y * BN;
+    const uint a_k4 = (lid & 7u) * 4u, a_m0 = lid >> 3u;
+    const uint b_k = lid >> 3u, b_n4 = (lid & 7u) * 4u;
+    uint nA0, nA1; int bx0, by0, bx1, by1; bool ok0, ok1;
+    {
+        uint am = m0 + a_m0; ok0 = am < M; uint ox = am % dw, t = am / dw; nA0 = t / dh; bx0 = int(ox * strx) + offx; by0 = int((t % dh) * stry) + offy;
+        am = m0 + a_m0 + 32u; ok1 = am < M; ox = am % dw; t = am / dw; nA1 = t / dh; bx1 = int(ox * strx) + offx; by1 = int((t % dh) * stry) + offy;
+    }
+    const uint coB = n0 + b_n4; const bool cokB = coB < N;
+    const uint wm = (sg >> 1u) * 16u, wn = (sg & 1u) * 16u;
+    simdgroup_half8x8 acc[2][2];
+    #pragma unroll
+    for (uint i = 0; i < 2u; ++i) for (uint j = 0; j < 2u; ++j) acc[i][j] = simdgroup_half8x8(0.0h);
+
+    uint ci = 0u, ix = 0u, iy = 0u;
+    *((threadgroup half4 *)(As0 + a_m0 * SA + a_k4)) = NVC_LD_A(ok0, bx0, by0, nA0, 0u, 0u, 0u);
+    *((threadgroup half4 *)(As0 + (a_m0 + 32u) * SA + a_k4)) = NVC_LD_A(ok1, bx1, by1, nA1, 0u, 0u, 0u);
+    *((threadgroup half4 *)(Bs0 + b_k * SB + b_n4)) =
+        cokB ? half4(*((device const float4 *)(wts + coB + b_k * wCi))) : half4(0.0h);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint k0 = 0u;
+    for (; k0 + 64u <= K; k0 += 64u) {
+        ci += BK; if (ci == cin) { ci = 0u; if (++ix == kw) { ix = 0u; ++iy; } }
+        half4 a0 = NVC_LD_A(ok0, bx0, by0, nA0, ci, ix, iy);
+        half4 a1 = NVC_LD_A(ok1, bx1, by1, nA1, ci, ix, iy);
+        half4 b0 = cokB ? half4(*((device const float4 *)(wts + coB + ix * wKw + iy * wKh + (ci + b_k) * wCi))) : half4(0.0h);
+        NVC_HMMA_LOOP(2u, 2u, As0, Bs0, SA, SB);
+        *((threadgroup half4 *)(As1 + a_m0 * SA + a_k4)) = a0;
+        *((threadgroup half4 *)(As1 + (a_m0 + 32u) * SA + a_k4)) = a1;
+        *((threadgroup half4 *)(Bs1 + b_k * SB + b_n4)) = b0;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const bool more = (k0 + 64u < K);
+        if (more) {
+            ci += BK; if (ci == cin) { ci = 0u; if (++ix == kw) { ix = 0u; ++iy; } }
+            a0 = NVC_LD_A(ok0, bx0, by0, nA0, ci, ix, iy);
+            a1 = NVC_LD_A(ok1, bx1, by1, nA1, ci, ix, iy);
+            b0 = cokB ? half4(*((device const float4 *)(wts + coB + ix * wKw + iy * wKh + (ci + b_k) * wCi))) : half4(0.0h);
+        }
+        NVC_HMMA_LOOP(2u, 2u, As1, Bs1, SA, SB);
+        if (more) {
+            *((threadgroup half4 *)(As0 + a_m0 * SA + a_k4)) = a0;
+            *((threadgroup half4 *)(As0 + (a_m0 + 32u) * SA + a_k4)) = a1;
+            *((threadgroup half4 *)(Bs0 + b_k * SB + b_n4)) = b0;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+    if (k0 < K) NVC_HMMA_LOOP(2u, 2u, As0, Bs0, SA, SB);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup half *Ch = As0; // 8 * 128 * 2 = 2,048 B <= 5,120 B
+    const uint lane = lid & 31u, wBase = sg * 128u, stRow = lane >> 2u, stCol = (lane & 3u) * 4u, co = n0 + wn + stCol;
+    #pragma unroll
+    for (uint mi = 0; mi < 2u; ++mi) {
+        simdgroup_store(acc[mi][0], Ch + wBase + 0u, 16u);
+        simdgroup_store(acc[mi][1], Ch + wBase + 8u, 16u);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        const uint m = m0 + wm + mi * 8u + stRow;
+        if (m < M && co < N) {
+            const uint ox = m % dw, t2 = m / dw, oy = t2 % dh, n = t2 / dh;
+            nvc_store4(dst, nvc_epilogue4(float4(*((threadgroup half4 *)(Ch + wBase + stRow * 16u + stCol))), src, bias, res, kp, ep, co, cin, ox, oy, n, sw, sh, sW, sH, sN), co, ox, oy, n, oC, oW, oH, oN, shuf, shC);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+// FAST32 (cin % 32 == 0) static ping-pong 64x64x32 FP16-accumulate, 512 threads = 4x4 warps of 16x16 (19,456 B smem).
+// Doubles warp-level parallelism and halves per-thread global loads vs 256-thread f64x64h on small/medium spatial grids.
+static inline __attribute__((always_inline)) void nvconv_f64x64h512_pp_body(
+    device const float *src, device const float *wts, device float *dst,
+    device const float *bias, device const float *res, uint epi,
+    constant uint *kp, constant uint *cp, uint3 tgp, uint lid, uint sg,
+    threadgroup half *As0, threadgroup half *As1, threadgroup half *Bs0, threadgroup half *Bs1)
+{
+    constexpr uint BM = 64u, BN = 64u, BK = 32u, SA = 40u, SB = 72u;
+    const uint cin = cp[32], cout = cp[33], kw = cp[34], kh = cp[35], batch = cp[37];
+    const uint sw = cp[38], sh = cp[39], dw = cp[40], dh = cp[41];
+    const int offx = as_type<int>(cp[44]), offy = as_type<int>(cp[45]);
+    const uint strx = cp[46], stry = cp[47], dilx = cp[48], dily = cp[49];
+    const uint sW = kp[9], sH = kp[10], sN = kp[11];
+    const uint wCi = kp[29], wKw = kp[30], wKh = kp[31];
+    const uint ob0 = res ? 80u : bias ? 60u : 40u;
+    const uint oC = kp[ob0 + 8], oW = kp[ob0 + 9], oH = kp[ob0 + 10], oN = kp[ob0 + 11];
+    const uint M = batch * dh * dw, N = cout, K = kh * kw * cin;
+    const uint shuf = max(epi >> 8, 1u), shC = cout / (shuf * shuf), ep = epi & 0xffu;
+    const uint m0 = tgp.x * BM, n0 = tgp.y * BN;
+    const uint a_k4 = (lid & 7u) * 4u, a_m0 = lid >> 3u;
+    const uint b_k = lid >> 4u, b_n4 = (lid & 15u) * 4u;
+    const uint am = m0 + a_m0; const bool ok0 = am < M;
+    const uint aox = am % dw, at = am / dw, nA0 = at / dh;
+    const int bx0 = int(aox * strx) + offx, by0 = int((at % dh) * stry) + offy;
+    const uint coB = n0 + b_n4; const bool cokB = coB < N;
+    const uint wm = (sg >> 2u) * 16u, wn = (sg & 3u) * 16u;
+    simdgroup_half8x8 acc[2][2];
+    #pragma unroll
+    for (uint i = 0; i < 2u; ++i) for (uint j = 0; j < 2u; ++j) acc[i][j] = simdgroup_half8x8(0.0h);
+
+    uint ci = 0u, ix = 0u, iy = 0u;
+    *((threadgroup half4 *)(As0 + a_m0 * SA + a_k4)) = NVC_LD_A(ok0, bx0, by0, nA0, 0u, 0u, 0u);
+    *((threadgroup half4 *)(Bs0 + b_k * SB + b_n4)) =
+        cokB ? half4(*((device const float4 *)(wts + coB + b_k * wCi))) : half4(0.0h);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint k0 = 0u;
+    for (; k0 + 64u <= K; k0 += 64u) {
+        ci += BK; if (ci == cin) { ci = 0u; if (++ix == kw) { ix = 0u; ++iy; } }
+        half4 a0 = NVC_LD_A(ok0, bx0, by0, nA0, ci, ix, iy);
+        half4 b0 = cokB ? half4(*((device const float4 *)(wts + coB + ix * wKw + iy * wKh + (ci + b_k) * wCi))) : half4(0.0h);
+        NVC_HMMA_LOOP(2u, 2u, As0, Bs0, SA, SB);
+        *((threadgroup half4 *)(As1 + a_m0 * SA + a_k4)) = a0;
+        *((threadgroup half4 *)(Bs1 + b_k * SB + b_n4)) = b0;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const bool more = (k0 + 64u < K);
+        if (more) {
+            ci += BK; if (ci == cin) { ci = 0u; if (++ix == kw) { ix = 0u; ++iy; } }
+            a0 = NVC_LD_A(ok0, bx0, by0, nA0, ci, ix, iy);
+            b0 = cokB ? half4(*((device const float4 *)(wts + coB + ix * wKw + iy * wKh + (ci + b_k) * wCi))) : half4(0.0h);
+        }
+        NVC_HMMA_LOOP(2u, 2u, As1, Bs1, SA, SB);
+        if (more) {
+            *((threadgroup half4 *)(As0 + a_m0 * SA + a_k4)) = a0;
+            *((threadgroup half4 *)(Bs0 + b_k * SB + b_n4)) = b0;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+    if (k0 < K) NVC_HMMA_LOOP(2u, 2u, As0, Bs0, SA, SB);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup half *Ch = As0; // 16 * 128 * 2 = 4,096 B <= 5,120 B
+    const uint lane = lid & 31u, wBase = sg * 128u, stRow = lane >> 2u, stCol = (lane & 3u) * 4u, co = n0 + wn + stCol;
+    #pragma unroll
+    for (uint mi = 0; mi < 2u; ++mi) {
+        simdgroup_store(acc[mi][0], Ch + wBase + 0u, 16u);
+        simdgroup_store(acc[mi][1], Ch + wBase + 8u, 16u);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        const uint m = m0 + wm + mi * 8u + stRow;
+        if (m < M && co < N) {
+            const uint ox = m % dw, t2 = m / dw, oy = t2 % dh, n = t2 / dh;
+            nvc_store4(dst, nvc_epilogue4(float4(*((threadgroup half4 *)(Ch + wBase + stRow * 16u + stCol))), src, bias, res, kp, ep, co, cin, ox, oy, n, sw, sh, sW, sH, sN), co, ox, oy, n, oC, oW, oH, oN, shuf, shC);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+// FAST32 (cin % 32 == 0) single-buffered 64x32x32 FP16-accumulate, 512 threads = 4x4 warps of 16x8 (7,680 B smem).
+// Maximizes warp occupancy on narrow-output, small-spatial convolutions.
+static inline __attribute__((always_inline)) void nvconv_f64x32h512_sb_body(
+    device const float *src, device const float *wts, device float *dst,
+    device const float *bias, device const float *res, uint epi,
+    constant uint *kp, constant uint *cp, uint3 tgp, uint lid, uint sg,
+    threadgroup half *As, threadgroup half *Bs)
+{
+    constexpr uint BM = 64u, BN = 32u, BK = 32u, SA = 40u, SB = 40u;
+    const uint cin = cp[32], cout = cp[33], kw = cp[34], kh = cp[35], batch = cp[37];
+    const uint sw = cp[38], sh = cp[39], dw = cp[40], dh = cp[41];
+    const int offx = as_type<int>(cp[44]), offy = as_type<int>(cp[45]);
+    const uint strx = cp[46], stry = cp[47], dilx = cp[48], dily = cp[49];
+    const uint sW = kp[9], sH = kp[10], sN = kp[11];
+    const uint wCi = kp[29], wKw = kp[30], wKh = kp[31];
+    const uint ob0 = res ? 80u : bias ? 60u : 40u;
+    const uint oC = kp[ob0 + 8], oW = kp[ob0 + 9], oH = kp[ob0 + 10], oN = kp[ob0 + 11];
+    const uint M = batch * dh * dw, N = cout, K = kh * kw * cin;
+    const uint shuf = max(epi >> 8, 1u), shC = cout / (shuf * shuf), ep = epi & 0xffu;
+    const uint m0 = tgp.x * BM, n0 = tgp.y * BN;
+    const uint a_k4 = (lid & 7u) * 4u, a_m0 = lid >> 3u;
+    const uint b_k = lid >> 3u, b_n4 = (lid & 7u) * 4u;
+    const uint am = m0 + a_m0; const bool ok0 = am < M;
+    const uint aox = am % dw, at = am / dw, nA0 = at / dh;
+    const int bx0 = int(aox * strx) + offx, by0 = int((at % dh) * stry) + offy;
+    const uint coB = n0 + b_n4; const bool cokB = (lid < 256u) && (coB < N);
+    const uint wm = (sg >> 2u) * 16u, wn = (sg & 3u) * 8u;
+    simdgroup_half8x8 acc[2][1];
+    acc[0][0] = simdgroup_half8x8(0.0h);
+    acc[1][0] = simdgroup_half8x8(0.0h);
+
+    uint ci = 0u, ix = 0u, iy = 0u;
+    for (uint k0 = 0u; k0 < K; k0 += BK) {
+        *((threadgroup half4 *)(As + a_m0 * SA + a_k4)) = NVC_LD_A(ok0, bx0, by0, nA0, ci, ix, iy);
+        if (lid < 256u) {
+            *((threadgroup half4 *)(Bs + b_k * SB + b_n4)) =
+                cokB ? half4(*((device const float4 *)(wts + coB + ix * wKw + iy * wKh + (ci + b_k) * wCi))) : half4(0.0h);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        NVC_HMMA_LOOP(2u, 1u, As, Bs, SA, SB);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        ci += BK; if (ci == cin) { ci = 0u; if (++ix == kw) { ix = 0u; ++iy; } }
+    }
+    threadgroup half *Ch = As; // 16 * 64 * 2 = 2,048 B <= 5,120 B
+    const uint lane = lid & 31u, wBase = sg * 64u, stRow = lane >> 2u, stCol = (lane & 1u) * 4u, co = n0 + wn + stCol;
+    const bool act = (lane & 2u) == 0u;
+    #pragma unroll
+    for (uint mi = 0; mi < 2u; ++mi) {
+        simdgroup_store(acc[mi][0], Ch + wBase, 8u);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        const uint m = m0 + wm + mi * 8u + stRow;
+        if (act && m < M && co < N) {
+            const uint ox = m % dw, t2 = m / dw, oy = t2 % dh, n = t2 / dh;
+            nvc_store4(dst, nvc_epilogue4(float4(*((threadgroup half4 *)(Ch + wBase + stRow * 8u + stCol))), src, bias, res, kp, ep, co, cin, ox, oy, n, sw, sh, sW, sH, sN), co, ox, oy, n, oC, oW, oH, oN, shuf, shC);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+// FAST32 (cin % 32 == 0) single-buffered 64x32x32 FP32-accumulate, 256 threads = 4x2 warps of 16x16 (7,680 B smem).
+// Halves shared-memory footprint vs f32vf to retain L1 capacity on 3x3 narrow-output convolutions.
+static inline __attribute__((always_inline)) void nvconv_f64x32fs_sb_body(
+    device const float *src, device const float *wts, device float *dst,
+    device const float *bias, device const float *res, uint epi,
+    constant uint *kp, constant uint *cp, uint3 tgp, uint lid, uint sg,
+    threadgroup half *As, threadgroup half *Bs)
+{
+    constexpr uint BM = 64u, BN = 32u, BK = 32u, SA = 40u, SB = 40u;
+    const uint cin = cp[32], cout = cp[33], kw = cp[34], kh = cp[35], batch = cp[37];
+    const uint sw = cp[38], sh = cp[39], dw = cp[40], dh = cp[41];
+    const int offx = as_type<int>(cp[44]), offy = as_type<int>(cp[45]);
+    const uint strx = cp[46], stry = cp[47], dilx = cp[48], dily = cp[49];
+    const uint sW = kp[9], sH = kp[10], sN = kp[11];
+    const uint wCi = kp[29], wKw = kp[30], wKh = kp[31];
+    const uint ob0 = res ? 80u : bias ? 60u : 40u;
+    const uint oC = kp[ob0 + 8], oW = kp[ob0 + 9], oH = kp[ob0 + 10], oN = kp[ob0 + 11];
+    const uint M = batch * dh * dw, N = cout, K = kh * kw * cin;
+    const uint shuf = max(epi >> 8, 1u), shC = cout / (shuf * shuf), ep = epi & 0xffu;
+    const uint m0 = tgp.x * BM, n0 = tgp.y * BN;
+    const uint a_k4 = (lid & 7u) * 4u, a_m0 = lid >> 3u;
+    const uint b_k = lid >> 3u, b_n4 = (lid & 7u) * 4u;
+    uint nA0, nA1; int bx0, by0, bx1, by1; bool ok0, ok1;
+    {
+        uint am = m0 + a_m0; ok0 = am < M; uint ox = am % dw, t = am / dw; nA0 = t / dh; bx0 = int(ox * strx) + offx; by0 = int((t % dh) * stry) + offy;
+        am = m0 + a_m0 + 32u; ok1 = am < M; ox = am % dw; t = am / dw; nA1 = t / dh; bx1 = int(ox * strx) + offx; by1 = int((t % dh) * stry) + offy;
+    }
+    const uint coB = n0 + b_n4; const bool cokB = coB < N;
+    const uint wm = (sg >> 1u) * 16u, wn = (sg & 1u) * 16u;
+    simdgroup_float8x8 acc[2][2];
+    #pragma unroll
+    for (uint i = 0; i < 2u; ++i) for (uint j = 0; j < 2u; ++j) acc[i][j] = simdgroup_float8x8(0.0f);
+
+    uint ci = 0u, ix = 0u, iy = 0u;
+    for (uint k0 = 0u; k0 < K; k0 += BK) {
+        *((threadgroup half4 *)(As + a_m0 * SA + a_k4)) = NVC_LD_A(ok0, bx0, by0, nA0, ci, ix, iy);
+        *((threadgroup half4 *)(As + (a_m0 + 32u) * SA + a_k4)) = NVC_LD_A(ok1, bx1, by1, nA1, ci, ix, iy);
+        *((threadgroup half4 *)(Bs + b_k * SB + b_n4)) =
+            cokB ? half4(*((device const float4 *)(wts + coB + ix * wKw + iy * wKh + (ci + b_k) * wCi))) : half4(0.0h);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        NVC_HMMA_LOOP(2u, 2u, As, Bs, SA, SB);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        ci += BK; if (ci == cin) { ci = 0u; if (++ix == kw) { ix = 0u; ++iy; } }
+    }
+    threadgroup float *Cs = reinterpret_cast<threadgroup float *>(As); // 8 * 128 * 4 = 4,096 B <= 5,120 B
+    const uint lane = lid & 31u, wBase = sg * 128u, stRow = lane >> 2u, stCol = (lane & 3u) * 4u, co = n0 + wn + stCol;
+    #pragma unroll
+    for (uint mi = 0; mi < 2u; ++mi) {
+        simdgroup_store(acc[mi][0], Cs + wBase + 0u, 16u);
+        simdgroup_store(acc[mi][1], Cs + wBase + 8u, 16u);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        const uint m = m0 + wm + mi * 8u + stRow;
+        if (m < M && co < N) {
+            const uint ox = m % dw, t2 = m / dw, oy = t2 % dh, n = t2 / dh;
+            nvc_store4(dst, nvc_epilogue4(*((threadgroup float4 *)(Cs + wBase + stRow * 16u + stCol)), src, bias, res, kp, ep, co, cin, ox, oy, n, sw, sh, sW, sH, sN), co, ox, oy, n, oC, oW, oH, oN, shuf, shC);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+// FAST32 (cin % 32 == 0) static ping-pong 32x64x32 FP32-accumulate, 256 threads = 2x4 warps of 16x16 (14,336 B smem).
+// Improves SM load balance over 64x64 on compact spatial grids while halving per-CTA activation reads vs 64x32.
+static inline __attribute__((always_inline)) void nvconv_f32x64fp_pp_body(
+    device const float *src, device const float *wts, device float *dst,
+    device const float *bias, device const float *res, uint epi,
+    constant uint *kp, constant uint *cp, uint3 tgp, uint lid, uint sg,
+    threadgroup half *As0, threadgroup half *As1, threadgroup half *Bs0, threadgroup half *Bs1)
+{
+    constexpr uint BM = 32u, BN = 64u, BK = 32u, SA = 40u, SB = 72u;
+    const uint cin = cp[32], cout = cp[33], kw = cp[34], kh = cp[35], batch = cp[37];
+    const uint sw = cp[38], sh = cp[39], dw = cp[40], dh = cp[41];
+    const int offx = as_type<int>(cp[44]), offy = as_type<int>(cp[45]);
+    const uint strx = cp[46], stry = cp[47], dilx = cp[48], dily = cp[49];
+    const uint sW = kp[9], sH = kp[10], sN = kp[11];
+    const uint wCi = kp[29], wKw = kp[30], wKh = kp[31];
+    const uint ob0 = res ? 80u : bias ? 60u : 40u;
+    const uint oC = kp[ob0 + 8], oW = kp[ob0 + 9], oH = kp[ob0 + 10], oN = kp[ob0 + 11];
+    const uint M = batch * dh * dw, N = cout, K = kh * kw * cin;
+    const uint shuf = max(epi >> 8, 1u), shC = cout / (shuf * shuf), ep = epi & 0xffu;
+    const uint m0 = tgp.x * BM, n0 = tgp.y * BN;
+    const uint a_k4 = (lid & 7u) * 4u, a_m0 = lid >> 3u;
+    const uint b_k0 = lid >> 4u, b_n4 = (lid & 15u) * 4u;
+    const uint am = m0 + a_m0; const bool ok0 = am < M;
+    const uint aox = am % dw, at = am / dw, nA0 = at / dh;
+    const int bx0 = int(aox * strx) + offx, by0 = int((at % dh) * stry) + offy;
+    const uint coB = n0 + b_n4; const bool cokB = coB < N;
+    const uint wm = (sg >> 2u) * 16u, wn = (sg & 3u) * 16u;
+    simdgroup_float8x8 acc[2][2];
+    #pragma unroll
+    for (uint i = 0; i < 2u; ++i) for (uint j = 0; j < 2u; ++j) acc[i][j] = simdgroup_float8x8(0.0f);
+
+    uint ci = 0u, ix = 0u, iy = 0u;
+    *((threadgroup half4 *)(As0 + a_m0 * SA + a_k4)) = NVC_LD_A(ok0, bx0, by0, nA0, 0u, 0u, 0u);
+    *((threadgroup half4 *)(Bs0 + b_k0 * SB + b_n4)) =
+        cokB ? half4(*((device const float4 *)(wts + coB + b_k0 * wCi))) : half4(0.0h);
+    *((threadgroup half4 *)(Bs0 + (b_k0 + 16u) * SB + b_n4)) =
+        cokB ? half4(*((device const float4 *)(wts + coB + (b_k0 + 16u) * wCi))) : half4(0.0h);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint k0 = 0u;
+    for (; k0 + 64u <= K; k0 += 64u) {
+        ci += BK; if (ci == cin) { ci = 0u; if (++ix == kw) { ix = 0u; ++iy; } }
+        half4 a0 = NVC_LD_A(ok0, bx0, by0, nA0, ci, ix, iy);
+        uint wb = coB + ix * wKw + iy * wKh + (ci + b_k0) * wCi;
+        half4 b0 = cokB ? half4(*((device const float4 *)(wts + wb))) : half4(0.0h);
+        half4 b1 = cokB ? half4(*((device const float4 *)(wts + wb + 16u * wCi))) : half4(0.0h);
+        NVC_HMMA_LOOP(2u, 2u, As0, Bs0, SA, SB);
+        *((threadgroup half4 *)(As1 + a_m0 * SA + a_k4)) = a0;
+        *((threadgroup half4 *)(Bs1 + b_k0 * SB + b_n4)) = b0;
+        *((threadgroup half4 *)(Bs1 + (b_k0 + 16u) * SB + b_n4)) = b1;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const bool more = (k0 + 64u < K);
+        if (more) {
+            ci += BK; if (ci == cin) { ci = 0u; if (++ix == kw) { ix = 0u; ++iy; } }
+            a0 = NVC_LD_A(ok0, bx0, by0, nA0, ci, ix, iy);
+            wb = coB + ix * wKw + iy * wKh + (ci + b_k0) * wCi;
+            b0 = cokB ? half4(*((device const float4 *)(wts + wb))) : half4(0.0h);
+            b1 = cokB ? half4(*((device const float4 *)(wts + wb + 16u * wCi))) : half4(0.0h);
+        }
+        NVC_HMMA_LOOP(2u, 2u, As1, Bs1, SA, SB);
+        if (more) {
+            *((threadgroup half4 *)(As0 + a_m0 * SA + a_k4)) = a0;
+            *((threadgroup half4 *)(Bs0 + b_k0 * SB + b_n4)) = b0;
+            *((threadgroup half4 *)(Bs0 + (b_k0 + 16u) * SB + b_n4)) = b1;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+    if (k0 < K) NVC_HMMA_LOOP(2u, 2u, As0, Bs0, SA, SB);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup float *Cs = reinterpret_cast<threadgroup float *>(Bs0); // 8 * 128 * 4 = 4,096 B <= 4,608 B
+    const uint lane = lid & 31u, wBase = sg * 128u, stRow = lane >> 2u, stCol = (lane & 3u) * 4u, co = n0 + wn + stCol;
+    #pragma unroll
+    for (uint mi = 0; mi < 2u; ++mi) {
+        simdgroup_store(acc[mi][0], Cs + wBase + 0u, 16u);
+        simdgroup_store(acc[mi][1], Cs + wBase + 8u, 16u);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        const uint m = m0 + wm + mi * 8u + stRow;
+        if (m < M && co < N) {
+            const uint ox = m % dw, t2 = m / dw, oy = t2 % dh, n = t2 / dh;
+            nvc_store4(dst, nvc_epilogue4(*((threadgroup float4 *)(Cs + wBase + stRow * 16u + stCol)), src, bias, res, kp, ep, co, cin, ox, oy, n, sw, sh, sW, sH, sN), co, ox, oy, n, oC, oW, oH, oN, shuf, shC);
         }
         simdgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -1337,13 +1882,20 @@ NVC_DEF_345_FP(c4k1,    , )
 NVC_DEF_345_FP(c4in,    , )
 
 #if NVCONV_HAS_MMA
-NVC_DEF_345_MMA(s64v32,   nvconv_s64v32_body,     alignas(16) threadgroup half Ah[64 * 40]; alignas(16) threadgroup half Al[64 * 40]; alignas(16) threadgroup half Bh[32 * 40]; alignas(16) threadgroup half Bl[32 * 40], NVC_COMMA Ah NVC_COMMA Al NVC_COMMA Bh NVC_COMMA Bl)
-NVC_DEF_345_MMA(f32v,     nvconv_f32v_gen_body,   alignas(16) threadgroup half Ah[64 * 40]; alignas(16) threadgroup half Bh[32 * 40], NVC_COMMA Ah NVC_COMMA Bh)
-NVC_DEF_345_MMA(f32vf,    nvconv_f32vf_pp_body,   alignas(16) threadgroup half As0[64 * 40]; alignas(16) threadgroup half As1[64 * 40]; alignas(16) threadgroup half Bs0[32 * 40]; alignas(16) threadgroup half Bs1[32 * 40], NVC_COMMA As0 NVC_COMMA As1 NVC_COMMA Bs0 NVC_COMMA Bs1)
-NVC_DEF_345_MMA(f64x32f,  nvconv_f64x32f_pp_body, alignas(16) threadgroup half As0[64 * 40]; alignas(16) threadgroup half As1[64 * 40]; alignas(16) threadgroup half Bs0[32 * 40]; alignas(16) threadgroup half Bs1[32 * 40], NVC_COMMA As0 NVC_COMMA As1 NVC_COMMA Bs0 NVC_COMMA Bs1)
-NVC_DEF_345_MMA(f64v,     nvconv_f64v_gen_body,   alignas(16) threadgroup half Ah[64 * 40]; alignas(16) threadgroup half Bh[32 * 72], NVC_COMMA Ah NVC_COMMA Bh)
-NVC_DEF_345_MMA(f64vf,    nvconv_f64vf_pp_body,   alignas(16) threadgroup half As0[64 * 40]; alignas(16) threadgroup half As1[64 * 40]; alignas(16) threadgroup half Bs0[32 * 72]; alignas(16) threadgroup half Bs1[32 * 72], NVC_COMMA As0 NVC_COMMA As1 NVC_COMMA Bs0 NVC_COMMA Bs1)
-NVC_DEF_345_MMA(f64x128h, nvconv_f64x128h_pp_body, alignas(16) threadgroup half As0[64 * 40]; alignas(16) threadgroup half As1[64 * 40]; alignas(16) threadgroup half Bs0[32 * 136]; alignas(16) threadgroup half Bs1[32 * 136], NVC_COMMA As0 NVC_COMMA As1 NVC_COMMA Bs0 NVC_COMMA Bs1)
+NVC_DEF_345_MMA(s64v32,     nvconv_s64v32_body,       alignas(16) threadgroup half Ah[64 * 40]; alignas(16) threadgroup half Al[64 * 40]; alignas(16) threadgroup half Bh[32 * 40]; alignas(16) threadgroup half Bl[32 * 40], NVC_COMMA Ah NVC_COMMA Al NVC_COMMA Bh NVC_COMMA Bl)
+NVC_DEF_345_MMA(f32v,       nvconv_f32v_gen_body,     alignas(16) threadgroup half Ah[64 * 40]; alignas(16) threadgroup half Bh[32 * 40], NVC_COMMA Ah NVC_COMMA Bh)
+NVC_DEF_345_MMA(f32vf,      nvconv_f32vf_pp_body,     alignas(16) threadgroup half As0[64 * 40]; alignas(16) threadgroup half As1[64 * 40]; alignas(16) threadgroup half Bs0[32 * 40]; alignas(16) threadgroup half Bs1[32 * 40], NVC_COMMA As0 NVC_COMMA As1 NVC_COMMA Bs0 NVC_COMMA Bs1)
+NVC_DEF_345_MMA(f64x32f,    nvconv_f64x32f_pp_body,   alignas(16) threadgroup half As0[64 * 40]; alignas(16) threadgroup half As1[64 * 40]; alignas(16) threadgroup half Bs0[32 * 40]; alignas(16) threadgroup half Bs1[32 * 40], NVC_COMMA As0 NVC_COMMA As1 NVC_COMMA Bs0 NVC_COMMA Bs1)
+NVC_DEF_345_MMA(f64v,       nvconv_f64v_gen_body,     alignas(16) threadgroup half Ah[64 * 40]; alignas(16) threadgroup half Bh[32 * 72], NVC_COMMA Ah NVC_COMMA Bh)
+NVC_DEF_345_MMA(f64vf,      nvconv_f64vf_pp_body,     alignas(16) threadgroup half As0[64 * 40]; alignas(16) threadgroup half As1[64 * 40]; alignas(16) threadgroup half Bs0[32 * 72]; alignas(16) threadgroup half Bs1[32 * 72], NVC_COMMA As0 NVC_COMMA As1 NVC_COMMA Bs0 NVC_COMMA Bs1)
+NVC_DEF_345_MMA(f64x128h,   nvconv_f64x128h_pp_body,  alignas(16) threadgroup half As0[64 * 40]; alignas(16) threadgroup half As1[64 * 40]; alignas(16) threadgroup half Bs0[32 * 136]; alignas(16) threadgroup half Bs1[32 * 136], NVC_COMMA As0 NVC_COMMA As1 NVC_COMMA Bs0 NVC_COMMA Bs1)
+NVC_DEF_345_MMA(f64x64h,    nvconv_f64x64h_pp_body,   alignas(16) threadgroup half As0[64 * 40]; alignas(16) threadgroup half As1[64 * 40]; alignas(16) threadgroup half Bs0[32 * 72]; alignas(16) threadgroup half Bs1[32 * 72], NVC_COMMA As0 NVC_COMMA As1 NVC_COMMA Bs0 NVC_COMMA Bs1)
+NVC_DEF_345_MMA(f128x128h,  nvconv_f128x128h_sb_body, alignas(16) threadgroup half As[128 * 40]; alignas(16) threadgroup half Bs[32 * 136], NVC_COMMA As NVC_COMMA Bs)
+NVC_DEF_345_MMA(f64x32h,    nvconv_f64x32h_pp_body,   alignas(16) threadgroup half As0[64 * 40]; alignas(16) threadgroup half As1[64 * 40]; alignas(16) threadgroup half Bs0[32 * 40]; alignas(16) threadgroup half Bs1[32 * 40], NVC_COMMA As0 NVC_COMMA As1 NVC_COMMA Bs0 NVC_COMMA Bs1)
+NVC_DEF_345_MMA(f64x64h512, nvconv_f64x64h512_pp_body,alignas(16) threadgroup half As0[64 * 40]; alignas(16) threadgroup half As1[64 * 40]; alignas(16) threadgroup half Bs0[32 * 72]; alignas(16) threadgroup half Bs1[32 * 72], NVC_COMMA As0 NVC_COMMA As1 NVC_COMMA Bs0 NVC_COMMA Bs1)
+NVC_DEF_345_MMA(f64x32h512, nvconv_f64x32h512_sb_body,alignas(16) threadgroup half As[64 * 40]; alignas(16) threadgroup half Bs[32 * 40], NVC_COMMA As NVC_COMMA Bs)
+NVC_DEF_345_MMA(f64x32fs,   nvconv_f64x32fs_sb_body,  alignas(16) threadgroup half As[64 * 40]; alignas(16) threadgroup half Bs[32 * 40], NVC_COMMA As NVC_COMMA Bs)
+NVC_DEF_345_MMA(f32x64fp,   nvconv_f32x64fp_pp_body,  alignas(16) threadgroup half As0[32 * 40]; alignas(16) threadgroup half As1[32 * 40]; alignas(16) threadgroup half Bs0[32 * 72]; alignas(16) threadgroup half Bs1[32 * 72], NVC_COMMA As0 NVC_COMMA As1 NVC_COMMA Bs0 NVC_COMMA Bs1)
 #endif
 #undef NVC_COMMA
 #undef NVC_DEF_345_FP
