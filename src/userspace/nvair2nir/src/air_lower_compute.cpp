@@ -2897,21 +2897,33 @@ void AirToNirConverter::lower_call(const AirInst &inst) {
         } else if (m.find("fshl.") == 0) {
             nir_def *hi = arg(0), *lo = arg(1);
             const unsigned bs = hi->bit_size;
-            nir_def *sh = nir_iand_imm(&b, coerce_bits(&b, arg(2), 32u, false), static_cast<int64_t>(bs - 1u));
-            nir_def *inv = nir_isub(&b, nir_imm_int(&b, static_cast<int>(bs)), sh);
-            res = nir_bcsel(&b, nir_ieq_imm(&b, sh, 0), hi, nir_ior(&b, nir_ishl(&b, hi, sh), nir_ushr(&b, lo, inv)));
+            if (bs == 32u && hi == lo) {
+                res = nir_urol(&b, hi, coerce_bits(&b, arg(2), 32u, false));
+            } else {
+                nir_def *sh = nir_iand_imm(&b, coerce_bits(&b, arg(2), 32u, false), static_cast<int64_t>(bs - 1u));
+                nir_def *inv = nir_isub(&b, nir_imm_int(&b, static_cast<int>(bs)), sh);
+                res = nir_bcsel(&b, nir_ieq_imm(&b, sh, 0), hi, nir_ior(&b, nir_ishl(&b, hi, sh), nir_ushr(&b, lo, inv)));
+            }
         } else if (m.find("fshr.") == 0) {
             nir_def *hi = arg(0), *lo = arg(1);
             const unsigned bs = lo->bit_size;
-            nir_def *sh = nir_iand_imm(&b, coerce_bits(&b, arg(2), 32u, false), static_cast<int64_t>(bs - 1u));
-            nir_def *inv = nir_isub(&b, nir_imm_int(&b, static_cast<int>(bs)), sh);
-            res = nir_bcsel(&b, nir_ieq_imm(&b, sh, 0), lo, nir_ior(&b, nir_ushr(&b, lo, sh), nir_ishl(&b, hi, inv)));
+            if (bs == 32u) {
+                res = nir_shfr(&b, hi, lo, coerce_bits(&b, arg(2), 32u, false));
+            } else {
+                nir_def *sh = nir_iand_imm(&b, coerce_bits(&b, arg(2), 32u, false), static_cast<int64_t>(bs - 1u));
+                nir_def *inv = nir_isub(&b, nir_imm_int(&b, static_cast<int>(bs)), sh);
+                res = nir_bcsel(&b, nir_ieq_imm(&b, sh, 0), lo, nir_ior(&b, nir_ushr(&b, lo, sh), nir_ishl(&b, hi, inv)));
+            }
         } else if (m.find("rotate.") == 0) {
             nir_def *v = arg(0);
             const unsigned bs = v->bit_size;
-            nir_def *sh = nir_iand_imm(&b, coerce_bits(&b, arg(1), 32u, false), static_cast<int64_t>(bs - 1u));
-            nir_def *inv = nir_isub(&b, nir_imm_int(&b, static_cast<int>(bs)), sh);
-            res = nir_bcsel(&b, nir_ieq_imm(&b, sh, 0), v, nir_ior(&b, nir_ishl(&b, v, sh), nir_ushr(&b, v, inv)));
+            if (bs == 32u) {
+                res = nir_urol(&b, v, coerce_bits(&b, arg(1), 32u, false));
+            } else {
+                nir_def *sh = nir_iand_imm(&b, coerce_bits(&b, arg(1), 32u, false), static_cast<int64_t>(bs - 1u));
+                nir_def *inv = nir_isub(&b, nir_imm_int(&b, static_cast<int>(bs)), sh);
+                res = nir_bcsel(&b, nir_ieq_imm(&b, sh, 0), v, nir_ior(&b, nir_ishl(&b, v, sh), nir_ushr(&b, v, inv)));
+            }
         } else if (m.find("exp2.") == 0) {
             nir_def *x = arg(0);
             res = (x->bit_size == 16u) ? nir_f2f16(&b, nir_fexp2(&b, nir_f2f32(&b, x))) : nir_fexp2(&b, x);

@@ -1186,8 +1186,9 @@ static void prepareRenderPassOnCommandBuffer(NVMTLDevice *dev,
             NVMTLTexture *tex = static_cast<NVMTLTexture *>(raw);
             NVMTLTexture *root = tex.rootTexture;
             const BOOL zeroSid = (root.surfaceRef != nullptr && IOSurfaceGetID(root.surfaceRef) == 0u);
+            const BOOL isUserHeapTex = (root.parentHeap != nil && !root.isPooledTexture);
             if (root.usesLinearShadow || root.subRectShadowTex || (root.hwLayout && root.hwLayout->is_linear) ||
-                isXrPixelFormat(tex.pixelFormat) || root.backingBuffer || root.parentHeap || zeroSid) {
+                isXrPixelFormat(tex.pixelFormat) || root.backingBuffer || isUserHeapTex || zeroSid) {
                 curUnknown = YES;
                 return;
             }
@@ -8470,6 +8471,93 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
     }
 }
 
+- (BOOL)computeHasUnwrittenRoOverlap:(const NVMTLComputeBindingSummary *)baseSum {
+    const uint32_t uroMask = baseSum ? baseSum->unwrittenRoBufMask : 0u;
+    if (__builtin_expect(uroMask == 0u, 1)) {
+        return NO;
+    }
+    if (baseSum->numBindings == 0u || _explicitUnknownWrite || _hasRawVaBinds || baseSum->hasIndirectArgBuf) {
+        return YES;
+    }
+    const uint64_t zeroVa = _nvDevice.zeroPageGpuVa;
+    NVMTLVaRange roRanges[NV_ROOT_CBUF_MAX_BUFFERS];
+    uint32_t nRo = 0u;
+    uint32_t rmask = uroMask & _boundBufMask;
+    while (rmask != 0u) {
+        const uint32_t i = static_cast<uint32_t>(__builtin_ctz(rmask));
+        rmask &= rmask - 1u;
+        const uint64_t va = _cbuf.buffers[i];
+        const uint64_t sz = _cbuf.buffer_sizes[i];
+        if (va == 0ull || (va == zeroVa && sz == 0ull)) {
+            continue;
+        }
+        if (sz == 0ull || va + sz < va) {
+            return YES;
+        }
+        const NVMTLVaRange r {va, va + sz};
+        if (_explicitWriteBufRanges.overlapsSpan(&r, 1u) || _explicitWriteTexRanges.overlapsSpan(&r, 1u)) {
+            return YES;
+        }
+        roRanges[nRo++] = r;
+    }
+    if (nRo == 0u) {
+        return NO;
+    }
+    uint32_t wmask = (_boundBufMask & baseSum->activeBufMask) & ~uroMask;
+    while (wmask != 0u) {
+        const uint32_t j = static_cast<uint32_t>(__builtin_ctz(wmask));
+        wmask &= wmask - 1u;
+        if ((baseSum->bufAcc[j] & kNVMTLResAccessWrite) == 0u) {
+            continue;
+        }
+        const uint64_t va = _cbuf.buffers[j];
+        const uint64_t sz = _cbuf.buffer_sizes[j];
+        if (va == 0ull || (va == zeroVa && sz == 0ull)) {
+            continue;
+        }
+        if (sz == 0ull || va + sz < va) {
+            return YES;
+        }
+        const uint64_t end = va + sz;
+        for (uint32_t k = 0u; k < nRo; ++k) {
+            if (va < roRanges[k].end && roRanges[k].start < end) {
+                return YES;
+            }
+        }
+    }
+    static Class sClsTex = [NVMTLTexture class];
+    for (uint32_t word = 0u; word < 2u; ++word) {
+        uint64_t tmask = _boundTexMask[word] & baseSum->activeTexMask[word];
+        while (tmask != 0ull) {
+            const uint32_t bit = static_cast<uint32_t>(__builtin_ctzll(tmask));
+            tmask &= tmask - 1ull;
+            const uint32_t t = (word << 6) | bit;
+            if ((baseSum->texAcc[t] & kNVMTLResAccessWrite) == 0u) {
+                continue;
+            }
+            id<MTLTexture> tex = _csTexObjs[t];
+            if (tex && [tex isKindOfClass:sClsTex]) {
+                NVMTLTexture *root = static_cast<NVMTLTexture *>(tex).rootTexture;
+                if (root && root.backingBuffer) {
+                    const uint64_t bva = root.backingBuffer.gpuAddress;
+                    const uint64_t bsz = root.backingBuffer.length;
+                    if (bva != 0ull && bsz != 0ull && bva + bsz >= bva) {
+                        const uint64_t bend = bva + bsz;
+                        for (uint32_t k = 0u; k < nRo; ++k) {
+                            if (bva < roRanges[k].end && roRanges[k].start < bend) {
+                                return YES;
+                            }
+                        }
+                    } else if (bva != 0ull) {
+                        return YES;
+                    }
+                }
+            }
+        }
+    }
+    return NO;
+}
+
 - (void)dispatchGridGroups:(MTLSize)groups gridThreads:(MTLSize)gridThreads threadsPerGroup:(MTLSize)threadsPerGroup {
     if (_invalidBindings || !_pipeline || !groups.width || !groups.height || !groups.depth) {
         return;
@@ -8519,6 +8607,7 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
             }
         }
     }
+    const BOOL needDisableUnwrittenRo = [self computeHasUnwrittenRoOverlap:_pipeline.bindingSummary];
     NVMTLShaderCodeSlice slice {};
     NVMTLBuffer *shBuf = nil;
     const NVMTLComputeBindingSummary *summary = nullptr;
@@ -8526,6 +8615,7 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
                                                                nonuniform:plan.needsOrigin()
                                                                   partial:(plan.partial ? YES : NO)
                                                            maxBufferAlign:reqBufAlign
+                                                       disableUnwrittenRo:needDisableUnwrittenRo
                                                              outCodeSlice:&slice
                                                           outShaderBuffer:&shBuf
                                                         outBindingSummary:&summary];
@@ -8862,7 +8952,7 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
                 savedChainLen = hz->gdqChainLen;
             } else {
                 // Write-after-read only needs prior dispatches to finish reading before overwriting (no L1/L2 flush).
-                nvmtl_emit_compute_barrier_scoped(_nvDevice.hwInfo, pb, true, false, false, hwCbufDirty);
+                nvmtl_emit_compute_wfi(_nvDevice.hwInfo, pb, hwCbufDirty);
                 hz->readBufRanges.clear();
                 hz->readTexRanges.clear();
                 hz->clearQmdChain();
@@ -9206,6 +9296,7 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
             }
         }
     }
+    const BOOL needIndDisableUnwrittenRo = [self computeHasUnwrittenRoOverlap:_pipeline.bindingSummary];
     NVMTLShaderCodeSlice targetSlice {};
     NVMTLBuffer *targetShBuf = nil;
     const NVMTLComputeBindingSummary *summary = nullptr;
@@ -9213,6 +9304,7 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
                                                                nonuniform:NO
                                                                   partial:NO
                                                            maxBufferAlign:reqIndBufAlign
+                                                       disableUnwrittenRo:needIndDisableUnwrittenRo
                                                              outCodeSlice:&targetSlice
                                                           outShaderBuffer:&targetShBuf
                                                         outBindingSummary:&summary];

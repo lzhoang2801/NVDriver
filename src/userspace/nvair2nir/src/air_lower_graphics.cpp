@@ -362,13 +362,21 @@ void AirToNirConverter::populate_entry_args() {
                 std::unordered_set<uint64_t> active_pairs;
                 static const bool sUnwrittenRo = []() {
                     const char *e = std::getenv("NVMTL_UNWRITTEN_RO");
-                    return e != nullptr && e[0] == '1';
+                    return !(e != nullptr && e[0] == '0');
                 }();
                 const bool allow_unwritten_ro = sUnwrittenRo && nir->info.stage == MESA_SHADER_COMPUTE &&
-                                                !(opts && opts->disable_unwritten_readonly_opt);
-                if (!fn_param_may_be_written_or_escape(fn, vid, active_pairs, 0) &&
-                    (allow_unwritten_ro || pa.is_noalias || fn_param_reads_precede_all_global_writes(fn, vid, entry_aspaces))) {
-                    is_ro_seed = true;
+                                                !(opts && opts->disable_unwritten_readonly_opt) &&
+                                                sem == ArgSemantic::Buffer && slot < NV_ROOT_CBUF_MAX_BUFFERS &&
+                                                !(ad && ad->array_size > 1u);
+                if (!fn_param_may_be_written_or_escape(fn, vid, active_pairs, 0)) {
+                    const bool statically_ro =
+                        pa.is_noalias || fn_param_reads_precede_all_global_writes(fn, vid, entry_aspaces);
+                    if (statically_ro) {
+                        is_ro_seed = true;
+                    } else if (allow_unwritten_ro) {
+                        is_ro_seed = true;
+                        refl.unwritten_ro_buf_mask |= (1u << slot);
+                    }
                 }
             }
             if (is_ro_seed) {

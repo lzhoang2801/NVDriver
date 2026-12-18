@@ -1183,7 +1183,11 @@ bool nvmtl_emit_render_pass_begin(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, 
                    SET_ZCULL_CRITERION,
                    {.sfunc = SFUNC_NEVER, .no_invalidate = false, .force_match = false, .sref = 0u, .smask = 0u});
 
-            P_IMMD(&p, NV9097, SET_ZCULL_DIR_FORMAT, {.zdir = ZDIR_LESS, .zformat = zcull_zfmt});
+            const bool reverse_z = (ds->clear_depth == 0.0f);
+            P_IMMD(&p,
+                   NV9097,
+                   SET_ZCULL_DIR_FORMAT,
+                   {.zdir = reverse_z ? ZDIR_GREATER : ZDIR_LESS, .zformat = zcull_zfmt});
 
             P_0INC(&p, NV9297, SET_ZCULL_SUBREGION_ALLOCATION);
             for (uint32_t i = 0u; i < zc.subregion_count; ++i) {
@@ -3609,6 +3613,32 @@ bool nvmtl_emit_compute_barrier_scoped(
                INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI,
                {
                    .lines = LINES_ALL,
+               });
+    }
+
+    push_end(pb, &p);
+    return true;
+}
+
+bool nvmtl_emit_compute_wfi(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, bool inv_const) {
+    (void)dev;
+    if (!pb) {
+        return false;
+    }
+
+    struct nv_push p;
+    if (!push_begin(pb, 4u, &p)) {
+        return false;
+    }
+
+    P_IMMD(&p, NVA0C0, WAIT_FOR_IDLE, 0u);
+    if (inv_const) {
+        P_IMMD(&p,
+               NVA0C0,
+               INVALIDATE_SHADER_CACHES_NO_WFI,
+               {
+                   .global_data = GLOBAL_DATA_FALSE,
+                   .constant = CONSTANT_TRUE,
                });
     }
 

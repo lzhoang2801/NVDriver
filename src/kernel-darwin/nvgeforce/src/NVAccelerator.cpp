@@ -10,6 +10,7 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODMACommand.h>
 #include <IOKit/IOMapper.h>
+#include <IOKit/IOMessage.h>
 #include <kern/clock.h>
 #include <kern/sched_prim.h>
 #include <pexpert/pexpert.h>
@@ -4316,11 +4317,24 @@ IOAccelFenceMachine *NVAccelerator::getFenceMachine() const {
 }
 
 void NVAccelerator::systemDidWake() {
+    IOReturn resumeRc = kIOReturnSuccess;
     if (_rmAdapter != nullptr) {
-        (void)nvrm_kpi_power_resume(_rmAdapter);
+        resumeRc = nvrm_kpi_power_resume(_rmAdapter);
+        if (resumeRc != kIOReturnSuccess) {
+            NVGFX_LOG("NVAccelerator: nvrm_kpi_power_resume failed (0x%x); keeping accelerator quiesced", resumeRc);
+        }
     }
     super::systemDidWake();
-    handlePostResume();
+    if (resumeRc == kIOReturnSuccess) {
+        handlePostResume();
+    }
+}
+
+void NVAccelerator::systemWillShutdown(IOOptionBits specifier) {
+    if (specifier == kIOMessageSystemWillRestart || specifier == kIOMessageSystemWillPowerOff) {
+        handlePreSuspend();
+    }
+    super::systemWillShutdown(specifier);
 }
 
 bool NVAccelerator::configureDevice(IOPCIDevice *pci) {

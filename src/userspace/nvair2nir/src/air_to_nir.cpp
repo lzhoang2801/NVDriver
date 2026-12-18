@@ -141,9 +141,31 @@ uint32_t effective_access_align(unsigned comps, unsigned bit_size, uint32_t alig
     uint32_t a = normalize_align_mul(align, bit_size);
     const uint32_t elem_bytes = std::max<uint32_t>(1u, bit_size / 8u);
     const uint32_t total_bytes = comps * elem_bytes;
-    // Prevent NAK from widening non-power-of-two accesses (e.g. float3 -> 128-bit/64-bit) past bounds/alignment.
+    // Allow wider sub-chunks (e.g. 16B-aligned float3 -> 8B+4B, half3 -> 4B+2B) while capping
+    // alignment so nak_mem_access_size_align's next-pow2 read rounding can never over-fetch
+    // past total_bytes on any chunk (including sizes like 14B where 8+4+2 must cap at 4B).
     if (total_bytes > 0u && (total_bytes & (total_bytes - 1u)) != 0u && a > elem_bytes) {
-        a = elem_bytes;
+        auto overfetches = [&](uint32_t cand) -> bool {
+            uint32_t off = 0u;
+            while (off < total_bytes) {
+                const uint32_t rem = total_bytes - off;
+                const uint32_t mask = cand | off;
+                const uint32_t cur_align = mask & (~mask + 1u);
+                uint32_t next_p2 = 1u;
+                while (next_p2 < rem) {
+                    next_p2 <<= 1u;
+                }
+                const uint32_t chunk = std::min<uint32_t>(std::min<uint32_t>(next_p2, cur_align), 16u);
+                if (chunk > rem) {
+                    return true;
+                }
+                off += chunk;
+            }
+            return false;
+        };
+        while (a > elem_bytes && overfetches(a)) {
+            a >>= 1u;
+        }
     }
     return a ? a : 1u;
 }
@@ -372,7 +394,7 @@ nir_def *emit_load_global(nir_builder *b,
     nir_intrinsic_set_align_offset(intrin, 0);
     unsigned acc = 0u;
     if (use_const) {
-        acc |= ACCESS_CAN_REORDER | ACCESS_NON_WRITEABLE;
+        acc |= ACCESS_CAN_REORDER | ACCESS_NON_WRITEABLE | ACCESS_RESTRICT;
     } else {
         if (is_coherent || is_volatile) {
             acc |= ACCESS_COHERENT;
@@ -4062,7 +4084,9 @@ struct FixedReadState {
 // A constant pointer may escape. Keep its VA intact and promote only proven fixed-offset reads.
 static bool promote_constant_read(nir_builder *b, nir_intrinsic_instr *load, void *data) {
     if (load->intrinsic != nir_intrinsic_load_global_constant ||
-        nir_intrinsic_access(load) != (ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER)) {
+        (nir_intrinsic_access(load) &
+         (ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER | ACCESS_VOLATILE | ACCESS_COHERENT)) !=
+            (ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER)) {
         return false;
     }
 
@@ -4243,7 +4267,8 @@ NVAirStatus translate_air_to_nir(const AirModule &mod,
             }
         }
         if (denorms_disable) {
-            nir->info.float_controls_execution_mode |= FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP32;
+            nir->info.float_controls_execution_mode |=
+                FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP32 | FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP16;
         }
     }
 
@@ -4305,7 +4330,9 @@ NVAirStatus translate_air_to_nir(const AirModule &mod,
         return st;
     }
 
+#ifndef NDEBUG
     nir_validate_shader(nir, "after air_to_nir");
+#endif
     *out_nir = nir;
     return NVAIR_OK;
 }

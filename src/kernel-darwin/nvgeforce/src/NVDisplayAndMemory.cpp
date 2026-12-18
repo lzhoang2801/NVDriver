@@ -4689,6 +4689,9 @@ void NVMemoryMap::freeGPUVirtualAddress() {
 void NVMemoryMap::free() {
     NVExternalMapOperation guard(_accel);
     releaseFromGPUPageTable();
+    if (_rmMem != nullptr) {
+        NVGFX_LOG("NVMemoryMap: retaining sysmem handle after failed GPU VA unmap (va=0x%llx)", _mappedGpuVa);
+    }
     _accel = nullptr;
     super::free();
 }
@@ -4763,16 +4766,23 @@ void NVMemoryMap::releaseFromGPUPageTable() {
     if (NVVidMemory *vm = __atomic_load_n(&_boundVidObj, __ATOMIC_ACQUIRE)) {
         _detachFailed = !vm->unbindTask(this);
     }
-    if (_rmMem && _accel && _accel->getRmAdapter()) {
-        auto *adapter = _accel->getRmAdapter();
+    if (_rmMem) {
+        auto *adapter = _accel ? _accel->getRmAdapter() : nullptr;
+        if (!adapter) {
+            _detachFailed = true;
+            return;
+        }
         if (_mappedGpuVa &&
             nvrm_kpi_unmap_gpu_va_checked(adapter, _boundVaspace, _rmMem, _mappedGpuVa) != kIOReturnSuccess) {
+            // Keep the handle and translation metadata intact so a retry can unmap without UAF.
             _detachFailed = true;
+            return;
         }
         nvrm_kpi_free_memory(adapter, _rmMem);
         _rmMem = nullptr;
         _boundVaspace = nullptr;
         _mappedGpuVa = 0;
+        _detachFailed = false;
     }
 }
 

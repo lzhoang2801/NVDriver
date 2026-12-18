@@ -44,17 +44,24 @@ static constexpr int kCandF32v = 7;
 static constexpr int kCandF64x32f = 8;
 static constexpr int kCandF64v = 9;
 static constexpr int kCandF64x128h = 10;
-static constexpr int kNumCandidates = 11;
+static constexpr int kCandF64x64h = 11;
+static constexpr int kCandF128x128h = 12;
+static constexpr int kCandF64x32h = 13;
+static constexpr int kCandF64x64h512 = 14;
+static constexpr int kCandF64x32h512 = 15;
+static constexpr int kCandF64x32fs = 16;
+static constexpr int kCandF32x64fp = 17;
+static constexpr int kNumCandidates = 18;
 static constexpr int kNumStrictCandidates = 7; // 0..6: strict FP32 tolerance
 
 static constexpr int kNumEpilogues = 7;
 static constexpr uint8_t kAllEpilogueMask = (1u << kNumEpilogues) - 1u;
 static constexpr uint8_t kMaxEpProbes = 8u;
-static constexpr int kTimingSamples = 3;
-static constexpr int kPsoCount = 42;
-static constexpr int kPsoCmpTol = 39;
-static constexpr int kPsoCopySpan = 40;
-static constexpr int kPsoShiftBias = 41;
+static constexpr int kTimingSamples = 5;
+static constexpr int kPsoCount = 63;
+static constexpr int kPsoCmpTol = 60;
+static constexpr int kPsoCopySpan = 61;
+static constexpr int kPsoShiftBias = 62;
 static constexpr size_t kMaxCachedLayers = 2048u;
 
 static constexpr int8_t kStateProbing = 0;
@@ -78,12 +85,21 @@ static NSString *const kKernelNames[kPsoCount] = {
     @"nvconvm3_f64x32f", @"nvconvm4_f64x32f", @"nvconvm5_f64x32f", // 27..29
     @"nvconvm3_f64v",    @"nvconvm4_f64v",    @"nvconvm5_f64v",    // 30..32
     @"nvconvm3_f64vf",   @"nvconvm4_f64vf",   @"nvconvm5_f64vf",   // 33..35
-    @"nvconvm3_f64x128h",@"nvconvm4_f64x128h",@"nvconvm5_f64x128h",// 36..38
-    @"nvconv_cmp_tol",   @"nvconv_copy_span", @"nvconv_shift_bias", // 39..41
+    @"nvconvm3_f64x128h", @"nvconvm4_f64x128h", @"nvconvm5_f64x128h", // 36..38
+    @"nvconvm3_f64x64h",  @"nvconvm4_f64x64h",  @"nvconvm5_f64x64h",  // 39..41
+    @"nvconvm3_f128x128h",@"nvconvm4_f128x128h",@"nvconvm5_f128x128h",// 42..44
+    @"nvconvm3_f64x32h",    @"nvconvm4_f64x32h",    @"nvconvm5_f64x32h",    // 45..47
+    @"nvconvm3_f64x64h512", @"nvconvm4_f64x64h512", @"nvconvm5_f64x64h512", // 48..50
+    @"nvconvm3_f64x32h512", @"nvconvm4_f64x32h512", @"nvconvm5_f64x32h512", // 51..53
+    @"nvconvm3_f64x32fs",   @"nvconvm4_f64x32fs",   @"nvconvm5_f64x32fs",   // 54..56
+    @"nvconvm3_f32x64fp",   @"nvconvm4_f32x64fp",   @"nvconvm5_f32x64fp",   // 57..59
+    @"nvconv_cmp_tol",      @"nvconv_copy_span",    @"nvconv_shift_bias",   // 60..62
 };
 
 static const char *const kCandidateNames[kNumCandidates] = {
-    "bv128", "bv64", "k1_fp32", "s64v32", "c4k1", "c4in", "dw", "f32v", "f64x32f", "f64v", "f64x128h",
+    "bv128", "bv64", "k1_fp32", "s64v32", "c4k1", "c4in", "dw",
+    "f32v", "f64x32f", "f64v", "f64x128h", "f64x64h", "f128x128h",
+    "f64x32h", "f64x64h512", "f64x32h512", "f64x32fs", "f32x64fp",
 };
 
 static constexpr float kTolerances[4][2] = {
@@ -120,7 +136,7 @@ static int envFp16InMode() {
     return mode;
 }
 
-// Separate opt-in for FP16-accumulating wide tile (f64x128h), matching NVMTL_NVGEMM_F16ACC.
+// Separate opt-in for FP16-accumulating tiles (f64x32h/f64x32h512/f64x64h/f64x64h512/f64x128h/f128x128h), matching NVMTL_NVGEMM_F16ACC.
 static bool envF16AccEnabled() {
     static std::atomic<int> cached {-1};
     int enabled = cached.load(std::memory_order_relaxed);
@@ -300,14 +316,16 @@ static void logSelection(NSString *logPath, NSString *shapeStr, const char *winn
     if (!logPath || !shapeStr) {
         return;
     }
-    char buf[512];
+    char buf[1024];
     snprintf(buf, sizeof(buf),
              "PICK %s -> %s (ep=%d) | MPS=%.0f ns best=%.0f ns | "
              "bv128=%.0f bv64=%.0f k1=%.0f s64=%.0f c4k1=%.0f c4in=%.0f dw=%.0f "
-             "f32=%.0f f64x32=%.0f f64=%.0f f64x128h=%.0f",
+             "f32=%.0f f64x32=%.0f f64=%.0f f64x128h=%.0f f64x64h=%.0f f128x128h=%.0f "
+             "f64x32h=%.0f f64x64h512=%.0f f64x32h512=%.0f f64x32fs=%.0f f32x64fp=%.0f",
              shapeStr.UTF8String, winner, ep, refNs, bestNs,
              candNs[0], candNs[1], candNs[2], candNs[3], candNs[4], candNs[5], candNs[6],
-             candNs[7], candNs[8], candNs[9], candNs[10]);
+             candNs[7], candNs[8], candNs[9], candNs[10], candNs[11], candNs[12],
+             candNs[13], candNs[14], candNs[15], candNs[16], candNs[17]);
     appendLogLine(logPath, buf);
 }
 
@@ -808,14 +826,38 @@ BOOL NVMTLTensorConvTryDispatch(NVMTLComputeCommandEncoder *enc, MTLSize grid, M
                     if (vec32 && cout <= 64u && static_cast<uint64_t>(M) >= smCount * 64ull) {
                         specs[kCandF64x32f] = {27 + narIdx, MTLSizeMake(ceilDiv32(M, 64u), ceilDiv32(cout, 32u), 1u), MTLSizeMake(128u, 1u, 1u)};
                     }
+                    if (vec32 && cout <= 128u && static_cast<uint64_t>(M) >= smCount * 64ull) {
+                        specs[kCandF64x32fs] = {54 + narIdx, MTLSizeMake(ceilDiv32(M, 64u), ceilDiv32(cout, 32u), 1u), MTLSizeMake(256u, 1u, 1u)};
+                    }
                     if (cout >= 32u) {
                         specs[kCandF64v] = {(vec32 ? 33 : 30) + narIdx, MTLSizeMake(ceilDiv32(M, 64u), ceilDiv32(cout, 64u), 1u), MTLSizeMake(256u, 1u, 1u)};
+                        if (vec32 && M >= 32u) {
+                            specs[kCandF32x64fp] = {57 + narIdx, MTLSizeMake(ceilDiv32(M, 32u), ceilDiv32(cout, 64u), 1u), MTLSizeMake(256u, 1u, 1u)};
+                        }
                     }
                 }
-                if (fp16Mode >= 3 && envF16AccEnabled() && vec32 && cout >= 128u) {
-                    const uint64_t tiles64x128 = static_cast<uint64_t>(ceilDiv32(M, 64u)) * ceilDiv32(cout, 128u);
-                    if (tiles64x128 >= std::max<uint64_t>(4ull, smCount)) {
-                        specs[kCandF64x128h] = {36 + narIdx, MTLSizeMake(ceilDiv32(M, 64u), ceilDiv32(cout, 128u), 1u), MTLSizeMake(256u, 1u, 1u)};
+                if (fp16Mode >= 3 && envF16AccEnabled() && vec32) {
+                    if (cout >= 16u) {
+                        specs[kCandF64x32h] = {45 + narIdx, MTLSizeMake(ceilDiv32(M, 64u), ceilDiv32(cout, 32u), 1u), MTLSizeMake(256u, 1u, 1u)};
+                        if (M >= 64u) {
+                            specs[kCandF64x32h512] = {51 + narIdx, MTLSizeMake(ceilDiv32(M, 64u), ceilDiv32(cout, 32u), 1u), MTLSizeMake(512u, 1u, 1u)};
+                        }
+                    }
+                    if (cout >= 32u) {
+                        specs[kCandF64x64h] = {39 + narIdx, MTLSizeMake(ceilDiv32(M, 64u), ceilDiv32(cout, 64u), 1u), MTLSizeMake(256u, 1u, 1u)};
+                        if (M >= 64u) {
+                            specs[kCandF64x64h512] = {48 + narIdx, MTLSizeMake(ceilDiv32(M, 64u), ceilDiv32(cout, 64u), 1u), MTLSizeMake(512u, 1u, 1u)};
+                        }
+                    }
+                    if (cout >= 128u) {
+                        const uint64_t tiles64x128 = static_cast<uint64_t>(ceilDiv32(M, 64u)) * ceilDiv32(cout, 128u);
+                        if (tiles64x128 >= std::max<uint64_t>(4ull, smCount)) {
+                            specs[kCandF64x128h] = {36 + narIdx, MTLSizeMake(ceilDiv32(M, 64u), ceilDiv32(cout, 128u), 1u), MTLSizeMake(256u, 1u, 1u)};
+                        }
+                        const uint64_t tiles128x128 = static_cast<uint64_t>(ceilDiv32(M, 128u)) * ceilDiv32(cout, 128u);
+                        if (M >= 128u && tiles128x128 >= std::max<uint64_t>(4ull, smCount)) {
+                            specs[kCandF128x128h] = {42 + narIdx, MTLSizeMake(ceilDiv32(M, 128u), ceilDiv32(cout, 128u), 1u), MTLSizeMake(512u, 1u, 1u)};
+                        }
                     }
                 }
             }
@@ -1050,7 +1092,7 @@ BOOL NVMTLTensorConvTryDispatch(NVMTLComputeCommandEncoder *enc, MTLSize grid, M
 
     // -------------------------------------------------------------------------
     // Phase 2 (kStateEpKnown) & Phase 2b (kStateNeedDual): verify at strictEp
-    // and collect min-of-3 hardware timestamp samples to reject preemption spikes.
+    // and collect min-of-kTimingSamples hardware timestamp samples to reject preemption spikes.
     // -------------------------------------------------------------------------
     const bool isDualPass = (actionState == kStateNeedDual);
     const int strictEp = static_cast<int>(snap.epilogue);

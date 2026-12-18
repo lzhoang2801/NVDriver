@@ -42,8 +42,8 @@
 namespace nvair {
 
 static constexpr uint32_t kCacheMagic = 0x4E565343u;
-static constexpr uint32_t kCacheFormatVersion = 45u;
-static constexpr uint32_t kDiskCacheVersion = 114u;
+static constexpr uint32_t kCacheFormatVersion = 46u;
+static constexpr uint32_t kDiskCacheVersion = 117u;
 
 #ifdef __APPLE__
 using Sha256Ctx = CC_SHA256_CTX;
@@ -518,9 +518,10 @@ void compute_compile_cache_key(uint8_t sm,
         sha256_update(ctx, kClgTag, sizeof(kClgTag));
         sha256_update(ctx, clg, strlen(clg));
     }
-    if (const char *uro = std::getenv("NVMTL_UNWRITTEN_RO"); uro && uro[0] == '1') {
-        static const uint8_t kUroTag[4] {'U', 'R', 'O', 1u};
+    if (const char *uro = std::getenv("NVMTL_UNWRITTEN_RO"); uro && *uro) {
+        static const uint8_t kUroTag[4] {'U', 'R', 'O', 2u};
         sha256_update(ctx, kUroTag, sizeof(kUroTag));
+        sha256_update(ctx, uro, strlen(uro));
     }
     if (const char *smem = std::getenv("NVMTL_MAX_SMEM_SCRATCH"); smem && *smem) {
         static const uint8_t kSmemTag[4] {'S', 'M', 'S', 1u};
