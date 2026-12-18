@@ -273,12 +273,15 @@ NVDisplayTopologyController::Delta NVDisplayTopologyController::applySnapshot(co
                                                                               bool hotplug) {
     const auto length =
         snap.edidLength <= sizeof(_edidData) ? snap.edidLength : static_cast<uint32_t>(sizeof(_edidData));
+    // NVKMS emits DPY_CHANGED for HDMI HPD pulses and FRL retrains while the same sink
+    // stays attached (see nvkms-event.c). Like nvidia-drm, treat it as a request to
+    // re-query: only reset the sink when its identity changes or it was offline.
     const bool newSink = _displayHandle != snap.displayHandle ||
                          _connectorHandle != snap.connectorHandle ||
                          _signalFormat != snap.signalFormat ||
                          _edidLength != length ||
                          memcmp(_edidData, snap.edidData, length) ||
-                         (hotplug && snap.connected);
+                         (hotplug && snap.connected && !_connected);
     const bool changed = newSink || _connected != snap.connected;
     _connected = snap.connected;
     _displayHandle = snap.displayHandle;
