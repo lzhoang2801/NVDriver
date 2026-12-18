@@ -4184,11 +4184,35 @@ void NVVidMemory::deallocPhysical() {
     }
     unlockMaps();
 
+    bool queuedForStandby = false;
+    if (accel != nullptr && accel->isRmStandby()) {
+        if (NVStandbyRelease *rel = accel->allocStandbyRelease(count)) {
+            rel->rmMem = oldRm;
+            rel->displaySurf = dropDisplaySurf;
+            rel->pagingTag = _pagingTag;
+            rel->pagingGpuVa = oldPagingVa;
+            rel->sizeBytes = oldBytes;
+            rel->slabIdx = oldSlabIdx;
+            rel->subOffset = oldSubOff;
+            rel->subSize = oldSubSize;
+            for (uint32_t i = 0; i < count; ++i) {
+                rel->bindings[i].vas = _bindings[i].vas;
+                rel->bindings[i].gpuVa = _bindings[i].gpuVa;
+            }
+            if (accel->queueStandbyRelease(rel)) {
+                dropDisplaySurf = nullptr;
+                queuedForStandby = true;
+            } else {
+                accel->freeStandbyRelease(rel);
+            }
+        }
+    }
+
     if (dropDisplaySurf != nullptr && accel != nullptr && accel->getRmAdapter() != nullptr) {
         nvrm_kpi_display_surface_destroy(accel->getRmAdapter(), dropDisplaySurf);
     }
 
-    if (accel != nullptr) {
+    if (accel != nullptr && !queuedForStandby) {
         // Slab siblings share the RM handle and paging VA, but retire independently.
         const bool slab = oldSlabIdx >= 0;
         bool unmapped = false;

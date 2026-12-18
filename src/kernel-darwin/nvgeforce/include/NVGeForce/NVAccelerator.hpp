@@ -27,6 +27,26 @@ class NVBlockFence;
 class NVSysMemory;
 class NVMappingSnapshot;
 class NVVidMemory;
+// RM-side state of a VRAM allocation whose release arrived while RM was in standby. The owning NVVidMemory is
+// gone by the time the release runs, so everything it needs is captured here.
+struct NVStandbyRelease {
+    struct Binding {
+        NVRMVASpaceHandle *vas;
+        uint64_t gpuVa;
+    };
+    NVStandbyRelease *next;
+    NVRMMemoryHandle *rmMem;
+    NVRMDisplaySurfaceHandle *displaySurf;
+    uint64_t pagingTag;
+    uint64_t pagingGpuVa;
+    uint64_t sizeBytes;
+    int32_t slabIdx;
+    uint64_t subOffset;
+    uint64_t subSize;
+    uint32_t bindingCount;
+    Binding bindings[];
+};
+
 class NVAccelerator;
 struct NVPagingZeroRange;
 struct NVPagingLinearCopyRange;
@@ -218,6 +238,13 @@ private:
     uint32_t _totalChannelWaiters = 0;
     IOLock *_pmLock = nullptr;
     bool _pmQuiesced = false;
+    // True from nvrm_kpi_power_suspend() until handlePostResume(). VRAM releases that arrive meanwhile are queued
+    // on _standbyReleases and carried out after resume.
+    bool _rmStandby = false;
+    NVStandbyRelease *_standbyReleases = nullptr;
+    uint32_t _standbyReleaseCount = 0;
+    void retireStandbyRelease(NVStandbyRelease *rel);
+    void runStandbyReleases();
 
     uint64_t _ptimerCalibHostNs = 0;
     uint64_t _ptimerCalibGpuNs = 0;
@@ -398,6 +425,10 @@ public:
                                  NVRMMemoryHandle *linearVidRm = nullptr);
     uint64_t allocatePagingTag() { return __atomic_add_fetch(&_lastPagingTag, 1ULL, __ATOMIC_RELAXED); }
     bool drainPagingForTag(uint64_t tag, NVRMMemoryHandle *rmMem);
+    bool isRmStandby() const { return __atomic_load_n(&_rmStandby, __ATOMIC_ACQUIRE); }
+    NVStandbyRelease *allocStandbyRelease(uint32_t bindingCount);
+    void freeStandbyRelease(NVStandbyRelease *rel);
+    bool queueStandbyRelease(NVStandbyRelease *rel);
     bool drainPagingForRmMemory(NVRMMemoryHandle *rmMem) { return rmMem && drainPagingForTag(0, rmMem); }
     bool drainPagingForAccelMem(IOAccelMemory *mem);
     bool drainAllPagingOps();

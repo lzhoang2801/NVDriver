@@ -2181,6 +2181,7 @@ __attribute__((noinline)) void NVAccelerator::scrubVramSlabPages(int32_t slabIdx
 }
 
 void NVAccelerator::destroyVramSlabPool() {
+    runStandbyReleases();
     if (_vramSlabLock == nullptr || _vramSlabs == nullptr) {
         return;
     }
@@ -3399,6 +3400,7 @@ void NVAccelerator::handlePostResume() {
         }
         NVScopedLock stampGuard(_stampAllocLock);
         __atomic_store_n(&_pmQuiesced, false, __ATOMIC_RELEASE);
+        __atomic_store_n(&_rmStandby, false, __ATOMIC_RELEASE);
     }
 
     setPtimerActive(true);
@@ -3407,14 +3409,138 @@ void NVAccelerator::handlePostResume() {
         _eventMachine->signalWaitingStamps();
     }
     signalStampsUpdated();
+    runStandbyReleases();
 }
 
 void NVAccelerator::systemWillSleep() {
     handlePreSuspend();
     super::systemWillSleep();
     if (_rmAdapter != nullptr) {
-        (void)nvrm_kpi_power_suspend(_rmAdapter);
+        if (_pmLock != nullptr) {
+            NVScopedLock pmGuard(_pmLock);
+            __atomic_store_n(&_rmStandby, true, __ATOMIC_RELEASE);
+        }
+        if (nvrm_kpi_power_suspend(_rmAdapter) != kIOReturnSuccess && _pmLock != nullptr) {
+            {
+                NVScopedLock pmGuard(_pmLock);
+                __atomic_store_n(&_rmStandby, false, __ATOMIC_RELEASE);
+            }
+            runStandbyReleases();
+        }
     }
+}
+
+// While RM is in standby it cannot unmap or free anything: a release that reaches it fails and its storage stays
+// quarantined for good, one leak per sleep. Blocking the caller is not an option either, because some releases come
+// from the sleep transition itself (IOGraphics and power-management threads) and would wait for a resume that cannot
+// start. Like the deferred close of the Linux driver, queue them and carry them out once RM is back.
+NVStandbyRelease *NVAccelerator::allocStandbyRelease(uint32_t bindingCount) {
+    if (bindingCount > 4096U) {
+        return nullptr;
+    }
+    const size_t bytes = sizeof(NVStandbyRelease) + sizeof(NVStandbyRelease::Binding) * bindingCount;
+    auto *rel = static_cast<NVStandbyRelease *>(IOMallocZero(bytes));
+    if (rel != nullptr) {
+        rel->bindingCount = bindingCount;
+        rel->slabIdx = -1;
+    }
+    return rel;
+}
+
+void NVAccelerator::freeStandbyRelease(NVStandbyRelease *rel) {
+    if (rel != nullptr) {
+        IOFree(rel, sizeof(NVStandbyRelease) + sizeof(NVStandbyRelease::Binding) * rel->bindingCount);
+    }
+}
+
+bool NVAccelerator::queueStandbyRelease(NVStandbyRelease *rel) {
+    if (rel == nullptr || _pmLock == nullptr) {
+        return false;
+    }
+    NVScopedLock pmGuard(_pmLock);
+    // Checked under _pmLock: once handlePostResume() clears the flag, callers take the normal path.
+    if (!__atomic_load_n(&_rmStandby, __ATOMIC_ACQUIRE)) {
+        return false;
+    }
+    rel->next = _standbyReleases;
+    _standbyReleases = rel;
+    ++_standbyReleaseCount;
+    return true;
+}
+
+void NVAccelerator::retireStandbyRelease(NVStandbyRelease *rel) {
+    NVRMOpenAdapter *adapter = _rmAdapter;
+    if (adapter == nullptr) {
+        return;
+    }
+    if (rel->displaySurf != nullptr) {
+        nvrm_kpi_display_surface_destroy(adapter, rel->displaySurf);
+    }
+    const bool slab = rel->slabIdx >= 0;
+    const bool retired = drainPagingForTag(rel->pagingTag, slab ? nullptr : rel->rmMem);
+    bool unmapped =
+        retired && (!rel->pagingGpuVa ||
+                    slab ||
+                    nvrm_kpi_unmap_gpu_va_checked(adapter, nullptr, rel->rmMem, rel->pagingGpuVa) == kIOReturnSuccess);
+    for (uint32_t i = 0; i < rel->bindingCount; ++i) {
+        const NVStandbyRelease::Binding &b = rel->bindings[i];
+        if (nvrm_kpi_unmap_gpu_va_checked(adapter, b.vas, rel->rmMem, b.gpuVa) != kIOReturnSuccess) {
+            unmapped = false;
+        }
+        if (b.vas != nullptr) {
+            nvrm_kpi_vaspace_free(adapter, b.vas);
+        }
+    }
+    if (slab) {
+        nvrm_kpi_release_memory(adapter, rel->rmMem);
+    } else if (unmapped) {
+        nvrm_kpi_free_memory(adapter, rel->rmMem);
+    }
+    if (!unmapped) {
+        NVGFX_LOG("NVVidMemory: quarantining storage released during standby");
+    } else if (!slab) {
+        accountVramFree(rel->sizeBytes);
+    } else {
+        freeVramSubAlloc(rel->slabIdx, rel->subOffset, rel->subSize);
+    }
+}
+
+void NVAccelerator::runStandbyReleases() {
+    if (_pmLock == nullptr) {
+        return;
+    }
+    NVStandbyRelease *list = nullptr;
+    uint32_t count = 0;
+    {
+        NVScopedLock pmGuard(_pmLock);
+        if (__atomic_load_n(&_rmStandby, __ATOMIC_ACQUIRE)) {
+            return;
+        }
+        list = _standbyReleases;
+        count = _standbyReleaseCount;
+        _standbyReleases = nullptr;
+        _standbyReleaseCount = 0;
+    }
+    if (list == nullptr) {
+        return;
+    }
+    // Pushed LIFO; reverse so releases run in arrival order.
+    NVStandbyRelease *ordered = nullptr;
+    while (list != nullptr) {
+        NVStandbyRelease *next = list->next;
+        list->next = ordered;
+        ordered = list;
+        list = next;
+    }
+    uint64_t bytes = 0;
+    while (ordered != nullptr) {
+        NVStandbyRelease *next = ordered->next;
+        bytes += ordered->sizeBytes;
+        retireStandbyRelease(ordered);
+        freeStandbyRelease(ordered);
+        ordered = next;
+    }
+    NVGFX_LOG("NVAccelerator: carried out %u VRAM releases queued during standby (%llu MiB)", count, bytes >> 20);
 }
 
 void NVAccelerator::setPtimerActive(bool active) {
