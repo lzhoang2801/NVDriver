@@ -110,7 +110,7 @@ public:
     static void publishLimits(IOService *provider, const NvKmsKapiDeviceResourcesInfo *resources);
 
 private:
-    static constexpr uint32_t kMaxDetailedModes = 128;
+    static constexpr uint32_t kMaxDetailedModes = 256;
     NVDisplayModeEntry *_standard = nullptr;
     uint32_t _count = 0;
     NVDetailedModeEntry *_detailed = nullptr;

@@ -439,11 +439,35 @@ IOReturn NVDADisplayFramebuffer::getTimingInfoForDisplayMode(IODisplayModeID id,
     return _catalog.buildTimingInfo(id, ref, encoding, bpc, _head.hdrEnabled(), info);
 }
 
+// On IC274K-4I, accepting this HDR10 timing in SDR can leave macOS without a default mode.
+static bool isIC274KUnscaled4K60HDR10(const uint8_t *edid, const void *description, IOByteCount size) {
+    if (!description || edid[8] != 0x31 || edid[9] != 0x03 || edid[10] != 0x00 || edid[11] != 0x27) {
+        return false;
+    }
+    const auto *bytes = static_cast<const uint8_t *>(description);
+    if (size == sizeof(IOFBDisplayModeDescription)) {
+        bytes += offsetof(IOFBDisplayModeDescription, timingInfo.detailedInfo.v2);
+    } else if (size != sizeof(IODetailedTimingInformationV2)) {
+        return false;
+    }
+    IODetailedTimingInformationV2 dt;
+    memcpy(&dt, bytes, sizeof(dt));
+    return dt.dynamicRange == kIODynamicRangeHDR10 && !dt.horizontalScaled && !dt.verticalScaled &&
+           dt.horizontalActive == 3840 && dt.verticalActive == 2160 && dt.pixelClock == 594000000ULL &&
+           dt.horizontalBlanking == 560 && dt.verticalBlanking == 90;
+}
+
 IOReturn NVDADisplayFramebuffer::validateDetailedTiming(void *description, IOByteCount size) {
     NVScopedLock guard(_fbLock);
     const auto display = _stopping ? 0 : _topology.displayHandle();
     NVNvkmsDeviceRef dev(_adapter);
+    uint8_t edid[128];
+    const bool checkExternalSdr = display && !_head.hdrEnabled() && !_panel.internal() &&
+                                  _topology.copyEdidBlock(0, edid);
     guard.unlock();
+    if (checkExternalSdr && isIC274KUnscaled4K60HDR10(edid, description, size)) {
+        return kIOReturnUnsupportedMode;
+    }
     return _catalog.validateTiming(_adapter, dev.get(), display, description, size);
 }
 
