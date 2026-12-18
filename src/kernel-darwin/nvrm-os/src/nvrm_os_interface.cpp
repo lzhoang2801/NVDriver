@@ -1096,6 +1096,15 @@ NV_STATUS NV_API_CALL os_registry_init(void) {
             (void)rm_write_registry_dword(nullptr, nullptr, nv_parms[i].name, *nv_parms[i].data);
         }
     }
+    // Keep every video memory allocation across system sleep (RM FBSR file mode), as the Linux driver does
+    // with NVreg_PreserveVideoMemoryAllocations=1. Without it STANDBY saves only RM's own allocations and the
+    // shaders, push buffers and surfaces of WindowServer and apps come back as garbage (Xid 13 storm on wake).
+    // Opt out with the boot-arg -nvrmnopreserve.
+    int noPreserve = 0;
+    if (!PE_parse_boot_argn("-nvrmnopreserve", &noPreserve, sizeof(noPreserve))) {
+        (void)rm_write_registry_dword(nullptr, nullptr, "PreserveVideoMemoryAllocations", 1);
+        IOLog("NVRMOpen: PreserveVideoMemoryAllocations=1 (video memory kept across sleep)\n");
+    }
     return NV_OK;
 }
 static volatile SInt32 gConsoleDisableDepth = 0;
@@ -1214,25 +1223,145 @@ void NV_API_CALL os_free_pages_phys(NvU64 address, NvU32 size) {
     (void)address;
     (void)size;
 }
-NV_STATUS NV_API_CALL os_allocate_temporary_file(void **ppFile, NvU64 size) {
-    (void)ppFile;
-    (void)size;
-    return NV_ERR_NOT_SUPPORTED;
+// RM's FBSR "temporary file" (Linux: a file under NVreg_TemporaryFilePath). STANDBY streams the video
+// memory out through os_write_file and RESUME reads it back. macOS has no file to use while the system goes to
+// sleep, so the file is kernel memory held in 4 MiB pieces: pageable when possible (the VM may compress it),
+// wired otherwise. RAM stays powered in S3. Pieces never written read back as zeros.
+namespace {
+constexpr NvU64 kTempFilePiece = 4ULL << 20;
+struct NVRMTempPiece {
+    void *mem;
+    bool pageable;
+};
+struct NVRMTempFile {
+    NVRMTempPiece *pieces;
+    NvU64 count;
+    NvU64 heldBytes;
+    NvU64 wiredBytes;
+};
+
+bool tempFileReserve(NVRMTempFile *f, NvU64 pieces) {
+    if (pieces <= f->count) {
+        return true;
+    }
+    NvU64 count = f->count ? f->count : 64;
+    while (count < pieces) {
+        count *= 2;
+    }
+    auto *grown = static_cast<NVRMTempPiece *>(IOMallocZero(static_cast<vm_size_t>(count * sizeof(NVRMTempPiece))));
+    if (grown == nullptr) {
+        return false;
+    }
+    if (f->pieces != nullptr) {
+        memcpy(grown, f->pieces, static_cast<size_t>(f->count * sizeof(NVRMTempPiece)));
+        IOFree(f->pieces, static_cast<vm_size_t>(f->count * sizeof(NVRMTempPiece)));
+    }
+    f->pieces = grown;
+    f->count = count;
+    return true;
 }
-void NV_API_CALL os_close_file(void *pFile) { (void)pFile; }
+
+void *tempFilePiece(NVRMTempFile *f, NvU64 index) {
+    if (!tempFileReserve(f, index + 1)) {
+        return nullptr;
+    }
+    NVRMTempPiece &piece = f->pieces[index];
+    if (piece.mem == nullptr) {
+        piece.mem = IOMallocPageable(static_cast<vm_size_t>(kTempFilePiece), PAGE_SIZE);
+        piece.pageable = piece.mem != nullptr;
+        if (piece.mem == nullptr) {
+            piece.mem = IOMallocAligned(static_cast<vm_size_t>(kTempFilePiece), PAGE_SIZE);
+            if (piece.mem != nullptr) {
+                f->wiredBytes += kTempFilePiece;
+            }
+        }
+        if (piece.mem != nullptr) {
+            f->heldBytes += kTempFilePiece;
+        }
+    }
+    return piece.mem;
+}
+} // namespace
+
+NV_STATUS NV_API_CALL os_allocate_temporary_file(void **ppFile, NvU64 size) {
+    if (ppFile == nullptr) {
+        return NV_ERR_INVALID_ARGUMENT;
+    }
+    auto *f = static_cast<NVRMTempFile *>(IOMallocZero(sizeof(NVRMTempFile)));
+    if (f == nullptr) {
+        return NV_ERR_NO_MEMORY;
+    }
+    if (size != 0 && !tempFileReserve(f, (size + kTempFilePiece - 1) / kTempFilePiece)) {
+        IOFree(f, sizeof(NVRMTempFile));
+        return NV_ERR_NO_MEMORY;
+    }
+    IOLog("NVRMOpen: VRAM save file opened for %llu MiB in use\n", size >> 20);
+    *ppFile = f;
+    return NV_OK;
+}
+void NV_API_CALL os_close_file(void *pFile) {
+    auto *f = static_cast<NVRMTempFile *>(pFile);
+    if (f == nullptr) {
+        return;
+    }
+    IOLog("NVRMOpen: VRAM save file closed: %llu MiB held (%llu MiB wired)\n", f->heldBytes >> 20, f->wiredBytes >> 20);
+    for (NvU64 i = 0; i < f->count; ++i) {
+        NVRMTempPiece &piece = f->pieces[i];
+        if (piece.mem == nullptr) {
+            continue;
+        }
+        if (piece.pageable) {
+            IOFreePageable(piece.mem, static_cast<vm_size_t>(kTempFilePiece));
+        } else {
+            IOFreeAligned(piece.mem, static_cast<vm_size_t>(kTempFilePiece));
+        }
+    }
+    if (f->pieces != nullptr) {
+        IOFree(f->pieces, static_cast<vm_size_t>(f->count * sizeof(NVRMTempPiece)));
+    }
+    IOFree(f, sizeof(NVRMTempFile));
+}
 NV_STATUS NV_API_CALL os_write_file(void *pFile, NvU8 *pBuffer, NvU64 size, NvU64 offset) {
-    (void)pFile;
-    (void)pBuffer;
-    (void)size;
-    (void)offset;
-    return NV_ERR_NOT_SUPPORTED;
+    auto *f = static_cast<NVRMTempFile *>(pFile);
+    if (f == nullptr || (pBuffer == nullptr && size != 0)) {
+        return NV_ERR_INVALID_ARGUMENT;
+    }
+    while (size != 0) {
+        const NvU64 index = offset / kTempFilePiece;
+        const NvU64 within = offset % kTempFilePiece;
+        const NvU64 n = size < kTempFilePiece - within ? size : kTempFilePiece - within;
+        auto *mem = static_cast<NvU8 *>(tempFilePiece(f, index));
+        if (mem == nullptr) {
+            IOLog("NVRMOpen: VRAM save file: no memory at %llu MiB\n", offset >> 20);
+            return NV_ERR_NO_MEMORY;
+        }
+        memcpy(mem + within, pBuffer, static_cast<size_t>(n));
+        pBuffer += n;
+        offset += n;
+        size -= n;
+    }
+    return NV_OK;
 }
 NV_STATUS NV_API_CALL os_read_file(void *pFile, NvU8 *pBuffer, NvU64 size, NvU64 offset) {
-    (void)pFile;
-    (void)pBuffer;
-    (void)size;
-    (void)offset;
-    return NV_ERR_NOT_SUPPORTED;
+    auto *f = static_cast<NVRMTempFile *>(pFile);
+    if (f == nullptr || (pBuffer == nullptr && size != 0)) {
+        return NV_ERR_INVALID_ARGUMENT;
+    }
+    while (size != 0) {
+        const NvU64 index = offset / kTempFilePiece;
+        const NvU64 within = offset % kTempFilePiece;
+        const NvU64 n = size < kTempFilePiece - within ? size : kTempFilePiece - within;
+        const NVRMTempPiece *piece = index < f->count ? &f->pieces[index] : nullptr;
+        if (piece != nullptr && piece->mem != nullptr) {
+            memcpy(pBuffer, static_cast<const NvU8 *>(piece->mem) + within, static_cast<size_t>(n));
+        } else {
+            memset(pBuffer, 0, static_cast<size_t>(n));
+        }
+        pBuffer += n;
+        offset += n;
+        size -= n;
+    }
+    return NV_OK;
 }
 NV_STATUS NV_API_CALL os_open_readonly_file(const char *filename, void **ppFile) {
     (void)filename;

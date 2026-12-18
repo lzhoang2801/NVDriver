@@ -682,9 +682,15 @@ IOReturn suspendAdapter(NVRMOpenAdapter *adapter) {
         adapter->rcTimer->cancelTimeout();
     }
 
+    // Same order as the Linux driver: with video memory preserved across sleep, user channels are stopped while RM
+    // copies their memory out, and restarted after RESUME.
+    const NV_STATUS stopSt = rm_stop_user_channels(nullptr, &adapter->nv);
     const NV_STATUS st = rm_power_management(nullptr, &adapter->nv, NV_PM_ACTION_STANDBY);
     if (st != NV_OK) {
         NVRM_LOG("suspendAdapter: rm_power_management(STANDBY) failed (0x%x)", st);
+        if (stopSt == NV_OK) {
+            (void)rm_restart_user_channels(nullptr, &adapter->nv);
+        }
         if (adapter->nv.rc_timer_enabled && adapter->rcTimer) {
             adapter->rcTimer->setTimeoutMS(1000);
         }
@@ -759,6 +765,9 @@ IOReturn resumeAdapter(NVRMOpenAdapter *adapter) {
         }
 
         const NV_STATUS st = rm_power_management(nullptr, &adapter->nv, NV_PM_ACTION_RESUME);
+        if (st == NV_OK) {
+            (void)rm_restart_user_channels(nullptr, &adapter->nv);
+        }
         if (st != NV_OK) {
             NVRM_LOG("resumeAdapter: rm_power_management(RESUME) failed (0x%x)", st);
             return kIOReturnIOError;
