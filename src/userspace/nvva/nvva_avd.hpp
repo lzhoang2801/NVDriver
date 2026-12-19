@@ -193,12 +193,14 @@ struct Completion {
     Completion &operator=(const Completion &) = delete;
     uint64_t token = 0, ticket = 0;
     IOSurfaceRef surface = nullptr;
+    bool done = false;
 
     void release() {
         if (surface)
             CFRelease(surface);
         surface = nullptr;
         token = ticket = 0;
+        done = false;
     }
     ~Completion() { release(); }
 };
@@ -224,6 +226,8 @@ class Driver {
     uint32_t width = 0, height = 0, count = 0;
     void *mbData[32] {};
     Completion pending[32];
+    uint64_t completed[64] {};
+    uint32_t completedHead = 0;
     uint64_t serial = 0;
 
     uint32_t encodeMask, encodeClass, encodeDepth = 0, streamPool = 0, streamCount = 0;
@@ -261,7 +265,10 @@ private:
     static int allocateHevcPixels(Driver *d, PixelPool *pool);
     Completion *availableCompletion();
     void releaseMbData();
+    void recordCompleted(uint64_t token);
+    bool isCompleted(uint64_t token) const;
     int submit(const Picture &pic, const Output &out, uint64_t &token);
+    int submitDither(const Dither &dither, std::unique_lock<std::mutex> &guard, uint64_t &token);
     int submitHevc(const HevcPicture &pic, uint64_t &token);
     int submitVp9(const Vp9Picture &pic, uint64_t &token);
 };

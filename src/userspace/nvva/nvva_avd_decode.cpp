@@ -156,25 +156,115 @@ int Driver::submitVp9(const Vp9Picture &pic, uint64_t &token) {
     return Success;
 }
 
+static bool isDitherFunction(const Function &function) {
+    return function.kind == 2 && function.selector == 0x10 && function.engine == engineID;
+}
+
+static bool validDitherSurfaces(const Dither &dither) {
+    if (!dither.source)
+        return false;
+    if (!dither.destination || dither.destination == dither.source ||
+        IOSurfaceGetID(dither.destination) == IOSurfaceGetID(dither.source))
+        return true;
+    if (IOSurfaceGetPlaneCount(dither.source) != 2 || IOSurfaceGetPlaneCount(dither.destination) != 2)
+        return false;
+    for (size_t i = 0; i < 2; ++i) {
+        const size_t w = IOSurfaceGetWidthOfPlane(dither.source, i);
+        const size_t h = IOSurfaceGetHeightOfPlane(dither.source, i);
+        const size_t bpe = IOSurfaceGetBytesPerElementOfPlane(dither.source, i);
+        if (!w || !h || !bpe || w > SIZE_MAX / bpe ||
+            IOSurfaceGetWidthOfPlane(dither.destination, i) != w ||
+            IOSurfaceGetHeightOfPlane(dither.destination, i) != h ||
+            IOSurfaceGetBytesPerElementOfPlane(dither.destination, i) != bpe ||
+            IOSurfaceGetBytesPerRowOfPlane(dither.source, i) < w * bpe ||
+            IOSurfaceGetBytesPerRowOfPlane(dither.destination, i) < w * bpe)
+            return false;
+    }
+    return true;
+}
+
+int Driver::submitDither(const Dither &dither, std::unique_lock<std::mutex> &guard, uint64_t &token) {
+    if (serial == UINT64_MAX || !validDitherSurfaces(dither))
+        return Invalid;
+    const IOSurfaceID sourceID = IOSurfaceGetID(dither.source);
+    for (auto &entry : pending) {
+        if (entry.token && !entry.done && entry.surface && IOSurfaceGetID(entry.surface) == sourceID) {
+            if (!device || !device->finish(entry.ticket, guard, nullptr))
+                return Failed;
+            entry.done = true;
+        }
+    }
+    if (dither.destination && dither.destination != dither.source &&
+        IOSurfaceGetID(dither.destination) != sourceID) {
+        if (IOSurfaceLock(dither.source, kIOSurfaceLockReadOnly, nullptr) != kIOReturnSuccess)
+            return Failed;
+        if (IOSurfaceLock(dither.destination, 0, nullptr) != kIOReturnSuccess) {
+            IOSurfaceUnlock(dither.source, kIOSurfaceLockReadOnly, nullptr);
+            return Failed;
+        }
+        bool ok = true;
+        for (size_t i = 0; i < 2; ++i) {
+            const size_t w = IOSurfaceGetWidthOfPlane(dither.source, i);
+            const size_t h = IOSurfaceGetHeightOfPlane(dither.source, i);
+            const size_t row = w * IOSurfaceGetBytesPerElementOfPlane(dither.source, i);
+            const size_t sbpr = IOSurfaceGetBytesPerRowOfPlane(dither.source, i);
+            const size_t dbpr = IOSurfaceGetBytesPerRowOfPlane(dither.destination, i);
+            const auto *src = static_cast<const uint8_t *>(IOSurfaceGetBaseAddressOfPlane(dither.source, i));
+            auto *dst = static_cast<uint8_t *>(IOSurfaceGetBaseAddressOfPlane(dither.destination, i));
+            if (!src || !dst) {
+                ok = false;
+                break;
+            }
+            if (sbpr == dbpr) {
+                memcpy(dst, src, (h - 1) * sbpr + row);
+            } else {
+                for (size_t r = 0; r < h; ++r)
+                    memcpy(dst + r * dbpr, src + r * sbpr, row);
+            }
+        }
+        IOSurfaceUnlock(dither.destination, 0, nullptr);
+        IOSurfaceUnlock(dither.source, kIOSurfaceLockReadOnly, nullptr);
+        if (!ok)
+            return Failed;
+    }
+    token = ++serial;
+    recordCompleted(token);
+    return Success;
+}
+
 int Driver::schedule(Driver *d, const List<const Command *> *commands, List<uint64_t> *tokens) {
     if (!d ||
         !commands ||
-        commands->count != 1 ||
+        !commands->count ||
+        commands->count > 2 ||
         !commands->items ||
-        !commands->items[0] ||
         !tokens ||
-        tokens->count != 1 ||
+        tokens->count != commands->count ||
         !tokens->items)
         return Invalid;
-    tokens->items[0] = 0;
-    std::lock_guard guard(d->lock);
-    const auto &c = *commands->items[0];
+    bool hasDither = false;
+    for (uint32_t i = 0; i < commands->count; ++i) {
+        tokens->items[i] = 0;
+        if (!commands->items[i])
+            return Invalid;
+        if (isDitherFunction(commands->items[i]->function))
+            hasDither = true;
+    }
+    std::unique_lock session(d->queryLock, std::defer_lock);
+    std::unique_lock guard(d->lock, std::defer_lock);
+    if (hasDither)
+        session.lock();
+    guard.lock();
     if (d->encoding)
-        return d->submitEncode(c, tokens->items[0]);
-    if (!d->device || c.context != d->device.get() || !c.payload || c.dependency || decodeCodec(c.function) != d->codec)
+        return commands->count == 1 ? d->submitEncode(*commands->items[0], tokens->items[0]) : Invalid;
+    if (!d->device)
         return Invalid;
     if (d->codec != kNVVideoCodecH264) {
-        if (c.next)
+        if (commands->count != 1)
+            return Invalid;
+        const auto &c = *commands->items[0];
+        if (c.context != d->device.get() || !c.payload || c.dependency || c.next ||
+            decodeCodec(c.function) != d->codec)
             return Invalid;
         if (d->codec == kNVVideoCodecHEVC)
             return d->submitHevc(*static_cast<const HevcPicture *>(c.payload), tokens->items[0]);
@@ -182,19 +272,44 @@ int Driver::schedule(Driver *d, const List<const Command *> *commands, List<uint
             return d->submitVp9(*static_cast<const Vp9Picture *>(c.payload), tokens->items[0]);
         return Invalid;
     }
-    const auto *tail = c.next;
-    if (!d->count ||
-        !tail ||
-        tail->next ||
-        tail->dependency ||
-        tail->function.kind != 0x10 ||
-        tail->function.selector != 1 ||
-        tail->function.engine != engineID ||
-        tail->context != c.context ||
-        !tail->payload)
-        return Invalid;
-    return d->submit(
-        *static_cast<const Picture *>(c.payload), *static_cast<const Output *>(tail->payload), tokens->items[0]);
+    int decodeIndex = -1, ditherIndex = -1;
+    for (uint32_t i = 0; i < commands->count; ++i) {
+        const auto &c = *commands->items[i];
+        if (isDitherFunction(c.function)) {
+            if (ditherIndex >= 0 || d->contextCount != 2 || c.context != &d->catalog.transfer ||
+                !c.payload || c.next)
+                return Invalid;
+            ditherIndex = static_cast<int>(i);
+        } else {
+            const auto *tail = c.next;
+            if (decodeIndex >= 0 || !d->count || c.context != d->device.get() || !c.payload ||
+                c.dependency || decodeCodec(c.function) != kNVVideoCodecH264 ||
+                !tail || tail->next || tail->dependency ||
+                tail->function.kind != 0x10 || tail->function.selector != 1 ||
+                tail->function.engine != engineID || tail->context != c.context || !tail->payload)
+                return Invalid;
+            decodeIndex = static_cast<int>(i);
+        }
+    }
+    const Command *decodeCmd = decodeIndex >= 0 ? commands->items[decodeIndex] : nullptr;
+    if (ditherIndex >= 0) {
+        const auto &dc = *commands->items[ditherIndex];
+        if ((dc.dependency && dc.dependency != decodeCmd) ||
+            !validDitherSurfaces(*static_cast<const Dither *>(dc.payload)))
+            return Invalid;
+    }
+    if (decodeIndex >= 0) {
+        const int rc = d->submit(*static_cast<const Picture *>(decodeCmd->payload),
+                                 *static_cast<const Output *>(decodeCmd->next->payload),
+                                 tokens->items[decodeIndex]);
+        if (rc != Success)
+            return rc;
+    }
+    if (ditherIndex >= 0) {
+        const auto &dc = *commands->items[ditherIndex];
+        return d->submitDither(*static_cast<const Dither *>(dc.payload), guard, tokens->items[ditherIndex]);
+    }
+    return Success;
 }
 
 }
