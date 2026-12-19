@@ -1,0 +1,92 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fcomorenomartinez <17680200+fcomorenomartinez@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 11:11:47 +0100
+Subject: [PATCH] nvkms: keep the eDP panel powered across the first modeset
+
+The first modeset after core channel initialization shuts down the head
+the firmware lit up and lights the same eDP panel on the head NVKMS
+picked. DPLib powers the panel off when the firmware's head is detached,
+so the panel goes through a full power cycle (power-off delay, power-on
+delay and link training) and the screen stays black for over a second.
+
+Make EvoMainLink::skipPowerdownEdpPanelWhenHeadDetach() return true
+while that first modeset is applied, the same behavior DPLib already
+offers through the SKIP_POWEROFF_EDP_IN_HEAD_DETACH regkey. Later
+detaches (DPMS off, suspend) keep the default.
+
+Base OGKM commit: e6a2e01579fbbd1ca2ed43fef2ee2589e9bd8bd9
+---
+ src/common/displayport/src/dp_evoadapter.cpp | 18 ++++++++++++++++++
+ src/nvidia-modeset/src/nvkms-modeset.c       | 11 +++++++++++
+ 2 files changed, 29 insertions(+)
+
+diff --git a/src/common/displayport/src/dp_evoadapter.cpp b/src/common/displayport/src/dp_evoadapter.cpp
+index 8438192..8619b6c 100644
+--- a/src/common/displayport/src/dp_evoadapter.cpp
++++ b/src/common/displayport/src/dp_evoadapter.cpp
+@@ -1956,8 +1956,26 @@ bool EvoMainLink::supportMSAOverMST()
+     return _enableMSAOverrideOverMST;
+ }
+ 
++/*
++ * Set by nvkms-modeset.c while the first modeset after core channel
++ * initialization is being applied.
++ */
++extern "C" NvBool nvkmsFirstModesetActive;
++
+ bool EvoMainLink::skipPowerdownEdpPanelWhenHeadDetach()
+ {
++    /*
++     * The first modeset tears down the head that the firmware (VBIOS/GOP) lit
++     * up and brings the same eDP panel back up on a new head. Cutting panel
++     * power here forces a full eDP power cycle (T12 off time, then T3 and
++     * link training on the way back up), which shows as a long black screen.
++     * Keep the panel powered across that detach; later detaches (DPMS off,
++     * suspend) still honor the regkey default.
++     */
++    if (nvkmsFirstModesetActive)
++    {
++        return true;
++    }
+     return _skipPowerdownEDPPanelWhenHeadDetach;
+ }
+ 
+diff --git a/src/nvidia-modeset/src/nvkms-modeset.c b/src/nvidia-modeset/src/nvkms-modeset.c
+index 443426a..027bbf7 100644
+--- a/src/nvidia-modeset/src/nvkms-modeset.c
++++ b/src/nvidia-modeset/src/nvkms-modeset.c
+@@ -102,6 +102,14 @@
+ #include "nvkms-attributes.h"
+ #include "nvkms-headsurface-config.h"
+ 
++/*
++ * TRUE only while ApplyProposedModeSetHwStateOneDisp() applies the first
++ * modeset after core channel initialization (updateCoreFirst). Read by DPLib
++ * (dp_evoadapter.cpp) to keep the eDP panel powered while the firmware's head
++ * is detached.
++ */
++NvBool nvkmsFirstModesetActive = FALSE;
++
+ static NvBool
+ AssignProposedHdmiFrlConfig(
+     NVProposedModeSetStateOneApiHead *pProposedApiHead,
+@@ -3771,6 +3779,8 @@ ApplyProposedModeSetHwStateOneDisp(
+     }
+ 
+     if (updateCoreFirst) {
++        nvkmsFirstModesetActive = TRUE;
++
+         /* If this is the first core update, initialize the window -> head
+          * mapping.
+          *
+@@ -3841,6 +3851,7 @@ ApplyProposedModeSetHwStateOneDisp(
+      * for Orin SOC display.
+      */
+     AllocatePostModesetDispBandwidth(pDispEvo, pWorkArea);
++    nvkmsFirstModesetActive = FALSE;
+ 
+     /*
+      * Record the new flip state, then generate any flip events, and update
+-- 
+2.50.1 (Apple Git-155)
+
