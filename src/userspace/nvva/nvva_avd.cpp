@@ -140,6 +140,8 @@ int Driver::deleteContexts(Driver *d, const List<void *> *contexts) {
     d->encodeDepth = 0;
     for (auto &entry : d->pending)
         entry.release();
+    memset(d->completed, 0, sizeof(d->completed));
+    d->completedHead = 0;
     d->qpMap.reset();
     d->lastHevc.reset();
     d->hevcPicture.reset();
@@ -151,44 +153,78 @@ int Driver::deleteContexts(Driver *d, const List<void *> *contexts) {
     return Success;
 }
 
+void Driver::recordCompleted(uint64_t token) {
+    completed[completedHead & 63U] = token;
+    ++completedHead;
+}
+
+bool Driver::isCompleted(uint64_t token) const {
+    for (uint64_t entry : completed)
+        if (entry == token)
+            return true;
+    return false;
+}
+
 int Driver::query(Driver *d, List<Query> *queries) {
-    if (!d || !queries || queries->count != 1 || !queries->items)
+    if (!d || !queries || !queries->count || queries->count > 4 || !queries->items)
         return Invalid;
-    auto &q = queries->items[0];
-    q.status = 3;
-    q.detail = 4;
-    if (!q.token || q.engine != engineID || q.wait > 1)
-        return Invalid;
+    bool needWait = false;
+    for (uint32_t i = 0; i < queries->count; ++i) {
+        auto &q = queries->items[i];
+        q.status = 3;
+        q.detail = 4;
+        if (!q.token || q.engine != engineID || q.wait > 1)
+            return Invalid;
+        needWait = needWait || q.wait != 0;
+    }
     std::unique_lock session(d->queryLock, std::defer_lock);
     std::unique_lock guard(d->lock, std::defer_lock);
-    if (q.wait) {
+    if (needWait) {
         session.lock();
         guard.lock();
     } else if (!session.try_lock() || !guard.try_lock()) {
-        q.status = 2;
-        q.detail = 0;
+        for (uint32_t i = 0; i < queries->count; ++i) {
+            queries->items[i].status = 2;
+            queries->items[i].detail = 0;
+        }
         return Success;
     }
-    for (auto &entry : d->pending) {
-        if (entry.token == q.token) {
-            if (!d->device)
-                return Invalid;
-            bool pending = false;
-            const bool done = d->device->finish(entry.ticket, guard, q.wait ? nullptr : &pending);
-            if (pending) {
-                q.status = 2;
-                q.detail = 0;
-                return Success;
-            }
-            entry.release();
-            if (!done)
-                return Failed;
+    for (uint32_t i = 0; i < queries->count; ++i) {
+        auto &q = queries->items[i];
+        if (d->isCompleted(q.token)) {
             q.status = 1;
             q.detail = 0;
-            return Success;
+            continue;
         }
+        bool matched = false;
+        for (auto &entry : d->pending) {
+            if (entry.token != q.token)
+                continue;
+            matched = true;
+            if (!entry.done) {
+                if (!d->device)
+                    return Invalid;
+                bool busy = false;
+                const bool done = d->device->finish(entry.ticket, guard, q.wait ? nullptr : &busy);
+                if (busy) {
+                    q.status = 2;
+                    q.detail = 0;
+                    break;
+                }
+                entry.release();
+                if (!done)
+                    return Failed;
+            } else {
+                entry.release();
+            }
+            q.status = 1;
+            q.detail = 0;
+            break;
+        }
+        if (!matched)
+            return Invalid;
     }
-    return Invalid;
+    return Success;
 }
 
 int Driver::setContext(Driver *d, void *arg) {

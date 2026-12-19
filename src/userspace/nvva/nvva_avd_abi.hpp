@@ -199,6 +199,10 @@ struct Output {
     IOSurfaceRef surface;
 };
 
+struct Dither {
+    IOSurfaceRef source, destination;
+};
+
 struct AvcEncodePayload {
     uint32_t pool, index, capacity, read, write, reserved;
     const void *picture;
