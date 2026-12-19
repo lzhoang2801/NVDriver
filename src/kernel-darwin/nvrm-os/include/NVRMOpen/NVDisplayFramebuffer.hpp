@@ -324,6 +324,10 @@ public:
     IOReturn setCursorImage(uint32_t cursorDim, const uint8_t *staging, uint32_t width, uint32_t height);
     IOReturn setCursorState(SInt32 x, SInt32 y, bool visible);
     IOReturn replay(NVDisplaySink sink, NVHeadTeardownHandles &td);
+    // The next reconcile performs a full modeset even for identical timings.
+    void forceFullModeset() { _forceFull = true; }
+    // mach_absolute_time of the last commit that retimed this head (0 = none).
+    uint64_t lastRetimeAt() const { return _retimeAt; }
     bool disable(NVHeadTeardownHandles &td, bool blank = false);
     void releaseTeardown(const NVHeadTeardownHandles &td);
     bool hasActiveScanout(NvKmsKapiDisplay display) const;
@@ -376,6 +380,8 @@ private:
     bool _dpmsOff = false;
     HdrState _hdr {};
     bool _gammaDirty = false;
+    bool _forceFull = false;
+    uint64_t _retimeAt = 0;
     uint16_t *_gammaCache = nullptr;
     uint32_t _gammaCount = 0;
     IODeviceMemory *_bootRange = nullptr;
@@ -409,6 +415,13 @@ private:
     NVDisplayPanelController _panel;
     NVDisplayVblankController _vblank;
 
+    // Debounce short HDMI hot-plug drops (sink re-handshake after a modeset).
+    static constexpr uint32_t kHpdHoldMs = 3000U;
+    static constexpr uint32_t kHpdHoldWindowMs = 5000U;
+    thread_call_t _hpdCall = nullptr;
+    bool _hpdHeld = false;
+    uint64_t _hpdUntil = 0;
+    static void hpdHoldTrampoline(thread_call_param_t fb, thread_call_param_t);
     NVDisplaySink sink() const { return {_topology.displayHandle(), _topology.signalFormat(), _panel.internal()}; }
     using Scan = NVDisplayTopologyController::Scan;
     void refreshDisplayState(NvKmsKapiDisplay filterDisplay,

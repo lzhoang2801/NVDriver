@@ -5,6 +5,7 @@
 // Copyright © 2026 lzhoang2801. All rights reserved.
 //
 
+#include <kern/clock.h>
 #include <string.h>
 #include <kern/thread.h>
 #include <IOKit/IOLib.h>
@@ -453,6 +454,7 @@ NVDisplayHeadController::Transition NVDisplayHeadController::planTransition(cons
     const auto &wire = entry.kapiMode.timings;
     if (!keepAperture ||
         !active ||
+        _forceFull ||
         _gammaDirty ||
         head.committed().activeMode.timings.hVisible != wire.hVisible ||
         head.committed().activeMode.timings.vVisible != wire.vVisible ||
@@ -550,8 +552,12 @@ IOReturn NVDisplayHeadController::reconcile(
     }
     const auto transition =
         planTransition(head, sink.display, entry, depth, change, keepAperture, formatChanged || bpcChanged);
+    _forceFull = false;
     if (transition == Transition::NoOp) {
         return kIOReturnSuccess;
+    }
+    if (transition != Transition::AuxFlip) {
+        _retimeAt = mach_absolute_time();
     }
     const bool colorOnly = transition == Transition::AuxFlip;
     if (colorOnly && (!keepAperture ||
