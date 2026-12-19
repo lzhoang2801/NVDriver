@@ -152,7 +152,8 @@ void NVDADisplayFramebuffer::finishTransition(const NVHeadTeardownHandles &td) {
 void NVDADisplayFramebuffer::refreshDisplayState(NvKmsKapiDisplay filterDisplay,
                                                  bool notifyListeners,
                                                  bool forceNotify,
-                                                 Scan scan) {
+                                                 Scan scan,
+                                                 bool systemWake) {
     // Serialize each head through registry publication without blocking framebuffer readers during discovery.
     auto refreshGuard = _topology.serializeRefresh();
     if (_stopping) {
@@ -168,15 +169,70 @@ void NVDADisplayFramebuffer::refreshDisplayState(NvKmsKapiDisplay filterDisplay,
         IOFree(snap, sizeof(*snap));
         return;
     }
+    bool wasConnected = false;
+    bool wasInternal = false;
+    bool hasPriorBacklight = false;
+    bool displayOff = false;
+    NvKmsKapiDisplay prevDisplay = 0;
+    uint32_t prevPortId = 0;
+    NvKmsConnectorSignalFormat prevSignal = NVKMS_CONNECTOR_SIGNAL_FORMAT_UNKNOWN;
+    {
+        NVScopedLock fbGuard(_fbLock);
+        wasConnected = _topology.connected();
+        wasInternal = _panel.internal();
+        hasPriorBacklight = _panel.hasBacklight();
+        displayOff = (_powerState < 2UL || _head.dpmsOff());
+        prevDisplay = _topology.displayHandle();
+        prevPortId = _topology.portId();
+        prevSignal = _topology.signalFormat();
+    }
+    if (systemWake && !snap->connected && wasConnected && wasInternal && prevDisplay != 0) {
+        NVDisplayTopologyController::restoreAssignment(_adapter, _headIndex, prevDisplay, prevPortId, prevSignal, true);
+        NVRM_LOG("head[%u]: wake probe missed internal panel 0x%x; preserving sink",
+                 _headIndex,
+                 static_cast<unsigned>(prevDisplay));
+        refreshGuard.unlock();
+        IOFree(snap, sizeof(NVDisplayTopologySnapshot));
+        if (notifyListeners && forceNotify) {
+            NVScopedLock fbGuard(_fbLock);
+            const auto callback = _topology.snapshotConnectInterrupt();
+            fbGuard.unlock();
+            if (callback.proc) {
+                callback.proc(callback.target, callback.ref);
+            }
+        }
+        return;
+    }
+    const bool preservePanel = snap->connected && snap->internal && wasInternal && hasPriorBacklight &&
+                               prevDisplay == snap->displayHandle && displayOff;
     uint32_t brightness = 0;
-    const bool hasBacklight = _panel.probe(snap->internal, snap->displayHandle, snap->signalFormat, brightness);
+    const bool probedBacklight =
+        _panel.probe(snap->internal, snap->displayHandle, snap->signalFormat, brightness, preservePanel);
     NVHeadTeardownHandles td {};
     IOService *retired = nullptr;
     NVScopedLock fbGuard(_fbLock);
     const bool identityChanged = _panel.internal() != snap->internal;
     const bool busChanged = _pmRegistered && _topology.signalFormat() != snap->signalFormat;
     const auto delta = _topology.applySnapshot(*snap, filterDisplay && filterDisplay == snap->displayHandle);
+    const bool preservedBacklight =
+        preservePanel && !probedBacklight && snap->internal && _panel.internal() && _panel.hasBacklight() &&
+        !delta.newSink;
+    const bool hasBacklight = probedBacklight || preservedBacklight;
     const bool panelChanged = _panel.applyPanel(snap->internal, hasBacklight, brightness, delta.newSink, retired);
+    if (preservedBacklight) {
+        _panel.markRestorePending();
+        NVRM_LOG("head[%u]: backlight probe deferred while display off", _headIndex);
+    }
+    if (systemWake && snap->connected) {
+        NVRM_LOG("head[%u]: wake probe dpy=0x%x internal=%u edid=%u bl=%u preserved=%u newSink=%u",
+                 _headIndex,
+                 static_cast<unsigned>(snap->displayHandle),
+                 snap->internal ? 1U : 0U,
+                 snap->edidLength,
+                 hasBacklight ? 1U : 0U,
+                 preservedBacklight ? 1U : 0U,
+                 delta.newSink ? 1U : 0U);
+    }
     const bool changed = delta.changed || panelChanged;
     if (delta.newSink || !snap->connected) {
         _catalog.clearDetailed();
@@ -192,6 +248,9 @@ void NVDADisplayFramebuffer::refreshDisplayState(NvKmsKapiDisplay filterDisplay,
     }
     finishTransition(td);
     fbGuard.unlock();
+    if (preservePanel && !probedBacklight && !preservedBacklight) {
+        NVRMOpenRegistry::nvkmsResetBacklight(_adapter, _headIndex);
+    }
 
     if (busChanged) {
         NVDisplayTopologyController::publishBus(this, snap->signalFormat);
@@ -259,7 +318,11 @@ void NVDADisplayFramebuffer::refreshDisplays(NVRMOpenAdapter *adapter,
 
 void NVDADisplayFramebuffer::clearTopologyAssignment() { _topology.clearAssignment(_adapter, _headIndex); }
 void NVDADisplayFramebuffer::handleSystemWake() {
-    refreshDisplayState(0, true, true);
+    {
+        NVScopedLock guard(_fbLock);
+        _head.onSystemWake();
+    }
+    refreshDisplayState(0, true, true, Scan::All, true);
     replayHead();
 }
 

@@ -1005,7 +1005,7 @@ public:
     NVBacklightOperation &operator=(const NVBacklightOperation &) = delete;
 
     void reset(uint32_t head);
-    bool probe(NvKmsKapiDisplay display, uint32_t head, bool isDp, uint32_t &percent);
+    bool probe(NvKmsKapiDisplay display, uint32_t head, bool isDp, uint32_t &percent, bool preserveOnFailure);
     bool set(NvKmsKapiDisplay display, uint32_t percent, bool restore);
 
 private:
@@ -1122,8 +1122,8 @@ static bool probeEdpAuxBacklight(NVRMOpenAdapter *adapter, NVRMBacklightState &p
     const uint8_t mode = regs[1] & 3U;
     const bool resume = old.backend == kNVRMBacklightEdpAux && old.display == state.display;
     state.edpAuxMode = mode == 3U || (resume && old.edpAuxMode == 3U) ? 3U : 2U;
-    if (mode < 2U) {
-        // Preload AUX brightness before leaving PWM mode so switching does not blank the panel.
+    if (mode < 2U || (resume && !value && old.lastPercent != 0U)) {
+        // Preload AUX brightness when leaving PWM mode or when the TCON zeroed DPCD 0x722 across S3.
         uint32_t preload = raw;
         if (resume || !value) {
             state.lastPercent = resume ? old.lastPercent : 80U;
@@ -1154,7 +1154,8 @@ static bool setEdpAuxBacklight(NVRMOpenAdapter *adapter,
             return false;
         }
     }
-    if ((!restore || readEdpLevel(state, regs + 2) != raw) && !writeEdpLevel(adapter, state, raw)) {
+    // Always re-write DPCD brightness on restore; readback can be cached or contain unmasked shift bits after S3.
+    if (!writeEdpLevel(adapter, state, raw)) {
         return false;
     }
     if (!restore && !updateEnable) {
@@ -1291,27 +1292,36 @@ bool NVBacklightOperation::selectBackend(NVRMBacklightState &candidate, bool isD
            Result::Ready;
 }
 
-bool NVBacklightOperation::probe(NvKmsKapiDisplay display, uint32_t head, bool isDp, uint32_t &percent) {
+bool NVBacklightOperation::probe(
+    NvKmsKapiDisplay display, uint32_t head, bool isDp, uint32_t &percent, bool preserveOnFailure) {
     NVRMBacklightState candidate {};
     candidate.display = display;
     candidate.head = head;
     const bool ready = selectBackend(candidate, isDp);
-    reset(NVKMS_KAPI_MAX_HEADS);
     if (!ready || __atomic_load_n(&_adapter->suspended, __ATOMIC_ACQUIRE)) {
         releaseBacklight(candidate);
+        if (!preserveOnFailure || _adapter->backlight.display != display || _adapter->backlight.head != head ||
+            _adapter->backlight.backend == kNVRMBacklightNone) {
+            reset(NVKMS_KAPI_MAX_HEADS);
+        }
         return false;
     }
+    reset(NVKMS_KAPI_MAX_HEADS);
     _adapter->backlight = candidate;
     percent = candidate.lastPercent;
     return true;
 }
 
-bool nvkmsProbeBacklight(
-    NVRMOpenAdapter *adapter, NvKmsKapiDisplay display, uint32_t head, bool isDp, uint32_t *percent) {
+bool nvkmsProbeBacklight(NVRMOpenAdapter *adapter,
+                         NvKmsKapiDisplay display,
+                         uint32_t head,
+                         bool isDp,
+                         uint32_t *percent,
+                         bool preserveOnFailure) {
     if (!adapter || !adapter->backlightLock || !display || !percent || head >= NVKMS_KAPI_MAX_HEADS) {
         return false;
     }
-    return NVBacklightOperation(adapter).probe(display, head, isDp, *percent);
+    return NVBacklightOperation(adapter).probe(display, head, isDp, *percent, preserveOnFailure);
 }
 
 static bool setNvkmsBacklightLocked(NVRMOpenAdapter *adapter,
@@ -1329,9 +1339,7 @@ static bool setNvkmsBacklightLocked(NVRMOpenAdapter *adapter,
             current > 100) {
             return false;
         }
-        if (current == percent) {
-            return true;
-        }
+        // Always re-apply on restore; RM/GSP/EC can report cached brightness while hardware PWM reset across S3.
     }
     return displayIoctlLocked(adapter, NVKMS_IOCTL_SET_DPY_ATTRIBUTE, params);
 }

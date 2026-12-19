@@ -142,6 +142,19 @@ struct NVRMBacklightState {
     uint32_t acpiMax;
 };
 
+struct NVRMS3PanelState {
+    IOACPIPlatformDevice *gpuAcpi;
+    IOACPIPlatformDevice *muxDevice;
+    uint32_t muxPad;
+    uint32_t resetPad;
+    uint32_t mode;
+    uint32_t route;
+    uint32_t reset;
+    bool hasMuxPad;
+    bool hasResetPad;
+    bool hasResetMethod;
+};
+
 struct NVRMEventSlot {
     NVRMEventCallbackFn callback;
     void *context;
@@ -408,6 +421,10 @@ public:
         bool previous = _state.dpmsOff;
         _state.modeActive = false;
         _state.dpmsOff = true;
+        // VRAM-backed LUTs are not preserved across S3; clear active LUT state so wake cannot bind a zeroed OLUT.
+        pendingOlut = decltype(pendingOlut) {};
+        olutEnabled = false;
+        ilutEnabled = false;
         return previous;
     }
     void rollbackSuspend(bool off) { _state.dpmsOff = off; }
@@ -711,6 +728,7 @@ struct NVRMOpenAdapter {
     bool gpumonUtilUnsupported;
     bool rusdPollUnsupported;
     bool suspended;
+    NVRMS3PanelState s3PanelState;
     uint32_t copyEngines[kNVRMMaxCopyEngines];
     uint32_t asyncCopyEngines[kNVRMMaxCopyEngines];
     uint32_t asyncCopyEngineCount;
@@ -833,8 +851,12 @@ bool nvkmsAllocQueryClient(NVRMOpenAdapter *adapter);
 void nvkmsFreeQueryClient(NVRMOpenAdapter *adapter);
 bool nvkmsOwnsPanel(NVRMOpenAdapter *adapter, NvKmsKapiDisplay display);
 void nvkmsResetBacklight(NVRMOpenAdapter *adapter, uint32_t head = NVKMS_KAPI_MAX_HEADS);
-bool nvkmsProbeBacklight(
-    NVRMOpenAdapter *adapter, NvKmsKapiDisplay display, uint32_t head, bool isDp, uint32_t *percent);
+bool nvkmsProbeBacklight(NVRMOpenAdapter *adapter,
+                         NvKmsKapiDisplay display,
+                         uint32_t head,
+                         bool isDp,
+                         uint32_t *percent,
+                         bool preserveOnFailure = false);
 bool nvkmsSetBacklight(NVRMOpenAdapter *adapter, NvKmsKapiDisplay display, uint32_t percent, bool restore);
 IOACPIPlatformDevice *findPciAcpiDevice(IOPCIDevice *pci);
 bool nvkmsReadOutput(NVRMOpenAdapter *adapter,
