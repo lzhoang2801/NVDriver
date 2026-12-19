@@ -1772,7 +1772,8 @@ IOReturn rmVaspaceAlloc(NVRMOpenAdapter *adapter, uint64_t vaBase, uint64_t vaSi
         return kIOReturnBadArgument;
     }
     *outVaspace = nullptr;
-    if (!adapter->rmClientReady) {
+    if (!__atomic_load_n(&adapter->rmClientReady, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&adapter->suspended, __ATOMIC_ACQUIRE)) {
         return kIOReturnNotReady;
     }
 
@@ -1979,7 +1980,8 @@ IOReturn rmMemoryAlloc(NVRMOpenAdapter *adapter,
     *outHandle = nullptr;
     memset(outDesc, 0, sizeof(*outDesc));
 
-    if (!__atomic_load_n(&adapter->rmClientReady, __ATOMIC_ACQUIRE)) {
+    if (!__atomic_load_n(&adapter->rmClientReady, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&adapter->suspended, __ATOMIC_ACQUIRE)) {
         return kIOReturnNotReady;
     }
 
@@ -2250,7 +2252,8 @@ static IOReturn rmMemoryImportPhysInternal(NVRMOpenAdapter *adapter,
         return kIOReturnBadArgument;
     }
     *outHandle = nullptr;
-    if (!adapter->rmClientReady) {
+    if (!__atomic_load_n(&adapter->rmClientReady, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&adapter->suspended, __ATOMIC_ACQUIRE)) {
         releaseInputPages();
         return kIOReturnNotReady;
     }
@@ -2471,7 +2474,9 @@ IOReturn rmMemoryMapGpuVa(NVRMOpenAdapter *adapter,
         return kIOReturnBadArgument;
     }
     *outGpuVa = 0;
-    if (!adapter->rmClientReady || memory->hMemory == 0) {
+    if (!__atomic_load_n(&adapter->rmClientReady, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&adapter->suspended, __ATOMIC_ACQUIRE) ||
+        memory->hMemory == 0) {
         return kIOReturnNotReady;
     }
 
@@ -2926,7 +2931,8 @@ IOReturn rmChannelAlloc(NVRMOpenAdapter *adapter,
     *outChannel = nullptr;
     memset(outInfo, 0, sizeof(*outInfo));
 
-    if (!adapter->rmClientReady) {
+    if (!__atomic_load_n(&adapter->rmClientReady, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&adapter->suspended, __ATOMIC_ACQUIRE)) {
         return kIOReturnNotReady;
     }
     if (params->engineType == NVRM_ENGINE_COPY && (!adapter->asyncCopyEngineCount || !adapter->info.classes.clsCopy)) {
@@ -3260,7 +3266,8 @@ IOReturn rmChannelReset(NVRMOpenAdapter *adapter, NVRMChannelHandle *ch, uint32_
     if (adapter == nullptr || ch == nullptr) {
         return kIOReturnBadArgument;
     }
-    if (!adapter->rmClientReady) {
+    if (!__atomic_load_n(&adapter->rmClientReady, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&adapter->suspended, __ATOMIC_ACQUIRE)) {
         return kIOReturnNotReady;
     }
 

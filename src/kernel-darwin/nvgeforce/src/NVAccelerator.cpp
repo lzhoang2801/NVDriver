@@ -4166,19 +4166,24 @@ void NVAccelerator::handlePreSuspend() {
     if (!_pmLock) {
         return;
     }
+    bool firstEntry = false;
     {
         NVScopedLock pmGuard(_pmLock);
-        if (__atomic_load_n(&_pmQuiesced, __ATOMIC_ACQUIRE)) {
-            return;
+        if (!__atomic_load_n(&_pmQuiesced, __ATOMIC_ACQUIRE)) {
+            NVScopedLock stampGuard(_stampAllocLock);
+            __atomic_store_n(&_pmQuiesced, true, __ATOMIC_RELEASE);
+            firstEntry = true;
         }
-        NVScopedLock stampGuard(_stampAllocLock);
-        __atomic_store_n(&_pmQuiesced, true, __ATOMIC_RELEASE);
     }
 
-    setPtimerActive(false);
+    if (firstEntry) {
+        setPtimerActive(false);
+    }
+    // Always drain paging/parked/deferred VRAM and quiesce channels on both
+    // systemWillSleep() (PMRD 0x12) and NVRMOpen::setPowerState(0) (PMRD 0x14).
     drainAllPagingOps();
     evictParkedVram(UINT64_MAX);
-    // Ensure any in-flight or scheduled deferred VRAM reaper finishes before nvrm_kpi_power_suspend().
+    // Ensure any in-flight or scheduled deferred VRAM reaper finishes before suspendAdapter().
     drainDeferredVramFrees(false, true);
     forEachActiveChannel([](NVChannel *ch) { ch->quiesceForSleep(); });
 }
@@ -4198,6 +4203,15 @@ void NVAccelerator::handlePostResume() {
 
     setPtimerActive(true);
     forEachActiveChannel([](NVChannel *ch) { ch->resumeFromSleep(); });
+    // Bump global reset generation so existing Metal/GL queues re-emit channel init
+    // (TIC/TSC pools, SLM, MME macros, priv regs) and invalidate shader I-cache/TIC/TSC.
+    recordChannelReset(-1);
+    if (_propertyLock != nullptr) {
+        NVScopedLock properties(_propertyLock);
+        if (publishResetGenerationLocked()) {
+            publishPropertyMirror();
+        }
+    }
     if (_eventMachine != nullptr) {
         _eventMachine->signalWaitingStamps();
     }
@@ -4207,9 +4221,10 @@ void NVAccelerator::handlePostResume() {
 void NVAccelerator::systemWillSleep() {
     handlePreSuspend();
     super::systemWillSleep();
-    if (_rmAdapter != nullptr) {
-        (void)nvrm_kpi_power_suspend(_rmAdapter);
-    }
+    // Do NOT call nvrm_kpi_power_suspend(_rmAdapter) here:
+    // systemWillSleep() runs at PMRD trace point 0x12 before tasks suspend (0x13) and
+    // NVDADisplayFramebuffer::setPowerState(0) (0x14). NVRMOpen is the power parent of
+    // all framebuffers and suspends GSP-RM cleanly in NVRMOpen::setPowerState(0).
 }
 
 void NVAccelerator::setPtimerActive(bool active) {
