@@ -35,6 +35,21 @@ static MTLIOAccelCommandBufferStorage *resolveCmdBufStorage(MTLIOAccelCommandBuf
     return nullptr;
 }
 
+// Side-effect-free check for whether Metal's storage still holds an open segment list.
+// Do NOT call MTLIOAccelCommandBufferStorageGetSegmentListPointers here: when storage+0x58
+// is NULL (after BeginKernelCommands or Reset), GetSegmentListPointers mutates storage by
+// opening a new segment list chunk.
+static inline bool nvmtlStorageHasOpenSegment(const MTLIOAccelCommandBufferStorage *storage) {
+    if (!storage) {
+        return false;
+    }
+    const uint8_t *raw = reinterpret_cast<const uint8_t *>(storage);
+    const void *segHdr = *reinterpret_cast<void *const *>(raw + kNVMTLStorageSegmentListHeaderOff);
+    const void *segCur = *reinterpret_cast<void *const *>(raw + kNVMTLStorageSegmentListCurOff);
+    const void *segRes = *reinterpret_cast<void *const *>(raw + kNVMTLStorageSegmentListResListOff);
+    return segHdr != nullptr && segCur != nullptr && segRes != nullptr;
+}
+
 static void *extractResourceInfoPtr(id resource) {
     if (!resource) {
         return nullptr;
@@ -1782,7 +1797,11 @@ static constexpr uint32_t kNVMTLMaxPendingRtKeys = 16u;
         if (_segmentActive) {
             MTLIOAccelCommandBufferStorage *storage = resolveCmdBufStorage(self);
             if (storage) {
-                [self addResourceToActiveSegment:slab storage:storage access:kNVMTLResAccessRead];
+                if (nvmtlStorageHasOpenSegment(storage)) {
+                    [self addResourceToActiveSegment:slab storage:storage access:kNVMTLResAccessRead];
+                } else {
+                    [self resetSegmentTrackingState];
+                }
             }
         }
         _curSlabCpu = static_cast<uint8_t *>([slab contents]);
@@ -2063,9 +2082,23 @@ static constexpr uint32_t kNVMTLMaxPendingRtKeys = 16u;
     [self trackResource:resource access:kNVMTLResAccessReadWrite];
 }
 
+- (void)resetSegmentTrackingState {
+    _segmentActive = NO;
+    _segmentGen = 0u;
+    memset(_trackedResCache, 0, sizeof(_trackedResCache));
+}
+
 - (void)ensureSegmentBegunWithStorage:(MTLIOAccelCommandBufferStorage *)storage {
-    if (_segmentActive || !storage) {
+    if (!storage) {
         return;
+    }
+    if (_segmentActive) {
+        if (nvmtlStorageHasOpenSegment(storage)) {
+            return;
+        }
+        // Metal's superclass closed the segment list (e.g. BeginKernelCommands);
+        // reset stale tracking state and open a fresh segment below.
+        [self resetSegmentTrackingState];
     }
     void *start = nullptr;
     void *cur = nullptr;
@@ -2101,29 +2134,29 @@ static constexpr uint32_t kNVMTLMaxPendingRtKeys = 16u;
     if (!_segmentActive || !storage) {
         return;
     }
-    if ([self respondsToSelector:@selector(endCurrentSegment)]) {
-        [self endCurrentSegment];
-    } else {
+    if (nvmtlStorageHasOpenSegment(storage)) {
+        if ([self respondsToSelector:@selector(endCurrentSegment)]) {
+            [self endCurrentSegment];
+        } else {
+            const NVMTLDynamicABI *abi = nvmtl_get_abi();
+            if (abi->endSegment) {
+                abi->endSegment(storage);
+            }
+        }
         const NVMTLDynamicABI *abi = nvmtl_get_abi();
-        if (abi->endSegment) {
-            abi->endSegment(storage);
+        if (abi->getSegmentListPointers && abi->growSegmentList) {
+            void *segStart = nullptr;
+            void *segCur = nullptr;
+            void *segEnd = nullptr;
+            abi->getSegmentListPointers(storage, &segStart, &segCur, &segEnd);
+            if (segCur &&
+                segEnd &&
+                static_cast<size_t>(static_cast<uint8_t *>(segEnd) - static_cast<uint8_t *>(segCur)) <= 0x3ffu) {
+                abi->growSegmentList(storage);
+            }
         }
     }
-    const NVMTLDynamicABI *abi = nvmtl_get_abi();
-    if (abi->getSegmentListPointers && abi->growSegmentList) {
-        void *segStart = nullptr;
-        void *segCur = nullptr;
-        void *segEnd = nullptr;
-        abi->getSegmentListPointers(storage, &segStart, &segCur, &segEnd);
-        if (segCur &&
-            segEnd &&
-            static_cast<size_t>(static_cast<uint8_t *>(segEnd) - static_cast<uint8_t *>(segCur)) <= 0x3ffu) {
-            abi->growSegmentList(storage);
-        }
-    }
-    _segmentActive = NO;
-    _segmentGen = 0u;
-    memset(_trackedResCache, 0, sizeof(_trackedResCache));
+    [self resetSegmentTrackingState];
 }
 
 - (void)flushPushBufferToGpfifoWithSync:(BOOL)sync {
@@ -2791,6 +2824,63 @@ static constexpr uint32_t kNVMTLMaxPendingRtKeys = 16u;
     [super presentDrawable:drawable];
 }
 
+- (void)flushAndFinishSegmentForKernelCommand {
+    [self flushPendingGpfifoToStorage];
+    if (_segmentActive) {
+        [self trackPendingResidencySets];
+        [self finishActiveSegmentWithStorage:resolveCmdBufStorage(self)];
+    }
+}
+
+- (void)setProtectionOptions:(uint64_t)protectionOptions {
+    // MTLIOAccelCommandBuffer writes a kernel command packet via BeginKernelCommands/EndKernelCommands,
+    // which closes any open segment list and zeroes storage+0x58..+0x68. Flush and end our active
+    // vendor segment first so staged work is preserved and finishActiveSegmentWithStorage: never
+    // calls EndSegment on a NULL segmentListPointer.
+    [self flushAndFinishSegmentForKernelCommand];
+    static const BOOL sSuperHas =
+        [MTLIOAccelCommandBuffer instancesRespondToSelector:@selector(setProtectionOptions:)];
+    if (sSuperHas) {
+        [super setProtectionOptions:protectionOptions];
+    }
+}
+
+- (void)encodeSubmitSleepMS:(unsigned int)ms {
+    [self flushAndFinishSegmentForKernelCommand];
+    static const BOOL sSuperHas =
+        [MTLIOAccelCommandBuffer instancesRespondToSelector:@selector(encodeSubmitSleepMS:)];
+    if (sSuperHas) {
+        [super encodeSubmitSleepMS:ms];
+    }
+}
+
+- (void)setSegmentListLockedPeerIndex:(unsigned int)peerIndex {
+    [self flushAndFinishSegmentForKernelCommand];
+    static const BOOL sSuperHas =
+        [MTLIOAccelCommandBuffer instancesRespondToSelector:@selector(setSegmentListLockedPeerIndex:)];
+    if (sSuperHas) {
+        [super setSegmentListLockedPeerIndex:peerIndex];
+    }
+}
+
+- (void)_debugBytes:(nullable const char *)bytes length:(NSUInteger)length output_type:(unsigned int)outputType {
+    [self flushAndFinishSegmentForKernelCommand];
+    static const BOOL sSuperHas =
+        [MTLIOAccelCommandBuffer instancesRespondToSelector:@selector(_debugBytes:length:output_type:)];
+    if (sSuperHas) {
+        [super _debugBytes:bytes length:length output_type:outputType];
+    }
+}
+
+- (void)kernelCommandCollectTimeStamp {
+    [self flushAndFinishSegmentForKernelCommand];
+    static const BOOL sSuperHas =
+        [MTLIOAccelCommandBuffer instancesRespondToSelector:@selector(kernelCommandCollectTimeStamp)];
+    if (sSuperHas) {
+        [super kernelCommandCollectTimeStamp];
+    }
+}
+
 - (void)prepareForCommitOnce {
     if (_preparedForCommit) {
         return;
@@ -2820,8 +2910,7 @@ static constexpr uint32_t kNVMTLMaxPendingRtKeys = 16u;
     std::lock_guard<std::mutex> lock(_releaseLock);
     _resourcesReleased = NO;
     _preparedForCommit = NO;
-    _segmentActive = NO;
-    _segmentGen = 0u;
+    [self resetSegmentTrackingState];
     _hasEncodedWork = NO;
     _needEndOfSegmentFlush = NO;
     _hadRenderStorageWrites = NO;
