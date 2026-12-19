@@ -149,7 +149,17 @@ public:
     void init(NVRMOpenAdapter *adapter, uint32_t index, IOLock *gate);
     void destroy();
     bool internal() const { return _internalPanel; }
-    bool probe(bool internal, NvKmsKapiDisplay display, NvKmsConnectorSignalFormat signal, uint32_t &percent);
+    bool hasBacklight() const { return _hasBacklight; }
+    void markRestorePending() {
+        if (_hasBacklight) {
+            _restorePending = true;
+        }
+    }
+    bool probe(bool internal,
+               NvKmsKapiDisplay display,
+               NvKmsConnectorSignalFormat signal,
+               uint32_t &percent,
+               bool preserveOnFailure = false);
     bool applyPanel(bool internal, bool hasBacklight, uint32_t percent, bool newSink, IOService *&retired);
     void setOutput(NvKmsKapiDisplay display, bool restore);
     void publishHandler(IOService *provider, IOService *retired = nullptr);
@@ -212,6 +222,12 @@ public:
                Scan scan = Scan::All);
     Delta applySnapshot(const NVDisplayTopologySnapshot &snapshot, bool hotplug = false);
     static void clearAssignment(NVRMOpenAdapter *adapter, uint32_t headIndex);
+    static void restoreAssignment(NVRMOpenAdapter *adapter,
+                                  uint32_t headIndex,
+                                  NvKmsKapiDisplay display,
+                                  uint32_t portId,
+                                  NvKmsConnectorSignalFormat signal,
+                                  bool internal);
     const OSSymbol *copyPreferenceKey(IOPCIDevice *pci) const;
     bool copyEdidBlock(uint32_t blockIndex, uint8_t outBlock[128]) const;
     void registerConnectInterrupt(IOFBInterruptProc proc, OSObject *target, void *ref, void **interruptRef);
@@ -293,6 +309,11 @@ public:
     void prepareOfflineRange();
     void detachRanges(IODeviceMemory *&boot, IODeviceMemory *&offline);
     void onSinkReset();
+    void onSystemWake() {
+        if (_gammaCount > 0U) {
+            _gammaDirty = true;
+        }
+    }
     void syncFallbackAndDefaultSelection(NVDisplayModeCatalog &catalog);
     const NVDisplayModeEntry *current() const {
         return modeId() == NVDisplayModeCatalog::kOfflineModeId ? nullptr : &_selected.mode;
@@ -429,7 +450,8 @@ private:
     void refreshDisplayState(NvKmsKapiDisplay filterDisplay,
                              bool notifyListeners,
                              bool forceNotify = false,
-                             Scan scan = Scan::All);
+                             Scan scan = Scan::All,
+                             bool systemWake = false);
     void stopControllers();
     IOReturn replayHead();
     void finishTransition(const NVHeadTeardownHandles &td);

@@ -823,17 +823,21 @@ NV_STATUS NV_API_CALL os_queue_work_item(struct os_work_queue *queue, void *pDat
 }
 
 NV_STATUS NV_API_CALL os_flush_work_queue(struct os_work_queue *queue, NvBool is_unload) {
-    (void)is_unload;
     if (queue == nullptr || queue->lock == nullptr) {
         return NV_OK;
     }
-    OSCompareAndSwap(0, 1, &queue->flushing);
+    if (is_unload != NV_FALSE) {
+        OSIncrementAtomic(&queue->flushing);
+    }
     uint32_t waitedMs = 0;
+    uint32_t remCount = 0;
+    bool stillDraining = false;
     while (waitedMs < 5000U) {
         const IOInterruptState state = IOSimpleLockLockDisableInterrupt(queue->lock);
-        const bool busy = (queue->count > 0 || queue->draining);
+        remCount = queue->count;
+        stillDraining = queue->draining;
         IOSimpleLockUnlockEnableInterrupt(queue->lock, state);
-        if (!busy) {
+        if (remCount == 0 && !stillDraining) {
             break;
         }
         if (!nvrmCanSleep()) {
@@ -843,7 +847,16 @@ NV_STATUS NV_API_CALL os_flush_work_queue(struct os_work_queue *queue, NvBool is
         }
         waitedMs++;
     }
-    OSCompareAndSwap(1, 0, &queue->flushing);
+    if (remCount > 0 || stillDraining) {
+        NVRM_LOG("os_flush_work_queue: timed out after %u iters (count=%u draining=%u unload=%u)",
+                 waitedMs,
+                 remCount,
+                 stillDraining ? 1U : 0U,
+                 is_unload != NV_FALSE ? 1U : 0U);
+    }
+    if (is_unload != NV_FALSE) {
+        OSDecrementAtomic(&queue->flushing);
+    }
     return NV_OK;
 }
 

@@ -5,6 +5,7 @@
 // Copyright © 2026 lzhoang2801. All rights reserved.
 //
 
+#include <IOKit/IOLib.h>
 #include <IOKit/graphics/IOGraphicsInterfaceTypes.h>
 #include <IOKit/graphics/IODisplay.h>
 #include <IOKit/ndrvsupport/IOMacOSVideo.h>
@@ -192,7 +193,22 @@ IOReturn NVDADisplayFramebuffer::setAttribute(IOSelect attribute, uintptr_t valu
             _powerState = newState;
             return kIOReturnSuccess;
         }
-        const auto result = changePower(!wantOn, &newState);
+        auto result = changePower(!wantOn, &newState);
+        if (wantOn && result == kIOReturnNotReady) {
+            for (unsigned attempt = 1; attempt <= 2 && result == kIOReturnNotReady; ++attempt) {
+                {
+                    NVScopedLock guard(_fbLock);
+                    if (_stopping) {
+                        break;
+                    }
+                }
+                IOSleep(250);
+                result = changePower(false, &newState);
+            }
+        }
+        if (wantOn && result != kIOReturnSuccess) {
+            NVRM_LOG("head[%u]: power %lu -> %lu failed (0x%x)", _headIndex, oldState, newState, result);
+        }
         if (result == kIOReturnSuccess ? wantOn : wasOn) {
             (void)handleEvent(kIOFBNotifyDidPowerOn, reinterpret_cast<void *>(1));
         }
