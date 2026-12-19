@@ -1170,9 +1170,16 @@ NV_STATUS NV_API_CALL os_get_is_openrm(NvBool *bIsOpenRm) {
 
 NvU64 NV_API_CALL os_get_max_user_va(void) { return 0x00007FFFFFFFFFFFULL; }
 NV_STATUS NV_API_CALL os_registry_init(void) {
+    int noPreserveVram = 0;
+    const bool disablePreserveVram =
+        PE_parse_boot_argn("-nvnopreservevram", &noPreserveVram, sizeof(noPreserveVram)) != 0;
     for (uint32_t i = 0; nv_parms[i].name != nullptr; ++i) {
         if (nv_parms[i].data != nullptr) {
-            (void)rm_write_registry_dword(nullptr, nullptr, nv_parms[i].name, *nv_parms[i].data);
+            NvU32 value = *nv_parms[i].data;
+            if (disablePreserveVram && strcmp(nv_parms[i].name, "PreserveVideoMemoryAllocations") == 0) {
+                value = 0;
+            }
+            (void)rm_write_registry_dword(nullptr, nullptr, nv_parms[i].name, value);
         }
     }
     return NV_OK;
@@ -1293,25 +1300,249 @@ void NV_API_CALL os_free_pages_phys(NvU64 address, NvU32 size) {
     (void)address;
     (void)size;
 }
+} // extern "C"
+
+namespace {
+
+static constexpr uint64_t kTempFileChunkShift = 16ULL;
+static constexpr uint64_t kTempFileChunkSize = 1ULL << kTempFileChunkShift; // 64 KiB (matches FBSR_TYPE_FILE scratch)
+static constexpr uint64_t kTempFileChunkMask = kTempFileChunkSize - 1ULL;
+static constexpr uint32_t kTempFileInitSlots = 1024U;    // 64 MiB initial slot table (8 KiB)
+static constexpr uint32_t kTempFileMaxChunks = 524288U;  // 32 GiB ceiling
+static constexpr uint64_t kTempFileMaxBytes = static_cast<uint64_t>(kTempFileMaxChunks) << kTempFileChunkShift;
+
+struct NVRMTempFile {
+    uint8_t **chunks;
+    uint32_t chunkCapacity;
+    uint32_t residentChunks;
+    uint64_t reservedSize;
+    uint64_t logicalSize;
+    uint64_t writeBytes;
+    uint64_t readBytes;
+    uint64_t zeroSkippedBytes;
+};
+
+static bool tempFileRangeIsZero(const uint8_t *buf, uint64_t len) {
+    uint64_t i = 0;
+    while (i + sizeof(uint64_t) <= len) {
+        uint64_t word = 0;
+        memcpy(&word, buf + i, sizeof(word));
+        if (word != 0ULL) {
+            return false;
+        }
+        i += sizeof(uint64_t);
+    }
+    while (i < len) {
+        if (buf[i] != 0U) {
+            return false;
+        }
+        ++i;
+    }
+    return true;
+}
+
+static bool tempFileEnsureCapacity(NVRMTempFile *file, uint64_t neededChunks) {
+    if (neededChunks <= file->chunkCapacity) {
+        return true;
+    }
+    if (neededChunks > kTempFileMaxChunks) {
+        return false;
+    }
+    uint64_t newCap = file->chunkCapacity ? static_cast<uint64_t>(file->chunkCapacity) : kTempFileInitSlots;
+    while (newCap < neededChunks) {
+        newCap *= 2ULL;
+    }
+    if (newCap > kTempFileMaxChunks) {
+        newCap = kTempFileMaxChunks;
+    }
+    const size_t newBytes = static_cast<size_t>(newCap) * sizeof(uint8_t *);
+    auto **newTable = static_cast<uint8_t **>(IOMallocZero(newBytes));
+    if (newTable == nullptr) {
+        return false;
+    }
+    if (file->chunks != nullptr) {
+        if (file->chunkCapacity > 0U) {
+            memcpy(newTable, file->chunks, static_cast<size_t>(file->chunkCapacity) * sizeof(uint8_t *));
+            IOFree(file->chunks, static_cast<size_t>(file->chunkCapacity) * sizeof(uint8_t *));
+        }
+    }
+    file->chunks = newTable;
+    file->chunkCapacity = static_cast<uint32_t>(newCap);
+    return true;
+}
+
+} // namespace
+
+extern "C" {
+
 NV_STATUS NV_API_CALL os_allocate_temporary_file(void **ppFile, NvU64 size) {
-    (void)ppFile;
-    (void)size;
-    return NV_ERR_NOT_SUPPORTED;
+    if (ppFile == nullptr) {
+        return NV_ERR_INVALID_ARGUMENT;
+    }
+    *ppFile = nullptr;
+    if (size > kTempFileMaxBytes) {
+        return NV_ERR_NO_MEMORY;
+    }
+
+    uint64_t totalRam = 0;
+    size_t ramSz = sizeof(totalRam);
+    if (sysctlbyname("hw.memsize", &totalRam, &ramSz, nullptr, 0) == 0 && totalRam != 0ULL) {
+        const uint64_t limit = (totalRam / 4ULL) * 3ULL;
+        if (size > limit) {
+            NVRM_LOG("FBSR store: requested %llu MiB exceeds 75%% of host RAM (%llu MiB)",
+                     static_cast<unsigned long long>(size >> 20),
+                     static_cast<unsigned long long>(totalRam >> 20));
+            return NV_ERR_NO_MEMORY;
+        }
+    }
+
+    const uint64_t neededChunks =
+        (size == 0ULL) ? kTempFileInitSlots : ((size + kTempFileChunkMask) >> kTempFileChunkShift);
+    if (neededChunks > kTempFileMaxChunks) {
+        return NV_ERR_NO_MEMORY;
+    }
+
+    auto *file = static_cast<NVRMTempFile *>(IOMallocZero(sizeof(NVRMTempFile)));
+    if (file == nullptr) {
+        return NV_ERR_NO_MEMORY;
+    }
+    file->reservedSize = size;
+    if (!tempFileEnsureCapacity(file, neededChunks)) {
+        IOFree(file, sizeof(NVRMTempFile));
+        return NV_ERR_NO_MEMORY;
+    }
+    *ppFile = file;
+    return NV_OK;
 }
-void NV_API_CALL os_close_file(void *pFile) { (void)pFile; }
+
+void NV_API_CALL os_close_file(void *pFile) {
+    if (pFile == nullptr) {
+        return;
+    }
+    auto *file = static_cast<NVRMTempFile *>(pFile);
+    if (file->reservedSize != 0ULL || file->writeBytes != 0ULL || file->readBytes != 0ULL) {
+        const uint64_t residentBytes = static_cast<uint64_t>(file->residentChunks) << kTempFileChunkShift;
+        NVRM_LOG("FBSR store: reserved=%llu MiB saved=%llu MiB restored=%llu MiB resident=%llu MiB zeroSkipped=%llu MiB",
+                 static_cast<unsigned long long>(file->reservedSize >> 20),
+                 static_cast<unsigned long long>(file->writeBytes >> 20),
+                 static_cast<unsigned long long>(file->readBytes >> 20),
+                 static_cast<unsigned long long>(residentBytes >> 20),
+                 static_cast<unsigned long long>(file->zeroSkippedBytes >> 20));
+    }
+    if (file->chunks != nullptr) {
+        for (uint32_t i = 0; i < file->chunkCapacity; ++i) {
+            if (file->chunks[i] != nullptr) {
+                IOFree(file->chunks[i], static_cast<vm_size_t>(kTempFileChunkSize));
+                file->chunks[i] = nullptr;
+            }
+        }
+        IOFree(file->chunks, static_cast<size_t>(file->chunkCapacity) * sizeof(uint8_t *));
+        file->chunks = nullptr;
+    }
+    IOFree(file, sizeof(NVRMTempFile));
+}
+
 NV_STATUS NV_API_CALL os_write_file(void *pFile, NvU8 *pBuffer, NvU64 size, NvU64 offset) {
-    (void)pFile;
-    (void)pBuffer;
-    (void)size;
-    (void)offset;
-    return NV_ERR_NOT_SUPPORTED;
+    if (pFile == nullptr || (size != 0ULL && pBuffer == nullptr)) {
+        return NV_ERR_INVALID_ARGUMENT;
+    }
+    if (size == 0ULL) {
+        return NV_OK;
+    }
+    if (size > UINT64_MAX - offset) {
+        return NV_ERR_INVALID_ARGUMENT;
+    }
+    auto *file = static_cast<NVRMTempFile *>(pFile);
+    const uint64_t endOff = offset + size;
+    if (endOff > (static_cast<uint64_t>(kTempFileMaxChunks) << kTempFileChunkShift)) {
+        return NV_ERR_NO_MEMORY;
+    }
+    const uint64_t neededChunks = (endOff + kTempFileChunkMask) >> kTempFileChunkShift;
+    if (!tempFileEnsureCapacity(file, neededChunks)) {
+        return NV_ERR_NO_MEMORY;
+    }
+
+    uint64_t curOff = offset;
+    uint64_t remaining = size;
+    const uint8_t *src = pBuffer;
+    while (remaining > 0ULL) {
+        const uint32_t chunkIdx = static_cast<uint32_t>(curOff >> kTempFileChunkShift);
+        const uint64_t inChunk = curOff & kTempFileChunkMask;
+        const uint64_t avail = kTempFileChunkSize - inChunk;
+        const uint64_t n = (remaining < avail) ? remaining : avail;
+        const bool allZero = tempFileRangeIsZero(src, n);
+
+        uint8_t *chunk = file->chunks[chunkIdx];
+        if (chunk == nullptr) {
+            if (allZero) {
+                file->zeroSkippedBytes += n;
+            } else {
+                chunk = static_cast<uint8_t *>(
+                    (n == kTempFileChunkSize) ? IOMalloc(static_cast<vm_size_t>(kTempFileChunkSize))
+                                              : IOMallocZero(static_cast<vm_size_t>(kTempFileChunkSize)));
+                if (chunk == nullptr) {
+                    return NV_ERR_NO_MEMORY;
+                }
+                file->chunks[chunkIdx] = chunk;
+                ++file->residentChunks;
+                memcpy(chunk + inChunk, src, static_cast<size_t>(n));
+            }
+        } else if (allZero && inChunk == 0ULL && n == kTempFileChunkSize) {
+            IOFree(chunk, static_cast<vm_size_t>(kTempFileChunkSize));
+            file->chunks[chunkIdx] = nullptr;
+            if (file->residentChunks > 0U) {
+                --file->residentChunks;
+            }
+            file->zeroSkippedBytes += n;
+        } else {
+            memcpy(chunk + inChunk, src, static_cast<size_t>(n));
+        }
+
+        curOff += n;
+        src += n;
+        remaining -= n;
+    }
+    if (endOff > file->logicalSize) {
+        file->logicalSize = endOff;
+    }
+    file->writeBytes += size;
+    return NV_OK;
 }
+
 NV_STATUS NV_API_CALL os_read_file(void *pFile, NvU8 *pBuffer, NvU64 size, NvU64 offset) {
-    (void)pFile;
-    (void)pBuffer;
-    (void)size;
-    (void)offset;
-    return NV_ERR_NOT_SUPPORTED;
+    if (pFile == nullptr || (size != 0ULL && pBuffer == nullptr)) {
+        return NV_ERR_INVALID_ARGUMENT;
+    }
+    if (size == 0ULL) {
+        return NV_OK;
+    }
+    if (size > UINT64_MAX - offset) {
+        return NV_ERR_INVALID_ARGUMENT;
+    }
+    auto *file = static_cast<NVRMTempFile *>(pFile);
+    uint64_t curOff = offset;
+    uint64_t remaining = size;
+    uint8_t *dst = pBuffer;
+    while (remaining > 0ULL) {
+        const uint64_t chunkIdx64 = curOff >> kTempFileChunkShift;
+        const uint64_t inChunk = curOff & kTempFileChunkMask;
+        const uint64_t avail = kTempFileChunkSize - inChunk;
+        const uint64_t n = (remaining < avail) ? remaining : avail;
+
+        const uint8_t *chunk =
+            (chunkIdx64 < file->chunkCapacity) ? file->chunks[static_cast<uint32_t>(chunkIdx64)] : nullptr;
+        if (chunk == nullptr) {
+            memset(dst, 0, static_cast<size_t>(n));
+        } else {
+            memcpy(dst, chunk + inChunk, static_cast<size_t>(n));
+        }
+
+        curOff += n;
+        dst += n;
+        remaining -= n;
+    }
+    file->readBytes += size;
+    return NV_OK;
 }
 NV_STATUS NV_API_CALL os_open_readonly_file(const char *filename, void **ppFile) {
     (void)filename;

@@ -38,7 +38,8 @@ NVRM_EXPORT IOReturn nvrm_kpi_get_gpu_info(NVRMOpenAdapter *adapter, NVRMGpuInfo
 }
 
 NVRM_EXPORT IOReturn nvrm_kpi_rmapi_op(NVRMOpenAdapter *adapter, void *opsCmd) {
-    if (adapter == nullptr || opsCmd == nullptr || !adapter->rmAdapterInit) {
+    if (adapter == nullptr || opsCmd == nullptr || !adapter->rmAdapterInit ||
+        __atomic_load_n(&adapter->suspended, __ATOMIC_ACQUIRE)) {
         return kIOReturnNotReady;
     }
     rm_kernel_rmapi_op(nullptr, opsCmd);
