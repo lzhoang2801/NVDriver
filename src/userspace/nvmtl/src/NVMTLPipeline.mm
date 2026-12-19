@@ -5025,20 +5025,21 @@ static std::string keyToHexString(const uint8_t key[32]) {
                                       _entries.size()];
 }
 
-- (void)storeComputePipelineDescriptor:(MTLComputePipelineDescriptor *)descriptor {
-    [self addComputePipelineFunctionsWithDescriptor:descriptor error:nil];
+- (BOOL)storeComputePipelineDescriptor:(MTLComputePipelineDescriptor *)descriptor {
+    return [self addComputePipelineFunctionsWithDescriptor:descriptor error:nil];
 }
 
-- (void)storeRenderPipelineDescriptor:(MTLRenderPipelineDescriptor *)descriptor {
-    [self addRenderPipelineFunctionsWithDescriptor:descriptor error:nil];
+- (BOOL)storeRenderPipelineDescriptor:(MTLRenderPipelineDescriptor *)descriptor {
+    return [self addRenderPipelineFunctionsWithDescriptor:descriptor error:nil];
 }
 
-- (void)storeMeshRenderPipelineDescriptor:(MTLMeshRenderPipelineDescriptor *)descriptor {
-    [self addMeshRenderPipelineFunctionsWithDescriptor:descriptor error:nil];
+- (BOOL)storeMeshRenderPipelineDescriptor:(MTLMeshRenderPipelineDescriptor *)descriptor {
+    return [self addMeshRenderPipelineFunctionsWithDescriptor:descriptor error:nil];
 }
 
-- (void)storeTileRenderPipelineDescriptor:(MTLTileRenderPipelineDescriptor *)descriptor {
+- (BOOL)storeTileRenderPipelineDescriptor:(MTLTileRenderPipelineDescriptor *)descriptor {
     (void)descriptor;
+    return NO;
 }
 
 - (nullable id)pipelineCollection {
@@ -5054,6 +5055,49 @@ static std::string keyToHexString(const uint8_t key[32]) {
 }
 - (BOOL)recompileToArchiveWithURL:(NSURL *)url error:(NSError *_Nullable *_Nullable)error {
     return [self serializeToURL:url error:error];
+}
+
+// Private _MTLBinaryArchive hooks invoked directly by Metal's MultiLevel*Cache and
+// -[_MTLFunctionInternal newSpecializedFunctionWithDescriptor:destinationArchive:...]
+// when a caller passes NVMTLBinaryArchive via descriptor.binaryArchives or destinationArchive.
+// NVMTLBinaryArchive stores driver-native NVAir/SASS entries rather than Apple's AIRNT blobs,
+// so lookups report a clean cache miss and AIRNT/internal insertion hooks safely no-op.
+- (nullable id<MTLFunction>)newSpecializedFunctionWithHash:(const void *)hash
+                                               libraryPath:(nullable NSString *)libraryPath {
+    (void)hash;
+    (void)libraryPath;
+    return nil;
+}
+- (nullable id)newArchiveDataForKeyInternal:(const void *)key {
+    (void)key;
+    return nil;
+}
+- (nullable id)getBinaryDataForKey:(id)key reflectionType:(int8_t)reflectionType {
+    (void)key;
+    (void)reflectionType;
+    return nil;
+}
+- (void)addArchiveEntryInternal:(id)entry forKey:(const void *)key {
+    (void)entry;
+    (void)key;
+}
+- (void)addBinaryEntryInternal:(id)entry forKey:(id)key {
+    (void)entry;
+    (void)key;
+}
+- (BOOL)supportsAIRNT {
+    return NO;
+}
+- (BOOL)remoteInsertionBegin {
+    return NO;
+}
+- (void)remoteInsertionEnd {
+}
+- (nullable NSString *)getArchiveIDWithErrorInternal:(NSError *_Nullable *_Nullable)error {
+    if (error) {
+        *error = nil;
+    }
+    return nil;
 }
 
 - (NVAirShaderResult *_Nullable)copyResultForKey:(const uint8_t[32])key {
