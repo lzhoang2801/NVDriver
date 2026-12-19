@@ -73,7 +73,7 @@ extern "C" Class _Nullable gNVMTLTexClass;
 extern "C" Class _Nullable gNVMTLHeapClass;
 extern "C" Class _Nullable gNVMTLCbClass;
 
-static __attribute__((noinline)) id _Nullable nvmtlUnwrapProxySlow(__unsafe_unretained id _Nullable obj) {
+static __attribute__((noinline)) const void *_Nullable nvmtlUnwrapProxySlowRaw(__unsafe_unretained id _Nullable obj) {
     static SEL sBaseSel = sel_registerName("baseObject");
     for (int depth = 0; obj && depth < 8 && [obj respondsToSelector:sBaseSel]; ++depth) {
         __unsafe_unretained id inner = reinterpret_cast<id (*)(__unsafe_unretained id, SEL)>(objc_msgSend)(obj, sBaseSel);
@@ -82,22 +82,29 @@ static __attribute__((noinline)) id _Nullable nvmtlUnwrapProxySlow(__unsafe_unre
         }
         obj = inner;
     }
-    return obj;
+    return (__bridge const void *)obj;
 }
 
 // Unwrap MetalTools / Metal API Validation / Shader Validation proxy wrappers (MTLToolsObject /
-// MTLDebug* / MTLGPUDebug*) to the underlying NVMTL* object. Safe for nested wrappers.
-static __attribute__((always_inline)) inline id _Nullable nvmtlUnwrapProxy(__unsafe_unretained id _Nullable obj) {
+// MTLDebug* / MTLGPUDebug*) to the underlying NVMTL* object without ARC retain/release.
+static __attribute__((always_inline)) inline const void *_Nullable nvmtlUnwrapProxyRaw(
+    __unsafe_unretained id _Nullable obj) {
     if (!obj) {
-        return nil;
+        return nullptr;
     }
     Class cls = object_getClass(obj);
     if (__builtin_expect(cls == gNVMTLBufClass || cls == gNVMTLTexClass || cls == gNVMTLHeapClass || cls == gNVMTLCbClass,
                          1)) {
-        return obj;
+        return (__bridge const void *)obj;
     }
-    return nvmtlUnwrapProxySlow(obj);
+    return nvmtlUnwrapProxySlowRaw(obj);
 }
+
+static __attribute__((always_inline)) inline id _Nullable nvmtlUnwrapProxy(__unsafe_unretained id _Nullable obj) {
+    return (__bridge id _Nullable)nvmtlUnwrapProxyRaw(obj);
+}
+
+#define nvmtlUnwrapProxyUnretained(obj) ((__bridge id _Nullable)nvmtlUnwrapProxyRaw((obj)))
 
 struct NVMTLVaRange {
     uint64_t start;
@@ -166,6 +173,8 @@ struct NVMTLComputeBindingSummary {
     uint32_t activeBufMask;
     uint32_t hwCbufOnlySlotMask;
     uint32_t unwrittenRoBufMask;
+    uint16_t openclWriteImgMask;
+    bool usesOpenclDispatch;
     uint64_t activeTexMask[2];
     uint32_t tgBindMask;
     uint32_t numBindings;
@@ -418,6 +427,7 @@ struct NVMTLGpuSlabAlloc {
 - (BOOL)supportsCounterSampling:(MTLCounterSamplingPoint)samplingPoint;
 - (BOOL)statisticsCountersEnabled;
 - (void)markStatisticsCountersEnabled;
+- (BOOL)hasCounterSampleBuffers;
 - (nullable id<MTLCounterSampleBuffer>)newCounterSampleBufferWithDescriptor:
                                            (MTLCounterSampleBufferDescriptor *)descriptor
                                                                       error:(NSError *_Nullable *_Nullable)error;
@@ -1089,6 +1099,7 @@ struct NVMTLStageHwCbufs {
 @property(nonatomic, readonly) BOOL hasObjectShader;
 @property(nonatomic, readonly) BOOL hasStorageWrites;
 @property(nonatomic, readonly) BOOL hasIndirectArgBuf;
+@property(nonatomic, readonly) BOOL vsUsesBaseDraw;
 @property(nonatomic, readonly) uint32_t maxSlmBytesPerLane;
 @property(nonatomic, readonly) uint32_t maxCrsBytesPerWarp;
 @property(nonatomic, readonly) uint64_t icbTemplateGpuVa;
@@ -1159,6 +1170,18 @@ struct NVMTLStageHwCbufs {
 - (MTLResourceID)gpuResourceID;
 - (uint64_t)uniqueIdentifier;
 - (void)nvDetachDeviceOwner;
+
+- (const NVAirShaderResult *_Nullable)
+    airResultForThreadsPerGroup:(MTLSize)threads
+                     nonuniform:(BOOL)nonuniform
+                        partial:(BOOL)partial
+                 maxBufferAlign:(uint8_t)maxBufferAlign
+             disableUnwrittenRo:(BOOL)disableUnwrittenRo
+             openclWriteFmtBits:(uint64_t)clWriteFmtBits
+           openclInlineDispatch:(BOOL)clInlineDispatch
+                   outCodeSlice:(NVMTLShaderCodeSlice *)outSlice
+                outShaderBuffer:(NVMTLBuffer *__autoreleasing _Nullable *_Nullable)outBuffer
+              outBindingSummary:(const NVMTLComputeBindingSummary *_Nullable *_Nullable)outSummary;
 
 - (const NVAirShaderResult *_Nullable)
     airResultForThreadsPerGroup:(MTLSize)threads
@@ -1336,7 +1359,10 @@ struct NVMTLPendingRtKey {
 
 uint64_t nvmtlSubRectBackingKey(NVMTLTexture *_Nullable root);
 
-@interface NVMTLCommandBuffer : MTLIOAccelCommandBuffer
+@interface NVMTLCommandBuffer : MTLIOAccelCommandBuffer {
+  @public
+    uint32_t _segmentGen;
+}
 @property(nonatomic, readonly) NVMTLDevice *nvDevice;
 @property(nonatomic, readonly) NVMTLCommandQueue *nvQueue;
 @property(nonatomic, readonly) BOOL needSysmemWrite;
@@ -1347,7 +1373,7 @@ uint64_t nvmtlSubRectBackingKey(NVMTLTexture *_Nullable root);
 - (NVMTLPushBuf *)pushBuffer;
 - (NVMTLPushBuf *)ensurePushSpaceDwords:(size_t)needDwords;
 - (void)trackResource:(nullable id)resource;
-- (void)trackResource:(nullable id)resource access:(uint32_t)access;
+- (void)trackResource:(nullable __unsafe_unretained id)resource access:(uint32_t)access;
 - (void)retainDriverObject:(nullable id)obj;
 - (void)trackRawResource:(nullable id)resource access:(uint32_t)access;
 - (void)trackHeap:(nullable id<MTLHeap>)heap access:(uint32_t)access;

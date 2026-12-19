@@ -557,6 +557,9 @@ IOReturn NVDisplayHeadController::reconcile(
     }
 
     if (sink.internal && !NVRMOpenRegistry::nvkmsOwnsPanel(_adapter, sink.display)) {
+        NVRM_LOG("head[%u]: reconcile skipped; GPU does not own internal panel 0x%x",
+                 _headIndex,
+                 static_cast<unsigned>(sink.display));
         return kIOReturnNotReady;
     }
     NVScopedLock flipGuard(_adapter->displayFlipLock);
@@ -665,7 +668,12 @@ IOReturn NVDisplayHeadController::reconcile(
     }
     if (!NVRMOpenRegistry::nvkmsApplyHead(_adapter, dev, _headIndex, color.limited) ||
         scratch->reply.flipResult != NV_KMS_FLIP_RESULT_SUCCESS) {
-        NVRM_DBG("head[%u]: modeset %ux%u depth=%d failed", _headIndex, entry.width, entry.height, depth);
+        NVRM_LOG("head[%u]: modeset %ux%u depth=%d failed (flipResult=%d)",
+                 _headIndex,
+                 entry.width,
+                 entry.height,
+                 static_cast<int>(depth),
+                 static_cast<int>(scratch->reply.flipResult));
         return kIOReturnIOError;
     }
     if (!colorOnly) {

@@ -280,7 +280,55 @@ struct AirToNirConverter {
 
     ScratchLayoutInfo *scratch_layout = nullptr;
 
-    std::unordered_map<uint32_t, uint64_t> scratch_ptr_mask;
+    struct ScratchRegionMask {
+        uint64_t lo = 0ULL;
+        std::vector<uint64_t> extra;
+
+        bool empty() const { return lo == 0ULL && extra.empty(); }
+        explicit operator bool() const { return !empty(); }
+
+        void set(size_t idx) {
+            if (idx < 64u) {
+                lo |= (1ULL << idx);
+            } else {
+                const size_t w = (idx >> 6) - 1u;
+                if (w >= extra.size()) {
+                    extra.resize(w + 1u, 0ULL);
+                }
+                extra[w] |= (1ULL << (idx & 63u));
+            }
+        }
+
+        ScratchRegionMask operator|(const ScratchRegionMask &o) const {
+            ScratchRegionMask r = *this;
+            r.lo |= o.lo;
+            if (o.extra.size() > r.extra.size()) {
+                r.extra.resize(o.extra.size(), 0ULL);
+            }
+            for (size_t i = 0u; i < o.extra.size(); ++i) {
+                r.extra[i] |= o.extra[i];
+            }
+            return r;
+        }
+
+        template <typename Fn>
+        void for_each(Fn &&fn) const {
+            uint64_t m = lo;
+            while (m != 0ULL) {
+                fn(static_cast<size_t>(__builtin_ctzll(m)));
+                m &= m - 1ULL;
+            }
+            for (size_t w = 0u; w < extra.size(); ++w) {
+                uint64_t em = extra[w];
+                while (em != 0ULL) {
+                    fn((w + 1u) * 64u + static_cast<size_t>(__builtin_ctzll(em)));
+                    em &= em - 1ULL;
+                }
+            }
+        }
+    };
+
+    std::unordered_map<uint32_t, ScratchRegionMask> scratch_ptr_mask;
 
     struct OversizedAggSlot {
         uint32_t scratch_off = 0;
@@ -366,17 +414,15 @@ struct AirToNirConverter {
                             bool src_is_hw_cbuf,
                             uint8_t src_cbuf_bank,
                             uint32_t total_bytes);
-    void mark_scratch_regions_dynamic(uint64_t mask) {
+    void mark_scratch_regions_dynamic(const ScratchRegionMask &mask) {
         if (!scratch_layout) {
             return;
         }
-        while (mask != 0ULL) {
-            const unsigned idx = static_cast<unsigned>(__builtin_ctzll(mask));
+        mask.for_each([&](size_t idx) {
             if (idx < scratch_layout->regions.size()) {
                 scratch_layout->regions[idx].ever_dynamic = true;
             }
-            mask &= mask - 1ULL;
-        }
+        });
     }
 
     void mark_scratch_untracked() {

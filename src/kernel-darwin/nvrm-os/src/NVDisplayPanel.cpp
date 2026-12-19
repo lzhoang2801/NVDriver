@@ -157,7 +157,8 @@ void NVDisplayPanelController::disable() {
 bool NVDisplayPanelController::probe(bool internal,
                                      NvKmsKapiDisplay display,
                                      NvKmsConnectorSignalFormat signal,
-                                     uint32_t &percent) {
+                                     uint32_t &percent,
+                                     bool preserveOnFailure) {
     if (!internal) {
         if (_internalPanel) {
             NVRMOpenRegistry::nvkmsResetBacklight(_adapter, _headIndex);
@@ -165,8 +166,12 @@ bool NVDisplayPanelController::probe(bool internal,
         return false;
     }
     NVNvkmsDeviceRef dev(_adapter);
-    return dev.get() && NVRMOpenRegistry::nvkmsProbeBacklight(
-                            _adapter, display, _headIndex, signal == NVKMS_CONNECTOR_SIGNAL_FORMAT_DP, &percent);
+    return dev.get() && NVRMOpenRegistry::nvkmsProbeBacklight(_adapter,
+                                                              display,
+                                                              _headIndex,
+                                                              signal == NVKMS_CONNECTOR_SIGNAL_FORMAT_DP,
+                                                              &percent,
+                                                              preserveOnFailure);
 }
 
 bool NVDisplayPanelController::applyPanel(
@@ -349,7 +354,13 @@ IOReturn NVDisplayPanelController::setLevel(uint32_t brightness, uint32_t power)
 
 void NVDisplayPanelController::setOutput(NvKmsKapiDisplay display, bool restore) {
     _output = _hasBacklight ? display : 0;
-    if (!_output || (!restore && !_restorePending)) {
+    if (!_output) {
+        if (_hasBacklight && restore) {
+            _restorePending = true;
+        }
+        return;
+    }
+    if (!restore && !_restorePending) {
         return;
     }
     NVNvkmsDeviceRef dev(_adapter);

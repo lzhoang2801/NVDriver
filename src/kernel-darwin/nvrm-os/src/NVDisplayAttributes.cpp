@@ -5,6 +5,7 @@
 // Copyright © 2026 lzhoang2801. All rights reserved.
 //
 
+#include <IOKit/IOLib.h>
 #include <IOKit/graphics/IOGraphicsInterfaceTypes.h>
 #include <IOKit/graphics/IODisplay.h>
 #include <IOKit/ndrvsupport/IOMacOSVideo.h>
@@ -169,7 +170,7 @@ IOReturn NVDADisplayFramebuffer::setAttribute(IOSelect attribute, uintptr_t valu
             return _head.applyHdr(sink(), reinterpret_cast<const IOFBHDRMetaData *>(value), td);
         });
     case kIOPowerAttribute: {
-        const unsigned long newState = static_cast<unsigned long>(value);
+        const unsigned long newState = value >= 2UL ? 2UL : static_cast<unsigned long>(value);
         unsigned long oldState = 0UL;
         {
             NVScopedLock fbGuard(_fbLock);
@@ -179,22 +180,73 @@ IOReturn NVDADisplayFramebuffer::setAttribute(IOSelect attribute, uintptr_t valu
             return kIOReturnSuccess;
         }
         NVRM_DBG("head[%u]: power %lu -> %lu", _headIndex, oldState, newState);
-        // States 0 (sleep) and 1 (doze) blank the display; only state >= 2 drives scanout.
+        // States 0 (sleep) and 1 (doze) blank the display; only state 2 drives scanout.
         const bool wasOn = (oldState >= 2UL);
         const bool wantOn = (newState >= 2UL);
+        const bool enteringSleep = (newState == 0UL);
+        const bool wakingFromSleep = (oldState == 0UL);
         // IOFramebuffer::handleEvent() checks controller->onPowerThread(); invoke synchronously outside _fbLock.
         if (wasOn && !wantOn) {
             (void)handleEvent(kIOFBNotifyWillPowerOff, nullptr);
-            (void)handleEvent(kIOFBNotifyWillPowerOff, reinterpret_cast<void *>(1));
+        } else if (!wasOn && wantOn) {
+            (void)handleEvent(kIOFBNotifyWillPowerOn, nullptr);
         }
         if (wasOn == wantOn) {
-            NVScopedLock guard(_fbLock);
-            _powerState = newState;
+            {
+                NVScopedLock guard(_fbLock);
+                _powerState = newState;
+            }
+            if (enteringSleep) {
+                (void)handleEvent(kIOFBNotifyWillSleep, reinterpret_cast<void *>(1));
+            } else if (wakingFromSleep) {
+                (void)handleEvent(kIOFBNotifyDidWake, reinterpret_cast<void *>(1));
+            }
             return kIOReturnSuccess;
         }
-        const auto result = changePower(!wantOn, &newState);
-        if (result == kIOReturnSuccess ? wantOn : wasOn) {
-            (void)handleEvent(kIOFBNotifyDidPowerOn, reinterpret_cast<void *>(1));
+        auto result = changePower(!wantOn, &newState);
+        if (wantOn && result == kIOReturnNotReady) {
+            for (unsigned attempt = 1; attempt <= 2 && result == kIOReturnNotReady; ++attempt) {
+                {
+                    NVScopedLock guard(_fbLock);
+                    if (_stopping) {
+                        break;
+                    }
+                }
+                IOSleep(250);
+                result = changePower(false, &newState);
+            }
+        }
+        if (wantOn && result != kIOReturnSuccess) {
+            NVRM_LOG("head[%u]: power %lu -> %lu failed (0x%x)", _headIndex, oldState, newState, result);
+        }
+        if (enteringSleep) {
+            // IOFramebuffer::checkPowerWork() always acknowledges state 0, even if the adapter already suspended.
+            if (result != kIOReturnSuccess) {
+                NVScopedLock guard(_fbLock);
+                _powerState = 0UL;
+            }
+            (void)handleEvent(kIOFBNotifyWillSleep, reinterpret_cast<void *>(1));
+            (void)handleEvent(kIOFBNotifyDidPowerOff, nullptr);
+            return result;
+        }
+        if (wakingFromSleep) {
+            // Leaving state 0 must always deliver kIOFBNotifyDidWake(1) once so IOGraphicsAccelerator2
+            // re-enables and wakes WindowServer; advance _powerState out of 0 even on DPMS failure to
+            // prevent a duplicate DidWake from underflowing displayModeChangeCount.
+            if (result != kIOReturnSuccess) {
+                NVScopedLock guard(_fbLock);
+                _powerState = 1UL;
+            }
+            (void)handleEvent(kIOFBNotifyDidWake, reinterpret_cast<void *>(1));
+            if (result == kIOReturnSuccess && wantOn) {
+                (void)handleEvent(kIOFBNotifyDidPowerOn, nullptr);
+            }
+            return result;
+        }
+        if (result == kIOReturnSuccess) {
+            (void)handleEvent(wantOn ? kIOFBNotifyDidPowerOn : kIOFBNotifyDidPowerOff, nullptr);
+        } else if (wasOn) {
+            (void)handleEvent(kIOFBNotifyDidPowerOn, nullptr);
         }
         return result;
     }

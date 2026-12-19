@@ -1004,6 +1004,7 @@ bool nvmtl_emit_render_pass_begin(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, 
     }
 
     const NVMTLDepthStencilAttachmentHW *ds = &rp->depth_stencil;
+    bool zcull_separate_st = false;
     if ((ds->has_depth || ds->has_stencil) && ds->layout && ds->gpu_va != 0u) {
         const struct nil_image *img = get_nil_image(ds->layout);
         uint32_t mip = ds->mip_level < img->num_levels ? ds->mip_level : 0u;
@@ -1017,6 +1018,7 @@ bool nvmtl_emit_render_pass_begin(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, 
         const bool separate_st_att =
             (ds->stencil_layout != NULL && ds->stencil_gpu_va != 0u &&
              (ds->stencil_gpu_va != ds->gpu_va || same_zs_diff_view));
+        zcull_separate_st = separate_st_att;
         const bool is_blackwell_separate_zs =
             (dev->cls_eng3d >= NVMTL_CLS_BLACKWELL_3D) && (ds->layout->has_separate_stencil || separate_st_att);
         const uint32_t st_slice = separate_st_att ? ds->stencil_base_slice : ds->base_slice;
@@ -1134,7 +1136,15 @@ bool nvmtl_emit_render_pass_begin(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, 
         uint32_t zcull_zfmt = 0u;
         const uint32_t zc_w = ds->clear_width ? ds->clear_width : rp->render_width;
         const uint32_t zc_h = ds->clear_height ? ds->clear_height : rp->render_height;
-        bool emit_zcull = (ds->has_depth && !ds->has_stencil && ds->layout && ds->gpu_va != 0u &&
+        // Depth-only ZCULL (TYPE_Z_4X4, stencil_enable=false, SFUNC_NEVER) is also valid on
+        // combined depth-stencil formats (D24S8 / D32FS8), matching Mesa NVK; hardware keeps
+        // stencil ops (including dpfail != KEEP) exact in ZROP. Keep Blackwell split-plane
+        // stencil conservative until verified on SM100+.
+        const bool stencil_ok_for_zcull =
+            !ds->has_stencil ||
+            (!zcull_separate_st && ds->layout &&
+             !(dev->cls_eng3d >= NVMTL_CLS_BLACKWELL_3D && ds->layout->has_separate_stencil));
+        bool emit_zcull = (ds->has_depth && stencil_ok_for_zcull && ds->layout && ds->gpu_va != 0u &&
                            ds->depth_load_action == NVMTL_LOAD_CLEAR && layer_count == 1u && rp->sample_count <= 1u &&
                            zc_w > 0u && zc_h > 0u &&
                            nvmtl_pipe_format_to_zcull_format((enum pipe_format)ds->layout->pipe_format, &zcull_zfmt));

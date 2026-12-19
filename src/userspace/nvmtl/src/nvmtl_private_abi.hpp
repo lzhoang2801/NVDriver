@@ -150,6 +150,9 @@ static_assert(sizeof(NVResourceInfoReturn) == 0x30, "NVResourceInfoReturn must b
 static constexpr size_t kNVMTLStorageKernelCmdStartOff = 0x28u;
 static constexpr size_t kNVMTLStorageKernelCmdCurOff = 0x30u;
 static constexpr size_t kNVMTLStorageKernelCmdEndOff = 0x38u;
+static constexpr size_t kNVMTLStorageSegmentListHeaderOff = 0x58u;
+static constexpr size_t kNVMTLStorageSegmentListCurOff = 0x60u;
+static constexpr size_t kNVMTLStorageSegmentListResListOff = 0x68u;
 static constexpr size_t kNVMTLStorageResourceListOff = 0x70u;
 static constexpr size_t kNVMTLResourceInfoOff = 0x20u;
 static constexpr size_t kNVMTLResourcePrivateRefOff = 0x70u;
@@ -397,6 +400,11 @@ static inline const NVMTLDynamicABI *nvmtl_get_abi(void) {
 - (void)encodeWaitForEvent:(id<MTLEvent>)event value:(uint64_t)value;
 - (void)encodeWaitForEvent:(id<MTLEvent>)event value:(uint64_t)value timeout:(unsigned int)timeout;
 - (void)encodeConditionalAbortEvent:(id<MTLEvent>)event;
+- (void)setProtectionOptions:(uint64_t)protectionOptions;
+- (void)encodeSubmitSleepMS:(unsigned int)ms;
+- (void)setSegmentListLockedPeerIndex:(unsigned int)peerIndex;
+- (void)_debugBytes:(nullable const char *)bytes length:(NSUInteger)length output_type:(unsigned int)outputType;
+- (void)kernelCommandCollectTimeStamp;
 - (void)waitUntilScheduled;
 - (void)waitUntilCompleted;
 - (void)addScheduledHandler:(MTLCommandBufferHandler)block;
@@ -415,6 +423,9 @@ static inline const NVMTLDynamicABI *nvmtl_get_abi(void) {
 - (void)growKernelCommandBuffer:(NSUInteger)size;
 - (void)beginSegment:(void *)kernelCommandPtr;
 - (void)endCurrentSegment;
+- (void)getSegmentListPointerStart:(void *_Nullable *_Nullable)start
+                           current:(void *_Nullable *_Nullable)current
+                               end:(void *_Nullable *_Nullable)end;
 - (nullable void *)akResourceList;
 - (nullable void *)akPrivateResourceList;
 - (nullable MTLIOAccelCommandBufferStorage *)commandBufferStorage;
