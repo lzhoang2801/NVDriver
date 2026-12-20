@@ -11,6 +11,8 @@
 #include <cstring>
 #include <dlfcn.h>
 #include <memory>
+#include <mutex>
+#include <string_view>
 #include <unordered_set>
 
 static MTLFunctionType toMtlFunctionType(NVAirStage stage) {
@@ -249,50 +251,202 @@ static constexpr uint64_t kNVMTLRenderUsageVertWritesPointSize = (1ull << 7);
 static constexpr uint64_t kNVMTLComputeUsageKernelRegSpill = (1ull << 0);
 static constexpr uint64_t kNVMTLComputeUsageTgBarrier = (1ull << 1);
 
-@interface NVMTLReflectionStructType : MTLStructType
+@interface NVMTLReflectionStructMember : MTLStructMember
+- (instancetype)initWithName:(NSString *)name
+                      offset:(NSUInteger)offset
+                    dataType:(MTLDataType)dataType
+                  structType:(nullable MTLStructType *)structType
+                   arrayType:(nullable MTLArrayType *)arrayType;
 @end
 
-@implementation NVMTLReflectionStructType
+@implementation NVMTLReflectionStructMember {
+    NSString *_name;
+    NSUInteger _offset;
+    MTLDataType _dataType;
+    MTLStructType *_structType;
+    MTLArrayType *_arrayType;
+}
+
+- (instancetype)initWithName:(NSString *)name
+                      offset:(NSUInteger)offset
+                    dataType:(MTLDataType)dataType
+                  structType:(nullable MTLStructType *)structType
+                   arrayType:(nullable MTLArrayType *)arrayType {
+    self = [super init];
+    if (!self) {
+        return nil;
+    }
+    _name = name ? [name copy] : @"";
+    _offset = offset;
+    _dataType = dataType;
+    _structType = structType;
+    _arrayType = arrayType;
+    return self;
+}
+
+- (NSString *)name {
+    return _name;
+}
+- (NSUInteger)offset {
+    return _offset;
+}
+- (MTLDataType)dataType {
+    return _dataType;
+}
+- (nullable MTLStructType *)structType {
+    return _structType;
+}
+- (nullable MTLArrayType *)arrayType {
+    return _arrayType;
+}
+- (nullable MTLPointerType *)pointerType {
+    return nil;
+}
+- (nullable MTLTextureReferenceType *)textureReferenceType {
+    return nil;
+}
+- (NSUInteger)argumentIndex {
+    return NSNotFound;
+}
+@end
+
+@interface NVMTLReflectionArrayType : MTLArrayType
+- (instancetype)initWithArrayLength:(NSUInteger)length
+                        elementType:(MTLDataType)elementType
+                             stride:(NSUInteger)stride
+                  elementStructType:(nullable MTLStructType *)structType
+                   elementArrayType:(nullable MTLArrayType *)arrayType;
+@end
+
+@implementation NVMTLReflectionArrayType {
+    NSUInteger _length;
+    MTLDataType _elementType;
+    NSUInteger _stride;
+    MTLStructType *_elementStructType;
+    MTLArrayType *_elementArrayType;
+}
+
+- (instancetype)initWithArrayLength:(NSUInteger)length
+                        elementType:(MTLDataType)elementType
+                             stride:(NSUInteger)stride
+                  elementStructType:(nullable MTLStructType *)structType
+                   elementArrayType:(nullable MTLArrayType *)arrayType {
+    self = [super init];
+    if (!self) {
+        return nil;
+    }
+    _length = length;
+    _elementType = elementType;
+    _stride = stride;
+    _elementStructType = structType;
+    _elementArrayType = arrayType;
+    return self;
+}
+
+- (MTLDataType)dataType {
+    return MTLDataTypeArray;
+}
+- (MTLDataType)elementType {
+    return _elementType;
+}
+- (NSUInteger)arrayLength {
+    return _length;
+}
+- (NSUInteger)stride {
+    return _stride;
+}
+- (NSUInteger)argumentIndexStride {
+    return 0u;
+}
+- (nullable MTLStructType *)elementStructType {
+    return _elementStructType;
+}
+- (nullable MTLArrayType *)elementArrayType {
+    return _elementArrayType;
+}
+- (nullable MTLPointerType *)elementPointerType {
+    return nil;
+}
+- (nullable MTLTextureReferenceType *)elementTextureReferenceType {
+    return nil;
+}
+@end
+
+@interface NVMTLReflectionStructType : MTLStructType
+- (instancetype)initWithMembers:(nullable NSArray<MTLStructMember *> *)members;
+@end
+
+@implementation NVMTLReflectionStructType {
+    NSArray<MTLStructMember *> *_members;
+}
+
+- (instancetype)init {
+    return [self initWithMembers:@[]];
+}
+
+- (instancetype)initWithMembers:(nullable NSArray<MTLStructMember *> *)members {
+    self = [super init];
+    if (!self) {
+        return nil;
+    }
+    _members = members ? [members copy] : @[];
+    return self;
+}
+
 - (MTLDataType)dataType {
     return MTLDataTypeStruct;
 }
 - (NSArray<MTLStructMember *> *)members {
-    return @[];
+    return _members;
 }
 - (nullable MTLStructMember *)memberByName:(NSString *)name {
-    (void)name;
+    for (MTLStructMember *m in _members) {
+        if ([m.name isEqualToString:name]) {
+            return m;
+        }
+    }
     return nil;
 }
 @end
 
 @interface NVMTLReflectionPointerType : MTLPointerType
-- (instancetype)initWithAccess:(MTLArgumentAccess)access
-                     alignment:(NSUInteger)alignment
-                      dataSize:(NSUInteger)dataSize
-              isConstantBuffer:(BOOL)isConstantBuffer;
+- (instancetype)initWithElementType:(MTLDataType)elementType
+                             access:(MTLArgumentAccess)access
+                          alignment:(NSUInteger)alignment
+                           dataSize:(NSUInteger)dataSize
+                   isConstantBuffer:(BOOL)isConstantBuffer
+                         elemStruct:(nullable MTLStructType *)elemStruct
+                          elemArray:(nullable MTLArrayType *)elemArray;
 @end
 
 @implementation NVMTLReflectionPointerType {
+    MTLDataType _elementType;
     MTLArgumentAccess _access;
     NSUInteger _alignment;
     NSUInteger _dataSize;
     BOOL _isConstantBuffer;
-    NVMTLReflectionStructType *_elemStruct;
+    MTLStructType *_elemStruct;
+    MTLArrayType *_elemArray;
 }
 
-- (instancetype)initWithAccess:(MTLArgumentAccess)access
-                     alignment:(NSUInteger)alignment
-                      dataSize:(NSUInteger)dataSize
-              isConstantBuffer:(BOOL)isConstantBuffer {
+- (instancetype)initWithElementType:(MTLDataType)elementType
+                             access:(MTLArgumentAccess)access
+                          alignment:(NSUInteger)alignment
+                           dataSize:(NSUInteger)dataSize
+                   isConstantBuffer:(BOOL)isConstantBuffer
+                         elemStruct:(nullable MTLStructType *)elemStruct
+                          elemArray:(nullable MTLArrayType *)elemArray {
     self = [super init];
     if (!self) {
         return nil;
     }
+    _elementType = elementType;
     _access = access;
     _alignment = alignment;
     _dataSize = dataSize;
     _isConstantBuffer = isConstantBuffer;
-    _elemStruct = [[NVMTLReflectionStructType alloc] init];
+    _elemStruct = elemStruct;
+    _elemArray = elemArray;
     return self;
 }
 
@@ -300,7 +454,7 @@ static constexpr uint64_t kNVMTLComputeUsageTgBarrier = (1ull << 1);
     return MTLDataTypePointer;
 }
 - (MTLDataType)elementType {
-    return MTLDataTypeStruct;
+    return _elementType;
 }
 - (MTLArgumentAccess)access {
     return _access;
@@ -321,10 +475,13 @@ static constexpr uint64_t kNVMTLComputeUsageTgBarrier = (1ull << 1);
     return _elemStruct;
 }
 - (nullable MTLArrayType *)elementArrayType {
-    return nil;
+    return _elemArray;
 }
 - (nullable MTLType *)elementTypeDescription {
-    return _elemStruct;
+    if (_elemStruct) {
+        return _elemStruct;
+    }
+    return _elemArray;
 }
 @end
 
@@ -377,6 +534,21 @@ static constexpr uint64_t kNVMTLComputeUsageTgBarrier = (1ull << 1);
 @interface NVMTLReflectionArgument : MTLArgument <MTLBinding>
 - (instancetype)initWithAirBinding:(const NVAirBinding *)binding;
 - (instancetype)initInactiveBuffer:(NSUInteger)index;
+- (instancetype)initWithName:(NSString *)name
+                        type:(MTLBindingType)type
+                      access:(MTLArgumentAccess)access
+                       index:(NSUInteger)index
+                 arrayLength:(NSUInteger)arrayLength
+              bufferDataType:(MTLDataType)bufferDataType
+              bufferDataSize:(NSUInteger)bufferDataSize
+                   alignment:(NSUInteger)alignment
+            isConstantBuffer:(BOOL)isConstantBuffer
+                 pointerType:(nullable NVMTLReflectionPointerType *)pointerType
+                 textureType:(MTLTextureType)textureType
+             textureDataType:(MTLDataType)textureDataType
+              isDepthTexture:(BOOL)isDepthTexture
+              textureRefType:(nullable NVMTLReflectionTextureReferenceType *)textureRefType
+          threadgroupMemSize:(NSUInteger)threadgroupMemSize;
 @end
 
 @implementation NVMTLReflectionArgument {
@@ -385,8 +557,10 @@ static constexpr uint64_t kNVMTLComputeUsageTgBarrier = (1ull << 1);
     MTLArgumentAccess _access;
     NSUInteger _index;
     NSUInteger _arrayLength;
+    MTLDataType _bufferDataType;
     NSUInteger _bufferDataSize;
     NSUInteger _alignment;
+    NSUInteger _threadgroupMemSize;
     BOOL _inactive;
     MTLTextureType _textureType;
     BOOL _isDepthTexture;
@@ -394,6 +568,43 @@ static constexpr uint64_t kNVMTLComputeUsageTgBarrier = (1ull << 1);
     MTLDataType _textureDataType;
     NVMTLReflectionPointerType *_pointerType;
     NVMTLReflectionTextureReferenceType *_textureRefType;
+}
+
+- (instancetype)initWithName:(NSString *)name
+                        type:(MTLBindingType)type
+                      access:(MTLArgumentAccess)access
+                       index:(NSUInteger)index
+                 arrayLength:(NSUInteger)arrayLength
+              bufferDataType:(MTLDataType)bufferDataType
+              bufferDataSize:(NSUInteger)bufferDataSize
+                   alignment:(NSUInteger)alignment
+            isConstantBuffer:(BOOL)isConstantBuffer
+                 pointerType:(nullable NVMTLReflectionPointerType *)pointerType
+                 textureType:(MTLTextureType)textureType
+             textureDataType:(MTLDataType)textureDataType
+              isDepthTexture:(BOOL)isDepthTexture
+              textureRefType:(nullable NVMTLReflectionTextureReferenceType *)textureRefType
+          threadgroupMemSize:(NSUInteger)threadgroupMemSize {
+    self = [super init];
+    if (!self) {
+        return nil;
+    }
+    _name = name ? [name copy] : @"";
+    _type = type;
+    _access = access;
+    _index = index;
+    _arrayLength = arrayLength;
+    _bufferDataType = bufferDataType;
+    _bufferDataSize = bufferDataSize;
+    _alignment = alignment;
+    _isConstantBuffer = isConstantBuffer;
+    _pointerType = pointerType;
+    _textureType = textureType;
+    _textureDataType = textureDataType;
+    _isDepthTexture = isDepthTexture;
+    _textureRefType = textureRefType;
+    _threadgroupMemSize = threadgroupMemSize;
+    return self;
 }
 
 - (instancetype)initWithAirBinding:(const NVAirBinding *)binding {
@@ -408,6 +619,7 @@ static constexpr uint64_t kNVMTLComputeUsageTgBarrier = (1ull << 1);
                                                                 : MTLTextureType2D;
     _index = binding ? static_cast<NSUInteger>(binding->slot) : 0u;
     _arrayLength = (binding && binding->array_size > 1u) ? static_cast<NSUInteger>(binding->array_size) : 0u;
+    _bufferDataType = MTLDataTypeStruct;
     _bufferDataSize = binding ? static_cast<NSUInteger>(binding->elem_size) : 0u;
     _isDepthTexture = (binding && binding->is_depth_texture) ? YES : NO;
     _isConstantBuffer = (binding && binding->kind == NVAIR_BINDING_BUFFER && binding->address_space == 2u) ? YES : NO;
@@ -421,10 +633,13 @@ static constexpr uint64_t kNVMTLComputeUsageTgBarrier = (1ull << 1);
     if (!binding) {
         _type = MTLBindingTypeBuffer;
         _access = MTLArgumentAccessReadOnly;
-        _pointerType = [[NVMTLReflectionPointerType alloc] initWithAccess:_access
-                                                                alignment:_alignment
-                                                                 dataSize:_bufferDataSize
-                                                         isConstantBuffer:_isConstantBuffer];
+        _pointerType = [[NVMTLReflectionPointerType alloc] initWithElementType:MTLDataTypeStruct
+                                                                        access:_access
+                                                                     alignment:_alignment
+                                                                      dataSize:_bufferDataSize
+                                                              isConstantBuffer:_isConstantBuffer
+                                                                    elemStruct:[[NVMTLReflectionStructType alloc] init]
+                                                                     elemArray:nil];
         return self;
     }
     switch (binding->kind) {
@@ -457,10 +672,13 @@ static constexpr uint64_t kNVMTLComputeUsageTgBarrier = (1ull << 1);
         break;
     }
     if (_type == MTLBindingTypeBuffer) {
-        _pointerType = [[NVMTLReflectionPointerType alloc] initWithAccess:_access
-                                                                alignment:_alignment
-                                                                 dataSize:_bufferDataSize
-                                                         isConstantBuffer:_isConstantBuffer];
+        _pointerType = [[NVMTLReflectionPointerType alloc] initWithElementType:MTLDataTypeStruct
+                                                                        access:_access
+                                                                     alignment:_alignment
+                                                                      dataSize:_bufferDataSize
+                                                              isConstantBuffer:_isConstantBuffer
+                                                                    elemStruct:[[NVMTLReflectionStructType alloc] init]
+                                                                     elemArray:nil];
     } else if (_type == MTLBindingTypeTexture) {
         _textureRefType = [[NVMTLReflectionTextureReferenceType alloc] initWithAccess:_access
                                                                       textureDataType:_textureDataType
@@ -510,7 +728,7 @@ static constexpr uint64_t kNVMTLComputeUsageTgBarrier = (1ull << 1);
     return _bufferDataSize;
 }
 - (MTLDataType)bufferDataType {
-    return MTLDataTypeStruct;
+    return _bufferDataType;
 }
 - (nullable MTLStructType *)bufferStructType {
     return _pointerType ? _pointerType.elementStructType : nil;
@@ -528,7 +746,7 @@ static constexpr uint64_t kNVMTLComputeUsageTgBarrier = (1ull << 1);
     return _alignment;
 }
 - (NSUInteger)threadgroupMemoryDataSize {
-    return 0u;
+    return _threadgroupMemSize;
 }
 - (MTLTextureType)textureType {
     return _textureType;
@@ -886,6 +1104,445 @@ static dispatch_data_t validatedReflectionData(id data, MTLFunctionType stage) {
     return NVMTLAirReflectionHeader {bytes, size}.valid(stage) ? mapped : nil;
 }
 
+static dispatch_data_t reflectionFromBitcode(id bitcode, MTLFunctionType stage);
+
+static MTLDataType parseMslScalarVectorMatrixType(const char *s, size_t len) {
+    if (!s || len == 0u) {
+        return MTLDataTypeNone;
+    }
+    std::string_view sv(s, len);
+    while (!sv.empty() && sv.front() == ' ') {
+        sv.remove_prefix(1u);
+    }
+    if (sv.rfind("packed_", 0u) == 0u) {
+        sv.remove_prefix(7u);
+    }
+    struct TypeEntry {
+        std::string_view name;
+        MTLDataType type;
+    };
+    static constexpr TypeEntry kTypes[] {
+        {"bool", MTLDataTypeBool},          {"bool2", MTLDataTypeBool2},       {"bool3", MTLDataTypeBool3},
+        {"bool4", MTLDataTypeBool4},        {"char", MTLDataTypeChar},         {"char2", MTLDataTypeChar2},
+        {"char3", MTLDataTypeChar3},        {"char4", MTLDataTypeChar4},       {"uchar", MTLDataTypeUChar},
+        {"uchar2", MTLDataTypeUChar2},      {"uchar3", MTLDataTypeUChar3},     {"uchar4", MTLDataTypeUChar4},
+        {"short", MTLDataTypeShort},        {"short2", MTLDataTypeShort2},     {"short3", MTLDataTypeShort3},
+        {"short4", MTLDataTypeShort4},      {"ushort", MTLDataTypeUShort},     {"ushort2", MTLDataTypeUShort2},
+        {"ushort3", MTLDataTypeUShort3},    {"ushort4", MTLDataTypeUShort4},   {"int", MTLDataTypeInt},
+        {"int2", MTLDataTypeInt2},          {"int3", MTLDataTypeInt3},         {"int4", MTLDataTypeInt4},
+        {"uint", MTLDataTypeUInt},          {"uint2", MTLDataTypeUInt2},       {"uint3", MTLDataTypeUInt3},
+        {"uint4", MTLDataTypeUInt4},        {"half", MTLDataTypeHalf},         {"half2", MTLDataTypeHalf2},
+        {"half3", MTLDataTypeHalf3},        {"half4", MTLDataTypeHalf4},       {"half2x2", MTLDataTypeHalf2x2},
+        {"half2x3", MTLDataTypeHalf2x3},    {"half2x4", MTLDataTypeHalf2x4},   {"half3x2", MTLDataTypeHalf3x2},
+        {"half3x3", MTLDataTypeHalf3x3},    {"half3x4", MTLDataTypeHalf3x4},   {"half4x2", MTLDataTypeHalf4x2},
+        {"half4x3", MTLDataTypeHalf4x3},    {"half4x4", MTLDataTypeHalf4x4},   {"float", MTLDataTypeFloat},
+        {"float2", MTLDataTypeFloat2},      {"float3", MTLDataTypeFloat3},     {"float4", MTLDataTypeFloat4},
+        {"float2x2", MTLDataTypeFloat2x2},  {"float2x3", MTLDataTypeFloat2x3}, {"float2x4", MTLDataTypeFloat2x4},
+        {"float3x2", MTLDataTypeFloat3x2},  {"float3x3", MTLDataTypeFloat3x3}, {"float3x4", MTLDataTypeFloat3x4},
+        {"float4x2", MTLDataTypeFloat4x2},  {"float4x3", MTLDataTypeFloat4x3}, {"float4x4", MTLDataTypeFloat4x4},
+        {"rgba8unorm", MTLDataTypeFloat4},  {"rgba8snorm", MTLDataTypeFloat4}, {"rgba16unorm", MTLDataTypeFloat4},
+        {"rgba16snorm", MTLDataTypeFloat4}, {"rg8unorm", MTLDataTypeFloat4},   {"rg8snorm", MTLDataTypeFloat4},
+        {"rg16unorm", MTLDataTypeFloat4},   {"rg16snorm", MTLDataTypeFloat4},  {"r8unorm", MTLDataTypeFloat4},
+        {"r8snorm", MTLDataTypeFloat4},     {"r16unorm", MTLDataTypeFloat4},   {"r16snorm", MTLDataTypeFloat4},
+    };
+    for (const TypeEntry &e : kTypes) {
+        if (sv == e.name) {
+            return e.type;
+        }
+    }
+    return MTLDataTypeNone;
+}
+
+static void parseMslTextureTypeString(
+    const char *s, size_t len, MTLTextureType &outTexType, MTLDataType &outDataType, BOOL &outDepth) {
+    outTexType = MTLTextureType2D;
+    outDataType = MTLDataTypeFloat;
+    outDepth = NO;
+    if (!s || len == 0u) {
+        return;
+    }
+    std::string_view sv(s, len);
+    const size_t lt = sv.find('<');
+    std::string_view base = (lt == std::string_view::npos) ? sv : sv.substr(0u, lt);
+    if (base.rfind("depth", 0u) == 0u) {
+        outDepth = YES;
+    }
+    if (base == "texture1d") {
+        outTexType = MTLTextureType1D;
+    } else if (base == "texture1d_array") {
+        outTexType = MTLTextureType1DArray;
+    } else if (base == "texture2d" || base == "depth2d") {
+        outTexType = MTLTextureType2D;
+    } else if (base == "texture2d_array" || base == "depth2d_array") {
+        outTexType = MTLTextureType2DArray;
+    } else if (base == "texture2d_ms" || base == "depth2d_ms") {
+        outTexType = MTLTextureType2DMultisample;
+    } else if (base == "texture2d_ms_array" || base == "depth2d_ms_array") {
+        outTexType = MTLTextureType2DMultisampleArray;
+    } else if (base == "texture3d") {
+        outTexType = MTLTextureType3D;
+    } else if (base == "texturecube" || base == "depthcube") {
+        outTexType = MTLTextureTypeCube;
+    } else if (base == "texturecube_array" || base == "depthcube_array") {
+        outTexType = MTLTextureTypeCubeArray;
+    } else if (base == "texture_buffer") {
+        outTexType = MTLTextureTypeTextureBuffer;
+    }
+    if (lt != std::string_view::npos) {
+        const size_t comma = sv.find(',', lt + 1u);
+        const size_t gt = sv.find('>', lt + 1u);
+        const size_t end = (comma != std::string_view::npos && comma < gt) ? comma : gt;
+        if (end != std::string_view::npos && end > lt + 1u) {
+            std::string_view elem = sv.substr(lt + 1u, end - (lt + 1u));
+            while (!elem.empty() && elem.front() == ' ') {
+                elem.remove_prefix(1u);
+            }
+            if (elem == "half") {
+                outDataType = MTLDataTypeHalf;
+            } else if (elem == "int") {
+                outDataType = MTLDataTypeInt;
+            } else if (elem == "uint") {
+                outDataType = MTLDataTypeUInt;
+            } else if (elem == "short") {
+                outDataType = MTLDataTypeShort;
+            } else if (elem == "ushort") {
+                outDataType = MTLDataTypeUShort;
+            } else {
+                outDataType = MTLDataTypeFloat;
+            }
+        }
+    }
+}
+
+static MTLArgumentAccess airrAccessToMetal(uint8_t acc) {
+    if (acc == 2u) {
+        return MTLArgumentAccessWriteOnly;
+    }
+    if (acc == 3u) {
+        return MTLArgumentAccessReadWrite;
+    }
+    return MTLArgumentAccessReadOnly;
+}
+
+static NSString *airrReadString(const NVMTLAirReflectionHeader &h, size_t obj, size_t fieldIdx) {
+    const size_t f = h.field(obj, fieldIdx);
+    if (!f) {
+        return @"";
+    }
+    const size_t strObj = h.target(f);
+    if (!strObj) {
+        return @"";
+    }
+    const uint32_t len = h.read<uint32_t>(strObj);
+    if (len == 0u || len >= h.size - strObj - 4u || h.bytes[strObj + 4u + len] != 0u) {
+        return @"";
+    }
+    return [[NSString alloc] initWithBytes:h.bytes + strObj + 4u length:len encoding:NSUTF8StringEncoding] ?: @"";
+}
+
+static NVMTLReflectionStructType *decodeAirrStruct(const NVMTLAirReflectionHeader &h,
+                                                   size_t nodesVec,
+                                                   uint32_t nodeCount,
+                                                   uint32_t nodeIdx,
+                                                   unsigned depth) NS_RETURNS_RETAINED {
+    if (depth > 16u || nodeIdx >= nodeCount) {
+        return [[NVMTLReflectionStructType alloc] init];
+    }
+    const size_t node = h.target(nodesVec + 4u + static_cast<size_t>(nodeIdx) * 4u);
+    const size_t kindField = h.field(node, 0u);
+    if (!node || !kindField || h.read<uint32_t>(kindField) != 0x80001u) {
+        return [[NVMTLReflectionStructType alloc] init];
+    }
+    const size_t payload = h.target(h.field(node, 1u));
+    const size_t membersVec = payload ? h.target(h.field(payload, 0u)) : 0u;
+    if (!membersVec) {
+        return [[NVMTLReflectionStructType alloc] init];
+    }
+    const uint32_t numMembers = h.read<uint32_t>(membersVec);
+    if (numMembers > (h.size - membersVec - 4u) / 4u) {
+        return [[NVMTLReflectionStructType alloc] init];
+    }
+    NSMutableArray<MTLStructMember *> *members = [[NSMutableArray alloc] initWithCapacity:numMembers];
+    for (uint32_t i = 0u; i < numMembers; ++i) {
+        const size_t mObj = h.target(membersVec + 4u + static_cast<size_t>(i) * 4u);
+        if (!mObj) {
+            continue;
+        }
+        const size_t childField = h.field(mObj, 0u);
+        const size_t offField = h.field(mObj, 1u);
+        const size_t strideField = h.field(mObj, 2u);
+        const size_t arrLenField = h.field(mObj, 3u);
+        const uint32_t offset = offField ? h.read<uint32_t>(offField) : 0u;
+        const uint32_t stride = strideField ? h.read<uint32_t>(strideField) : 0u;
+        const uint32_t arrLen = arrLenField ? h.read<uint32_t>(arrLenField) : 0u;
+        NSString *typeStr = airrReadString(h, mObj, 4u);
+        NSString *name = airrReadString(h, mObj, 5u);
+
+        MTLDataType elemType = MTLDataTypeNone;
+        MTLStructType *elemStruct = nil;
+        if (childField) {
+            elemType = MTLDataTypeStruct;
+            elemStruct = decodeAirrStruct(h, nodesVec, nodeCount, h.read<uint32_t>(childField), depth + 1u);
+        } else {
+            const char *utf8 = typeStr.UTF8String;
+            elemType = parseMslScalarVectorMatrixType(utf8, utf8 ? strlen(utf8) : 0u);
+        }
+
+        MTLDataType memberType = elemType;
+        MTLStructType *memberStruct = nil;
+        MTLArrayType *memberArray = nil;
+        if (arrLen > 0u) {
+            memberType = MTLDataTypeArray;
+            memberArray = [[NVMTLReflectionArrayType alloc] initWithArrayLength:arrLen
+                                                                    elementType:elemType
+                                                                         stride:stride
+                                                              elementStructType:elemStruct
+                                                               elementArrayType:nil];
+        } else {
+            memberStruct = elemStruct;
+        }
+        NVMTLReflectionStructMember *member = [[NVMTLReflectionStructMember alloc] initWithName:name
+                                                                                         offset:offset
+                                                                                       dataType:memberType
+                                                                                     structType:memberStruct
+                                                                                      arrayType:memberArray];
+        if (member) {
+            [members addObject:member];
+        }
+    }
+    return [[NVMTLReflectionStructType alloc] initWithMembers:members];
+}
+
+// Decodes validated AIRR FlatBuffers into typed Metal reflection arguments when Metal only parses MTLPSBIN.
+static NSArray<MTLArgument *> *_Nullable decodeAirrArguments(dispatch_data_t data,
+                                                             MTLFunctionType stage,
+                                                             NSString *_Nullable fnName) NS_RETURNS_RETAINED {
+    if (!data) {
+        return nil;
+    }
+    const void *base = nullptr;
+    size_t size = 0u;
+    dispatch_data_t mapped = dispatch_data_create_map(data, &base, &size);
+    if (!mapped || !base || size < 8u) {
+        return nil;
+    }
+    NVMTLAirReflectionHeader h {static_cast<const uint8_t *>(base), size};
+    if (!h.valid(stage)) {
+        return nil;
+    }
+    const size_t root = h.read<uint32_t>(0u);
+    const size_t nodesVec = h.target(h.field(root, 1u));
+    const uint32_t nodeCount = h.read<uint32_t>(nodesVec);
+    const size_t stageField = stage == MTLFunctionTypeVertex ? 5u : stage == MTLFunctionTypeFragment ? 2u : 4u;
+    const size_t funcsVec = h.target(h.field(root, stageField));
+    const uint32_t numFuncs = h.read<uint32_t>(funcsVec);
+    if (!funcsVec || numFuncs == 0u || numFuncs > (size - funcsVec - 4u) / 4u) {
+        return nil;
+    }
+
+    size_t chosenFunc = 0u;
+    for (uint32_t fi = 0u; fi < numFuncs; ++fi) {
+        const uint32_t fIdx = h.read<uint32_t>(funcsVec + 4u + static_cast<size_t>(fi) * 4u);
+        if (fIdx >= nodeCount) {
+            continue;
+        }
+        const size_t fNode = h.target(nodesVec + 4u + static_cast<size_t>(fIdx) * 4u);
+        const size_t fPayload = fNode ? h.target(h.field(fNode, 1u)) : 0u;
+        if (!fPayload) {
+            continue;
+        }
+        if (!chosenFunc) {
+            chosenFunc = fPayload;
+        }
+        if (fnName && [airrReadString(h, fPayload, 0u) isEqualToString:fnName]) {
+            chosenFunc = fPayload;
+            break;
+        }
+    }
+    if (!chosenFunc) {
+        return nil;
+    }
+
+    const size_t argsField = h.field(chosenFunc, 2u);
+    if (!argsField) {
+        return [[NSArray alloc] init];
+    }
+    const size_t argsVec = h.target(argsField);
+    const uint32_t numArgs = argsVec ? h.read<uint32_t>(argsVec) : 0u;
+    if (!argsVec || numArgs > (size - argsVec - 4u) / 4u) {
+        return nil;
+    }
+
+    NSMutableArray<MTLArgument *> *out = [[NSMutableArray alloc] initWithCapacity:numArgs];
+    for (uint32_t ai = 0u; ai < numArgs; ++ai) {
+        const uint32_t aIdx = h.read<uint32_t>(argsVec + 4u + static_cast<size_t>(ai) * 4u);
+        if (aIdx >= nodeCount) {
+            continue;
+        }
+        const size_t aNode = h.target(nodesVec + 4u + static_cast<size_t>(aIdx) * 4u);
+        const size_t kindField = aNode ? h.field(aNode, 0u) : 0u;
+        const size_t payload = aNode ? h.target(h.field(aNode, 1u)) : 0u;
+        if (!kindField || !payload) {
+            continue;
+        }
+        const uint32_t kind = h.read<uint32_t>(kindField);
+        if (kind == 0x40000u) {
+            const size_t idxField = h.field(payload, 2u);
+            const size_t arrField = h.field(payload, 3u);
+            const size_t accField = h.field(payload, 4u);
+            const size_t asField = h.field(payload, 5u);
+            const size_t typeNodeField = h.field(payload, 6u);
+            const size_t sizeField = h.field(payload, 8u);
+            const size_t alignField = h.field(payload, 9u);
+
+            const uint32_t slot = idxField ? h.read<uint32_t>(idxField) : 0u;
+            const uint32_t rawArrLen = arrField ? h.read<uint32_t>(arrField) : 1u;
+            const NSUInteger arrLen = rawArrLen > 1u ? rawArrLen : 0u;
+            const MTLArgumentAccess access =
+                accField ? airrAccessToMetal(h.read<uint8_t>(accField)) : MTLArgumentAccessReadOnly;
+            const uint8_t addrSpace = asField ? h.read<uint8_t>(asField) : 1u;
+            const uint32_t dataSize = sizeField ? h.read<uint32_t>(sizeField) : 0u;
+            const uint32_t align = (alignField && h.read<uint32_t>(alignField)) ? h.read<uint32_t>(alignField) : 16u;
+            NSString *typeStr = airrReadString(h, payload, 10u);
+            NSString *name = airrReadString(h, payload, 11u);
+
+            if (addrSpace == 3u) {
+                NVMTLReflectionArgument *arg =
+                    [[NVMTLReflectionArgument alloc] initWithName:name
+                                                             type:MTLBindingTypeThreadgroupMemory
+                                                           access:access
+                                                            index:slot
+                                                      arrayLength:arrLen
+                                                   bufferDataType:MTLDataTypeNone
+                                                   bufferDataSize:0u
+                                                        alignment:align
+                                                 isConstantBuffer:NO
+                                                      pointerType:nil
+                                                      textureType:MTLTextureType2D
+                                                  textureDataType:MTLDataTypeFloat
+                                                   isDepthTexture:NO
+                                                   textureRefType:nil
+                                               threadgroupMemSize:dataSize];
+                if (arg) {
+                    [out addObject:arg];
+                }
+                continue;
+            }
+
+            MTLDataType bufType = MTLDataTypeNone;
+            MTLStructType *elemStruct = nil;
+            if (typeNodeField) {
+                bufType = MTLDataTypeStruct;
+                elemStruct = decodeAirrStruct(h, nodesVec, nodeCount, h.read<uint32_t>(typeNodeField), 0u);
+            } else {
+                const char *utf8 = typeStr.UTF8String;
+                bufType = parseMslScalarVectorMatrixType(utf8, utf8 ? strlen(utf8) : 0u);
+            }
+            const BOOL isConst = (addrSpace == 2u) ? YES : NO;
+            NVMTLReflectionPointerType *ptrType = [[NVMTLReflectionPointerType alloc] initWithElementType:bufType
+                                                                                                   access:access
+                                                                                                alignment:align
+                                                                                                 dataSize:dataSize
+                                                                                         isConstantBuffer:isConst
+                                                                                               elemStruct:elemStruct
+                                                                                                elemArray:nil];
+            NVMTLReflectionArgument *arg = [[NVMTLReflectionArgument alloc] initWithName:name
+                                                                                    type:MTLBindingTypeBuffer
+                                                                                  access:access
+                                                                                   index:slot
+                                                                             arrayLength:arrLen
+                                                                          bufferDataType:bufType
+                                                                          bufferDataSize:dataSize
+                                                                               alignment:align
+                                                                        isConstantBuffer:isConst
+                                                                             pointerType:ptrType
+                                                                             textureType:MTLTextureType2D
+                                                                         textureDataType:MTLDataTypeFloat
+                                                                          isDepthTexture:NO
+                                                                          textureRefType:nil
+                                                                      threadgroupMemSize:0u];
+            if (arg) {
+                [out addObject:arg];
+            }
+        } else if (kind == 0x40001u) {
+            const size_t idxField = h.field(payload, 1u);
+            const size_t arrField = h.field(payload, 2u);
+            const uint32_t slot = idxField ? h.read<uint32_t>(idxField) : 0u;
+            const uint32_t rawArrLen = arrField ? h.read<uint32_t>(arrField) : 1u;
+            NSString *name = airrReadString(h, payload, 4u);
+            NVMTLReflectionArgument *arg = [[NVMTLReflectionArgument alloc] initWithName:name
+                                                                                    type:MTLBindingTypeSampler
+                                                                                  access:MTLArgumentAccessReadOnly
+                                                                                   index:slot
+                                                                             arrayLength:rawArrLen > 1u ? rawArrLen : 0u
+                                                                          bufferDataType:MTLDataTypeNone
+                                                                          bufferDataSize:0u
+                                                                               alignment:0u
+                                                                        isConstantBuffer:NO
+                                                                             pointerType:nil
+                                                                             textureType:MTLTextureType2D
+                                                                         textureDataType:MTLDataTypeFloat
+                                                                          isDepthTexture:NO
+                                                                          textureRefType:nil
+                                                                      threadgroupMemSize:0u];
+            if (arg) {
+                [out addObject:arg];
+            }
+        } else if (kind == 0x40002u) {
+            const size_t idxField = h.field(payload, 1u);
+            const size_t arrField = h.field(payload, 2u);
+            const size_t accField = h.field(payload, 3u);
+            const uint32_t slot = idxField ? h.read<uint32_t>(idxField) : 0u;
+            const uint32_t rawArrLen = arrField ? h.read<uint32_t>(arrField) : 1u;
+            const MTLArgumentAccess access =
+                accField ? airrAccessToMetal(h.read<uint8_t>(accField)) : MTLArgumentAccessReadOnly;
+            NSString *typeStr = airrReadString(h, payload, 5u);
+            NSString *name = airrReadString(h, payload, 6u);
+            MTLTextureType texType = MTLTextureType2D;
+            MTLDataType texDataType = MTLDataTypeFloat;
+            BOOL isDepth = NO;
+            const char *utf8 = typeStr.UTF8String;
+            parseMslTextureTypeString(utf8, utf8 ? strlen(utf8) : 0u, texType, texDataType, isDepth);
+            NVMTLReflectionTextureReferenceType *texRef =
+                [[NVMTLReflectionTextureReferenceType alloc] initWithAccess:access
+                                                            textureDataType:texDataType
+                                                                textureType:texType
+                                                             isDepthTexture:isDepth];
+            NVMTLReflectionArgument *arg = [[NVMTLReflectionArgument alloc] initWithName:name
+                                                                                    type:MTLBindingTypeTexture
+                                                                                  access:access
+                                                                                   index:slot
+                                                                             arrayLength:rawArrLen > 1u ? rawArrLen : 0u
+                                                                          bufferDataType:MTLDataTypeNone
+                                                                          bufferDataSize:0u
+                                                                               alignment:0u
+                                                                        isConstantBuffer:NO
+                                                                             pointerType:nil
+                                                                             textureType:texType
+                                                                         textureDataType:texDataType
+                                                                          isDepthTexture:isDepth
+                                                                          textureRefType:texRef
+                                                                      threadgroupMemSize:0u];
+            if (arg) {
+                [out addObject:arg];
+            }
+        }
+    }
+    return out;
+}
+
+static NSArray<MTLArgument *> *_Nullable airrArgumentsForFunction(id<MTLFunction> _Nullable function)
+    NS_RETURNS_RETAINED {
+    if (!function ||
+        [function isKindOfClass:[NVMTLFunction class]] ||
+        ![function respondsToSelector:@selector(bitcodeData)]) {
+        return nil;
+    }
+    dispatch_data_t data =
+        reflectionFromBitcode([static_cast<id<NVMTLFunctionBitcodeSPI>>(function) bitcodeData], function.functionType);
+    return decodeAirrArguments(data, function.functionType, function.name);
+}
+
 static dispatch_data_t embeddedReflection(id<MTLFunction> function) {
     if (![function respondsToSelector:@selector(reflectionData)]) {
         return nil;
@@ -916,6 +1573,10 @@ MTLComputePipelineReflection *_Nullable NVMTLBuildComputePipelineReflection(NVMT
             return reflection;
         }
     }
+    if (NSArray<MTLArgument *> *airrArgs = airrArgumentsForFunction(computeFunction)) {
+        return [[NVMTLComputePipelineReflectionImpl alloc] initWithArguments:airrArgs
+                                                                  usageFlags:computeUsageFlags(*result)];
+    }
     return computeReflectionFromAir(*result);
 }
 
@@ -930,16 +1591,26 @@ MTLRenderPipelineReflection *_Nullable NVMTLBuildRenderPipelineReflection(NVMTLD
     dispatch_data_t fragment = embeddedReflection(descriptor.fragmentFunction);
     Class cls = objc_lookUpClass("MTLRenderPipelineReflectionInternal");
     SEL initSel = @selector(initWithVertexData:fragmentData:serializedVertexDescriptor:device:options:flags:);
-    if (!vertex || (descriptor.fragmentFunction && !fragment) || ![cls instancesRespondToSelector:initSel]) {
-        return pso.synthesizedReflection;
+    if (vertex && (!descriptor.fragmentFunction || fragment) && [cls instancesRespondToSelector:initSel]) {
+        MTLRenderPipelineReflection *reflection = [[cls alloc] initWithVertexData:vertex
+                                                                     fragmentData:fragment
+                                                       serializedVertexDescriptor:nil
+                                                                           device:device
+                                                                          options:options
+                                                                            flags:pso.reflectionUsageFlags];
+        if (reflection) {
+            return reflection;
+        }
     }
-    MTLRenderPipelineReflection *reflection = [[cls alloc] initWithVertexData:vertex
-                                                                 fragmentData:fragment
-                                                   serializedVertexDescriptor:nil
-                                                                       device:device
-                                                                      options:options
-                                                                        flags:pso.reflectionUsageFlags];
-    return reflection ?: pso.synthesizedReflection;
+    NSArray<MTLArgument *> *vArgs = airrArgumentsForFunction(descriptor.vertexFunction);
+    NSArray<MTLArgument *> *fArgs =
+        descriptor.fragmentFunction ? airrArgumentsForFunction(descriptor.fragmentFunction) : [[NSArray alloc] init];
+    if (vArgs && fArgs) {
+        return [[NVMTLRenderPipelineReflectionImpl alloc] initWithVertexArguments:vArgs
+                                                                fragmentArguments:fArgs
+                                                                       usageFlags:pso.reflectionUsageFlags];
+    }
+    return pso.synthesizedReflection;
 }
 
 static NSData *loadGLDBuiltinsBitcode(void) {
@@ -4410,17 +5081,18 @@ static const NVMTLAirReflectionWriter &airReflectionWriter() {
 }
 
 template <typename F> static void withAirModule(id bitcode, F consume) {
-    if (![bitcode isKindOfClass:[NSData class]]) {
-        return;
-    }
-    NSData *data = static_cast<NSData *>(bitcode);
-    if (data.length < 4 || (memcmp(data.bytes, "BC\xc0\xde", 4) && memcmp(data.bytes, "\xde\xc0\x17\x0b", 4))) {
+    NSData *data = extractNSDataFromBitcodeObj(bitcode);
+    if (!data ||
+        data.length < 4 ||
+        (memcmp(data.bytes, "BC\xc0\xde", 4) && memcmp(data.bytes, "\xde\xc0\x17\x0b", 4))) {
         return;
     }
     const auto &writer = airReflectionWriter();
     if (!writer.ready) {
         return;
     }
+    static std::mutex sAirReflLock;
+    std::lock_guard<std::mutex> lock(sAirReflLock);
     using Handle = std::unique_ptr<void, void (*)(void *)>;
     Handle context(writer.createContext(), writer.disposeContext);
     Handle input(writer.createBuffer(static_cast<const char *>(data.bytes), data.length, "AIR"), writer.disposeBuffer);
@@ -4700,7 +5372,10 @@ static NSData *openCLMetadata(id<MTLFunction> function, const NVAirReflection &r
         return;
     }
     dispatch_data_t data = embeddedReflection(function);
-    if (!data && [function respondsToSelector:@selector(bitcodeData)]) {
+    // Only return generated AIRR to Metal.framework on macOS 14+ where _MTLFunctionInternal supports reflectionData.
+    if (!data &&
+        [function respondsToSelector:@selector(reflectionData)] &&
+        [function respondsToSelector:@selector(bitcodeData)]) {
         data = reflectionFromBitcode([static_cast<id<NVMTLFunctionBitcodeSPI>>(function) bitcodeData],
                                      function.functionType);
     }
