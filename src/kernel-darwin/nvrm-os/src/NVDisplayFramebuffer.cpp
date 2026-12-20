@@ -196,6 +196,9 @@ void NVDADisplayFramebuffer::refreshDisplayState(NvKmsKapiDisplay filterDisplay,
     fbGuard.unlock();
 
     if (delta.changed) {
+        if (_pmRegistered) {
+            NVDisplayModeCatalog::publishLimits(this, _adapter->nvkmsResInfo, snap->vrrSupported);
+        }
         setProperty(kIOFBAVSignalTypeKey, static_cast<uint64_t>(snap->avSignalType), 32);
     }
     if (busChanged) {
@@ -329,13 +332,13 @@ IOReturn NVDADisplayFramebuffer::enableController() {
     setProperty(
         kIOFBProbeOptionsKey, _adapter->info.displayCapability == NVRM_DISPLAY_CAPABLE ? kSetTransform : 0U, 32);
 
-    NVDisplayModeCatalog::publishLimits(this, _adapter->nvkmsResInfo);
     {
         auto refresh = _topology.serializeRefresh();
         if (_pmRegistered) {
             refresh.unlock();
             return replayHead();
         }
+        NVDisplayModeCatalog::publishLimits(this, _adapter->nvkmsResInfo, isVrrSupported());
         NVDisplayTopologyController::publishBus(this, _topology.signalFormat());
         _pmRegistered = true;
     }
@@ -451,8 +454,9 @@ IOReturn NVDADisplayFramebuffer::validateDetailedTiming(void *description, IOByt
     NVScopedLock guard(_fbLock);
     const auto display = _stopping ? 0 : _topology.displayHandle();
     NVNvkmsDeviceRef dev(_adapter);
+    const auto caps = _head.output().caps();
     guard.unlock();
-    return _catalog.validateTiming(_adapter, dev.get(), display, description, size);
+    return _catalog.validateTiming(_adapter, dev.get(), display, description, size, caps);
 }
 
 IOReturn NVDADisplayFramebuffer::setDetailedTimings(OSArray *array) {
@@ -460,7 +464,7 @@ IOReturn NVDADisplayFramebuffer::setDetailedTimings(OSArray *array) {
     if (_stopping) {
         return kIOReturnNotReady;
     }
-    const auto result = _catalog.replaceDetailed(array, _adapter->nvkmsResInfo);
+    const auto result = _catalog.replaceDetailed(array, _adapter->nvkmsResInfo, _head.output().caps());
     if (result != kIOReturnSuccess) {
         return result;
     }

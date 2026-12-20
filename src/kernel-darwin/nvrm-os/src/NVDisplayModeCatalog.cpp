@@ -307,9 +307,37 @@ IOReturn NVDisplayModeCatalog::buildTimingInfo(IODisplayModeID displayMode,
     return kIOReturnSuccess;
 }
 
+static constexpr uint32_t kMaxVrrBlanking = 16384U;
+
+static uint32_t maxBlankingExtension(const NVRMVrrRange &range, const NvKmsKapiDisplayModeTimings &t) {
+    if (range.hdmi && (t.vVisible < 720U || t.refreshRate < 50000U)) {
+        return 0;
+    }
+    const auto nominal = t.refreshRate / 1000U;
+    uint32_t minimum = range.minimum;
+    for (const auto &rate : range.rates) {
+        if (rate.nominal && rate.nominal == nominal) {
+            minimum = rate.minimum;
+            break;
+        }
+    }
+    if (!minimum || t.refreshRate < minimum * 1100U || (range.maximum && nominal > range.maximum)) {
+        return 0;
+    }
+    uint64_t total = t.pixelClockHz / (static_cast<uint64_t>(t.hTotal) * minimum);
+    if (total > t.vVisible + kMaxVrrBlanking) {
+        total = t.vVisible + kMaxVrrBlanking;
+    }
+    if (total > 32767U) {
+        total = 32767U;
+    }
+    return total > t.vTotal ? static_cast<uint32_t>(total - t.vTotal) : 0;
+}
+
 bool NVDisplayModeCatalog::decodeTiming(const IODetailedTimingInformationV2 &dt,
                                         NVDisplayModeEntry &mode,
-                                        const NvKmsKapiDeviceResourcesInfo *resources) const {
+                                        const NvKmsKapiDeviceResourcesInfo *resources,
+                                        const NVRMOutputCaps &caps) const {
     const auto rotation = dt.scalerFlags & kIOScaleRotateFlags;
     if ((rotation != kIOScaleRotate0 &&
          rotation != kIOScaleRotate90 &&
@@ -399,6 +427,10 @@ bool NVDisplayModeCatalog::decodeTiming(const IODetailedTimingInformationV2 &dt,
         return false;
     }
     t.refreshRate = static_cast<NvU32>((dt.pixelClock * 1000ULL) / totalPx);
+    mode.variableRefresh = dt.verticalBlankingExtension != 0U;
+    if (mode.variableRefresh && dt.verticalBlankingExtension > maxBlankingExtension(caps.vrr, t)) {
+        return false;
+    }
     mode.refreshHz16_16 = static_cast<uint32_t>(refresh);
     if ((dt.horizontalSyncConfig & kIOSyncPositivePolarity) != 0U) {
         t.flags.hSyncPos = 1;
@@ -417,7 +449,8 @@ IOReturn NVDisplayModeCatalog::validateTiming(NVRMOpenAdapter *adapter,
                                               NvKmsKapiDevice *dev,
                                               NvKmsKapiDisplay display,
                                               void *description,
-                                              IOByteCount descripSize) const {
+                                              IOByteCount descripSize,
+                                              const NVRMOutputCaps &caps) const {
     if (description == nullptr) {
         return kIOReturnBadArgument;
     }
@@ -436,7 +469,7 @@ IOReturn NVDisplayModeCatalog::validateTiming(NVRMOpenAdapter *adapter,
         return kIOReturnUnsupportedMode;
     }
     NVDisplayModeEntry mode {};
-    if (!decodeTiming(dt, mode, adapter->nvkmsResInfo)) {
+    if (!decodeTiming(dt, mode, adapter->nvkmsResInfo, caps)) {
         return kIOReturnUnsupportedMode;
     }
     if (!adapter->nvkmsKapiTable.validateDisplayMode(dev, display, &mode.kapiMode)) {
@@ -450,7 +483,9 @@ IOReturn NVDisplayModeCatalog::validateTiming(NVRMOpenAdapter *adapter,
     return kIOReturnSuccess;
 }
 
-IOReturn NVDisplayModeCatalog::replaceDetailed(OSArray *array, const NvKmsKapiDeviceResourcesInfo *resources) {
+IOReturn NVDisplayModeCatalog::replaceDetailed(OSArray *array,
+                                               const NvKmsKapiDeviceResourcesInfo *resources,
+                                               const NVRMOutputCaps &caps) {
     const unsigned int count = array ? array->getCount() : 0;
     const uint32_t needed = count < kMaxDetailedModes ? count : kMaxDetailedModes;
     if (needed > _detailedCapacity) {
@@ -485,7 +520,7 @@ IOReturn NVDisplayModeCatalog::replaceDetailed(OSArray *array, const NvKmsKapiDe
         const IODetailedTimingInformationV2 &dt = dst.timing;
         // Public headers name offset 0 __reservedA[0]; IOGraphicsFamily stores detailedTimingModeID there.
         const auto modeId = static_cast<IODisplayModeID>(dt.__reservedA[0]);
-        if (modeId == 0 || modeId == -1 || modeId == kOfflineModeId || !decodeTiming(dt, dst.mode, resources)) {
+        if (modeId == 0 || modeId == -1 || modeId == kOfflineModeId || !decodeTiming(dt, dst.mode, resources, caps)) {
             continue;
         }
         dst.mode.modeId = modeId;
@@ -494,7 +529,7 @@ IOReturn NVDisplayModeCatalog::replaceDetailed(OSArray *array, const NvKmsKapiDe
     return kIOReturnSuccess;
 }
 
-void NVDisplayModeCatalog::publishLimits(IOService *provider, const NvKmsKapiDeviceResourcesInfo *resources) {
+void NVDisplayModeCatalog::publishLimits(IOService *provider, const NvKmsKapiDeviceResourcesInfo *resources, bool vrr) {
     const uint32_t maxW =
         (resources != nullptr && resources->caps.maxWidthInPixels > 0U) ? resources->caps.maxWidthInPixels : 7680U;
     const uint32_t maxH =
@@ -506,7 +541,9 @@ void NVDisplayModeCatalog::publishLimits(IOService *provider, const NvKmsKapiDev
         range->minPixelClock = 40000ULL;
         range->maxPixelClock = 1500000000ULL;
         range->maxPixelError = 1000000U;
-        range->supportedSyncFlags = kIORangeSupportsSeparateSyncs;
+        constexpr uint32_t kRangeSupportsVRR = 0x10U;
+        const auto maxBlank = vrr ? kMaxVrrBlanking : 1024U;
+        range->supportedSyncFlags = kIORangeSupportsSeparateSyncs | (vrr ? kRangeSupportsVRR : 0U);
         range->supportedSignalLevels = 0;
         range->supportedSignalConfigs = 0;
         range->minFrameRate = 10U;
@@ -514,7 +551,7 @@ void NVDisplayModeCatalog::publishLimits(IOService *provider, const NvKmsKapiDev
         range->minLineRate = 10000U;
         range->maxLineRate = 500000U;
         range->maxHorizontalTotal = maxW + 4096U;
-        range->maxVerticalTotal = maxH + 1024U;
+        range->maxVerticalTotal = maxH + maxBlank;
         range->charSizeHorizontalActive = 1U;
         range->charSizeHorizontalBlanking = 1U;
         range->charSizeHorizontalSyncOffset = 1U;
@@ -540,7 +577,7 @@ void NVDisplayModeCatalog::publishLimits(IOService *provider, const NvKmsKapiDev
         range->minVerticalActiveClocks = 200U;
         range->maxVerticalActiveClocks = maxH;
         range->minVerticalBlankingClocks = 1U;
-        range->maxVerticalBlankingClocks = 1024U;
+        range->maxVerticalBlankingClocks = maxBlank;
         range->minVerticalSyncOffsetClocks = 1U;
         range->maxVerticalSyncOffsetClocks = 256U;
         range->minVerticalPulseWidthClocks = 1U;

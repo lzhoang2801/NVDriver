@@ -473,7 +473,6 @@ NVDisplayHeadController::Transition NVDisplayHeadController::planTransition(cons
         _gammaDirty ||
         head.committed().activeMode.timings.hVisible != wire.hVisible ||
         head.committed().activeMode.timings.vVisible != wire.vVisible ||
-        head.committed().vrrEnabled != head.vrrRequested() ||
         hdrChanged ||
         head.layer(NVKMS_KAPI_LAYER_PRIMARY_IDX).fp16 != (depth == 2)) {
         return Transition::FullModeset;
@@ -564,7 +563,7 @@ IOReturn NVDisplayHeadController::applyHeadUpdate(NvKmsKapiDevice *dev,
                                           !hc.flags.colorFormatChanged &&
                                           !hc.flags.colorBpcChanged &&
                                           NVRMOpenRegistry::nvkmsSupportsFlipSynchronizedInfoframes(dev));
-    cfg.vrrEnabled = head.vrrRequested();
+    cfg.vrrEnabled = head.vrrSupported() && (head.vrrAttribute() || entry.variableRefresh);
     if (flipOnly) {
         hc.flags.vrrEnabledChanged = cfg.vrrEnabled != head.committed().vrrEnabled;
     } else {
@@ -650,7 +649,7 @@ IOReturn NVDisplayHeadController::reconcile(
     const bool colorOnly = transition == Transition::ColorUpdate;
     if (colorOnly && (!keepAperture ||
                       head.flip.busy() ||
-                      head.hasPendingUpdates() ||
+                      head.hasPendingAux() ||
                       (head.activeLayers() & ~(1U << NVKMS_KAPI_LAYER_PRIMARY_IDX)))) {
         return kIOReturnBusy;
     }
@@ -668,6 +667,15 @@ IOReturn NVDisplayHeadController::reconcile(
         head.cacheScanoutView(depth, view);
     }
     if (transition == Transition::NoOp) {
+        const bool previous = head.modeVrr();
+        head.setModeVrr(entry.variableRefresh);
+        if (head.vrrPending()) {
+            const auto rc = NVRMOpenRegistry::nvkmsCommitAuxLocked(_adapter, _headIndex, dev);
+            if (rc != kIOReturnSuccess) {
+                head.setModeVrr(previous);
+                return rc;
+            }
+        }
         if (keepAperture) {
             head.selectScanoutDepth(depth);
         }
@@ -728,6 +736,7 @@ IOReturn NVDisplayHeadController::reconcile(
     }
     _adapter->firstModesetCommitted = true;
     const bool needDisableConsole = !__atomic_exchange_n(&_adapter->consoleDisabled, true, __ATOMIC_ACQ_REL);
+    head.setModeVrr(entry.variableRefresh);
     head.acceptMode(hc, entry.scanoutWidth(), entry.scanoutHeight(), depth, td, pitch, keepPrimary, color.limited);
     if (!hc.flags.modeChanged) {
         head.flip.accept(1U << NVKMS_KAPI_LAYER_PRIMARY_IDX);
@@ -1003,9 +1012,27 @@ void NVDisplayHeadController::setVrrSupported(bool supported, bool newSink) {
     _adapter->heads[_headIndex].setVrrSupported(supported, newSink);
 }
 
-void NVDisplayHeadController::setVrrRequested(bool requested) {
+IOReturn NVDisplayHeadController::setVrrRequested(bool requested) {
+    NVNvkmsDeviceRef dev(_adapter);
     NVScopedLock guard(_adapter->displayFlipLock);
-    _adapter->heads[_headIndex].requestVrr(requested);
+    auto &head = _adapter->heads[_headIndex];
+    if (requested && !head.vrrSupported()) {
+        return kIOReturnUnsupported;
+    }
+    const bool previous = head.vrrAttribute();
+    head.requestVrr(requested);
+    if (!head.vrrPending() || !head.hasActiveSink()) {
+        return kIOReturnSuccess;
+    }
+    if (!dev.get() || !_adapter->nvkmsKapiReady || __atomic_load_n(&_adapter->suspended, __ATOMIC_ACQUIRE)) {
+        head.requestVrr(previous);
+        return kIOReturnNotReady;
+    }
+    const auto rc = NVRMOpenRegistry::nvkmsCommitAuxLocked(_adapter, _headIndex, dev.get());
+    if (rc != kIOReturnSuccess) {
+        head.requestVrr(previous);
+    }
+    return rc;
 }
 
 NVDisplayLinkState NVDisplayHeadController::copyLinkState(NvKmsKapiDisplay display) const {
@@ -1027,6 +1054,13 @@ NVDisplayLinkState NVDisplayHeadController::copyLinkState(NvKmsKapiDisplay displ
     const auto &head = _adapter->heads[_headIndex];
     link.active = head.drives(display);
     link.hdrEnabled = link.active && head.committed().hdrEnabled;
+    if (link.active && _detailed && mode->variableRefresh && head.vrrSupported()) {
+        const auto &timing = _selected.timing;
+        link.verticalBlankingExtension = timing.verticalBlankingExtension;
+        const auto vbe = static_cast<uint16_t>(timing.verticalBlankingExtension);
+        link.vrrMaxStretch = timing.__reservedB[0] ? timing.__reservedB[0] : vbe;
+        link.vrrMaxShrink = timing.__reservedB[1] ? timing.__reservedB[1] : vbe;
+    }
     link.timings = link.active ? head.committed().activeMode.timings : mode->kapiMode.timings;
     return link;
 }

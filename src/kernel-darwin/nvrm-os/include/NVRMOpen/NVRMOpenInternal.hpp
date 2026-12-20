@@ -152,12 +152,24 @@ struct NVRMDisplayFlipScratch {
     struct NvKmsKapiModeSetReplyConfig reply;
 };
 
+struct NVRMVrrRange {
+    struct Rate {
+        uint16_t nominal;
+        uint16_t minimum;
+    };
+    Rate rates[4];
+    uint16_t minimum;
+    uint16_t maximum;
+    bool hdmi;
+};
+
 struct NVRMOutputCaps {
     uint32_t depths;
     uint32_t tmdsKHz;
     bool hdmi;
     bool audio;
     bool selectableRange;
+    NVRMVrrRange vrr;
 };
 
 static inline uint32_t alignPitch256(uint32_t width, uint32_t bytesPerPixel) {
@@ -365,6 +377,7 @@ private:
     bool _sinkDetached;
     bool _vrrSupported;
     bool _vrrRequested;
+    bool _modeVrr;
     decltype(NvKmsKapiHeadModeSetConfig::olut) pendingOlut;
 
     void retireLayers(NVHeadTeardownHandles &td) {
@@ -447,8 +460,20 @@ public:
     }
 
     bool vrrSupported() const { return _vrrSupported; }
-    bool vrrRequested() const { return _vrrRequested; }
+    bool vrrRequested() const { return _vrrSupported && (_vrrRequested || _modeVrr); }
     bool vrrPending() const { return vrrRequested() != _state.vrrEnabled; }
+    bool vrrAttribute() const { return _vrrRequested; }
+    bool modeVrr() const { return _modeVrr; }
+    void setModeVrr(bool enabled) {
+        _modeVrr = _vrrSupported && enabled;
+        if (vrrPending()) {
+            _validatedPrimary.valid = false;
+        }
+    }
+    void configureVrr(NvKmsKapiHeadRequestedConfig &hc) const {
+        hc.modeSetConfig.vrrEnabled = vrrRequested();
+        hc.flags.vrrEnabledChanged = vrrPending();
+    }
     void requestVrr(bool enabled) {
         _vrrRequested = _vrrSupported && enabled;
         if (vrrPending()) {
@@ -459,6 +484,7 @@ public:
         _vrrSupported = supported;
         if (newSink || !supported) {
             _vrrRequested = false;
+            _modeVrr = false;
             _validatedPrimary.valid = false;
         }
     }
@@ -536,7 +562,9 @@ public:
         return state.valid && state.visible ? cursorSurf[state.slot] : nullptr;
     }
 
-    bool hasPendingUpdates() const {
+    bool hasPendingUpdates() const { return vrrPending() || hasPendingAux(); }
+
+    bool hasPendingAux() const {
         const auto &c = requestedCursor;
         return pendingOlut.enabled ||
                c.slot != cursor.slot ||
@@ -568,7 +596,12 @@ public:
     }
 
     void acceptPresentation(const NvKmsKapiHeadRequestedConfig &hc) {
-        _state.vrrEnabled = hc.modeSetConfig.vrrEnabled;
+        // Only a dirty primary on a flip commits allowVrr. A modeset only enables the capability.
+        if (hc.flags.modeChanged) {
+            _state.vrrEnabled = false;
+        } else if (hc.layerRequestedConfig[NVKMS_KAPI_LAYER_PRIMARY_IDX].flags.surfaceChanged) {
+            _state.vrrEnabled = hc.modeSetConfig.vrrEnabled;
+        }
         if (hc.flags.olutChanged) {
             const auto &lut = hc.modeSetConfig.olut;
             olutEnabled = lut.enabled;

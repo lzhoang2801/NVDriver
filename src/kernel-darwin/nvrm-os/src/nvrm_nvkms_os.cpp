@@ -840,6 +840,24 @@ static bool configureHdmi(nvkms_per_open *open,
     return true;
 }
 
+static void readVrrRange(const NVT_EDID_INFO &edid, bool hdmi, NVRMVrrRange &range) {
+    const auto protocol = hdmi ? NVT_PROTOCOL_HDMI : NVT_PROTOCOL_DP;
+    range.hdmi = hdmi;
+    // Ask for the range independent of any nominal-rate-specific DisplayID descriptor.
+    range.minimum = NvTiming_GetVrrFmin(&edid, nullptr, UINT32_MAX, protocol);
+    if (hdmi) {
+        range.maximum = edid.hdmiForumInfo.vrr_max;
+        return;
+    }
+    const auto &id = edid.ext_displayid20;
+    static_assert(sizeof(range.rates) / sizeof(range.rates[0]) >= NVT_ADAPTIVE_SYNC_DESCRIPTOR_MAX_COUNT);
+    for (uint32_t i = 0; i < id.total_adaptive_sync_descriptor && i < NVT_ADAPTIVE_SYNC_DESCRIPTOR_MAX_COUNT; ++i) {
+        auto &rate = range.rates[i];
+        rate.nominal = id.adaptive_sync_descriptor[i].max_rr;
+        rate.minimum = NvTiming_GetVrrFmin(&edid, nullptr, rate.nominal, protocol);
+    }
+}
+
 bool nvkmsReadOutput(NVRMOpenAdapter *adapter,
                      NvKmsKapiDevice *device,
                      NvKmsKapiDynamicDisplayParams &display,
@@ -874,6 +892,9 @@ bool nvkmsReadOutput(NVRMOpenAdapter *adapter,
     }
     const bool parsed =
         NvTiming_ParseEDIDInfo(display.edid.buffer, display.edid.bufferSize, &scratch->edid) == NVT_STATUS_SUCCESS;
+    if (parsed && display.vrrSupported) {
+        readVrrRange(scratch->edid, caps.hdmi, caps.vrr);
+    }
     caps.audio = parsed && (hasAudio(scratch->edid.ext861) || hasAudio(scratch->edid.ext861_2));
     NVOutputProfile replacement = *output;
     replacement.modes = nullptr;

@@ -133,15 +133,22 @@ struct __attribute__((packed)) AGDCLinkConfig_t {
     uint32_t vBlank;
     uint32_t vSyncOffset;
     uint32_t vSyncWidth;
-    uint8_t reserved1[0x28];
+    uint8_t reserved1[0x24];
+    uint32_t verticalBlankingExtension;
     uint16_t pixelEncoding;
     uint16_t bitsPerColorComponent;
     uint16_t colorimetry;
     uint16_t dynamicRange;
-    uint8_t reserved2[0x10];
+    uint8_t reserved2[6];
+    uint16_t vrrMaxStretch;
+    uint16_t vrrMaxShrink;
+    uint8_t reserved3[6];
     AGDCStreamAddress_t streamAddr;
     uint32_t streamState;
 };
+static_assert(offsetof(AGDCLinkConfig_t, verticalBlankingExtension) == 0x88);
+static_assert(offsetof(AGDCLinkConfig_t, vrrMaxStretch) == 0x9a);
+static_assert(offsetof(AGDCLinkConfig_t, vrrMaxShrink) == 0x9c);
 static_assert(sizeof(AGDCLinkConfig_t) == 0xb0, "AGDCLinkConfig_t size mismatch");
 
 struct __attribute__((packed)) AGDCFBGetExtendedCapability_t {

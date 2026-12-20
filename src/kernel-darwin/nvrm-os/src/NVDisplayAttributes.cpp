@@ -161,9 +161,10 @@ IOReturn NVDADisplayFramebuffer::setAttribute(IOSelect attribute, uintptr_t valu
         return kIOReturnSuccess;
     }
 
-    case kIOFBVariableRefreshRate:
-        _head.setVrrRequested(value != 0);
-        return kIOReturnSuccess;
+    case kIOFBVariableRefreshRate: {
+        NVScopedLock guard(_fbLock);
+        return _stopping ? kIOReturnNotReady : _head.setVrrRequested(value != 0);
+    }
     case kIOFBHDRMetaDataAttribute:
         return transition([&](NVHeadTeardownHandles &td) {
             return _head.applyHdr(sink(), reinterpret_cast<const IOFBHDRMetaData *>(value), td);

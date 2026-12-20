@@ -3925,14 +3925,14 @@ IOReturn nvkmsCommitAuxLocked(NVRMOpenAdapter *adapter, uint32_t headIndex, stru
     hc.modeSetConfig.numDisplays = 1;
     hc.modeSetConfig.displays[0] = head.committed().activeDisplay;
     hc.modeSetConfig.mode = head.committed().activeMode;
-    hc.modeSetConfig.vrrEnabled = head.vrrRequested();
+    head.configureVrr(hc);
     hc.modeSetConfig.olutFpNormScale = NVKMS_OLUT_FP_NORM_SCALE_DEFAULT;
     hc.modeSetConfig.colorFormat = NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_UNKNOWN;
     head.configureAux(hc, false);
     hc.flags.olutFpNormScaleChanged = hc.flags.olutChanged;
     const auto &cc = hc.cursorRequestedConfig;
     // A core-only update has no completion event. Interlock image changes with the primary window.
-    const bool needsFlip = hc.flags.olutChanged || cc.flags.surfaceChanged;
+    const bool needsFlip = hc.flags.olutChanged || cc.flags.surfaceChanged || hc.flags.vrrEnabledChanged;
     if (head.flip.busy() && (needsFlip || head.cursorImageChanged())) {
         return kIOReturnSuccess;
     }
@@ -4092,7 +4092,7 @@ IOReturn nvkmsDisplayFlipEx(NVRMOpenAdapter *adapter, const NVRMDisplayFlipReque
     hc.modeSetConfig.numDisplays = 1;
     hc.modeSetConfig.displays[0] = head.committed().activeDisplay;
     hc.modeSetConfig.mode = head.committed().activeMode;
-    hc.modeSetConfig.vrrEnabled = head.vrrRequested();
+    head.configureVrr(hc);
     hc.modeSetConfig.olutFpNormScale = NVKMS_OLUT_FP_NORM_SCALE_DEFAULT;
     if (req->hasPostLut) {
         hc.flags.olutFpNormScaleChanged = NV_TRUE;
@@ -4229,7 +4229,7 @@ IOReturn nvkmsDisplayFlipEx(NVRMOpenAdapter *adapter, const NVRMDisplayFlipReque
 
     bool primaryColorOnlyUpdated = false;
     if (!(changedLayers & (1U << NVKMS_KAPI_LAYER_PRIMARY_IDX)) &&
-        (req->hasCscMatrix || havePreLut || req->hasPostLut)) {
+        (req->hasCscMatrix || havePreLut || req->hasPostLut || hc.flags.vrrEnabledChanged)) {
         const uint32_t pIdx = NVKMS_KAPI_LAYER_PRIMARY_IDX;
         if (!nvkmsConfigurePrimary(head, hc, false)) {
             IOLockUnlock(adapter->displayFlipLock);

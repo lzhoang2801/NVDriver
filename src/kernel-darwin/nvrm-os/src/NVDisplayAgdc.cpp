@@ -206,6 +206,9 @@ IOReturn NVDC::handleLinkConfig(void *outBuf, unsigned long *outSize) {
         lc->vBlank = (t.vTotal > t.vVisible) ? (t.vTotal - t.vVisible) : 0U;
         lc->vSyncOffset = (t.vSyncStart > t.vVisible) ? (t.vSyncStart - t.vVisible) : 0U;
         lc->vSyncWidth = (t.vSyncEnd > t.vSyncStart) ? (t.vSyncEnd - t.vSyncStart) : 0U;
+        lc->verticalBlankingExtension = link.verticalBlankingExtension;
+        lc->vrrMaxStretch = link.vrrMaxStretch;
+        lc->vrrMaxShrink = link.vrrMaxShrink;
         lc->pixelEncoding = link.encoding;
         lc->bitsPerColorComponent = colorBpcToMask(link.colorBpc);
         lc->colorimetry = linkColorimetry(link.encoding, t.vVisible, link.hdrEnabled);

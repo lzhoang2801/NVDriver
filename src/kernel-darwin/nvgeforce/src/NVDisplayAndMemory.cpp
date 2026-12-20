@@ -1125,7 +1125,9 @@ IOReturn NVDisplayPipe::executeTransaction(IOAccelDisplayPipeTransaction2 *txn, 
 
     static constexpr uint64_t kDirtyTimestamp = 0x100ULL;
     uint64_t dirtyBits = txn->getTransactionDirtyBits();
-    // A timestamp alone requests another presentation of the current primary IOSurface.
+    // Per-frame blanking bounds carry no surface update. VRR enablement comes from the selected timing.
+    static constexpr uint64_t kDirtyVerticalBlanking = 0x10000ULL;
+    dirtyBits &= ~kDirtyVerticalBlanking;
     if (dirtyBits == kDirtyTimestamp) {
         if (!txn->getPlaneResource(0U, 0U) || !txn->getPlaneIOSurface(0U, 0U)) {
             return kIOReturnUnsupported;
