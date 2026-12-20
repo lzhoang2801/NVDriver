@@ -740,6 +740,57 @@ float fp16_to_f32(uint16_t h) {
     return out;
 }
 
+static bool extract_inline_sampler_bits(const AirModule &mod,
+                                        uint32_t init_id,
+                                        uint64_t &raw_bits,
+                                        unsigned depth = 0u) {
+    if (depth > 4u || init_id == kInvalidId) {
+        return false;
+    }
+    const AirValue *iv = get_value(mod, nullptr, init_id);
+    if (!iv) {
+        return false;
+    }
+    switch (iv->kind) {
+    case ValueKind::ConstInt:
+        raw_bits = iv->int_val;
+        return true;
+    case ValueKind::ConstNull:
+        raw_bits = 0ULL;
+        return true;
+    case ValueKind::ConstData: {
+        if (iv->data_elems.empty()) {
+            return false;
+        }
+        if (iv->data_elems.size() == 1u) {
+            raw_bits = iv->data_elems[0];
+            return true;
+        }
+        size_t esz = 8u;
+        if (iv->type_id < mod.types.size()) {
+            const AirType &t = mod.types[iv->type_id];
+            const uint32_t ety = (t.kind == TypeKind::Vector || t.kind == TypeKind::Array) ? t.elem_type : iv->type_id;
+            const uint64_t bytes = mod.type_size_bytes(ety);
+            if (bytes > 0u && bytes <= 8u) {
+                esz = static_cast<size_t>(bytes);
+            }
+        }
+        uint8_t buf[8] {};
+        for (size_t i = 0; i < iv->data_elems.size() && (i * esz) < sizeof(buf); ++i) {
+            const uint64_t raw = iv->data_elems[i];
+            const size_t n = std::min<size_t>(esz, sizeof(buf) - i * esz);
+            std::memcpy(buf + i * esz, &raw, n);
+        }
+        std::memcpy(&raw_bits, buf, sizeof(raw_bits));
+        return true;
+    }
+    case ValueKind::ConstAggregate:
+        return !iv->elements.empty() && extract_inline_sampler_bits(mod, iv->elements[0], raw_bits, depth + 1u);
+    default:
+        return false;
+    }
+}
+
 NVAirInlineSampler decode_air_inline_sampler(uint64_t bits) {
     NVAirInlineSampler s {};
     s.raw_bits = bits;
@@ -1409,9 +1460,9 @@ nir_def *AirToNirConverter::materialize_const(const AirValue &v) {
     if (v.kind == ValueKind::GlobalVar) {
         const uint32_t gid = static_cast<uint32_t>(&v - mod.values.data());
         if (v.name.find("__air_sampler_state") == 0 && v.global_init_val != kInvalidId) {
-            const AirValue *iv = get_value(mod, nullptr, v.global_init_val);
-            if (iv && iv->kind == ValueKind::ConstData && !iv->data_elems.empty()) {
-                const uint64_t raw_bits = iv->data_elems[0];
+            uint64_t raw_bits = 0ULL;
+            // Older AIR bitcode emits scalar ConstInt i64 while newer AIR emits ConstData arrays.
+            if (extract_inline_sampler_bits(mod, v.global_init_val, raw_bits)) {
                 uint32_t slot = NV_ROOT_CBUF_MAX_INLINE_SAMPLERS;
                 for (uint32_t i = 0; i < refl.num_inline_samplers; ++i) {
                     if (refl.inline_samplers[i].raw_bits == raw_bits) {
