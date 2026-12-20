@@ -117,7 +117,10 @@ struct NVRMDisplaySurfaceHandle {
     NVRMMemoryHandle *backingRmMem;
     uint32_t width;
     uint32_t height;
+    uint32_t pitch;
     uint32_t pixelFormat;
+    uint8_t blockLinear;
+    uint8_t log2GobsPerBlockY;
     bool swapRB;
     bool isFp16;
     volatile SInt32 refCount;
@@ -753,17 +756,16 @@ static bool bar1TransitionReserve(NVRMOpenAdapter *adapter, uint64_t &transition
     transition = 0;
     NVScopedLock lock(adapter->displayFlipLock);
     for (const auto &head : adapter->heads) {
-        if (!head.committed().scanoutRange) {
+        if (!head.committed().scanout.range) {
             continue;
         }
-        const uint64_t pitch = (static_cast<uint64_t>(head.committed().activeScanoutWidth) * 8u + 255u) & ~255ULL;
-        if (!pitch ||
-            !head.committed().activeScanoutHeight ||
-            head.committed().activeScanoutHeight > (UINT64_MAX - 65535u) / pitch) {
+        const auto width = head.committed().activeScanoutWidth;
+        const auto height = head.committed().activeScanoutHeight;
+        if (!width || !height || width > UINT16_MAX || height > UINT16_MAX) {
             return false;
         }
-        const uint64_t fp16 = (pitch * head.committed().activeScanoutHeight + 65535u) & ~65535ULL;
-        const uint64_t current = head.committed().scanoutRange->getLength();
+        const uint64_t fp16 = (scanoutCapacity(width, height, 8U) + 65535U) & ~65535ULL;
+        const uint64_t current = head.committed().scanout.range->getLength();
         const uint64_t required = fp16 > current ? fp16 : current;
         if (required > adapter->bar1DynamicBytes - transition) {
             return false;
@@ -3428,8 +3430,8 @@ IOReturn nvkmsDisplayGetHeadInfo(NVRMOpenAdapter *adapter, uint32_t headIndex, N
     NVScopedLock flipGuard(adapter->displayFlipLock);
     const NVRMHeadDisplayState &head = adapter->heads[headIndex];
     outInfo->active = head.hasActiveSink() ? 1U : 0U;
-    outInfo->width = head.committed().activeMode.timings.hVisible;
-    outInfo->height = head.committed().activeMode.timings.vVisible;
+    outInfo->width = head.committed().activeScanoutWidth;
+    outInfo->height = head.committed().activeScanoutHeight;
     return kIOReturnSuccess;
 }
 
@@ -3555,7 +3557,10 @@ IOReturn nvkmsDisplaySurfaceCreate(NVRMOpenAdapter *adapter,
     handle->backingRmMem = rm;
     handle->width = desc->width;
     handle->height = desc->height;
+    handle->pitch = desc->pitch;
     handle->pixelFormat = desc->pixelFormat;
+    handle->blockLinear = desc->blockLinear;
+    handle->log2GobsPerBlockY = desc->log2GobsPerBlockY;
     handle->swapRB = swapRB;
     handle->isFp16 = isFp16;
     handle->refCount = 1;
@@ -3850,7 +3855,7 @@ bool nvkmsConfigurePrimary(const NVRMHeadDisplayState &head, NvKmsKapiHeadReques
     const auto *cached = head.layer(idx).surface;
     auto &primary = hc.layerRequestedConfig[idx];
     auto &c = primary.config;
-    c.surface = cached ? cached->surf : head.committed().scanoutSurf;
+    c.surface = cached ? cached->surf : head.committed().scanout.view(head.committed().scanoutDepth);
     if (!c.surface) {
         return false;
     }
@@ -3891,6 +3896,22 @@ bool nvkmsConfigurePrimary(const NVRMHeadDisplayState &head, NvKmsKapiHeadReques
     return true;
 }
 
+bool nvkmsArmPrimaryFlip(NVRMOpenAdapter *adapter,
+                         uint32_t headIndex,
+                         struct NvKmsKapiDevice *dev,
+                         NvKmsKapiHeadRequestedConfig &hc) {
+    auto &head = adapter->heads[headIndex];
+    const auto &primary = hc.layerRequestedConfig[NVKMS_KAPI_LAYER_PRIMARY_IDX];
+    if (!adapter->flipEventsEnabled ||
+        (!primary.flags.surfaceChanged && !nvkmsConfigurePrimary(head, hc, false)) ||
+        !primary.config.surface ||
+        !armNvkmsFlip(dev, headIndex)) {
+        return false;
+    }
+    __atomic_add_fetch(&head.flip.attempt, 1ULL, __ATOMIC_RELEASE);
+    return true;
+}
+
 IOReturn nvkmsCommitAuxLocked(NVRMOpenAdapter *adapter, uint32_t headIndex, struct NvKmsKapiDevice *dev) {
     auto &head = adapter->heads[headIndex];
     if (!head.hasPendingUpdates() || !head.hasActiveSink()) {
@@ -3916,13 +3937,9 @@ IOReturn nvkmsCommitAuxLocked(NVRMOpenAdapter *adapter, uint32_t headIndex, stru
         return kIOReturnSuccess;
     }
     IOReturn rc = kIOReturnSuccess;
-    if (needsFlip &&
-        (!adapter->flipEventsEnabled || !nvkmsConfigurePrimary(head, hc, false) || !armNvkmsFlip(dev, headIndex))) {
+    if (needsFlip && !nvkmsArmPrimaryFlip(adapter, headIndex, dev, hc)) {
         rc = kIOReturnNotReady;
     } else if (needsFlip || (cc.surface && cc.flags.dstXYChanged)) {
-        if (needsFlip) {
-            __atomic_add_fetch(&head.flip.attempt, 1ULL, __ATOMIC_RELEASE);
-        }
         if (!adapter->nvkmsKapiTable.applyModeSetConfig(dev, &scratch.cfg, &scratch.reply, NV_TRUE) ||
             scratch.reply.flipResult != NV_KMS_FLIP_RESULT_SUCCESS) {
             rc = kIOReturnIOError;
@@ -4002,21 +4019,6 @@ IOReturn nvkmsDisplayFlipEx(NVRMOpenAdapter *adapter, const NVRMDisplayFlipReque
         return kIOReturnNotReady;
     }
 
-    NVRMDisplayFlipScratch *scratch = adapter->displayFlipScratch;
-    memset(scratch, 0, sizeof(*scratch));
-    scratch->cfg.headsMask = (1U << req->headIndex);
-
-    struct NvKmsKapiHeadRequestedConfig &hc = scratch->cfg.headRequestedConfig[req->headIndex];
-    hc.modeSetConfig.bActive = NV_TRUE;
-    hc.modeSetConfig.numDisplays = 1;
-    hc.modeSetConfig.displays[0] = head.committed().activeDisplay;
-    hc.modeSetConfig.mode = head.committed().activeMode;
-    hc.modeSetConfig.vrrEnabled = head.vrrRequested();
-    hc.modeSetConfig.olutFpNormScale = NVKMS_OLUT_FP_NORM_SCALE_DEFAULT;
-    if (req->hasPostLut) {
-        hc.flags.olutFpNormScaleChanged = NV_TRUE;
-    }
-
     if (req->commit && head.readerOwner && req->readerOwner != head.readerOwner) {
         IOLockUnlock(adapter->displayFlipLock);
         return kIOReturnNotReady;
@@ -4033,6 +4035,67 @@ IOReturn nvkmsDisplayFlipEx(NVRMOpenAdapter *adapter, const NVRMDisplayFlipReque
     if (!validateFlipLayers(*adapter, *req, head, changedLayers)) {
         IOLockUnlock(adapter->displayFlipLock);
         return kIOReturnUnsupported;
+    }
+
+    const NVRMDisplaySurfaceHandle *fastSurf = nullptr;
+    bool fastTearing = false;
+    if (!hasColorUpdate &&
+        !head.vrrPending() &&
+        req->layerCount == 1U &&
+        req->layers[0].layerIndex == NVKMS_KAPI_LAYER_PRIMARY_IDX &&
+        req->layers[0].enabled &&
+        (head.activeLayers() & ~(1U << NVKMS_KAPI_LAYER_PRIMARY_IDX)) == 0U &&
+        req->layers[0].blendMode == NVRM_DISPLAY_BLEND_OPAQUE &&
+        req->layers[0].srcX == 0U &&
+        req->layers[0].srcY == 0U &&
+        req->layers[0].dstX == 0 &&
+        req->layers[0].dstY == 0) {
+        const auto *surf = req->layers[0].surface;
+        const uint32_t scanW = head.committed().activeScanoutWidth;
+        const uint32_t scanH = head.committed().activeScanoutHeight;
+        const uint32_t srcW = req->layers[0].srcWidth ? req->layers[0].srcWidth : surf->width;
+        const uint32_t srcH = req->layers[0].srcHeight ? req->layers[0].srcHeight : surf->height;
+        const uint32_t dstW = req->layers[0].dstWidth ? req->layers[0].dstWidth : scanW;
+        const uint32_t dstH = req->layers[0].dstHeight ? req->layers[0].dstHeight : scanH;
+        const auto &primary = head.layer(NVKMS_KAPI_LAYER_PRIMARY_IDX);
+        if (surf->pitch != 0U &&
+            surf->isFp16 == primary.fp16 &&
+            surf->swapRB == primary.swapRB &&
+            srcW == scanW &&
+            srcH == scanH &&
+            dstW == scanW &&
+            dstH == scanH) {
+            fastSurf = surf;
+            fastTearing = req->layers[0].tearing != 0U;
+        }
+    }
+    if (!req->commit &&
+        fastSurf &&
+        head.matchesValidatedPrimary(fastSurf->width,
+                                     fastSurf->height,
+                                     fastSurf->pitch,
+                                     fastSurf->pixelFormat,
+                                     fastSurf->blockLinear,
+                                     fastSurf->log2GobsPerBlockY,
+                                     fastTearing,
+                                     fastSurf->isFp16)) {
+        IOLockUnlock(adapter->displayFlipLock);
+        return kIOReturnSuccess;
+    }
+
+    NVRMDisplayFlipScratch *scratch = adapter->displayFlipScratch;
+    memset(scratch, 0, sizeof(*scratch));
+    scratch->cfg.headsMask = (1U << req->headIndex);
+
+    struct NvKmsKapiHeadRequestedConfig &hc = scratch->cfg.headRequestedConfig[req->headIndex];
+    hc.modeSetConfig.bActive = NV_TRUE;
+    hc.modeSetConfig.numDisplays = 1;
+    hc.modeSetConfig.displays[0] = head.committed().activeDisplay;
+    hc.modeSetConfig.mode = head.committed().activeMode;
+    hc.modeSetConfig.vrrEnabled = head.vrrRequested();
+    hc.modeSetConfig.olutFpNormScale = NVKMS_OLUT_FP_NORM_SCALE_DEFAULT;
+    if (req->hasPostLut) {
+        hc.flags.olutFpNormScaleChanged = NV_TRUE;
     }
 
     if (req->commit && req->hasPostLut) {
@@ -4114,9 +4177,9 @@ IOReturn nvkmsDisplayFlipEx(NVRMOpenAdapter *adapter, const NVRMDisplayFlipReque
         lc.config.dstX = in.dstX;
         lc.config.dstY = in.dstY;
         lc.config.dstWidth =
-            (in.dstWidth != 0U) ? in.dstWidth : static_cast<NvU16>(head.committed().activeMode.timings.hVisible);
+            (in.dstWidth != 0U) ? in.dstWidth : static_cast<NvU16>(head.committed().activeScanoutWidth);
         lc.config.dstHeight =
-            (in.dstHeight != 0U) ? in.dstHeight : static_cast<NvU16>(head.committed().activeMode.timings.vVisible);
+            (in.dstHeight != 0U) ? in.dstHeight : static_cast<NvU16>(head.committed().activeScanoutHeight);
 
         lc.flags.surfaceChanged = NV_TRUE;
         lc.flags.srcXYChanged = NV_TRUE;
@@ -4239,6 +4302,16 @@ IOReturn nvkmsDisplayFlipEx(NVRMOpenAdapter *adapter, const NVRMDisplayFlipReque
             }
             dropCached[lIdx] = head.replaceLayer(lIdx, nextSurf, nextWasFp16[lIdx]);
         }
+    }
+    if (fastSurf && !head.vrrPending() && (head.activeLayers() & ~(1U << NVKMS_KAPI_LAYER_PRIMARY_IDX)) == 0U) {
+        head.recordValidatedPrimary(fastSurf->width,
+                                    fastSurf->height,
+                                    fastSurf->pitch,
+                                    fastSurf->pixelFormat,
+                                    fastSurf->blockLinear,
+                                    fastSurf->log2GobsPerBlockY,
+                                    fastTearing,
+                                    fastSurf->isFp16);
     }
     IOLockUnlock(adapter->displayFlipLock);
     nvkmsDev.release();

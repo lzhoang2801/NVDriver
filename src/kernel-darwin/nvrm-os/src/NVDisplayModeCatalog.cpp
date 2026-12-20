@@ -15,10 +15,10 @@
 
 #include "NVRMOpen/NVDisplayFramebuffer.hpp"
 
-bool NVDisplayModeCatalog::init() {
+bool NVDisplayModeCatalog::init(bool compositeScaling) {
+    _compositeScaling = compositeScaling;
     _standard = static_cast<NVDisplayModeEntry *>(IOMallocZero(sizeof(*_standard) * kMaxDisplayModes));
-    _detailed = static_cast<NVDetailedModeEntry *>(IOMallocZero(sizeof(*_detailed) * kMaxDetailedModes));
-    return _standard && _detailed;
+    return _standard != nullptr;
 }
 
 void NVDisplayModeCatalog::destroy() {
@@ -27,7 +27,8 @@ void NVDisplayModeCatalog::destroy() {
         _standard = nullptr;
     }
     if (_detailed) {
-        IOFree(_detailed, sizeof(*_detailed) * kMaxDetailedModes);
+        IOFree(_detailed, sizeof(*_detailed) * _detailedCapacity);
+        _detailedCapacity = 0;
         _detailed = nullptr;
     }
     _count = 0;
@@ -167,7 +168,16 @@ static void describeDisplayMode(const NVDisplayModeEntry &mode, IODisplayModeInf
     info->nominalHeight = mode.height;
     info->refreshRate = mode.refreshHz16_16;
     info->maxDepthIndex = mode.hasKapiMode ? 2 : 0;
-    info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | (mode.preferred ? kDisplayModeDefaultFlag : 0U);
+    info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag;
+    if (mode.preferred) {
+        info->flags |= kDisplayModeDefaultFlag | kDisplayModeNativeFlag;
+    }
+    if (mode.hasKapiMode && mode.kapiMode.timings.flags.interlaced) {
+        info->flags |= kDisplayModeInterlacedFlag;
+    }
+    if (mode.compositorBacked()) {
+        info->flags |= kDisplayModeAcceleratorBackedFlag;
+    }
 }
 
 IOReturn NVDisplayModeCatalog::describeMode(IODisplayModeID displayMode,
@@ -261,7 +271,8 @@ IOReturn NVDisplayModeCatalog::buildTimingInfo(IODisplayModeID displayMode,
     if (displayMode == kOfflineModeId) {
         timing.appleTimingID = kIOTimingIDApple_0x0_0hz_Offline;
     } else if (ref.timing) {
-        timing.flags = kIODetailedTimingValid;
+        // IOGraphics persists this descriptor for the next mode lookup, including its color fields.
+        timing.flags = kIODetailedTimingValid | kIOScalingInfoValid;
         timing.detailedInfo.v2 = *ref.timing;
     } else {
         const NVDisplayModeEntry *m = ref.mode;
@@ -286,14 +297,11 @@ IOReturn NVDisplayModeCatalog::buildTimingInfo(IODisplayModeID displayMode,
             d.verticalSyncOffset = (t.vSyncStart > t.vVisible) ? (t.vSyncStart - t.vVisible) : 0U;
             d.verticalSyncPulseWidth = (t.vSyncEnd > t.vSyncStart) ? (t.vSyncEnd - t.vSyncStart) : 0U;
             d.verticalSyncConfig = t.flags.vSyncPos ? kIOSyncPositivePolarity : 0U;
+            d.pixelEncoding = encoding;
+            d.bitsPerColorComponent = colorBpcToMask(bpc);
+            d.colorimetry = linkColorimetry(encoding, d.verticalActive, hdr);
+            d.dynamicRange = hdr ? kIODynamicRangeHDR10 : kIODynamicRangeSDR;
         }
-    }
-    if (timing.flags & kIODetailedTimingValid) {
-        auto &d = timing.detailedInfo.v2;
-        d.pixelEncoding = encoding;
-        d.bitsPerColorComponent = colorBpcToMask(bpc);
-        d.colorimetry = linkColorimetry(encoding, d.verticalActive, hdr);
-        d.dynamicRange = hdr ? kIODynamicRangeHDR10 : kIODynamicRangeSDR;
     }
     memcpy(output, &timing, sizeof(timing));
     return kIOReturnSuccess;
@@ -301,8 +309,13 @@ IOReturn NVDisplayModeCatalog::buildTimingInfo(IODisplayModeID displayMode,
 
 bool NVDisplayModeCatalog::decodeTiming(const IODetailedTimingInformationV2 &dt,
                                         NVDisplayModeEntry &mode,
-                                        const NvKmsKapiDeviceResourcesInfo *resources) {
-    if ((dt.signalConfig & kIOInterlacedCEATiming) != 0U ||
+                                        const NvKmsKapiDeviceResourcesInfo *resources) const {
+    const auto rotation = dt.scalerFlags & kIOScaleRotateFlags;
+    if ((rotation != kIOScaleRotate0 &&
+         rotation != kIOScaleRotate90 &&
+         rotation != kIOScaleRotate180 &&
+         rotation != kIOScaleRotate270) ||
+        (dt.signalConfig & kIOInterlacedCEATiming) != 0U ||
         !dt.horizontalActive ||
         !dt.verticalActive ||
         !dt.pixelClock ||
@@ -315,14 +328,55 @@ bool NVDisplayModeCatalog::decodeTiming(const IODetailedTimingInformationV2 &dt,
         dt.verticalSyncPulseWidth > dt.verticalBlanking - dt.verticalSyncOffset) {
         return false;
     }
-    const uint32_t logicalW = (dt.horizontalScaled > 0U) ? dt.horizontalScaled : dt.horizontalActive;
-    const uint32_t logicalH = (dt.verticalScaled > 0U) ? dt.verticalScaled : dt.verticalActive;
+    uint32_t logicalW = dt.horizontalScaled ? dt.horizontalScaled : dt.horizontalActive;
+    uint32_t logicalH = dt.verticalScaled ? dt.verticalScaled : dt.verticalActive;
+    // Only transpose an untransformed viewport. The wire timing always stays in panel coordinates.
+    if ((rotation & kIOScaleSwapAxes) && logicalW == dt.horizontalActive && logicalH == dt.verticalActive) {
+        logicalW = dt.verticalActive;
+        logicalH = dt.horizontalActive;
+    }
     if (logicalW > UINT16_MAX ||
         logicalH > UINT16_MAX ||
         (resources && ((resources->caps.maxWidthInPixels && logicalW > resources->caps.maxWidthInPixels) ||
                        (resources->caps.maxHeightInPixels && logicalH > resources->caps.maxHeightInPixels)))) {
         return false;
     }
+    mode.viewport = NVRMDisplayViewport {};
+    // A full-frame uniform upscale can share the native viewport and its latched primary.
+    const bool composite = _compositeScaling &&
+                           logicalW < dt.horizontalActive &&
+                           logicalW * dt.verticalActive == logicalH * dt.horizontalActive &&
+                           !dt.horizontalScaledInset &&
+                           !dt.verticalScaledInset;
+    if (!rotation &&
+        !composite &&
+        (logicalW != dt.horizontalActive ||
+         logicalH != dt.verticalActive ||
+         dt.horizontalScaledInset ||
+         dt.verticalScaledInset)) {
+        if (dt.horizontalScaledInset > (dt.horizontalActive - 1U) / 2U ||
+            dt.verticalScaledInset > (dt.verticalActive - 1U) / 2U) {
+            return false;
+        }
+        uint32_t w = dt.horizontalActive - 2U * dt.horizontalScaledInset;
+        uint32_t h = dt.verticalActive - 2U * dt.verticalScaledInset;
+        if (!(dt.scalerFlags & kIOScaleStretchToFit)) {
+            if (w * logicalH > h * logicalW) {
+                w = (h * logicalW + logicalH / 2U) / logicalH;
+            } else {
+                h = (w * logicalH + logicalW / 2U) / logicalW;
+            }
+        }
+        if (!w || !h) {
+            return false;
+        }
+        mode.viewport.input = NvKmsSize {static_cast<NvU16>(logicalW), static_cast<NvU16>(logicalH)};
+        mode.viewport.output = NvKmsRect {static_cast<NvU16>((dt.horizontalActive - w) / 2U),
+                                          static_cast<NvU16>((dt.verticalActive - h) / 2U),
+                                          static_cast<NvU16>(w),
+                                          static_cast<NvU16>(h)};
+    }
+    mode.rotation = static_cast<uint8_t>(rotation);
     mode.width = logicalW;
     mode.height = logicalH;
     mode.strideBytes = alignPitch256(logicalW, 4U);
@@ -363,7 +417,7 @@ IOReturn NVDisplayModeCatalog::validateTiming(NVRMOpenAdapter *adapter,
                                               NvKmsKapiDevice *dev,
                                               NvKmsKapiDisplay display,
                                               void *description,
-                                              IOByteCount descripSize) {
+                                              IOByteCount descripSize) const {
     if (description == nullptr) {
         return kIOReturnBadArgument;
     }
@@ -397,13 +451,25 @@ IOReturn NVDisplayModeCatalog::validateTiming(NVRMOpenAdapter *adapter,
 }
 
 IOReturn NVDisplayModeCatalog::replaceDetailed(OSArray *array, const NvKmsKapiDeviceResourcesInfo *resources) {
-    clearDetailed();
-    if (array == nullptr) {
-        return kIOReturnSuccess;
+    const unsigned int count = array ? array->getCount() : 0;
+    const uint32_t needed = count < kMaxDetailedModes ? count : kMaxDetailedModes;
+    if (needed > _detailedCapacity) {
+        uint32_t capacity = 256;
+        while (capacity < needed) {
+            capacity *= 2;
+        }
+        auto *entries = static_cast<NVDetailedModeEntry *>(IOMalloc(sizeof(*_detailed) * capacity));
+        if (!entries) {
+            return kIOReturnNoMemory;
+        }
+        if (_detailed) {
+            IOFree(_detailed, sizeof(*_detailed) * _detailedCapacity);
+        }
+        _detailed = entries;
+        _detailedCapacity = capacity;
     }
-
-    const unsigned int count = array->getCount();
-    for (unsigned int i = 0; i < count && _detailedCount < kMaxDetailedModes; ++i) {
+    clearDetailed();
+    for (unsigned int i = 0; i < count && _detailedCount < needed; ++i) {
         OSData *data = OSDynamicCast(OSData, array->getObject(i));
         if (data == nullptr || data->getLength() < sizeof(IODetailedTimingInformationV2)) {
             continue;
@@ -506,6 +572,9 @@ void NVDisplayModeCatalog::publishLimits(IOService *provider, const NvKmsKapiDev
 
     IODisplayScalerInformation scaler {};
     scaler.scalerFeatures = kIOScaleCanUpSamplePixels | kIOScaleCanDownSamplePixels | kIOScaleCanSupportInset;
+    if (resources && resources->numHeads) {
+        scaler.scalerFeatures |= kIOScaleCanRotate;
+    }
     scaler.maxHorizontalPixels = maxW;
     scaler.maxVerticalPixels = maxH;
     if (OSData *scalerData = OSData::withBytes(&scaler, sizeof(scaler))) {

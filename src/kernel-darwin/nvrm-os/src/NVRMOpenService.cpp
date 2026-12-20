@@ -663,6 +663,7 @@ IOReturn suspendAdapter(NVRMOpenAdapter *adapter) {
     const bool hadNvkms = hasNvkmsDevice(adapter);
     if (hadNvkms) {
         drainNvkmsDevice(adapter);
+        finishNvkmsPreflight(adapter->nvkmsKapiDevice);
         {
             NVScopedLock kmsGuard(getNvkmsLock());
             nvKmsSuspend(adapter->nv.gpu_id);
@@ -861,10 +862,7 @@ static void teardownNvkmsDevice(NVRMOpenAdapter *adapter) {
         }
         nvkmsNotifyHeadEvent(adapter, h, NVRM_DISPLAY_EVENT_MODESET, td.sequence);
         nvkmsFreeHeadAuxSurfaces(adapter, h, dev, td);
-        if (td.scanoutSurf && kapi.destroySurface) {
-            kapi.destroySurface(dev, td.scanoutSurf);
-        }
-        OSSafeReleaseNULL(td.scanoutRange);
+        td.scanout.release(kapi, dev);
     }
 
     {
@@ -1341,6 +1339,10 @@ void NVRMOpen::refreshPowerSourceFromService(IOService *service, bool notifyRm) 
     const bool changed = NVRMOpenRegistry::updatePowerSourceCache(acPlugged, batteryPresent);
     if (notifyRm && changed && _adapter != nullptr && _adapter->rmAdapterInit) {
         rm_power_source_change_event(nullptr, acPlugged ? 0U : 1U);
+        NVNvkmsDeviceRef dev(_adapter);
+        if (dev.get()) {
+            NVRMOpenRegistry::finishNvkmsPreflight(dev.get());
+        }
         NVRM_DBG("Power source sync: ac=%u battery=%u", acPlugged ? 1U : 0U, batteryPresent ? 1U : 0U);
     }
 }

@@ -37,6 +37,21 @@ static uint32_t findConnectorInfo(const NVRMOpenAdapter *adapter,
     return 0U;
 }
 
+static uint32_t avSignalType(const NVRMConnectorEntry &connector) {
+    switch (connector.signalFormat) {
+    case NVKMS_CONNECTOR_SIGNAL_FORMAT_DP:
+        return kIOFBAVSignalTypeDP;
+    case NVKMS_CONNECTOR_SIGNAL_FORMAT_TMDS:
+        return connector.type == NVKMS_CONNECTOR_TYPE_DVI_I || connector.type == NVKMS_CONNECTOR_TYPE_DVI_D
+                   ? kIOFBAVSignalTypeDVI
+                   : kIOFBAVSignalTypeHDMI;
+    case NVKMS_CONNECTOR_SIGNAL_FORMAT_VGA:
+        return kIOFBAVSignalTypeVGA;
+    default:
+        return kIOFBAVSignalTypeUnknown;
+    }
+}
+
 static bool isInternalPanel(const NvKmsKapiStaticDisplayInfo &info, const NVRMConnectorEntry *connector) {
     if (!info.internal || info.isDpMST || !connector) {
         return false;
@@ -240,6 +255,7 @@ bool NVDisplayTopologyController::probe(NVRMOpenAdapter *adapter,
                 outSnap->portId = port;
                 if (connector) {
                     outSnap->signalFormat = connector->signalFormat;
+                    outSnap->avSignalType = avSignalType(*connector);
                 }
                 break;
             }

@@ -160,6 +160,21 @@ struct NVRMOutputCaps {
     bool selectableRange;
 };
 
+static inline uint32_t alignPitch256(uint32_t width, uint32_t bytesPerPixel) {
+    return ((width * bytesPerPixel) + 255U) & ~255U;
+}
+
+static inline uint64_t scanoutCapacity(uint32_t width, uint32_t height, uint32_t bytesPerPixel) {
+    const auto normal = static_cast<uint64_t>(alignPitch256(width, bytesPerPixel)) * height;
+    const auto rotated = static_cast<uint64_t>(alignPitch256(height, bytesPerPixel)) * width;
+    return normal > rotated ? normal : rotated;
+}
+
+struct NVRMDisplayViewport {
+    NvKmsSize input;
+    NvKmsRect output;
+};
+
 struct NVRMConnectorEntry {
     NvKmsKapiConnector handle;
     NvKmsConnectorType type;
@@ -225,11 +240,29 @@ struct NVRMFlipState {
 };
 
 struct NVHeadTeardownHandles {
+    struct Scanout {
+        IODeviceMemory *range;
+        NvKmsKapiMemory *memory;
+        NvKmsKapiSurface *views[2];
+
+        // Packed 8- and 10-bit views share the same pitch and lifetime. FP16 has its own allocation.
+        NvKmsKapiSurface *view(uint32_t depth) const { return views[depth == 1]; }
+
+        void release(const NvKmsKapiFunctionsTable &kapi, NvKmsKapiDevice *dev) const {
+            for (auto *surface : views) {
+                if (surface) {
+                    kapi.destroySurface(dev, surface);
+                }
+            }
+            if (range) {
+                range->release();
+            }
+        }
+    };
     bool notify = false;
     uint64_t sequence = 0;
     struct NvKmsKapiDevice *dev = nullptr;
-    struct NvKmsKapiSurface *scanoutSurf = nullptr;
-    IODeviceMemory *scanoutRange = nullptr;
+    Scanout scanout {};
     NVRMDisplaySurfaceHandle *activeCachedSurf[NVRM_DISPLAY_MAX_FLIP_LAYERS] {};
     NVRMDisplaySurfaceHandle *retireCachedSurf[NVRM_DISPLAY_MAX_FLIP_LAYERS] {};
 
@@ -254,6 +287,7 @@ struct NVRMHeadDisplayState {
     struct Cursor {
         uint32_t slot;
         NvS16 x, y;
+        uint16_t hotX, hotY;
         bool visible;
         bool valid;
     };
@@ -296,8 +330,7 @@ public:
     struct Committed {
         NvKmsKapiDisplay activeDisplay;
         struct NvKmsKapiDisplayMode activeMode;
-        IODeviceMemory *scanoutRange;
-        struct NvKmsKapiSurface *scanoutSurf;
+        NVHeadTeardownHandles::Scanout scanout;
         uint32_t scanoutPitch;
         uint32_t scanoutDepth;
         uint32_t activeScanoutWidth;
@@ -312,16 +345,30 @@ public:
         bool dpmsOff;
     };
 
+    struct ValidatedPrimary {
+        uint32_t width;
+        uint32_t height;
+        uint32_t pitch;
+        uint32_t pixelFormat;
+        uint8_t blockLinear;
+        uint8_t log2GobsPerBlockY;
+        uint8_t tearing;
+        bool fp16;
+        bool valid;
+    };
+
 private:
     Layer _layers[NVRM_DISPLAY_MAX_FLIP_LAYERS];
     PrimaryPlane _primaryPlane;
     Committed _state;
+    ValidatedPrimary _validatedPrimary;
     bool _sinkDetached;
     bool _vrrSupported;
     bool _vrrRequested;
     decltype(NvKmsKapiHeadModeSetConfig::olut) pendingOlut;
 
     void retireLayers(NVHeadTeardownHandles &td) {
+        _validatedPrimary.valid = false;
         flip.quiesce();
         td.sequence = flip.submitted;
         td.notify = true;
@@ -337,8 +384,51 @@ public:
     const Layer &layer(unsigned index) const { return _layers[index]; }
     const PrimaryPlane &primaryPlane() const { return _primaryPlane; }
 
+    void invalidateValidatedPrimary() { _validatedPrimary.valid = false; }
+    bool matchesValidatedPrimary(uint32_t width,
+                                 uint32_t height,
+                                 uint32_t pitch,
+                                 uint32_t pixelFormat,
+                                 uint8_t blockLinear,
+                                 uint8_t log2GobsPerBlockY,
+                                 bool tearing,
+                                 bool fp16) const {
+        return _validatedPrimary.valid &&
+               _validatedPrimary.width == width &&
+               _validatedPrimary.height == height &&
+               _validatedPrimary.pitch == pitch &&
+               _validatedPrimary.pixelFormat == pixelFormat &&
+               _validatedPrimary.blockLinear == blockLinear &&
+               _validatedPrimary.log2GobsPerBlockY == log2GobsPerBlockY &&
+               _validatedPrimary.tearing == (tearing ? 1U : 0U) &&
+               _validatedPrimary.fp16 == fp16;
+    }
+    void recordValidatedPrimary(uint32_t width,
+                                uint32_t height,
+                                uint32_t pitch,
+                                uint32_t pixelFormat,
+                                uint8_t blockLinear,
+                                uint8_t log2GobsPerBlockY,
+                                bool tearing,
+                                bool fp16) {
+        _validatedPrimary = ValidatedPrimary {width,
+                                              height,
+                                              pitch,
+                                              pixelFormat,
+                                              blockLinear,
+                                              log2GobsPerBlockY,
+                                              static_cast<uint8_t>(tearing ? 1U : 0U),
+                                              fp16,
+                                              true};
+    }
+
     void acceptLayerColor(unsigned index, bool active, const NvKmsCscMatrix &csc, bool swapRB) {
         auto &layer = _layers[index];
+        if (layer.cscActive != active ||
+            layer.swapRB != swapRB ||
+            (active && memcmp(&layer.csc, &csc, sizeof(csc)) != 0)) {
+            _validatedPrimary.valid = false;
+        }
         layer.cscActive = active;
         layer.csc = csc;
         layer.swapRB = swapRB;
@@ -346,6 +436,9 @@ public:
 
     NVRMDisplaySurfaceHandle *replaceLayer(unsigned index, NVRMDisplaySurfaceHandle *surface, bool fp16) {
         auto &layer = _layers[index];
+        if (index != NVKMS_KAPI_LAYER_PRIMARY_IDX || layer.fp16 != fp16) {
+            _validatedPrimary.valid = false;
+        }
         auto *drop = layer.retiring;
         layer.retiring = layer.surface;
         layer.surface = surface;
@@ -355,11 +448,18 @@ public:
 
     bool vrrSupported() const { return _vrrSupported; }
     bool vrrRequested() const { return _vrrRequested; }
-    void requestVrr(bool enabled) { _vrrRequested = _vrrSupported && enabled; }
+    bool vrrPending() const { return vrrRequested() != _state.vrrEnabled; }
+    void requestVrr(bool enabled) {
+        _vrrRequested = _vrrSupported && enabled;
+        if (vrrPending()) {
+            _validatedPrimary.valid = false;
+        }
+    }
     void setVrrSupported(bool supported, bool newSink) {
         _vrrSupported = supported;
         if (newSink || !supported) {
             _vrrRequested = false;
+            _validatedPrimary.valid = false;
         }
     }
 
@@ -370,18 +470,21 @@ public:
         }
     }
 
+    void cacheScanoutView(uint32_t depth, NvKmsKapiSurface *view) { _state.scanout.views[depth == 1] = view; }
+    void selectScanoutDepth(uint32_t depth) { _state.scanoutDepth = depth; }
+
     void commitBlank(NVHeadTeardownHandles &td) {
         retireLayers(td);
         _state.dpmsOff = true;
     }
     void commitDisable(NVHeadTeardownHandles &td) {
         retireLayers(td);
-        td.scanoutSurf = _state.scanoutSurf;
-        td.scanoutRange = _state.scanoutRange;
+        td.scanout = _state.scanout;
         _state = Committed {};
     }
 
     bool invalidateHardware() {
+        _validatedPrimary.valid = false;
         flip.quiesce();
         bool previous = _state.dpmsOff;
         _state.modeActive = false;
@@ -390,10 +493,13 @@ public:
     }
     void rollbackSuspend(bool off) { _state.dpmsOff = off; }
 
-    void requestCursorImage(uint32_t slot) {
+    void requestCursorImage(uint32_t slot, uint16_t hotX, uint16_t hotY) {
+        requestedCursor.hotX = hotX;
+        requestedCursor.hotY = hotY;
         requestedCursor.slot = slot;
         requestedCursor.valid = true;
     }
+    const Cursor &cursorIntent() const { return requestedCursor; }
     void requestCursorPosition(NvS16 x, NvS16 y, bool visible) {
         requestedCursor.x = x;
         requestedCursor.y = y;
@@ -401,6 +507,7 @@ public:
     }
     void detachSink() {
         // Retain the last scanout and its slot until hardware quiesces, but never replay its display profile.
+        _validatedPrimary.valid = false;
         _sinkDetached = true;
         pendingOlut = decltype(pendingOlut) {};
         olutEnabled = false;
@@ -494,6 +601,14 @@ public:
             _primaryPlane.dstWidth = c.dstWidth;
             _primaryPlane.dstHeight = c.dstHeight;
         }
+        if (hc.flags.modeChanged ||
+            hc.flags.olutChanged ||
+            hc.flags.vrrEnabledChanged ||
+            primary.flags.ilutChanged ||
+            primary.flags.inputTfChanged ||
+            primary.flags.inputColorSpaceChanged) {
+            _validatedPrimary.valid = false;
+        }
         if (hc.flags.modeChanged || primary.flags.ilutChanged) {
             const auto &lut = primary.config.ilut;
             ilutEnabled = lut.enabled;
@@ -514,16 +629,16 @@ public:
                     bool keepPrimary,
                     bool limitedRgb = false) {
         if (newPitch) {
-            auto *oldSurf = _state.scanoutSurf;
-            auto *oldRange = _state.scanoutRange;
+            const auto old = _state.scanout;
+            _state.scanout = td.scanout;
+            td.scanout = old;
             _state.scanoutPitch = newPitch;
-            _state.scanoutSurf = td.scanoutSurf;
-            _state.scanoutRange = td.scanoutRange;
-            td.scanoutSurf = oldSurf;
-            td.scanoutRange = oldRange;
         }
+        selectScanoutDepth(depth);
         if (!keepPrimary) {
-            retireLayers(td);
+            if (hc.flags.modeChanged) {
+                retireLayers(td);
+            }
             _layers[NVKMS_KAPI_LAYER_PRIMARY_IDX].swapRB = depth == 1;
             _layers[NVKMS_KAPI_LAYER_PRIMARY_IDX].fp16 = depth == 2;
         }
@@ -534,7 +649,6 @@ public:
         _state.activeMode = cfg.mode;
         _state.activeScanoutWidth = width;
         _state.activeScanoutHeight = height;
-        _state.scanoutDepth = depth;
         cursor = requestedCursor;
         _state.hdrEnabled = cfg.hdrInfoFrame.enabled;
         _state.hdrMeta = cfg.hdrInfoFrame.staticMetadata;
@@ -543,16 +657,21 @@ public:
         _state.limitedRgb = limitedRgb;
         _state.modeActive = true;
         _state.dpmsOff = false;
+        _validatedPrimary.valid = false;
     }
 
     bool hasScanout(NvKmsKapiDisplay display, uint32_t width, uint32_t height, uint32_t depth) const {
+        return _state.scanoutDepth == depth && canReuseScanout(display, width, height, depth);
+    }
+
+    bool canReuseScanout(NvKmsKapiDisplay display, uint32_t width, uint32_t height, uint32_t depth) const {
         return _state.modeActive &&
                _state.activeDisplay == display &&
-               _state.scanoutSurf &&
-               _state.scanoutRange &&
+               _state.scanout.view(_state.scanoutDepth) &&
+               _state.scanout.range &&
                _state.activeScanoutWidth == width &&
                _state.activeScanoutHeight == height &&
-               _state.scanoutDepth == depth;
+               (_state.scanoutDepth == 2U) == (depth == 2U);
     }
 
     bool hasActiveSink() const {
@@ -564,7 +683,8 @@ public:
         if (!_state.modeActive || _state.dpmsOff) {
             return 0U;
         }
-        uint32_t mask = (_state.scanoutSurf || _layers[0].surface) ? 1U << NVKMS_KAPI_LAYER_PRIMARY_IDX : 0U;
+        uint32_t mask =
+            (_state.scanout.view(_state.scanoutDepth) || _layers[0].surface) ? 1U << NVKMS_KAPI_LAYER_PRIMARY_IDX : 0U;
         for (uint32_t i = 1; i < NVRM_DISPLAY_MAX_FLIP_LAYERS; ++i) {
             if (_layers[i].surface != nullptr) {
                 mask |= 1U << i;
@@ -703,7 +823,10 @@ void releaseGlobalNvkms();
 
 IOLock *getKernelMapLock();
 IOLock *getNvkmsLock();
+void finishNvkmsPreflight(NvKmsKapiDevice *device);
+void flushNvkmsPreflightStats(NvKmsKapiDevice *device);
 uint32_t getNvkmsBootDisplays(struct NvKmsKapiDevice *device);
+bool nvkmsSupportsFlipSynchronizedInfoframes(struct NvKmsKapiDevice *device);
 uint32_t getNvkmsPrimaryHwHead(struct NvKmsKapiDevice *device, uint32_t apiHead);
 bool armNvkmsFlip(struct NvKmsKapiDevice *device, uint32_t head);
 bool currentNvkmsFlip(struct NvKmsKapiDevice *device, uint32_t head);
@@ -772,7 +895,11 @@ bool nvkmsReadOutput(NVRMOpenAdapter *adapter,
                      NvKmsKapiDynamicDisplayParams &display,
                      NvKmsConnectorSignalFormat signal,
                      NVRMOutputCaps &caps);
-bool nvkmsApplyHead(NVRMOpenAdapter *adapter, NvKmsKapiDevice *device, uint32_t head, bool limited);
+bool nvkmsApplyHead(NVRMOpenAdapter *adapter,
+                    NvKmsKapiDevice *device,
+                    uint32_t head,
+                    bool limited,
+                    const NVRMDisplayViewport &viewport);
 bool nvkmsNeeds420(NvKmsKapiDevice *device, NvKmsKapiDisplay display, const NvKmsKapiDisplayModeTimings &timing);
 bool nvkmsQueryDpyAttribute(NVRMOpenAdapter *adapter,
                             NvKmsKapiDisplay displayHandle,
@@ -871,6 +998,10 @@ IOReturn nvkmsDisplaySurfaceCreate(NVRMOpenAdapter *adapter,
 void nvkmsDisplaySurfaceRetain(NVRMDisplaySurfaceHandle *surface);
 void nvkmsDisplaySurfaceDestroy(NVRMOpenAdapter *adapter, NVRMDisplaySurfaceHandle *surface);
 bool nvkmsConfigurePrimary(const NVRMHeadDisplayState &head, NvKmsKapiHeadRequestedConfig &hc, bool modeset);
+bool nvkmsArmPrimaryFlip(NVRMOpenAdapter *adapter,
+                         uint32_t headIndex,
+                         struct NvKmsKapiDevice *dev,
+                         NvKmsKapiHeadRequestedConfig &hc);
 IOReturn nvkmsCommitAuxLocked(NVRMOpenAdapter *adapter, uint32_t headIndex, struct NvKmsKapiDevice *dev);
 IOReturn nvkmsDisplayFlipEx(NVRMOpenAdapter *adapter, const NVRMDisplayFlipRequestEx *req);
 uint64_t nvkmsDisplayGetCompletedFlipSeq(NVRMOpenAdapter *adapter, uint32_t headIndex);

@@ -6,6 +6,7 @@
 //
 
 #include <string.h>
+#include <pexpert/pexpert.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/graphics/IOGraphicsInterfaceTypes.h>
 #include <IOKit/graphics/IODisplay.h>
@@ -51,10 +52,12 @@ NVDADisplayFramebuffer *NVDADisplayFramebuffer::withAdapter(NVRMOpenAdapter *ada
 
     fb->_adapter = adapter;
     fb->_headIndex = headIndex;
+    int disableMetal = adapter->pciDevice && adapter->pciDevice->getProperty("disable-metal");
+    PE_parse_boot_argn("-nvnomtl", &disableMetal, sizeof(disableMetal));
     fb->_fbLock = IOLockAlloc();
     if (!fb->_fbLock ||
         !fb->_topology.init() ||
-        !fb->_catalog.init() ||
+        !fb->_catalog.init(!disableMetal) ||
         !fb->_head.init(adapter, headIndex) ||
         !fb->_vblank.init(adapter, headIndex)) {
         fb->release();
@@ -192,6 +195,9 @@ void NVDADisplayFramebuffer::refreshDisplayState(NvKmsKapiDisplay filterDisplay,
     finishTransition(td);
     fbGuard.unlock();
 
+    if (delta.changed) {
+        setProperty(kIOFBAVSignalTypeKey, static_cast<uint64_t>(snap->avSignalType), 32);
+    }
     if (busChanged) {
         NVDisplayTopologyController::publishBus(this, snap->signalFormat);
     }
@@ -319,7 +325,9 @@ IOReturn NVDADisplayFramebuffer::enableController() {
     setProperty("IOFBGammaHeaderSize", 0ULL, 32);
     setProperty(kIOFBGammaWidthKey, 12ULL, 32);
     setProperty(kIOFBGammaCountKey, 256ULL, 32);
-    setProperty(kIOFBProbeOptionsKey, 0ULL, 32);
+    constexpr uint32_t kSetTransform = 0x400U;
+    setProperty(
+        kIOFBProbeOptionsKey, _adapter->info.displayCapability == NVRM_DISPLAY_CAPABLE ? kSetTransform : 0U, 32);
 
     NVDisplayModeCatalog::publishLimits(this, _adapter->nvkmsResInfo);
     {
@@ -433,7 +441,7 @@ IOReturn NVDADisplayFramebuffer::getTimingInfoForDisplayMode(IODisplayModeID id,
     const auto ref = _head.resolve(_catalog, id);
     uint16_t encoding = 0;
     uint32_t bpc = 0;
-    if (ref.mode) {
+    if (ref.mode && !ref.timing) {
         _head.describeOutput(_topology.displayHandle(), *ref.mode, encoding, bpc);
     }
     return _catalog.buildTimingInfo(id, ref, encoding, bpc, _head.hdrEnabled(), info);
@@ -448,13 +456,27 @@ IOReturn NVDADisplayFramebuffer::validateDetailedTiming(void *description, IOByt
 }
 
 IOReturn NVDADisplayFramebuffer::setDetailedTimings(OSArray *array) {
+    NVScopedLock guard(_fbLock);
+    if (_stopping) {
+        return kIOReturnNotReady;
+    }
+    const auto result = _catalog.replaceDetailed(array, _adapter->nvkmsResInfo);
+    if (result != kIOReturnSuccess) {
+        return result;
+    }
+    {
+        NVNvkmsDeviceRef dev(_adapter);
+        guard.unlock();
+        if (dev.get()) {
+            NVRMOpenRegistry::flushNvkmsPreflightStats(dev.get());
+        }
+    }
     if (array) {
         setProperty(kIOFBDetailedTimingsKey, array);
     } else {
         removeProperty(kIOFBDetailedTimingsKey);
     }
-    NVScopedLock guard(_fbLock);
-    return _stopping ? kIOReturnNotReady : _catalog.replaceDetailed(array, _adapter->nvkmsResInfo);
+    return kIOReturnSuccess;
 }
 
 bool NVDADisplayFramebuffer::hasDDCConnect(IOIndex connectIndex) {
@@ -537,7 +559,10 @@ IOReturn NVDADisplayFramebuffer::setCursorImage(void *cursorImage) {
 
     NVScopedLock guard(_fbLock);
     const auto rc =
-        _stopping ? kIOReturnNotReady : _head.setCursorImage(cursorDim, staging, info.cursorWidth, info.cursorHeight);
+        _stopping
+            ? kIOReturnNotReady
+            : _head.setCursorImage(
+                  cursorDim, staging, info.cursorWidth, info.cursorHeight, info.cursorHotSpotX, info.cursorHotSpotY);
     guard.unlock();
     IOFree(staging, stagingBytes);
     return rc;

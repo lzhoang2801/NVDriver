@@ -121,16 +121,90 @@ struct NVOutputProfile {
     }
 };
 
+// Only consecutive KAPI timing checks can share an answer. Modesets always validate against current limits.
+struct NVModePreflight {
+    static constexpr uint32_t kCapacity = 64;
+    static constexpr uint64_t kMaxBatchUsec = 500000;
+    NvKmsValidateModeParams entries[kCapacity];
+    uint64_t started;
+    uint32_t count;
+    uint32_t next;
+#ifdef DEBUG
+    uint32_t hits;
+    uint32_t checks;
+    uint64_t elapsed;
+#endif
+
+    void invalidate() { count = 0; }
+
+    template <typename Submit> NvBool validate(NvKmsValidateModeParams &params, bool reusable, Submit submit) {
+        const auto now = nvkms_get_usec();
+        if (count && now - started >= kMaxBatchUsec) {
+            invalidate();
+        }
+        if (reusable) {
+            // KAPI zero-initializes the request, including the sink, validation overrides and output policy.
+            for (uint32_t i = 0; i < count; ++i) {
+                if (!memcmp(&entries[i].request, &params.request, sizeof(params.request))) {
+                    params.reply = entries[i].reply;
+#ifdef DEBUG
+                    ++hits;
+#endif
+                    return NV_TRUE;
+                }
+            }
+        }
+        const NvBool ok = submit();
+#ifdef DEBUG
+        ++checks;
+        elapsed += nvkms_get_usec() - now;
+#endif
+        if (reusable && ok && params.reply.valid) {
+            if (!count) {
+                started = now;
+                next = 0;
+            }
+            entries[next] = params;
+            next = (next + 1U) % kCapacity;
+            if (count < kCapacity) {
+                ++count;
+            }
+        }
+        return ok;
+    }
+
+    void flushStats() {
+#ifdef DEBUG
+        if (checks || hits) {
+            NVRM_DBG("Timing preflight: reused=%u validated=%u validation_us=%llu", hits, checks, elapsed);
+            hits = checks = 0;
+            elapsed = 0;
+        }
+#endif
+    }
+
+    void finish() {
+        invalidate();
+        flushStats();
+    }
+};
+
 struct nvkms_per_open {
     nvkms_per_open *next;
     NVKMSFlipQueue flips;
-    uint32_t limitedHeads;
+    NVModePreflight preflight;
+    struct {
+        uint32_t heads;
+        bool limited;
+        NVRMDisplayViewport viewport;
+    } modeset;
     NVOutputProfile outputs[NV_DPY_ID_MAX_DPYS_IN_LIST];
     NVOutputProfile *output(NvU32 display) {
         return display && !(display & (display - 1U)) ? &outputs[__builtin_ctz(display)] : nullptr;
     }
     uint32_t bootDisplays;
     uint32_t primaryHwHead[NVKMS_KAPI_MAX_HEADS];
+    bool supportsFlipSynchronizedInfoframes;
     void *nvkmsData;
     struct NvKmsKapiDevice *kapiDevice;
     IOSimpleLock *eventLock;
@@ -388,10 +462,30 @@ static nvkms_per_open *findKapiOpenLocked(struct NvKmsKapiDevice *device) {
     return nullptr;
 }
 
+void finishNvkmsPreflight(NvKmsKapiDevice *device) {
+    NVScopedLock guard(getNvkmsLock());
+    if (auto *open = findKapiOpenLocked(device)) {
+        open->preflight.finish();
+    }
+}
+
+void flushNvkmsPreflightStats(NvKmsKapiDevice *device) {
+    NVScopedLock guard(getNvkmsLock());
+    if (auto *open = findKapiOpenLocked(device)) {
+        open->preflight.flushStats();
+    }
+}
+
 uint32_t getNvkmsBootDisplays(struct NvKmsKapiDevice *device) {
     NVScopedLock guard(getNvkmsLock());
     auto *open = findKapiOpenLocked(device);
     return open && !open->closing ? open->bootDisplays : 0U;
+}
+
+bool nvkmsSupportsFlipSynchronizedInfoframes(struct NvKmsKapiDevice *device) {
+    NVScopedLock guard(getNvkmsLock());
+    auto *open = findKapiOpenLocked(device);
+    return open && !open->closing && open->supportsFlipSynchronizedInfoframes;
 }
 
 uint32_t getNvkmsPrimaryHwHead(struct NvKmsKapiDevice *device, uint32_t apiHead) {
@@ -757,6 +851,7 @@ bool nvkmsReadOutput(NVRMOpenAdapter *adapter,
     if (!output) {
         return false;
     }
+    open->preflight.invalidate();
     const auto &formats = output->formats;
     caps = NVRMOutputCaps {};
     caps.depths = depthBits(formats.rgb444.minBpc, formats.rgb444.maxBpc) |
@@ -792,22 +887,26 @@ bool nvkmsReadOutput(NVRMOpenAdapter *adapter,
     return ready;
 }
 
-bool nvkmsApplyHead(NVRMOpenAdapter *adapter, NvKmsKapiDevice *device, uint32_t head, bool limited) {
+bool nvkmsApplyHead(NVRMOpenAdapter *adapter,
+                    NvKmsKapiDevice *device,
+                    uint32_t head,
+                    bool limited,
+                    const NVRMDisplayViewport &viewport) {
     auto &scratch = *adapter->displayFlipScratch;
-    if (!limited) {
+    if (!limited && (!viewport.input.width || !scratch.cfg.headRequestedConfig[head].flags.modeChanged)) {
         return adapter->nvkmsKapiTable.applyModeSetConfig(device, &scratch.cfg, &scratch.reply, NV_TRUE);
     }
-    // KAPI has no range field. Carry the request only for this serialized modeset.
+    // KAPI omits range and fixes the input viewport to the raster. Scope both to this serialized modeset.
     NVScopedLock guard(getNvkmsLock());
     auto *open = findKapiOpenLocked(device);
     if (!open) {
         return false;
     }
-    open->limitedHeads = 1U << head;
+    open->modeset = decltype(open->modeset) {1U << head, limited, viewport};
     guard.unlock();
     const bool ok = adapter->nvkmsKapiTable.applyModeSetConfig(device, &scratch.cfg, &scratch.reply, NV_TRUE);
     guard.lock();
-    open->limitedHeads = 0;
+    open->modeset = decltype(open->modeset) {};
     return ok;
 }
 
@@ -1625,6 +1724,12 @@ static void recordNvkmsHeadRouting(nvkms_per_open *popen, const NvKmsSetModePara
         const auto &head = params.reply.disp[0].head[i];
         if ((mask & (1U << i)) && head.status == NVKMS_SET_MODE_ONE_HEAD_STATUS_SUCCESS) {
             popen->primaryHwHead[i] = head.hwHead;
+            NVRM_DBG("KmsSetMode head[%u] hw=%u clock=%llu sync=%u,%u",
+                     i,
+                     head.hwHead,
+                     static_cast<unsigned long long>(params.request.disp[0].head[i].mode.timings.pixelClockHz),
+                     params.request.disp[0].head[i].mode.timings.hSyncStart,
+                     params.request.disp[0].head[i].mode.timings.vSyncStart);
         }
     }
 }
@@ -1644,13 +1749,19 @@ static void configureOutputModes(nvkms_per_open *open, NvKmsSetModeRequest &requ
             continue;
         }
         auto &head = disp.head[h];
+        const bool configuring = (open->modeset.heads & (1U << h)) != 0;
+        if (configuring && open->modeset.viewport.input.width) {
+            head.viewPortSizeIn = open->modeset.viewport.input;
+            head.viewPortOut = open->modeset.viewport.output;
+            head.viewPortOutSpecified = NV_TRUE;
+        }
         const auto *mode = outputMode(open, nvDpyIdListToNvU32(head.dpyIdList), head.mode.timings);
         if (mode && mode->preferRgb) {
             head.modeValidationParams.overrides |= NVKMS_MODE_VALIDATION_NO_HDMI2_CHECK;
         }
         if (head.colorFormatSpecified && head.colorFormat == NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_RGB) {
             head.colorRangeSpecified = NV_TRUE;
-            head.colorRange = ((mode && mode->limited) || (open->limitedHeads & (1U << h)))
+            head.colorRange = ((mode && mode->limited) || (configuring && open->modeset.limited))
                                   ? NV_KMS_DPY_ATTRIBUTE_COLOR_RANGE_LIMITED
                                   : NV_KMS_DPY_ATTRIBUTE_COLOR_RANGE_FULL;
         }
@@ -1666,19 +1777,42 @@ NvBool nvkms_ioctl_from_kapi(struct nvkms_per_open *popen, NvU32 cmd, void *para
     if (!popen->nvkmsData || !params_address) {
         return NV_FALSE;
     }
-    if (cmd == NVKMS_IOCTL_VALIDATE_MODE && params_size == sizeof(NvKmsValidateModeParams)) {
-        auto &r = static_cast<NvKmsValidateModeParams *>(params_address)->request;
-        const auto *mode = outputMode(popen, nvDpyIdToNvU32(r.dpyId), r.mode.timings);
-        if (mode && mode->preferRgb) {
-            r.modeValidation.overrides |= NVKMS_MODE_VALIDATION_NO_HDMI2_CHECK;
-        }
-    } else if (cmd == NVKMS_IOCTL_SET_MODE && params_size == sizeof(NvKmsSetModeParams)) {
-        configureOutputModes(popen, static_cast<NvKmsSetModeParams *>(params_address)->request);
-    }
     auto submit = [&]() {
         return nvKmsIoctl(popen->nvkmsData, cmd, reinterpret_cast<NvU64>(params_address), params_size);
     };
+    if (cmd == NVKMS_IOCTL_VALIDATE_MODE && params_size == sizeof(NvKmsValidateModeParams)) {
+        auto &params = *static_cast<NvKmsValidateModeParams *>(params_address);
+        auto &r = params.request;
+        const auto display = nvDpyIdToNvU32(r.dpyId);
+        const auto *mode = outputMode(popen, display, r.mode.timings);
+        if (mode && mode->preferRgb) {
+            r.modeValidation.overrides |= NVKMS_MODE_VALIDATION_NO_HDMI2_CHECK;
+        }
+        // Only parsed HDMI profiles have a mode table. DP bandwidth can change between queries.
+        const auto *output = popen->output(display);
+        const bool reusable = output &&
+                              output->modes &&
+                              !r.pInfoString &&
+                              !r.infoStringSize &&
+                              popen->flips.queued == popen->flips.dequeued;
+        return popen->preflight.validate(params, reusable, submit);
+    }
+    const bool keepPreflight = cmd == NVKMS_IOCTL_FLIP ||
+                               cmd == NVKMS_IOCTL_REGISTER_SURFACE ||
+                               cmd == NVKMS_IOCTL_UNREGISTER_SURFACE ||
+                               cmd == NVKMS_IOCTL_GET_NEXT_EVENT;
+    if (!keepPreflight) {
+        popen->preflight.invalidate();
+    }
+    if (cmd == NVKMS_IOCTL_SET_MODE && params_size == sizeof(NvKmsSetModeParams)) {
+        configureOutputModes(popen, static_cast<NvKmsSetModeParams *>(params_address)->request);
+    }
     NvBool ok = submit();
+    if (ok && cmd == NVKMS_IOCTL_ALLOC_DEVICE && params_size == sizeof(NvKmsAllocDeviceParams)) {
+        const auto &reply = static_cast<const NvKmsAllocDeviceParams *>(params_address)->reply;
+        popen->supportsFlipSynchronizedInfoframes =
+            reply.status == NVKMS_ALLOC_DEVICE_STATUS_SUCCESS && reply.supportsFlipSynchronizedInfoframes;
+    }
     if (ok && cmd == NVKMS_IOCTL_VALIDATE_MODE_INDEX && params_size == sizeof(NvKmsValidateModeIndexParams)) {
         auto &p = *static_cast<NvKmsValidateModeIndexParams *>(params_address);
         if (!p.reply.end && p.reply.yuv420Mode != NV_YUV420_MODE_NONE) {
@@ -1696,13 +1830,32 @@ NvBool nvkms_ioctl_from_kapi(struct nvkms_per_open *popen, NvU32 cmd, void *para
         const auto &reply = static_cast<const NvKmsQueryDispParams *>(params_address)->reply;
         popen->bootDisplays = nvDpyIdListToNvU32(reply.bootDpys);
     }
-    if (ok && cmd == NVKMS_IOCTL_SET_MODE && params_size == sizeof(NvKmsSetModeParams)) {
-        recordNvkmsHeadRouting(popen, *static_cast<const NvKmsSetModeParams *>(params_address));
+    if (cmd == NVKMS_IOCTL_SET_MODE && params_size == sizeof(NvKmsSetModeParams)) {
+        const auto &p = *static_cast<const NvKmsSetModeParams *>(params_address);
+        if (ok) {
+            recordNvkmsHeadRouting(popen, p);
+        }
+#ifdef DEBUG
+        if (p.request.commit && (!ok || p.reply.status != NVKMS_SET_MODE_STATUS_SUCCESS)) {
+            for (uint32_t h = 0; h < NVKMS_KAPI_MAX_HEADS; ++h) {
+                if (p.request.disp[0].requestedHeadsBitMask & (1U << h)) {
+                    NVRM_DBG("head[%u] modeset rejected: status=%u headStatus=%u",
+                             h,
+                             p.reply.status,
+                             p.reply.disp[0].head[h].status);
+                }
+            }
+        }
+#endif
     }
     if (ok &&
         cmd == NVKMS_IOCTL_GET_NEXT_EVENT &&
         params_size == sizeof(NvKmsGetNextEventParams) &&
         static_cast<NvKmsGetNextEventParams *>(params_address)->reply.valid) {
+        const auto &ev = static_cast<const NvKmsGetNextEventParams *>(params_address)->reply;
+        if (ev.event.eventType != NVKMS_EVENT_TYPE_FLIP_OCCURRED) {
+            popen->preflight.invalidate();
+        }
         ++popen->flips.dequeued;
     }
     return ok;
