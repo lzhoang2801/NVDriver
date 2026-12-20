@@ -473,6 +473,47 @@ IOReturn NVDC::handleVrrCapability(void *outBuf, unsigned long *outSize) {
     return kIOReturnSuccess;
 }
 
+static IOReturn transferI2C(NVRMOpenAdapter *adapter, AGDCI2CStreamAccess_t &packet) {
+    packet.status = 1;
+    if (!packet.addr.port ||
+        packet.address > 0xfe ||
+        (packet.address & 1U) ||
+        packet.sendBytes > sizeof(packet.send) ||
+        packet.replyBytes > sizeof(packet.reply) ||
+        (!packet.sendBytes && !packet.replyBytes)) {
+        return kIOReturnBadArgument;
+    }
+    if (packet.addr.stream || (packet.replyBytes && packet.sendBytes > 1)) {
+        return kIOReturnUnsupported;
+    }
+    NVRMPhysicalPortEntry port;
+    if (!findPhysicalPort(adapter, packet.addr.port, port) || !port.connected || !port.connectedDisplay) {
+        return kIOReturnNoDevice;
+    }
+    IOI2CRequest req {};
+    if (packet.replyBytes) {
+        req.replyAddress = packet.address;
+        req.replyBytes = packet.replyBytes;
+        req.replyBuffer = reinterpret_cast<uintptr_t>(packet.reply);
+        req.replyTransactionType = kIOI2CSimpleTransactionType;
+        if (packet.sendBytes) {
+            req.commFlags = kIOI2CUseSubAddressCommFlag;
+            req.replySubAddress = packet.send[0];
+            req.replyTransactionType = kIOI2CCombinedTransactionType;
+        }
+    } else {
+        req.sendAddress = packet.address;
+        req.sendBytes = packet.sendBytes;
+        req.sendBuffer = reinterpret_cast<uintptr_t>(packet.send);
+        req.sendTransactionType = kIOI2CSimpleTransactionType;
+    }
+    const auto rc =
+        NVDisplayTopologyController::transfer(adapter, port.connectedDisplay, port.activeSignalFormat, &req);
+    packet.replyBytes = req.replyBytes;
+    packet.status = rc != kIOReturnSuccess;
+    return rc;
+}
+
 IOReturn NVDC::handleStreamGetEDID(void *outBuf, unsigned long *outSize) {
     if (_adapter == nullptr || outBuf == nullptr || outSize == nullptr || *outSize < sizeof(AGDCStreamGetEDID_t)) {
         return kIOReturnBadArgument;
@@ -522,6 +563,17 @@ IOReturn NVDC::vendor_doDeviceAttribute(uint32_t attribute,
             return kIOReturnBadArgument;
         }
         reinterpret_cast<AGDCCallbackCapabilityFlags_t *>(outBuf)->flags = 0;
+        return kIOReturnSuccess;
+    case kAGDCI2CStreamAccess:
+        if (!inBuf || !outBuf || inSize != sizeof(AGDCI2CStreamAccess_t) || capacity != inSize) {
+            return kIOReturnBadArgument;
+        }
+        return transferI2C(_adapter, *reinterpret_cast<AGDCI2CStreamAccess_t *>(request()));
+    case kAGDCI2CCapabilities:
+        if (!outBuf || capacity != sizeof(AGDCI2CCapabilities_t) || (inSize && (!inBuf || inSize != capacity))) {
+            return kIOReturnBadArgument;
+        }
+        *reinterpret_cast<AGDCI2CCapabilities_t *>(outBuf) = AGDCI2CCapabilities_t {0, 8, {1, 1, 128}};
         return kIOReturnSuccess;
     case kAGDCAuxStreamTransfer: {
         const auto *aux = reinterpret_cast<const AGDCAuxStreamTransfer_t *>(inBuf);

@@ -3119,20 +3119,50 @@ IOReturn rmDisplayI2cTransfer(NVRMOpenAdapter *adapter,
     NV0073_CTRL_SPECIFIC_GET_I2C_PORTID_PARAMS portParams {};
     portParams.subDeviceInstance = adapter->rmSubDeviceInstance;
     portParams.displayId = displayId;
-    if (rmControl(adapter->rmClient,
-                  adapter->rmDisplayCommon,
-                  NV0073_CTRL_CMD_SPECIFIC_GET_I2C_PORTID,
-                  &portParams,
-                  sizeof(portParams)) != NV_OK) {
+    const auto portStatus = rmControl(adapter->rmClient,
+                                      adapter->rmDisplayCommon,
+                                      NV0073_CTRL_CMD_SPECIFIC_GET_I2C_PORTID,
+                                      &portParams,
+                                      sizeof(portParams));
+    if (portStatus != NV_OK) {
+#ifdef DEBUG
+        NVRM_DBG("I2C port query status=%x display=%x addr=%x write=%u len=%u",
+                 portStatus,
+                 displayId,
+                 addr8Bit,
+                 isWrite,
+                 length);
+#endif
         return kIOReturnNoDevice;
     }
     const uint32_t rawPort =
         (portParams.ddcPortId != NV0073_CTRL_SPECIFIC_I2C_PORT_NONE) ? portParams.ddcPortId : portParams.commPortId;
     if (rawPort == NV0073_CTRL_SPECIFIC_I2C_PORT_NONE || rawPort > NV402C_CTRL_NUM_I2C_PORTS) {
+#ifdef DEBUG
+        NVRM_DBG("I2C invalid port=%u status=%x display=%x addr=%x write=%u len=%u",
+                 rawPort,
+                 portStatus,
+                 displayId,
+                 addr8Bit,
+                 isWrite,
+                 length);
+#endif
         return kIOReturnNoDevice;
     }
     // NV0073 port IDs are 1-indexed while NV402C port IDs are 0-indexed.
     const NvU8 portId = static_cast<NvU8>(rawPort - 1U);
+    NV402C_CTRL_I2C_GET_PORT_INFO_PARAMS ports {};
+    const NV_STATUS infoStatus =
+        rmControl(adapter->rmClient, adapter->rmI2c, NV402C_CTRL_CMD_I2C_GET_PORT_INFO, &ports, sizeof(ports));
+    const NvU8 portInfo = ports.info[portId];
+    if (infoStatus != NV_OK ||
+        !FLD_TEST_DRF(402C_CTRL, _I2C_GET_PORT_INFO, _IMPLEMENTED, _YES, portInfo) ||
+        !FLD_TEST_DRF(402C_CTRL, _I2C_GET_PORT_INFO, _VALID, _YES, portInfo)) {
+#ifdef DEBUG
+        NVRM_DBG("I2C port query status=%x port=%u portInfo=%x display=%x", infoStatus, portId, portInfo, displayId);
+#endif
+        return kIOReturnNoDevice;
+    }
 
     auto *params =
         static_cast<NV402C_CTRL_I2C_TRANSACTION_PARAMS *>(IOMallocZero(sizeof(NV402C_CTRL_I2C_TRANSACTION_PARAMS)));
@@ -3142,9 +3172,10 @@ IOReturn rmDisplayI2cTransfer(NVRMOpenAdapter *adapter,
 
     params->portId = portId;
     params->deviceAddress = static_cast<NvU16>(addr8Bit & 0xFEU);
-    params->flags = DRF_DEF(402C_CTRL_I2C, _FLAGS, _ADDRESS_MODE, _7BIT) |
-                    DRF_DEF(402C_CTRL_I2C, _FLAGS, _SPEED_MODE, _DEFAULT) |
-                    DRF_DEF(402C_CTRL_I2C, _FLAGS, _TRANSACTION_MODE, _NORMAL);
+    constexpr NvU32 flags = DRF_DEF(402C_CTRL_I2C, _FLAGS, _ADDRESS_MODE, _7BIT) |
+                            DRF_DEF(402C_CTRL_I2C, _FLAGS, _SPEED_MODE, _100KHZ) |
+                            DRF_DEF(402C_CTRL_I2C, _FLAGS, _TRANSACTION_MODE, _NORMAL);
+    params->flags = flags;
 
     if (length == 0U) {
         params->transType = NV402C_CTRL_I2C_TRANSACTION_TYPE_SMBUS_QUICK_RW;
@@ -3167,6 +3198,17 @@ IOReturn rmDisplayI2cTransfer(NVRMOpenAdapter *adapter,
         rmControl(adapter->rmClient, adapter->rmI2c, NV402C_CTRL_CMD_I2C_TRANSACTION, params, sizeof(*params));
     IOFree(params, sizeof(NV402C_CTRL_I2C_TRANSACTION_PARAMS));
     if (st != NV_OK) {
+#ifdef DEBUG
+        NVRM_DBG("I2C status=%x port=%u portInfo=%x flags=%x display=%x addr=%x write=%u len=%u",
+                 st,
+                 portId,
+                 portInfo,
+                 flags,
+                 displayId,
+                 addr8Bit,
+                 isWrite,
+                 length);
+#endif
         return (st == NV_ERR_NOT_SUPPORTED) ? kIOReturnUnsupportedMode : kIOReturnNoDevice;
     }
     return kIOReturnSuccess;
@@ -3241,6 +3283,60 @@ IOReturn rmDisplayDpAuxNative(NVRMOpenAdapter *adapter,
     return kIOReturnSuccess;
 }
 
+// The bulk transfer control cannot issue an address-only probe or hold the bus for a repeated START.
+static IOReturn dpAuxI2cPrefix(NVRMOpenAdapter *adapter,
+                               uint32_t displayId,
+                               uint32_t addr,
+                               bool write,
+                               bool mot,
+                               const uint8_t *data,
+                               uint32_t length) {
+    uint32_t done = 0U;
+    do {
+        NV0073_CTRL_DP_AUXCH_CTRL_PARAMS request {};
+        request.subDeviceInstance = adapter->rmSubDeviceInstance;
+        request.displayId = displayId;
+        request.bAddrOnly = length == 0U;
+        request.cmd = DRF_DEF(0073_CTRL, _DP, _AUXCH_CMD_TYPE, _I2C) |
+                      (mot ? DRF_DEF(0073_CTRL, _DP, _AUXCH_CMD_I2C_MOT, _TRUE)
+                           : DRF_DEF(0073_CTRL, _DP, _AUXCH_CMD_I2C_MOT, _FALSE)) |
+                      (write ? DRF_DEF(0073_CTRL, _DP, _AUXCH_CMD_REQ_TYPE, _WRITE)
+                             : DRF_DEF(0073_CTRL, _DP, _AUXCH_CMD_REQ_TYPE, _READ));
+        request.addr = addr;
+        const uint32_t n = length - done < sizeof(request.data) ? length - done : sizeof(request.data);
+        if (n) {
+            request.size = n - 1U;
+            memcpy(request.data, data + done, n);
+        }
+        for (uint32_t attempt = 1U;; ++attempt) {
+            // RM replaces the zero-based request size with the number of bytes transferred.
+            auto params = request;
+            const auto status = rmControl(
+                adapter->rmClient, adapter->rmDisplayCommon, NV0073_CTRL_CMD_DP_AUXCH_CTRL, &params, sizeof(params));
+            if (status == NV_OK && params.replyType == NV0073_CTRL_DP_AUXCH_REPLYTYPE_ACK && (!n || params.size == n)) {
+                break;
+            }
+            const bool deferred = status == NV_OK && (params.replyType == NV0073_CTRL_DP_AUXCH_REPLYTYPE_DEFER ||
+                                                      params.replyType == NV0073_CTRL_DP_AUXCH_REPLYTYPE_I2CDEFER);
+            if (attempt == 16U || (!deferred && status != NV_ERR_TIMEOUT_RETRY)) {
+#ifdef DEBUG
+                NVRM_DBG("AUX prefix status=%x reply=%x display=%x addr=%x write=%u len=%u",
+                         status,
+                         params.replyType,
+                         displayId,
+                         addr,
+                         write,
+                         n);
+#endif
+                return kIOReturnNoDevice;
+            }
+            IOSleep(1);
+        }
+        done += n;
+    } while (done < length);
+    return kIOReturnSuccess;
+}
+
 IOReturn rmDisplayDpAuxI2c(NVRMOpenAdapter *adapter,
                            uint32_t displayId,
                            uint32_t i2cAddr7Bit,
@@ -3256,93 +3352,55 @@ IOReturn rmDisplayDpAuxI2c(NVRMOpenAdapter *adapter,
         __atomic_load_n(&adapter->suspended, __ATOMIC_ACQUIRE)) {
         return kIOReturnNotReady;
     }
-    const uint32_t totalLen = *inOutLength;
-    if (totalLen > 0U && buffer == nullptr) {
+    const uint32_t length = *inOutLength;
+    if (i2cAddr7Bit > 0x7FU ||
+        length > NV0073_CTRL_DP_AUXCH_I2C_TRANSFER_MAX_DATA_SIZE ||
+        (length && !buffer) ||
+        (middleOfTransaction && !isWrite)) {
         return kIOReturnBadArgument;
     }
-
-    if (totalLen == 0U) {
-        NV0073_CTRL_DP_AUXCH_CTRL_PARAMS params {};
-        params.subDeviceInstance = adapter->rmSubDeviceInstance;
-        params.displayId = displayId;
-        params.bAddrOnly = NV_TRUE;
-        params.cmd = DRF_DEF(0073_CTRL, _DP, _AUXCH_CMD_TYPE, _I2C) |
-                     (middleOfTransaction ? DRF_DEF(0073_CTRL, _DP, _AUXCH_CMD_I2C_MOT, _TRUE)
-                                          : DRF_DEF(0073_CTRL, _DP, _AUXCH_CMD_I2C_MOT, _FALSE)) |
-                     (isWrite ? DRF_DEF(0073_CTRL, _DP, _AUXCH_CMD_REQ_TYPE, _WRITE)
-                              : DRF_DEF(0073_CTRL, _DP, _AUXCH_CMD_REQ_TYPE, _READ));
-        params.addr = i2cAddr7Bit & 0x7FU;
-        params.size = 0U;
-        const NV_STATUS st = rmControl(
-            adapter->rmClient, adapter->rmDisplayCommon, NV0073_CTRL_CMD_DP_AUXCH_CTRL, &params, sizeof(params));
-        return (st == NV_OK && params.replyType == NV0073_CTRL_DP_AUXCH_REPLYTYPE_ACK) ? kIOReturnSuccess
-                                                                                       : kIOReturnNoDevice;
+    *inOutLength = 0U;
+    if (!length || middleOfTransaction) {
+        const auto rc = dpAuxI2cPrefix(adapter, displayId, i2cAddr7Bit, isWrite, middleOfTransaction, buffer, length);
+        if (rc == kIOReturnSuccess) {
+            *inOutLength = length;
+        }
+        return rc;
     }
 
-    uint32_t done = 0U;
-    while (done < totalLen) {
-        const uint32_t chunk = ((totalLen - done) > NV0073_CTRL_DP_AUXCH_MAX_DATA_SIZE)
-                                   ? NV0073_CTRL_DP_AUXCH_MAX_DATA_SIZE
-                                   : (totalLen - done);
-        const bool isLastChunk = (done + chunk >= totalLen);
-        const bool setMot = middleOfTransaction || !isLastChunk;
-        bool chunkOk = false;
-        bool shortReadDone = false;
-        uint32_t xferred = 0U;
-
-        for (uint32_t attempt = 0; attempt < 16U; ++attempt) {
-            NV0073_CTRL_DP_AUXCH_CTRL_PARAMS params {};
-            params.subDeviceInstance = adapter->rmSubDeviceInstance;
-            params.displayId = displayId;
-            params.bAddrOnly = NV_FALSE;
-            params.cmd = DRF_DEF(0073_CTRL, _DP, _AUXCH_CMD_TYPE, _I2C) |
-                         (setMot ? DRF_DEF(0073_CTRL, _DP, _AUXCH_CMD_I2C_MOT, _TRUE)
-                                 : DRF_DEF(0073_CTRL, _DP, _AUXCH_CMD_I2C_MOT, _FALSE)) |
-                         (isWrite ? DRF_DEF(0073_CTRL, _DP, _AUXCH_CMD_REQ_TYPE, _WRITE)
-                                  : DRF_DEF(0073_CTRL, _DP, _AUXCH_CMD_REQ_TYPE, _READ));
-            params.addr = i2cAddr7Bit & 0x7FU;
-            params.size = chunk - 1U;
-            if (isWrite) {
-                memcpy(params.data, buffer + done, chunk);
-            }
-            const NV_STATUS st = rmControl(
-                adapter->rmClient, adapter->rmDisplayCommon, NV0073_CTRL_CMD_DP_AUXCH_CTRL, &params, sizeof(params));
-            if (st == NV_OK && params.replyType == NV0073_CTRL_DP_AUXCH_REPLYTYPE_ACK) {
-                xferred = (params.size <= chunk) ? params.size : chunk;
-                if (!isWrite && xferred > 0U) {
-                    memcpy(buffer + done, params.data, xferred);
-                }
-                if (xferred > 0U) {
-                    chunkOk = true;
-                } else if (!isWrite && done > 0U) {
-                    shortReadDone = true;
-                }
-                break;
-            }
-            if (!isWrite && done > 0U && params.replyType == NV0073_CTRL_DP_AUXCH_REPLYTYPE_I2CNACK) {
-                // Variable-length DDC/CI reads terminate with I2CNACK once the packet ends.
-                shortReadDone = true;
-                break;
-            }
-            if (params.replyType == NV0073_CTRL_DP_AUXCH_REPLYTYPE_DEFER ||
-                params.replyType == NV0073_CTRL_DP_AUXCH_REPLYTYPE_I2CDEFER ||
-                st == NV_ERR_TIMEOUT_RETRY) {
-                IOSleep(1);
-                continue;
-            }
-            break;
-        }
-        if (shortReadDone) {
-            *inOutLength = done;
-            return kIOReturnSuccess;
-        }
-        if (!chunkOk) {
-            *inOutLength = done;
-            return kIOReturnNoDevice;
-        }
-        done += xferred;
+    NV0073_CTRL_DP_AUXCH_I2C_TRANSFER_CTRL_PARAMS params {};
+    params.subDeviceInstance = adapter->rmSubDeviceInstance;
+    params.displayId = displayId;
+    params.addr = i2cAddr7Bit;
+    params.size = length;
+    params.bWrite = isWrite;
+    if (isWrite) {
+        memcpy(params.data, buffer, length);
     }
-    *inOutLength = done;
+    const auto status = rmControl(adapter->rmClient,
+                                  adapter->rmDisplayCommon,
+                                  NV0073_CTRL_CMD_DP_AUXCH_I2C_TRANSFER_CTRL,
+                                  &params,
+                                  sizeof(params));
+    if (status != NV_OK || !params.size || params.size > length || (isWrite && params.size != length)) {
+#ifdef DEBUG
+        NVRM_DBG("AUX I2C status=%x display=%x addr=%x write=%u len=%u transferred=%u",
+                 status,
+                 displayId,
+                 i2cAddr7Bit,
+                 isWrite,
+                 length,
+                 params.size);
+#endif
+        if (status == NV_OK) {
+            return kIOReturnIOError;
+        }
+        return status == NV_ERR_NOT_SUPPORTED ? kIOReturnUnsupportedMode : kIOReturnNoDevice;
+    }
+    if (!isWrite) {
+        memcpy(buffer, params.data, params.size);
+    }
+    *inOutLength = params.size;
     return kIOReturnSuccess;
 }
 

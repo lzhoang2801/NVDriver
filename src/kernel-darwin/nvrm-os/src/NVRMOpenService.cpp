@@ -653,6 +653,11 @@ IOReturn suspendAdapter(NVRMOpenAdapter *adapter) {
         __atomic_store_n(&adapter->suspended, true, __ATOMIC_RELEASE);
     }
 
+    // Drain any in-flight userspace I2C/AUX exchange before entering standby.
+    {
+        NVScopedLock bus(adapter->displayI2cLock);
+    }
+
     // Drain any in-flight on-demand telemetry RPC before entering standby.
     {
         NVScopedLock telGuard(adapter->rmTelemetryLock);
@@ -1034,6 +1039,7 @@ bool NVRMOpen::start(IOService *provider) {
     _adapter->mmapLock = IOLockAlloc();
     _adapter->displayFlipLock = IOLockAlloc();
     _adapter->displayTopologyLock = IOLockAlloc();
+    _adapter->displayI2cLock = IOLockAlloc();
     _adapter->backlightLock = IOLockAlloc();
     _displayStartLock = IOLockAlloc();
     _adapter->rmTelemetryLock = IOLockAlloc();
@@ -1048,6 +1054,7 @@ bool NVRMOpen::start(IOService *provider) {
         _adapter->mmapLock == nullptr ||
         _adapter->displayFlipLock == nullptr ||
         _adapter->displayTopologyLock == nullptr ||
+        _adapter->displayI2cLock == nullptr ||
         _adapter->backlightLock == nullptr ||
         _displayStartLock == nullptr ||
         _adapter->rmTelemetryLock == nullptr ||
@@ -1238,6 +1245,10 @@ void NVRMOpen::teardown() {
         if (_adapter->backlightLock) {
             IOLockFree(_adapter->backlightLock);
             _adapter->backlightLock = nullptr;
+        }
+        if (_adapter->displayI2cLock) {
+            IOLockFree(_adapter->displayI2cLock);
+            _adapter->displayI2cLock = nullptr;
         }
         if (_adapter->displayTopologyLock != nullptr) {
             IOLockFree(_adapter->displayTopologyLock);

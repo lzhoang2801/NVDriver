@@ -12,6 +12,8 @@
 #include <libkern/c++/OSNumber.h>
 
 #include "NVRMOpen/NVDisplayFramebuffer.hpp"
+#include <ctrl/ctrl0073/ctrl0073dp.h>
+#include <ctrl/ctrl402c.h>
 
 struct NVProbeTopologyScratch {
     struct NvKmsKapiDynamicDisplayParams dyn;
@@ -474,20 +476,11 @@ static void sleepMinReplyDelay(uint64_t delay) {
     }
 }
 
-static IOReturn completeRequest(IOI2CRequest *request, IOReturn rc) {
-    request->result = rc;
-    if (rc == kIOReturnSuccess && request->completion != nullptr) {
-        request->completion(request);
-    }
-    return rc;
-}
-
-IOReturn NVDisplayTopologyController::transfer(NVRMOpenAdapter *adapter,
-                                               NvKmsKapiDisplay dpy,
-                                               NvKmsConnectorSignalFormat sigFmt,
-                                               IOI2CRequest *request) {
+static IOReturn transferLocked(NVRMOpenAdapter *adapter,
+                               NvKmsKapiDisplay dpy,
+                               NvKmsConnectorSignalFormat sigFmt,
+                               IOI2CRequest *request) {
     if (!dpy) {
-        request->result = kIOReturnNoDevice;
         return kIOReturnNoDevice;
     }
     const bool isDp = (sigFmt == NVKMS_CONNECTOR_SIGNAL_FORMAT_DP);
@@ -500,7 +493,6 @@ IOReturn NVDisplayTopologyController::transfer(NVRMOpenAdapter *adapter,
     if (request->sendTransactionType == kIOI2CDisplayPortNativeTransactionType ||
         request->replyTransactionType == kIOI2CDisplayPortNativeTransactionType) {
         if (!isDp) {
-            request->result = kIOReturnUnsupportedMode;
             return kIOReturnUnsupportedMode;
         }
         if (request->sendTransactionType == kIOI2CDisplayPortNativeTransactionType && request->sendBytes > 0U) {
@@ -515,32 +507,42 @@ IOReturn NVDisplayTopologyController::transfer(NVRMOpenAdapter *adapter,
             rc = NVRMOpenRegistry::rmDisplayDpAuxNative(adapter, dpy, request->replyAddress, false, replyPtr, &len);
             request->replyBytes = len;
         }
-        return completeRequest(request, rc);
+        return rc;
     }
 
-    // Copy send payload if sendBuffer and replyBuffer overlap so write phase does not corrupt read phase.
+    const bool send = request->sendTransactionType != kIOI2CNoTransactionType;
+    const bool reply = request->replyTransactionType != kIOI2CNoTransactionType;
+    const uint32_t prefix = isDp && useSubAddr && send ? 1U : 0U;
+    if ((send && request->sendBytes && !sendPtr) || (reply && request->replyBytes && !replyPtr)) {
+        return kIOReturnBadArgument;
+    }
+    const uint32_t limit = isDp ? NV0073_CTRL_DP_AUXCH_I2C_TRANSFER_MAX_DATA_SIZE : NV402C_CTRL_I2C_MESSAGE_LENGTH_MAX;
+    if ((send && (request->sendAddress > 0xFFU || request->sendBytes > limit - prefix)) ||
+        (reply && (request->replyAddress > 0xFFU || request->replyBytes > limit))) {
+        return kIOReturnBadArgument;
+    }
+
+    // IOI2C may share the send and reply buffers. Stage an AUX subaddress in the same write as its data.
+    const auto from = reinterpret_cast<uintptr_t>(sendPtr);
+    const auto to = reinterpret_cast<uintptr_t>(replyPtr);
+    const bool overlap = send &&
+                         reply &&
+                         request->sendBytes &&
+                         request->replyBytes &&
+                         (from <= to ? to - from < request->sendBytes : from - to < request->replyBytes);
     uint8_t *sendStage = sendPtr;
     uint32_t sendStageSize = 0U;
-    if (request->sendTransactionType != kIOI2CNoTransactionType &&
-        request->replyTransactionType != kIOI2CNoTransactionType &&
-        sendPtr != nullptr &&
-        replyPtr != nullptr &&
-        request->sendBytes > 0U &&
-        request->replyBytes > 0U &&
-        request->sendBytes <= 4096U) {
-        const uintptr_t sendStart = reinterpret_cast<uintptr_t>(sendPtr);
-        const uintptr_t replyStart = reinterpret_cast<uintptr_t>(replyPtr);
-        const bool rangesOverlap = (sendStart <= replyStart)
-                                       ? ((replyStart - sendStart) < static_cast<uintptr_t>(request->sendBytes))
-                                       : ((sendStart - replyStart) < static_cast<uintptr_t>(request->replyBytes));
-        if (rangesOverlap) {
-            sendStage = static_cast<uint8_t *>(IOMalloc(request->sendBytes));
-            if (sendStage == nullptr) {
-                request->result = kIOReturnNoMemory;
-                return kIOReturnNoMemory;
-            }
-            memcpy(sendStage, sendPtr, request->sendBytes);
-            sendStageSize = request->sendBytes;
+    if (prefix || overlap) {
+        sendStageSize = request->sendBytes + prefix;
+        sendStage = static_cast<uint8_t *>(IOMalloc(sendStageSize));
+        if (!sendStage) {
+            return kIOReturnNoMemory;
+        }
+        if (prefix) {
+            sendStage[0] = request->sendSubAddress;
+        }
+        if (request->sendBytes) {
+            memcpy(sendStage + prefix, sendPtr, request->sendBytes);
         }
     }
 
@@ -548,26 +550,16 @@ IOReturn NVDisplayTopologyController::transfer(NVRMOpenAdapter *adapter,
                           (request->replyTransactionType == kIOI2CCombinedTransactionType);
 
     if (isDp) {
-        // I2C-over-AUX uses 7-bit slave address (macOS IOI2CRequest stores 8-bit shifted address).
-        if (request->sendTransactionType != kIOI2CNoTransactionType) {
-            const uint32_t addr7 = (request->sendAddress >> 1) & 0x7FU;
-            const bool mot = combined && (request->replyTransactionType != kIOI2CNoTransactionType);
-            if (useSubAddr) {
-                uint8_t sub = request->sendSubAddress;
-                uint32_t one = 1U;
-                rc = NVRMOpenRegistry::rmDisplayDpAuxI2c(
-                    adapter, dpy, addr7, true, (request->sendBytes > 0U) || mot, &sub, &one);
-            }
-            if (rc == kIOReturnSuccess && (request->sendBytes > 0U || !useSubAddr)) {
-                uint32_t len = request->sendBytes;
-                rc = NVRMOpenRegistry::rmDisplayDpAuxI2c(adapter, dpy, addr7, true, mot, sendStage, &len);
-                request->sendBytes = len;
-            }
+        if (send) {
+            uint32_t len = request->sendBytes + prefix;
+            rc = NVRMOpenRegistry::rmDisplayDpAuxI2c(
+                adapter, dpy, request->sendAddress >> 1, true, combined && reply, sendStage, &len);
+            request->sendBytes = len >= prefix ? len - prefix : 0U;
         }
-        if (rc == kIOReturnSuccess && request->replyTransactionType != kIOI2CNoTransactionType) {
+        if (rc == kIOReturnSuccess && reply) {
             sleepMinReplyDelay(request->minReplyDelay);
-            const uint32_t addr7 = (request->replyAddress >> 1) & 0x7FU;
-            if (useSubAddr && request->sendTransactionType == kIOI2CNoTransactionType) {
+            const uint32_t addr7 = request->replyAddress >> 1;
+            if (useSubAddr && !send) {
                 uint8_t sub = request->replySubAddress;
                 uint32_t one = 1U;
                 rc = NVRMOpenRegistry::rmDisplayDpAuxI2c(adapter, dpy, addr7, true, true, &sub, &one);
@@ -581,8 +573,8 @@ IOReturn NVDisplayTopologyController::transfer(NVRMOpenAdapter *adapter,
     } else {
         // Native HDMI/TMDS I2C via NV40_I2C.
         if (combined &&
-            request->sendTransactionType != kIOI2CNoTransactionType &&
-            request->replyTransactionType != kIOI2CNoTransactionType &&
+            send &&
+            reply &&
             request->sendBytes == 1U &&
             sendStage != nullptr &&
             (request->sendAddress & 0xFEU) == (request->replyAddress & 0xFEU)) {
@@ -595,7 +587,7 @@ IOReturn NVDisplayTopologyController::transfer(NVRMOpenAdapter *adapter,
                                                         replyPtr,
                                                         request->replyBytes);
         } else {
-            if (request->sendTransactionType != kIOI2CNoTransactionType) {
+            if (send) {
                 rc = NVRMOpenRegistry::rmDisplayI2cTransfer(adapter,
                                                             dpy,
                                                             static_cast<uint8_t>(request->sendAddress & 0xFEU),
@@ -605,17 +597,16 @@ IOReturn NVDisplayTopologyController::transfer(NVRMOpenAdapter *adapter,
                                                             sendStage,
                                                             request->sendBytes);
             }
-            if (rc == kIOReturnSuccess && request->replyTransactionType != kIOI2CNoTransactionType) {
+            if (rc == kIOReturnSuccess && reply) {
                 sleepMinReplyDelay(request->minReplyDelay);
-                rc = NVRMOpenRegistry::rmDisplayI2cTransfer(
-                    adapter,
-                    dpy,
-                    static_cast<uint8_t>(request->replyAddress & 0xFEU),
-                    useSubAddr && (request->sendTransactionType == kIOI2CNoTransactionType),
-                    request->replySubAddress,
-                    false,
-                    replyPtr,
-                    request->replyBytes);
+                rc = NVRMOpenRegistry::rmDisplayI2cTransfer(adapter,
+                                                            dpy,
+                                                            static_cast<uint8_t>(request->replyAddress & 0xFEU),
+                                                            useSubAddr && !send,
+                                                            request->replySubAddress,
+                                                            false,
+                                                            replyPtr,
+                                                            request->replyBytes);
             }
         }
     }
@@ -634,5 +625,22 @@ IOReturn NVDisplayTopologyController::transfer(NVRMOpenAdapter *adapter,
         }
     }
 
-    return completeRequest(request, rc);
+    return rc;
+}
+
+IOReturn NVDisplayTopologyController::transfer(NVRMOpenAdapter *adapter,
+                                               NvKmsKapiDisplay dpy,
+                                               NvKmsConnectorSignalFormat sigFmt,
+                                               IOI2CRequest *request) {
+    NVScopedLock bus(adapter->displayI2cLock);
+    IOReturn rc = kIOReturnNotReady;
+    if (!__atomic_load_n(&adapter->suspended, __ATOMIC_ACQUIRE)) {
+        rc = transferLocked(adapter, dpy, sigFmt, request);
+    }
+    bus.unlock();
+    request->result = rc;
+    if (rc == kIOReturnSuccess && request->completion) {
+        request->completion(request);
+    }
+    return rc;
 }

@@ -756,6 +756,7 @@ struct NVRMOpenAdapter {
     IOLock *mmapLock;
     IOLock *displayFlipLock;
     IOLock *displayTopologyLock;
+    IOLock *displayI2cLock;
     NVRMPmHookFn preSuspendHook;
     NVRMPmHookFn postResumeHook;
     void *pmHookContext;

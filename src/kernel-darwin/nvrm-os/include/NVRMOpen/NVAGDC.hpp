@@ -72,6 +72,8 @@ enum : uint32_t {
     kAGDCVrrCapability = 0x0979U,
     kAGDCGPUCapability = 0x0980U,
     kAGDCStreamAssociate = 0x0981U,
+    kAGDCI2CStreamAccess = 0x0983U,
+    kAGDCI2CCapabilities = 0x0984U,
     kAGDCAuxStreamTransfer = 0x0985U,
     kAGDCStreamGetEDID = 0x0986U,
     kAGDCStreamState = 0x0987U,
@@ -236,6 +238,25 @@ struct __attribute__((packed)) AGDCStreamAssociate_t {
     AGDCStreamAddress_t addr;
 };
 static_assert(sizeof(AGDCStreamAssociate_t) == 0x0c, "AGDCStreamAssociate_t size mismatch");
+
+struct __attribute__((packed)) AGDCI2CStreamAccess_t {
+    AGDCStreamAddress_t addr;
+    uint16_t address;
+    uint8_t reserved[6];
+    uint16_t sendBytes;
+    uint8_t send[256];
+    uint16_t replyBytes;
+    uint8_t reply[256];
+    uint16_t status;
+};
+static_assert(sizeof(AGDCI2CStreamAccess_t) == 0x216);
+
+struct __attribute__((packed)) AGDCI2CCapabilities_t {
+    uint64_t reserved;
+    uint16_t addressBits;
+    uint16_t limits[3];
+};
+static_assert(sizeof(AGDCI2CCapabilities_t) == 0x10);
 
 struct __attribute__((packed)) AGDCAuxStreamTransfer_t {
     AGDCStreamAddress_t addr;
