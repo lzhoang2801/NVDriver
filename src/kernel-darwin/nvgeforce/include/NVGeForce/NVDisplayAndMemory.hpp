@@ -375,6 +375,8 @@ public:
     uint32_t getHeight() const { return _height; }
     uint32_t getPitch() const { return _pitch; }
     uint32_t getLinearPitch() const;
+    bool resolveDisplayPixelFormat(uint32_t *outFmt) const;
+    IOAccelMemory *preparedMemory() const;
     NVVidMemory *retainDisplayMemory();
     bool pinForDisplay(NVVidMemory *memory);
     void unpinForDisplay(NVVidMemory *memory);

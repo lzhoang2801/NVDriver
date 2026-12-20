@@ -1892,6 +1892,23 @@ uint32_t NVResource::getLinearPitch() const {
     return _pitch;
 }
 
+bool NVResource::resolveDisplayPixelFormat(uint32_t *outFmt) const {
+    if (outFmt == nullptr) {
+        return false;
+    }
+    if (_framebuffer) {
+        *outFmt = _framebufferFormat;
+        return true;
+    }
+    const auto *surface = accelDevCacheSurface(this);
+    return surface && translateIOSurfacePixelFormat(surface->getPixelFormat(), outFmt);
+}
+
+IOAccelMemory *NVResource::preparedMemory() const {
+    auto *memory = accelResMemory(this);
+    return memory ? memory : accelResSysMemory(this);
+}
+
 bool NVResource::initSurfaceBuffer(IOAccelSurface *surface,
                                    unsigned int width,
                                    unsigned int height,

@@ -3584,160 +3584,143 @@ bool NVAccelerator::submitSwapCopy(IOAccelEvent *ev, IOAccelResource2 *src, IOAc
     if (src == nullptr || dst == nullptr || _pagingChannel == nullptr || _eventMachine == nullptr) {
         return false;
     }
-    if (!src->prepare()) {
-        return false;
-    }
-    if (!dst->prepare()) {
-        src->complete();
-        return false;
-    }
+    struct SwapBuffer {
+        NVRMOpenAdapter *adapter;
+        IOAccelResource2 *prepared = nullptr;
+        NVResource *storage = nullptr;
+        NVResource *wrapper = nullptr;
+        IOAccelMemory *memory = nullptr;
+        NVRMMemoryHandle *vid = nullptr;
+        uint32_t format = 0U;
 
-    IOAccelResource2 *srcStore = NVResource::resolveStorageResource(src);
-    IOAccelResource2 *dstStore = NVResource::resolveStorageResource(dst);
-    auto *srcRes = OSDynamicCast(NVResource, srcStore);
-    auto *dstRes = OSDynamicCast(NVResource, dstStore);
-    if (srcRes == nullptr || dstRes == nullptr) {
-        dst->complete();
-        src->complete();
-        return false;
-    }
-
-    auto resolveActiveMem = [](NVResource *res, IOAccelMemory **outMem, NVRMMemoryHandle **outVidRm) -> bool {
-        const auto *raw = reinterpret_cast<const uint8_t *>(res);
-        IOAccelMemory *mem = *reinterpret_cast<IOAccelMemory *const *>(raw + 0x88U);
-        if (mem == nullptr) {
-            mem = *reinterpret_cast<IOAccelSysMemory *const *>(raw + 0x80U);
-        }
-        if (mem == nullptr) {
-            return false;
-        }
-        NVRMMemoryHandle *vidRm = nullptr;
-        if (auto *vid = OSDynamicCast(NVVidMemory, mem)) {
-            vidRm = vid->retainRmMemory();
-            if (vidRm == nullptr) {
+        bool prepare(IOAccelResource2 *resource) {
+            if (!resource->prepare()) {
                 return false;
             }
+            prepared = resource;
+            storage = OSDynamicCast(NVResource, NVResource::resolveStorageResource(resource));
+            if (!storage || !storage->resolveDisplayPixelFormat(&format)) {
+                return false;
+            }
+            if (resource != storage) {
+                wrapper = OSDynamicCast(NVResource, resource);
+            }
+            memory = storage->preparedMemory();
+            if (auto *vram = OSDynamicCast(NVVidMemory, memory)) {
+                vid = vram->retainRmMemory();
+                return vid != nullptr;
+            }
+            return memory != nullptr;
         }
-        *outMem = mem;
-        *outVidRm = vidRm;
-        return true;
+
+        ~SwapBuffer() {
+            if (vid) {
+                nvrm_kpi_release_memory(adapter, vid);
+            }
+            if (prepared) {
+                prepared->complete();
+            }
+        }
+
+        void gather(NVEventMachine *events, IOAccelEvent *wait) const {
+            IOAccelEvent pending {};
+            storage->gatherResourceEvents(&pending);
+            events->mergeEvent(&pending, wait);
+            if (wrapper) {
+                wrapper->gatherResourceEvents(&pending);
+                events->mergeEvent(&pending, wait);
+            }
+        }
+
+        void record(const IOAccelEvent *event) const {
+            storage->recordPagingEventOnResource(event);
+            if (wrapper) {
+                wrapper->recordPagingEventOnResource(event);
+            }
+        }
     };
 
-    IOAccelMemory *srcMem = nullptr;
-    IOAccelMemory *dstMem = nullptr;
-    NVRMMemoryHandle *srcVidRm = nullptr;
-    NVRMMemoryHandle *dstVidRm = nullptr;
-    if (!resolveActiveMem(srcRes, &srcMem, &srcVidRm) || !resolveActiveMem(dstRes, &dstMem, &dstVidRm)) {
-        if (srcVidRm != nullptr) {
-            nvrm_kpi_release_memory(_rmAdapter, srcVidRm);
-        }
-        if (dstVidRm != nullptr) {
-            nvrm_kpi_release_memory(_rmAdapter, dstVidRm);
-        }
-        dst->complete();
-        src->complete();
+    SwapBuffer from {_rmAdapter};
+    SwapBuffer to {_rmAdapter};
+    if (!from.prepare(src) || !to.prepare(dst) || from.format != to.format) {
+        return false;
+    }
+
+    const uint32_t width = from.storage->getWidth();
+    const uint32_t height = from.storage->getHeight();
+    if (!width || !height || width != to.storage->getWidth() || height != to.storage->getHeight()) {
+        return false;
+    }
+
+    const uint32_t bpp = from.format == NVRM_DISPLAY_FMT_RF16GF16BF16AF16 ? 8U : 4U;
+    const uint64_t lineBytes = static_cast<uint64_t>(width) * bpp;
+    const bool linearToTiled = to.storage->hasLinearShadow();
+    const auto &linear = linearToTiled ? from : to;
+    const auto &other = linearToTiled ? to : from;
+    const uint32_t pitch = linear.storage->getLinearPitch();
+    const uint64_t bytes = static_cast<uint64_t>(pitch) * height;
+    if (linear.storage->hasLinearShadow() || pitch < lineBytes || bytes > linear.memory->getLength()) {
         return false;
     }
 
     IOAccelEvent waitEv {};
-    IOAccelEvent tmpEv {};
     IOAccelEvent swapEv {};
     _eventMachine->initEvent(&waitEv);
     _eventMachine->initEvent(&swapEv);
-    srcRes->gatherResourceEvents(&tmpEv);
-    _eventMachine->mergeEvent(&tmpEv, &waitEv);
-    dstRes->gatherResourceEvents(&tmpEv);
-    _eventMachine->mergeEvent(&tmpEv, &waitEv);
-    if (auto *srcWrap = OSDynamicCast(NVResource, src)) {
-        if (srcWrap != srcRes) {
-            srcWrap->gatherResourceEvents(&tmpEv);
-            _eventMachine->mergeEvent(&tmpEv, &waitEv);
-        }
-    }
-    if (auto *dstWrap = OSDynamicCast(NVResource, dst)) {
-        if (dstWrap != dstRes) {
-            dstWrap->gatherResourceEvents(&tmpEv);
-            _eventMachine->mergeEvent(&tmpEv, &waitEv);
-        }
-    }
+    from.gather(_eventMachine, &waitEv);
+    to.gather(_eventMachine, &waitEv);
 
-    const NVTexLinearShadowInfo *srcLs = srcRes->getLinearShadowInfo();
-    const NVTexLinearShadowInfo *dstLs = dstRes->getLinearShadowInfo();
-    bool ok = false;
-    if (srcLs != nullptr && dstLs == nullptr) {
-        const NVTexLinearLevelInfo &lv = srcLs->levels[0];
+    if (const auto *shadow = other.storage->getLinearShadowInfo()) {
+        const auto &level = shadow->levels[0];
+        if (shadow->bpp != bpp ||
+            level.widthEl != width ||
+            level.heightEl != height ||
+            level.depthEl != 1U ||
+            level.tiledRowStrideBytes < lineBytes ||
+            level.yLog2 > 5U) {
+            return false;
+        }
+        const uint32_t rows = 8U << level.yLog2;
+        const uint64_t tiledBytes =
+            static_cast<uint64_t>(level.tiledRowStrideBytes) * ((height + rows - 1U) & ~(rows - 1U));
+        const uint64_t length = other.memory->getLength();
+        if (level.tiledOffsetBytes > length || tiledBytes > length - level.tiledOffsetBytes) {
+            return false;
+        }
+
         NVPagingTexBlitDesc blit {};
-        blit.linearOffsetBytes = 0;
-        blit.tiledOffsetBytes = lv.tiledOffsetBytes;
-        blit.linearRowPitch = (dstRes->getLinearPitch() >= static_cast<uint32_t>(lv.widthEl) * srcLs->bpp)
-                                  ? dstRes->getLinearPitch()
-                                  : lv.linearRowPitch;
-        blit.tiledRowPitch = lv.tiledRowStrideBytes;
-        blit.lineBytes = static_cast<uint32_t>(lv.widthEl) * srcLs->bpp;
-        blit.heightEl = lv.heightEl;
-        blit.tiledFullWidthBytes = lv.tiledRowStrideBytes;
-        blit.tiledFullHeightEl = lv.heightEl;
-        blit.tiledDepthEl = (lv.depthEl > 0U) ? lv.depthEl : 1U;
-        blit.yLog2 = lv.yLog2;
-        blit.zLog2 = lv.zLog2;
-        blit.blackwellGobKind = lv.blackwellGobKind;
-        blit.linearToTiled = 0U;
-        ok = submitPagingCopyTexture(dstMem, srcMem, srcVidRm, &blit, 1U, false, &waitEv, &swapEv, dstVidRm);
-    } else if (srcLs == nullptr && dstLs != nullptr) {
-        const NVTexLinearLevelInfo &lv = dstLs->levels[0];
-        NVPagingTexBlitDesc blit {};
-        blit.linearOffsetBytes = 0;
-        blit.tiledOffsetBytes = lv.tiledOffsetBytes;
-        blit.linearRowPitch = (srcRes->getLinearPitch() >= static_cast<uint32_t>(lv.widthEl) * dstLs->bpp)
-                                  ? srcRes->getLinearPitch()
-                                  : lv.linearRowPitch;
-        blit.tiledRowPitch = lv.tiledRowStrideBytes;
-        blit.lineBytes = static_cast<uint32_t>(lv.widthEl) * dstLs->bpp;
-        blit.heightEl = lv.heightEl;
-        blit.tiledFullWidthBytes = lv.tiledRowStrideBytes;
-        blit.tiledFullHeightEl = lv.heightEl;
-        blit.tiledDepthEl = (lv.depthEl > 0U) ? lv.depthEl : 1U;
-        blit.yLog2 = lv.yLog2;
-        blit.zLog2 = lv.zLog2;
-        blit.blackwellGobKind = lv.blackwellGobKind;
-        blit.linearToTiled = 1U;
-        ok = submitPagingCopyTexture(srcMem, dstMem, dstVidRm, &blit, 1U, true, &waitEv, &swapEv, srcVidRm);
+        blit.tiledOffsetBytes = level.tiledOffsetBytes;
+        blit.linearRowPitch = pitch;
+        blit.tiledRowPitch = level.tiledRowStrideBytes;
+        blit.lineBytes = static_cast<uint32_t>(lineBytes);
+        blit.heightEl = height;
+        blit.tiledFullWidthBytes = level.tiledRowStrideBytes;
+        blit.tiledFullHeightEl = height;
+        blit.tiledDepthEl = level.depthEl;
+        blit.yLog2 = level.yLog2;
+        blit.zLog2 = level.zLog2;
+        blit.blackwellGobKind = level.blackwellGobKind;
+        blit.linearToTiled = linearToTiled;
+        if (!submitPagingCopyTexture(
+                linear.memory, other.memory, other.vid, &blit, 1U, linearToTiled, &waitEv, &swapEv, linear.vid)) {
+            return false;
+        }
     } else {
-        const uint64_t srcLen = srcMem->getLength();
-        const uint64_t dstLen = dstMem->getLength();
-        const uint64_t copyLen = (srcLen < dstLen) ? srcLen : dstLen;
-        if (copyLen > 0) {
-            ok = submitPagingCopyLinear(srcMem, srcVidRm, 0, dstMem, dstVidRm, 0, copyLen, &waitEv, &swapEv);
+        if (pitch != from.storage->getLinearPitch() ||
+            bytes > from.memory->getLength() ||
+            !submitPagingCopyLinear(from.memory, from.vid, 0, to.memory, to.vid, 0, bytes, &waitEv, &swapEv)) {
+            return false;
         }
     }
 
-    if (ok) {
-        srcRes->recordPagingEventOnResource(&swapEv);
-        dstRes->recordPagingEventOnResource(&swapEv);
-        if (auto *srcWrap = OSDynamicCast(NVResource, src)) {
-            if (srcWrap != srcRes)
-                srcWrap->recordPagingEventOnResource(&swapEv);
-        }
-        if (auto *dstWrap = OSDynamicCast(NVResource, dst)) {
-            if (dstWrap != dstRes)
-                dstWrap->recordPagingEventOnResource(&swapEv);
-        }
-        if (ev != nullptr) {
-            _eventMachine->mergeEvent(&swapEv, ev);
-        }
-        dst->dirtyLevel(0U, 0U);
-        dstRes->markGpuVidWrite();
+    from.record(&swapEv);
+    to.record(&swapEv);
+    if (ev) {
+        _eventMachine->mergeEvent(&swapEv, ev);
     }
-
-    if (srcVidRm != nullptr) {
-        nvrm_kpi_release_memory(_rmAdapter, srcVidRm);
-    }
-    if (dstVidRm != nullptr) {
-        nvrm_kpi_release_memory(_rmAdapter, dstVidRm);
-    }
-    dst->complete();
-    src->complete();
-    return ok;
+    dst->dirtyLevel(0U, 0U);
+    to.storage->markGpuVidWrite();
+    return true;
 }
 
 IODMACommand *NVAccelerator::createIODMACommand() {

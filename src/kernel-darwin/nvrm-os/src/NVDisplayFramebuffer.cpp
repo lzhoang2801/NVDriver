@@ -20,7 +20,13 @@
 
 OSDefineMetaClassAndStructors(NVDADisplayFramebuffer, super);
 
-// CoreDisplay counts even offline NVDA classes when choosing display policy for the entire system.
+// Display policy is selected from the registered leaf class, including offline framebuffers.
+class NVAppleParavirtFramebuffer final : public NVDADisplayFramebuffer {
+    OSDeclareFinalStructors(NVAppleParavirtFramebuffer);
+};
+
+OSDefineMetaClassAndFinalStructors(NVAppleParavirtFramebuffer, NVDADisplayFramebuffer);
+
 class NVDiscoveryFramebuffer final : public NVDADisplayFramebuffer {
     OSDeclareFinalStructors(NVDiscoveryFramebuffer);
 };
@@ -40,8 +46,12 @@ NVDADisplayFramebuffer *NVDADisplayFramebuffer::withAdapter(NVRMOpenAdapter *ada
     if (adapter == nullptr || headIndex >= NVKMS_KAPI_MAX_HEADS) {
         return nullptr;
     }
-    auto *fb = adapter->info.displayCapability == NVRM_DISPLAYLESS ? OSTypeAlloc(NVDiscoveryFramebuffer)
-                                                                   : OSTypeAlloc(NVDADisplayFramebuffer);
+    NVDADisplayFramebuffer *fb;
+    if (adapter->info.displayCapability == NVRM_DISPLAYLESS) {
+        fb = OSTypeAlloc(NVDiscoveryFramebuffer);
+    } else {
+        fb = OSTypeAlloc(NVAppleParavirtFramebuffer);
+    }
     if (fb == nullptr) {
         return nullptr;
     }
