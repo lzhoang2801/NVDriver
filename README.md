@@ -12,6 +12,7 @@ A macOS GPU driver stack for modern GSP-RM NVIDIA GPUs, built over unmodified up
 | `NVRMOpen.kext` | GSP-RM core, PCI/BAR management, and firmware loader over upstream OGKM |
 | `NVGeForce.kext` | Darwin accelerator, command queues, and VRAM/GART paging |
 | `NVMTLDriver.bundle` | Metal userspace plugin and AIR-to-NAK shader compiler over upstream Mesa |
+| `NVGLDriver.bundle` | Native zero-Metal OpenGL 4.1 & OpenCL 1.2 userspace plugin (`PPStream`/AIR-to-NAK over upstream Mesa) |
 | `NVVADriver.bundle` | AppleGVA and VideoToolbox support for H.264, HEVC and VP9 decoding (NVDEC) and H.264 and HEVC encoding (NVENC) |
 
 #### Compatibility
@@ -32,6 +33,7 @@ Supported GSP-RM NVIDIA GPU architectures:
 - `-nvrmoff` to disable `NVRMOpen`
 - `-nvrmdbg` to enable debug logging (Debug builds)
 - `-nvnomtl` to disable Metal plugin registration on `NVGeForce`
+- `-nvglmetal` to fall back from `NVGLDriver` to `AppleMetalOpenGLRenderer` for OpenGL
 - `nvrmbar1=max` or `nvrmbar1=<MiB>` (power of two) to resize BAR1 at boot (requires Resizable BAR and Above 4G Decoding in firmware)
 
 #### Installation

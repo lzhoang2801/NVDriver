@@ -71,10 +71,10 @@ jobs:
             cp "$1" "$archive"
             zip -qgj "$archive" NVDriver.command
 
-            for bundle in NVGeForce.kext NVMTLDriver.bundle NVVADriver.bundle; do
+            for bundle in NVGeForce.kext NVMTLDriver.bundle NVGLDriver.bundle NVVADriver.bundle; do
               (cd "$products/${bundle%.*}" && zip -qgry "$archive" "$bundle")
             done
-            for symbols in "$products"/{NVGeForce,NVMTLDriver,NVVADriver,NVAir2Nak}/*.dSYM; do
+            for symbols in "$products"/{NVGeForce,NVMTLDriver,NVGLDriver,NVVADriver,NVAir2Nak}/*.dSYM; do
               if [[ -d "$symbols" ]]; then
                 (cd "${symbols%/*}" && zip -qgry "$archive" "${symbols##*/}")
               fi
