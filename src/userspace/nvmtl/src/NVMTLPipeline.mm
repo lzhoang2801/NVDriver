@@ -531,7 +531,8 @@ static constexpr uint64_t kNVMTLComputeUsageTgBarrier = (1ull << 1);
 }
 @end
 
-@interface NVMTLReflectionArgument : MTLArgument <MTLBinding>
+@interface NVMTLReflectionArgument
+    : MTLArgument <MTLBinding, MTLBufferBinding, MTLTextureBinding, MTLThreadgroupBinding>
 - (instancetype)initWithAirBinding:(const NVAirBinding *)binding;
 - (instancetype)initInactiveBuffer:(NSUInteger)index;
 - (instancetype)initWithName:(NSString *)name
@@ -1038,6 +1039,57 @@ struct NVMTLAirReflectionHeader {
     }
 };
 
+static bool unwrapAirrPayload(const uint8_t *&bytes, size_t &size, MTLFunctionType stage) {
+    if (!bytes || size < sizeof(uint64_t)) {
+        return false;
+    }
+    uint64_t magic;
+    memcpy(&magic, bytes, sizeof(magic));
+    if (magic == 0x8ef13c710ull) {
+        // Compiler output holds four offset/length pairs, including the optional plug-in payload.
+        uint64_t header[10];
+        if (size < sizeof(header)) {
+            return false;
+        }
+        memcpy(header, bytes, sizeof(header));
+        for (size_t i = 2; i < 10; i += 2) {
+            if (header[i + 1] && (header[i] < sizeof(header) || header[i] > size || header[i + 1] > size - header[i])) {
+                return false;
+            }
+        }
+        if (header[5] && !NVMTLAirReflectionHeader {bytes + header[4], header[5]}.valid(stage)) {
+            return false;
+        }
+        const size_t slot = header[7] ? 6 : 2;
+        if (!header[slot + 1]) {
+            return false;
+        }
+        bytes += header[slot];
+        size = header[slot + 1];
+    } else if (memcmp(bytes, "MTLREFHV", 8) == 0) {
+        // The older envelope packs sections consecutively after five lengths.
+        uint64_t header[7];
+        if (size < sizeof(header)) {
+            return false;
+        }
+        memcpy(header, bytes, sizeof(header));
+        size_t remaining = size - sizeof(header);
+        for (size_t i = 2; i < 7; ++i) {
+            if (header[i] > remaining) {
+                return false;
+            }
+            remaining -= header[i];
+        }
+        const size_t emulation = sizeof(header) + header[2] + header[4];
+        if (header[5] && !NVMTLAirReflectionHeader {bytes + emulation, header[5]}.valid(stage)) {
+            return false;
+        }
+        bytes += sizeof(header) + (header[4] ? header[2] + header[3] : 0);
+        size = header[4] ? header[4] : header[2];
+    }
+    return NVMTLAirReflectionHeader {bytes, size}.valid(stage);
+}
+
 static dispatch_data_t validatedReflectionData(id data, MTLFunctionType stage) {
     dispatch_data_t serialized = nil;
     if ([data conformsToProtocol:@protocol(OS_dispatch_data)]) {
@@ -1057,51 +1109,7 @@ static dispatch_data_t validatedReflectionData(id data, MTLFunctionType stage) {
         return nil;
     }
     const auto *bytes = static_cast<const uint8_t *>(base);
-    uint64_t magic;
-    memcpy(&magic, base, sizeof(magic));
-    if (magic == 0x8ef13c710ull) {
-        // Compiler output holds four offset/length pairs, including the optional plug-in payload.
-        uint64_t header[10];
-        if (size < sizeof(header)) {
-            return nil;
-        }
-        memcpy(header, base, sizeof(header));
-        for (size_t i = 2; i < 10; i += 2) {
-            if (header[i + 1] && (header[i] < sizeof(header) || header[i] > size || header[i + 1] > size - header[i])) {
-                return nil;
-            }
-        }
-        if (header[5] && !NVMTLAirReflectionHeader {bytes + header[4], header[5]}.valid(stage)) {
-            return nil;
-        }
-        const size_t slot = header[7] ? 6 : 2;
-        if (!header[slot + 1]) {
-            return nil;
-        }
-        bytes += header[slot];
-        size = header[slot + 1];
-    } else if (memcmp(base, "MTLREFHV", 8) == 0) {
-        // The older envelope packs sections consecutively after five lengths.
-        uint64_t header[7];
-        if (size < sizeof(header)) {
-            return nil;
-        }
-        memcpy(header, base, sizeof(header));
-        size_t remaining = size - sizeof(header);
-        for (size_t i = 2; i < 7; ++i) {
-            if (header[i] > remaining) {
-                return nil;
-            }
-            remaining -= header[i];
-        }
-        const size_t emulation = sizeof(header) + header[2] + header[4];
-        if (header[5] && !NVMTLAirReflectionHeader {bytes + emulation, header[5]}.valid(stage)) {
-            return nil;
-        }
-        bytes += sizeof(header) + (header[4] ? header[2] + header[3] : 0);
-        size = header[4] ? header[4] : header[2];
-    }
-    return NVMTLAirReflectionHeader {bytes, size}.valid(stage) ? mapped : nil;
+    return unwrapAirrPayload(bytes, size, stage) ? mapped : nil;
 }
 
 static dispatch_data_t reflectionFromBitcode(id bitcode, MTLFunctionType stage);
@@ -1122,28 +1130,31 @@ static MTLDataType parseMslScalarVectorMatrixType(const char *s, size_t len) {
         MTLDataType type;
     };
     static constexpr TypeEntry kTypes[] {
-        {"bool", MTLDataTypeBool},          {"bool2", MTLDataTypeBool2},       {"bool3", MTLDataTypeBool3},
-        {"bool4", MTLDataTypeBool4},        {"char", MTLDataTypeChar},         {"char2", MTLDataTypeChar2},
-        {"char3", MTLDataTypeChar3},        {"char4", MTLDataTypeChar4},       {"uchar", MTLDataTypeUChar},
-        {"uchar2", MTLDataTypeUChar2},      {"uchar3", MTLDataTypeUChar3},     {"uchar4", MTLDataTypeUChar4},
-        {"short", MTLDataTypeShort},        {"short2", MTLDataTypeShort2},     {"short3", MTLDataTypeShort3},
-        {"short4", MTLDataTypeShort4},      {"ushort", MTLDataTypeUShort},     {"ushort2", MTLDataTypeUShort2},
-        {"ushort3", MTLDataTypeUShort3},    {"ushort4", MTLDataTypeUShort4},   {"int", MTLDataTypeInt},
-        {"int2", MTLDataTypeInt2},          {"int3", MTLDataTypeInt3},         {"int4", MTLDataTypeInt4},
-        {"uint", MTLDataTypeUInt},          {"uint2", MTLDataTypeUInt2},       {"uint3", MTLDataTypeUInt3},
-        {"uint4", MTLDataTypeUInt4},        {"half", MTLDataTypeHalf},         {"half2", MTLDataTypeHalf2},
-        {"half3", MTLDataTypeHalf3},        {"half4", MTLDataTypeHalf4},       {"half2x2", MTLDataTypeHalf2x2},
-        {"half2x3", MTLDataTypeHalf2x3},    {"half2x4", MTLDataTypeHalf2x4},   {"half3x2", MTLDataTypeHalf3x2},
-        {"half3x3", MTLDataTypeHalf3x3},    {"half3x4", MTLDataTypeHalf3x4},   {"half4x2", MTLDataTypeHalf4x2},
-        {"half4x3", MTLDataTypeHalf4x3},    {"half4x4", MTLDataTypeHalf4x4},   {"float", MTLDataTypeFloat},
-        {"float2", MTLDataTypeFloat2},      {"float3", MTLDataTypeFloat3},     {"float4", MTLDataTypeFloat4},
-        {"float2x2", MTLDataTypeFloat2x2},  {"float2x3", MTLDataTypeFloat2x3}, {"float2x4", MTLDataTypeFloat2x4},
-        {"float3x2", MTLDataTypeFloat3x2},  {"float3x3", MTLDataTypeFloat3x3}, {"float3x4", MTLDataTypeFloat3x4},
-        {"float4x2", MTLDataTypeFloat4x2},  {"float4x3", MTLDataTypeFloat4x3}, {"float4x4", MTLDataTypeFloat4x4},
-        {"rgba8unorm", MTLDataTypeFloat4},  {"rgba8snorm", MTLDataTypeFloat4}, {"rgba16unorm", MTLDataTypeFloat4},
-        {"rgba16snorm", MTLDataTypeFloat4}, {"rg8unorm", MTLDataTypeFloat4},   {"rg8snorm", MTLDataTypeFloat4},
-        {"rg16unorm", MTLDataTypeFloat4},   {"rg16snorm", MTLDataTypeFloat4},  {"r8unorm", MTLDataTypeFloat4},
-        {"r8snorm", MTLDataTypeFloat4},     {"r16unorm", MTLDataTypeFloat4},   {"r16snorm", MTLDataTypeFloat4},
+        {"bool", MTLDataTypeBool},         {"bool2", MTLDataTypeBool2},        {"bool3", MTLDataTypeBool3},
+        {"bool4", MTLDataTypeBool4},       {"char", MTLDataTypeChar},          {"char2", MTLDataTypeChar2},
+        {"char3", MTLDataTypeChar3},       {"char4", MTLDataTypeChar4},        {"uchar", MTLDataTypeUChar},
+        {"uchar2", MTLDataTypeUChar2},     {"uchar3", MTLDataTypeUChar3},      {"uchar4", MTLDataTypeUChar4},
+        {"short", MTLDataTypeShort},       {"short2", MTLDataTypeShort2},      {"short3", MTLDataTypeShort3},
+        {"short4", MTLDataTypeShort4},     {"ushort", MTLDataTypeUShort},      {"ushort2", MTLDataTypeUShort2},
+        {"ushort3", MTLDataTypeUShort3},   {"ushort4", MTLDataTypeUShort4},    {"int", MTLDataTypeInt},
+        {"int2", MTLDataTypeInt2},         {"int3", MTLDataTypeInt3},          {"int4", MTLDataTypeInt4},
+        {"uint", MTLDataTypeUInt},         {"uint2", MTLDataTypeUInt2},        {"uint3", MTLDataTypeUInt3},
+        {"uint4", MTLDataTypeUInt4},       {"long", MTLDataTypeLong},          {"long2", MTLDataTypeLong2},
+        {"long3", MTLDataTypeLong3},       {"long4", MTLDataTypeLong4},        {"ulong", MTLDataTypeULong},
+        {"ulong2", MTLDataTypeULong2},     {"ulong3", MTLDataTypeULong3},      {"ulong4", MTLDataTypeULong4},
+        {"half", MTLDataTypeHalf},         {"half2", MTLDataTypeHalf2},        {"half3", MTLDataTypeHalf3},
+        {"half4", MTLDataTypeHalf4},       {"half2x2", MTLDataTypeHalf2x2},    {"half2x3", MTLDataTypeHalf2x3},
+        {"half2x4", MTLDataTypeHalf2x4},   {"half3x2", MTLDataTypeHalf3x2},    {"half3x3", MTLDataTypeHalf3x3},
+        {"half3x4", MTLDataTypeHalf3x4},   {"half4x2", MTLDataTypeHalf4x2},    {"half4x3", MTLDataTypeHalf4x3},
+        {"half4x4", MTLDataTypeHalf4x4},   {"float", MTLDataTypeFloat},        {"float2", MTLDataTypeFloat2},
+        {"float3", MTLDataTypeFloat3},     {"float4", MTLDataTypeFloat4},      {"float2x2", MTLDataTypeFloat2x2},
+        {"float2x3", MTLDataTypeFloat2x3}, {"float2x4", MTLDataTypeFloat2x4},  {"float3x2", MTLDataTypeFloat3x2},
+        {"float3x3", MTLDataTypeFloat3x3}, {"float3x4", MTLDataTypeFloat3x4},  {"float4x2", MTLDataTypeFloat4x2},
+        {"float4x3", MTLDataTypeFloat4x3}, {"float4x4", MTLDataTypeFloat4x4},  {"rgba8unorm", MTLDataTypeFloat4},
+        {"rgba8snorm", MTLDataTypeFloat4}, {"rgba16unorm", MTLDataTypeFloat4}, {"rgba16snorm", MTLDataTypeFloat4},
+        {"rg8unorm", MTLDataTypeFloat4},   {"rg8snorm", MTLDataTypeFloat4},    {"rg16unorm", MTLDataTypeFloat4},
+        {"rg16snorm", MTLDataTypeFloat4},  {"r8unorm", MTLDataTypeFloat4},     {"r8snorm", MTLDataTypeFloat4},
+        {"r16unorm", MTLDataTypeFloat4},   {"r16snorm", MTLDataTypeFloat4},
     };
     for (const TypeEntry &e : kTypes) {
         if (sv == e.name) {
@@ -1326,10 +1337,11 @@ static NSArray<MTLArgument *> *_Nullable decodeAirrArguments(dispatch_data_t dat
     if (!mapped || !base || size < 8u) {
         return nil;
     }
-    NVMTLAirReflectionHeader h {static_cast<const uint8_t *>(base), size};
-    if (!h.valid(stage)) {
+    const auto *bytes = static_cast<const uint8_t *>(base);
+    if (!unwrapAirrPayload(bytes, size, stage)) {
         return nil;
     }
+    NVMTLAirReflectionHeader h {bytes, size};
     const size_t root = h.read<uint32_t>(0u);
     const size_t nodesVec = h.target(h.field(root, 1u));
     const uint32_t nodeCount = h.read<uint32_t>(nodesVec);
@@ -1531,11 +1543,17 @@ static NSArray<MTLArgument *> *_Nullable decodeAirrArguments(dispatch_data_t dat
     return out;
 }
 
-static NSArray<MTLArgument *> *_Nullable airrArgumentsForFunction(id<MTLFunction> _Nullable function)
-    NS_RETURNS_RETAINED {
-    if (!function ||
-        [function isKindOfClass:[NVMTLFunction class]] ||
-        ![function respondsToSelector:@selector(bitcodeData)]) {
+static NSArray<MTLArgument *> *_Nullable airrArgumentsForFunction(
+    id<MTLFunction> _Nullable function, dispatch_data_t _Nullable existingData) NS_RETURNS_RETAINED {
+    if (!function) {
+        return nil;
+    }
+    if (existingData) {
+        if (NSArray<MTLArgument *> *decoded = decodeAirrArguments(existingData, function.functionType, function.name)) {
+            return decoded;
+        }
+    }
+    if ([function isKindOfClass:[NVMTLFunction class]] || ![function respondsToSelector:@selector(bitcodeData)]) {
         return nil;
     }
     dispatch_data_t data =
@@ -1573,7 +1591,7 @@ MTLComputePipelineReflection *_Nullable NVMTLBuildComputePipelineReflection(NVMT
             return reflection;
         }
     }
-    if (NSArray<MTLArgument *> *airrArgs = airrArgumentsForFunction(computeFunction)) {
+    if (NSArray<MTLArgument *> *airrArgs = airrArgumentsForFunction(computeFunction, data)) {
         return [[NVMTLComputePipelineReflectionImpl alloc] initWithArguments:airrArgs
                                                                   usageFlags:computeUsageFlags(*result)];
     }
@@ -1602,9 +1620,10 @@ MTLRenderPipelineReflection *_Nullable NVMTLBuildRenderPipelineReflection(NVMTLD
             return reflection;
         }
     }
-    NSArray<MTLArgument *> *vArgs = airrArgumentsForFunction(descriptor.vertexFunction);
-    NSArray<MTLArgument *> *fArgs =
-        descriptor.fragmentFunction ? airrArgumentsForFunction(descriptor.fragmentFunction) : [[NSArray alloc] init];
+    NSArray<MTLArgument *> *vArgs = airrArgumentsForFunction(descriptor.vertexFunction, vertex);
+    NSArray<MTLArgument *> *fArgs = descriptor.fragmentFunction
+                                        ? airrArgumentsForFunction(descriptor.fragmentFunction, fragment)
+                                        : [[NSArray alloc] init];
     if (vArgs && fArgs) {
         return [[NVMTLRenderPipelineReflectionImpl alloc] initWithVertexArguments:vArgs
                                                                 fragmentArguments:fArgs
