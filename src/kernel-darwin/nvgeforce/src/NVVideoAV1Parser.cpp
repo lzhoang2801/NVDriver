@@ -765,10 +765,10 @@ bool NVAV1Tracker::parseFrameHeader(const uint8_t *buf, size_t n, NVAV1Frame &f,
         f.tileCols = static_cast<uint8_t>(cols);
         f.tileColsLog2 = static_cast<uint8_t>(tileLog2(1U, cols));
 
-        const uint32_t maxTileHeightSb =
-            (minLog2Tiles > 0 ? (maxTileAreaSb / widest) : maxTileAreaSb) < 1U
-                ? 1U
-                : (minLog2Tiles > 0 ? (maxTileAreaSb / widest) : maxTileAreaSb);
+        // AV1 spec tile_info(): the row limit derives from this frame's own SB area, not from MAX_TILE_AREA.
+        const uint32_t frameAreaSb =
+            minLog2Tiles > 0 ? ((sbRows * sbCols) >> (minLog2Tiles + 1U)) : (sbRows * sbCols);
+        const uint32_t maxTileHeightSb = (frameAreaSb / widest) < 1U ? 1U : (frameAreaSb / widest);
         start = 0;
         uint32_t rows = 0;
         while (start < sbRows) {
@@ -985,7 +985,10 @@ bool NVAV1Tracker::parseFrameHeader(const uint8_t *buf, size_t n, NVAV1Frame &f,
                     secondFwdHint = fwdHint;
                     fwdIdx = static_cast<int>(i);
                     fwdHint = refHint;
-                } else if (secondFwdIdx < 0 || relativeDist(seq, refHint, secondFwdHint) > 0) {
+                } else if (relativeDist(seq, refHint, fwdHint) < 0 &&
+                           (secondFwdIdx < 0 || relativeDist(seq, refHint, secondFwdHint) > 0)) {
+                    // Duplicate order hints cannot enable skip mode. Reading an absent
+                    // skip_mode_present bit would shift the rest of the frame header.
                     secondFwdIdx = static_cast<int>(i);
                     secondFwdHint = refHint;
                 }
