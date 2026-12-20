@@ -296,7 +296,7 @@ NVDisplayTopologyController::Delta NVDisplayTopologyController::applySnapshot(co
                          _signalFormat != snap.signalFormat ||
                          _edidLength != length ||
                          memcmp(_edidData, snap.edidData, length) ||
-                         (hotplug && snap.connected);
+                         (hotplug && snap.connected && !_connected);
     const bool changed = newSink || _connected != snap.connected;
     _connected = snap.connected;
     _displayHandle = snap.displayHandle;

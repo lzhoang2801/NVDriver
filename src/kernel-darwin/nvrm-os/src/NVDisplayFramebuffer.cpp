@@ -161,24 +161,24 @@ void NVDADisplayFramebuffer::finishTransition(const NVHeadTeardownHandles &td) {
     _panel.setOutput(ready ? _topology.displayHandle() : 0, td.restorePanel);
 }
 
-void NVDADisplayFramebuffer::refreshDisplayState(NvKmsKapiDisplay filterDisplay,
+bool NVDADisplayFramebuffer::refreshDisplayState(NvKmsKapiDisplay filterDisplay,
                                                  bool notifyListeners,
                                                  bool forceNotify,
                                                  Scan scan) {
     // Serialize each head through registry publication without blocking framebuffer readers during discovery.
     auto refreshGuard = _topology.serializeRefresh();
     if (_stopping) {
-        return;
+        return false;
     }
     auto *snap = static_cast<NVDisplayTopologySnapshot *>(IOMallocZero(sizeof(NVDisplayTopologySnapshot)));
     if (snap == nullptr) {
-        return;
+        return false;
     }
 
     const bool probed = _topology.probe(_adapter, _headIndex, _head.ownsBootConsole(), filterDisplay, snap, scan);
     if (!probed && (notifyListeners || !_head.hasBootRange())) {
         IOFree(snap, sizeof(*snap));
-        return;
+        return false;
     }
     uint32_t brightness = 0;
     const bool hasBacklight = _panel.probe(snap->internal, snap->displayHandle, snap->signalFormat, brightness);
@@ -246,6 +246,7 @@ void NVDADisplayFramebuffer::refreshDisplayState(NvKmsKapiDisplay filterDisplay,
             callback.proc(callback.target, callback.ref);
         }
     }
+    return true;
 }
 
 void NVDADisplayFramebuffer::refreshDisplays(NVRMOpenAdapter *adapter,
@@ -265,7 +266,10 @@ void NVDADisplayFramebuffer::refreshDisplays(NVRMOpenAdapter *adapter,
     // Release stale assignments before any head can claim a sibling on the same socket.
     for (auto *fb : heads) {
         if (fb) {
-            fb->refreshDisplayState(changedDisplay, true, fb == probe, Scan::Retain);
+            const bool scanned = fb->refreshDisplayState(changedDisplay, true, fb == probe, Scan::Retain);
+            if (scanned && fb == probe) {
+                probe = nullptr;
+            }
         }
     }
     for (auto *fb : heads) {

@@ -441,7 +441,7 @@ private:
 
     NVDisplaySink sink() const { return {_topology.displayHandle(), _topology.signalFormat(), _panel.internal()}; }
     using Scan = NVDisplayTopologyController::Scan;
-    void refreshDisplayState(NvKmsKapiDisplay filterDisplay,
+    bool refreshDisplayState(NvKmsKapiDisplay filterDisplay,
                              bool notifyListeners,
                              bool forceNotify = false,
                              Scan scan = Scan::All);
