@@ -223,6 +223,9 @@ typedef struct NVRMDisplayCscMatrix {
     int32_t m[3][4];
 } NVRMDisplayCscMatrix;
 
+#define NVRM_DISPLAY_DEGAMMA_SRGB 0x10DE000000000010ULL
+#define NVRM_DISPLAY_DEGAMMA_LINEAR 0x10DE000000000020ULL
+
 typedef struct NVRMDisplayLutUpdate {
     const uint16_t *red;
     const uint16_t *green;
@@ -230,7 +233,8 @@ typedef struct NVRMDisplayLutUpdate {
     uint32_t entryCount;
     uint32_t bitWidth;
     uint8_t enabled;
-    uint8_t reserved[3];
+    uint8_t isFp16;
+    uint8_t reserved[2];
 } NVRMDisplayLutUpdate;
 
 typedef struct NVRMDisplayLayerFlip {

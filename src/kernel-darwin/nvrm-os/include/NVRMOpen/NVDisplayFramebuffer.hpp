@@ -46,6 +46,7 @@ struct NVDisplayModeEntry {
     bool hasKapiMode;
     bool preferred;
     bool variableRefresh;
+    bool hdr10;
     uint8_t rotation;
     NVRMDisplayViewport viewport;
     struct NvKmsKapiDisplayMode kapiMode;
@@ -120,7 +121,7 @@ public:
                                     uint32_t bpc,
                                     bool hdr,
                                     IOTimingInformation *info);
-    static void publishLimits(IOService *provider, const NvKmsKapiDeviceResourcesInfo *resources, bool vrr);
+    static void publishLimits(IOService *provider, const NvKmsKapiDeviceResourcesInfo *resources, bool vrr, bool hdr);
 
 private:
     static constexpr uint32_t kMaxDetailedModes = 1024;
@@ -267,6 +268,7 @@ struct NVDisplayLinkState {
     NvKmsKapiDisplay display;
     IODisplayModeID modeId;
     uint32_t portId;
+    uint32_t depths;
     uint32_t colorBpc;
     uint16_t encoding;
     bool isDp;
@@ -304,6 +306,7 @@ private:
 
 class NVDisplayHeadController {
 public:
+    static constexpr uint32_t kMaxGammaEntries = 1025U;
     bool init(NVRMOpenAdapter *adapter, uint32_t headIndex);
     void destroy();
     void probeBootConsole();
@@ -320,7 +323,10 @@ public:
     IODisplayModeID modeId() const { return _selected.mode.modeId; }
     IOIndex depth() const { return _depth; }
     bool dpmsOff() const { return _dpmsOff; }
-    bool hdrEnabled() const { return _hdr.enabled; }
+    bool hdrEnabled(const NVDisplayModeEntry &mode) const { return _hdr.enabled || mode.hdr10; }
+    const NvKmsHDRStaticMetadata &hdrMetadata() const {
+        return _hdr.enabled ? _hdr.metadata : _output.caps().hdrMetadata;
+    }
     void updateOutput(const NVRMOutputCaps &caps) { _output.update(caps); }
     const NVDisplayOutput &output() const { return _output; }
     IOReturn requestColor(IOSelect attribute, uintptr_t value) { return _output.request(attribute, value); }
@@ -361,7 +367,6 @@ public:
     IOReturn setVrrRequested(bool requested);
 
 private:
-    static constexpr uint32_t kMaxGammaEntries = 1025U;
     struct HdrState {
         bool enabled = false;
         NvKmsHDRStaticMetadata metadata {};

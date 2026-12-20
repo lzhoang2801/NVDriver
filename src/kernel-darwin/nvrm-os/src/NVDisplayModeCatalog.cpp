@@ -427,6 +427,10 @@ bool NVDisplayModeCatalog::decodeTiming(const IODetailedTimingInformationV2 &dt,
         return false;
     }
     t.refreshRate = static_cast<NvU32>((dt.pixelClock * 1000ULL) / totalPx);
+    mode.hdr10 = dt.dynamicRange == kIODynamicRangeHDR10;
+    if (mode.hdr10 && !caps.hdrDepths) {
+        return false;
+    }
     mode.variableRefresh = dt.verticalBlankingExtension != 0U;
     if (mode.variableRefresh && dt.verticalBlankingExtension > maxBlankingExtension(caps.vrr, t)) {
         return false;
@@ -443,6 +447,22 @@ bool NVDisplayModeCatalog::decodeTiming(const IODetailedTimingInformationV2 &dt,
         t.flags.vSyncNeg = 1;
     }
     return true;
+}
+
+static bool validateWireMode(NVRMOpenAdapter *adapter,
+                             NvKmsKapiDevice *dev,
+                             NvKmsKapiDisplay display,
+                             NVDisplayModeEntry &mode,
+                             const NVRMOutputCaps &caps) {
+    if (mode.hdr10) {
+        NVDisplayOutput output;
+        output.update(caps);
+        const auto &wire = mode.kapiMode.timings;
+        const auto color =
+            output.choose(wire.pixelClockHz, true, caps.hdmi && NVRMOpenRegistry::nvkmsNeeds420(dev, display, wire));
+        return color.bpc && NVRMOpenRegistry::nvkmsValidateHdr(dev, display, wire, color.format, color.bpc);
+    }
+    return adapter->nvkmsKapiTable.validateDisplayMode(dev, display, &mode.kapiMode);
 }
 
 IOReturn NVDisplayModeCatalog::validateTiming(NVRMOpenAdapter *adapter,
@@ -472,7 +492,7 @@ IOReturn NVDisplayModeCatalog::validateTiming(NVRMOpenAdapter *adapter,
     if (!decodeTiming(dt, mode, adapter->nvkmsResInfo, caps)) {
         return kIOReturnUnsupportedMode;
     }
-    if (!adapter->nvkmsKapiTable.validateDisplayMode(dev, display, &mode.kapiMode)) {
+    if (!validateWireMode(adapter, dev, display, mode, caps)) {
         return kIOReturnUnsupportedMode;
     }
     if (descripSize == sizeof(IOFBDisplayModeDescription)) {
@@ -529,7 +549,10 @@ IOReturn NVDisplayModeCatalog::replaceDetailed(OSArray *array,
     return kIOReturnSuccess;
 }
 
-void NVDisplayModeCatalog::publishLimits(IOService *provider, const NvKmsKapiDeviceResourcesInfo *resources, bool vrr) {
+void NVDisplayModeCatalog::publishLimits(IOService *provider,
+                                         const NvKmsKapiDeviceResourcesInfo *resources,
+                                         bool vrr,
+                                         bool hdr) {
     const uint32_t maxW =
         (resources != nullptr && resources->caps.maxWidthInPixels > 0U) ? resources->caps.maxWidthInPixels : 7680U;
     const uint32_t maxH =
@@ -598,8 +621,9 @@ void NVDisplayModeCatalog::publishLimits(IOService *provider, const NvKmsKapiDev
                                            kIORangeColorimetryDCIP3 |
                                            kIORangeColorimetryBT601 |
                                            kIORangeColorimetryBT709 |
-                                           kIORangeColorimetryBT2020;
-        range->supportedDynamicRangeModes = kIORangeDynamicRangeSDR | kIORangeDynamicRangeHDR10;
+                                           kIORangeColorimetryBT2020 |
+                                           (hdr ? kIORangeColorimetryBT2100 : 0U);
+        range->supportedDynamicRangeModes = kIORangeDynamicRangeSDR | (hdr ? kIORangeDynamicRangeHDR10 : 0U);
         if (OSData *data = OSData::withBytes(range, sizeof(IODisplayTimingRange))) {
             provider->setProperty(kIOFBTimingRangeKey, data);
             data->release();

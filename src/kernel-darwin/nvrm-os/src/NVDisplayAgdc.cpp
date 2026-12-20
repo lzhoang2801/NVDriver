@@ -69,32 +69,33 @@ static bool portStreamActive(NVRMOpenAdapter *adapter, const NVRMPhysicalPortEnt
     NVScopedLock guard(adapter->displayFlipLock);
     return adapter->heads[port.boundHead].drives(port.connectedDisplay);
 }
-static void fillAgdcDpLinkConfig(NVRMOpenAdapter *adapter,
-                                 NvKmsKapiDisplay displayHandle,
-                                 bool connected,
-                                 bool active,
-                                 bool isDp,
-                                 AGDCDPLinkConfig_t *outCfg) {
+
+static uint8_t agdcDepthMask(uint32_t depths) {
+    // Fold the three encoding lanes and map 6/8/10/12 bpc to the AGDC bit order.
+    const uint32_t mask = depths | (depths >> 8) | (depths >> 16);
+    return static_cast<uint8_t>(((mask & 1U) << 2) | ((mask & 6U) >> 1) | (mask & 8U));
+}
+
+static void fillAgdcDpLinkConfig(NVRMOpenAdapter *adapter, const NVDisplayLinkState &link, AGDCDPLinkConfig_t *outCfg) {
     memset(outCfg, 0, sizeof(*outCfg));
     outCfg->version = 0x0102U;
     outCfg->maxLinkRate = 0x1EU; // HBR3 (8.1 Gbps)
     outCfg->maxLaneCount = 4U;
-    outCfg->maxBpcMask = 0x06U; // 10-bit (0x04) + 12-bit (0x02)
-    outCfg->active = active ? 1U : 0U;
-
-    if (!connected || displayHandle == 0 || adapter == nullptr) {
+    if (!link.online || !link.display) {
         return;
     }
-    if (isDp) {
+    outCfg->active = link.active;
+    outCfg->maxBpcMask = agdcDepthMask(link.depths);
+    if (link.isDp) {
         int64_t rate10Mhz = 0;
         if (NVRMOpenRegistry::nvkmsQueryDpyAttribute(
-                adapter, displayHandle, NV_KMS_DPY_ATTRIBUTE_DISPLAYPORT_LINK_RATE_10MHZ, &rate10Mhz) &&
+                adapter, link.display, NV_KMS_DPY_ATTRIBUTE_DISPLAYPORT_LINK_RATE_10MHZ, &rate10Mhz) &&
             rate10Mhz > 0) {
             outCfg->curLinkRate = static_cast<uint8_t>(rate10Mhz / 27LL);
         }
         int64_t linkType = 0;
         if (NVRMOpenRegistry::nvkmsQueryDpyAttribute(
-                adapter, displayHandle, NV_KMS_DPY_ATTRIBUTE_DIGITAL_LINK_TYPE, &linkType)) {
+                adapter, link.display, NV_KMS_DPY_ATTRIBUTE_DIGITAL_LINK_TYPE, &linkType)) {
             if (linkType == NV_KMS_DPY_ATTRIBUTE_DIGITAL_LINK_TYPE_QUAD) {
                 outCfg->curLaneCount = 4U;
             } else if (linkType == NV_KMS_DPY_ATTRIBUTE_DIGITAL_LINK_TYPE_DUAL) {
@@ -240,49 +241,47 @@ IOReturn NVDC::handleExtendedCapability(void *outBuf, unsigned long *outSize) {
     memset(ext->entries, 0, sizeof(ext->entries));
     ext->count = 0U;
 
-    const uint32_t maxW = (_adapter->nvkmsResInfo != nullptr && _adapter->nvkmsResInfo->caps.maxWidthInPixels > 0U)
-                              ? _adapter->nvkmsResInfo->caps.maxWidthInPixels
-                              : 7680U;
-    const uint32_t maxH = (_adapter->nvkmsResInfo != nullptr && _adapter->nvkmsResInfo->caps.maxHeightInPixels > 0U)
-                              ? _adapter->nvkmsResInfo->caps.maxHeightInPixels
-                              : 4320U;
-    const uint32_t ilutEntries =
-        (_adapter->nvkmsResInfo != nullptr &&
-         _adapter->nvkmsResInfo->lutCaps.layer[NVKMS_KAPI_LAYER_PRIMARY_IDX].ilut.lutEntries > 0U)
-            ? _adapter->nvkmsResInfo->lutCaps.layer[NVKMS_KAPI_LAYER_PRIMARY_IDX].ilut.lutEntries
-            : 1025U;
+    const auto *res = _adapter->nvkmsResInfo;
 
     // IEEE-754 bit patterns avoid floating-point instructions in kernel mode.
     static constexpr uint32_t kF32Zero = 0x00000000U;
     static constexpr uint32_t kF32One = 0x3F800000U;
-    static constexpr uint32_t kF32NegOne = 0xBF800000U;
-    static constexpr uint32_t kFmtMaskAll = 0x01070007U; // 8b + 10b + 16F
+    static constexpr uint32_t kCscMin = 0xC1000000U;
+    static constexpr uint32_t kCscMax = 0x40FFFFE0U;
+    static constexpr uint32_t kPlaneFormats = 0x00070007U;
 
     switch (capType) {
     case kAGDCExtCapPlaneScaler: {
+        // The head scaler operates after composition. Before the first modeset only device limits are known.
+        NVRMDisplayHeadInfo input {};
+        const bool active =
+            NVRMOpenRegistry::nvkmsDisplayGetHeadInfo(_adapter, ext->fbIndex, &input) == kIOReturnSuccess &&
+            input.active &&
+            input.width &&
+            input.height;
+        if (!active && (!res || res->caps.maxWidthInPixels < 16U || res->caps.maxHeightInPixels < 16U)) {
+            break;
+        }
+        const uint32_t maxW = active ? input.width : res->caps.maxWidthInPixels;
+        const uint32_t maxH = active ? input.height : res->caps.maxHeightInPixels;
         ext->count = 1U;
         uint8_t *e = ext->entries[0];
-        writeU64(e, 0x00, 0x80004ULL);
-        writeU64(e, 0x1C, 3ULL);  // src sub-entries count
-        writeU64(e, 0x1A4, 1ULL); // dst sub-entries count
+        // The sole advertised plane is opaque and has no selectable blend mode.
+        writeU32(e, 0x00, 0x80004U);
+        writeU64(e, 0x1C, 2ULL);
+        writeU64(e, 0x1A4, 1ULL);
 
-        const uint32_t srcMasks[3] {0x00050005U, 0x00020002U, 0x01000000U};
-        for (uint32_t i = 0; i < 3U; ++i) {
-            uint8_t *s = e + 0x24 + (i * 0x20U);
-            writeU32(s, 0x00, 16U);
-            writeU32(s, 0x04, 16U);
-            writeU32(s, 0x08, maxH);
-            writeU32(s, 0x0C, maxW);
-            writeU32(s, 0x10, srcMasks[i]);
-            writeU32(s, 0x14, 0x4U); // scaling supported
-        }
-        uint8_t *d = e + 0x1AC;
-        writeU32(d, 0x00, 16U);
-        writeU32(d, 0x04, 16U);
-        writeU32(d, 0x08, maxH);
-        writeU32(d, 0x0C, maxW);
-        writeU32(d, 0x10, kFmtMaskAll);
-        writeU32(d, 0x14, 0x4U);
+        auto writeLimits = [&](uint8_t *record, uint32_t formats) {
+            writeU32(record, 0x00, active ? input.height : 16U);
+            writeU32(record, 0x04, active ? input.width : 16U);
+            writeU32(record, 0x08, maxH);
+            writeU32(record, 0x0C, maxW);
+            writeU32(record, 0x10, formats);
+            writeU32(record, 0x14, 0x4U);
+        };
+        writeLimits(e + 0x24, 0x00050005U);
+        writeLimits(e + 0x44, 0x00020002U);
+        writeLimits(e + 0x1AC, kPlaneFormats);
         break;
     }
 
@@ -292,33 +291,45 @@ IOReturn NVDC::handleExtendedCapability(void *outBuf, unsigned long *outSize) {
         writeU32(e, 0x00, 0x80005U);
         writeU64(e, 0x04, 1ULL);
         writeU64(e, 0x0C, 0x800000000ULL);
-        writeU32(e, 0x20, kFmtMaskAll);
-        writeU32(e, 0x24, kF32NegOne);
-        writeU32(e, 0x28, kF32One);
+        writeU32(e, 0x20, kPlaneFormats);
+        writeU32(e, 0x24, kCscMin);
+        writeU32(e, 0x28, kCscMax);
         break;
     }
 
     case kAGDCExtCapGamma: {
+        if (!res || !res->lutCaps.olut.supported || !res->lutCaps.olut.lutEntries) {
+            break;
+        }
+        const uint32_t entries = res->lutCaps.olut.lutEntries;
+        const uint32_t limit = NVDisplayHeadController::kMaxGammaEntries;
         ext->count = 1U;
         uint8_t *e0 = ext->entries[0];
         writeU32(e0, 0x00, 0x88005U);
         writeU64(e0, 0x04, 1ULL);
-        writeU64(e0, 0x0C, 0x1000000000ULL);
+        writeU32(e0, 0x10, 0x200U);
         writeU32(e0, 0x20, kF32Zero);
         writeU32(e0, 0x24, kF32One);
-        writeU64(e0, 0x28, 256ULL);
+        writeU64(e0, 0x28, entries < limit ? entries : limit);
         break;
     }
 
     case kAGDCExtCapDegamma: {
-        ext->count = 1U;
-        uint8_t *e = ext->entries[0];
-        writeU32(e, 0x00, 0x88005U);
-        writeU64(e, 0x04, 1ULL);
-        writeU32(e, 0x10, 0x08U);
-        writeU32(e, 0x20, kF32Zero);
-        writeU32(e, 0x24, kF32One);
-        writeU64(e, 0x28, ilutEntries);
+        if (!res ||
+            !res->lutCaps.layer[NVKMS_KAPI_LAYER_PRIMARY_IDX].ilut.supported ||
+            !res->lutCaps.layer[NVKMS_KAPI_LAYER_PRIMARY_IDX].ilut.lutEntries) {
+            break;
+        }
+        const uint64_t configurations[] {NVRM_DISPLAY_DEGAMMA_SRGB, NVRM_DISPLAY_DEGAMMA_LINEAR};
+        for (const auto id : configurations) {
+            uint8_t *e = ext->entries[ext->count++];
+            writeU32(e, 0x00, 0x80005U);
+            writeU64(e, 0x04, 1ULL);
+            writeU32(e, 0x10, 1U);
+            writeU64(e, 0x18, id);
+            writeU32(e, 0x24, kF32One);
+            writeU64(e, 0x28, 1ULL);
+        }
         break;
     }
 
@@ -329,7 +340,12 @@ IOReturn NVDC::handleExtendedCapability(void *outBuf, unsigned long *outSize) {
         }
         ext->count = 1U;
         uint8_t *e = ext->entries[0];
-        writeU32(e, 0x00, 0xE5U);
+        // The cursor uses input viewport coordinates before the head scaler.
+        writeU32(e, 0x00, 0x61U);
+        writeU32(e, 0x04, 0x10000U);
+        writeU32(e, 0x08, 1U);
+        writeU32(e, 0x0C, 1U);
+        writeU32(e, 0x10, 1U);
         writeU32(e, 0x14, maxCursor);
         writeU32(e, 0x18, maxCursor);
         break;
@@ -410,12 +426,17 @@ IOReturn NVDC::handleDPStreamConfig(void *outBuf, unsigned long *outSize) {
     if (!findPhysicalPort(_adapter, cfg->addr.port, port)) {
         return kIOReturnNotFound;
     }
-    fillAgdcDpLinkConfig(_adapter,
-                         port.connectedDisplay,
-                         port.connected,
-                         portStreamActive(_adapter, port),
-                         port.activeSignalFormat == NVKMS_CONNECTOR_SIGNAL_FORMAT_DP,
-                         &cfg->link);
+    NVDisplayLinkState link {};
+    if (port.connected && port.boundHead >= 0) {
+        auto *fb = framebufferForIndex(port.boundHead);
+        if (fb) {
+            link = fb->copyAgdcLinkInfo();
+            if (link.display != port.connectedDisplay || link.portId != port.portId) {
+                return kIOReturnNotReady;
+            }
+        }
+    }
+    fillAgdcDpLinkConfig(_adapter, link, &cfg->link);
     *outSize = sizeof(AGDCDPStreamConfig_t);
     return kIOReturnSuccess;
 }
@@ -430,7 +451,7 @@ IOReturn NVDC::handleFBDPLinkConfig(void *outBuf, unsigned long *outSize) {
         return kIOReturnBadArgument;
     }
     const auto link = fb->copyAgdcLinkInfo();
-    fillAgdcDpLinkConfig(_adapter, link.display, link.online, link.active, link.isDp, &cfg->link);
+    fillAgdcDpLinkConfig(_adapter, link, &cfg->link);
     *outSize = sizeof(AGDCFBDPLinkConfig_t);
     return kIOReturnSuccess;
 }

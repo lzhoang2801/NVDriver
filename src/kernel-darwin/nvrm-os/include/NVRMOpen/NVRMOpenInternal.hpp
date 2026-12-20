@@ -169,6 +169,8 @@ struct NVRMOutputCaps {
     bool hdmi;
     bool audio;
     bool selectableRange;
+    uint32_t hdrDepths;
+    NvKmsHDRStaticMetadata hdrMetadata;
     NVRMVrrRange vrr;
 };
 
@@ -378,10 +380,12 @@ private:
     bool _vrrSupported;
     bool _vrrRequested;
     bool _modeVrr;
+    bool _pipeOlut;
     decltype(NvKmsKapiHeadModeSetConfig::olut) pendingOlut;
 
     void retireLayers(NVHeadTeardownHandles &td) {
         _validatedPrimary.valid = false;
+        _pipeOlut = false;
         flip.quiesce();
         td.sequence = flip.submitted;
         td.notify = true;
@@ -535,6 +539,7 @@ public:
         // Retain the last scanout and its slot until hardware quiesces, but never replay its display profile.
         _validatedPrimary.valid = false;
         _sinkDetached = true;
+        _pipeOlut = false;
         pendingOlut = decltype(pendingOlut) {};
         olutEnabled = false;
     }
@@ -549,6 +554,7 @@ public:
         }
     }
     void resetAux() {
+        _pipeOlut = false;
         cursor = Cursor {};
         finishAux(false);
         olutEnabled = false;
@@ -595,7 +601,9 @@ public:
         }
     }
 
-    void acceptPresentation(const NvKmsKapiHeadRequestedConfig &hc) {
+    bool pipeOwnsOlut() const { return _pipeOlut && readerOwner && layer(NVKMS_KAPI_LAYER_PRIMARY_IDX).surface; }
+
+    void acceptPresentation(const NvKmsKapiHeadRequestedConfig &hc, bool pipeLut = false) {
         // Only a dirty primary on a flip commits allowVrr. A modeset only enables the capability.
         if (hc.flags.modeChanged) {
             _state.vrrEnabled = false;
@@ -605,6 +613,7 @@ public:
         if (hc.flags.olutChanged) {
             const auto &lut = hc.modeSetConfig.olut;
             olutEnabled = lut.enabled;
+            _pipeOlut = olutEnabled && pipeLut;
             if (olutEnabled && lut.lutSurface != olutSurf[olutSlot]) {
                 olutSlot = nextOlutSlot();
             }
@@ -933,6 +942,11 @@ bool nvkmsApplyHead(NVRMOpenAdapter *adapter,
                     uint32_t head,
                     bool limited,
                     const NVRMDisplayViewport &viewport);
+bool nvkmsValidateHdr(NvKmsKapiDevice *device,
+                      NvKmsKapiDisplay display,
+                      const NvKmsKapiDisplayModeTimings &timing,
+                      uint32_t format,
+                      uint32_t bpc);
 bool nvkmsNeeds420(NvKmsKapiDevice *device, NvKmsKapiDisplay display, const NvKmsKapiDisplayModeTimings &timing);
 bool nvkmsQueryDpyAttribute(NVRMOpenAdapter *adapter,
                             NvKmsKapiDisplay displayHandle,
@@ -1049,12 +1063,7 @@ void nvkmsDisplayUnregisterHeadCb(NVRMOpenAdapter *adapter,
 bool nvkmsUploadLutSurface(NVRMOpenAdapter *adapter,
                            uint32_t headIndex,
                            bool isOlut,
-                           const uint16_t *r,
-                           const uint16_t *g,
-                           const uint16_t *b,
-                           uint32_t entryCount,
-                           uint32_t bitWidth,
-                           bool enabled,
+                           const NVRMDisplayLutUpdate &lut,
                            struct NvKmsKapiSurface **outSurf,
                            uint32_t *outVssSegments,
                            uint32_t *outLutEntries);

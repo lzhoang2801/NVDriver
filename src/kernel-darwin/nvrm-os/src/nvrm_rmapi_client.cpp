@@ -3032,27 +3032,43 @@ static uint16_t normalizeLutSample(const uint16_t *table, uint32_t idx, uint32_t
     return static_cast<uint16_t>((clamped * 65535U + (maxVal >> 1)) / maxVal);
 }
 
-static uint16_t sampleLutInterpolated(
-    const uint16_t *table, uint32_t inCount, uint32_t bitWidth, uint32_t outIdx, uint32_t outCount) {
-    if (table == nullptr || inCount == 0U || outCount == 0U) {
-        return (outCount > 1U) ? static_cast<uint16_t>((static_cast<uint64_t>(outIdx) * 65535ULL) / (outCount - 1U))
-                               : 0xFFFFU;
+// Binary16 is exact in units of its smallest subnormal. Interpolate in those units, never on encoded bits.
+static int64_t halfToUnits(uint16_t bits) {
+    const uint32_t e = (bits >> 10) & 31U;
+    const int64_t m = bits & 1023U;
+    const int64_t value = e ? (1024 + m) << (e - 1U) : m;
+    return bits & 0x8000U ? -value : value;
+}
+
+static uint16_t unitsToHalf(int64_t units) {
+    const auto value = static_cast<uint64_t>(units < 0 ? -units : units);
+    const uint32_t sign = units < 0 ? 0x8000U : 0U;
+    if (value < 2048U) {
+        return static_cast<uint16_t>(sign | value);
     }
-    if (inCount == 1U || outCount == 1U) {
-        return normalizeLutSample(table, 0U, bitWidth);
+    const unsigned shift = 53U - __builtin_clzll(value);
+    const uint64_t half = 1ULL << (shift - 1U);
+    const uint64_t rounded = (value + half - 1U + ((value >> shift) & 1U)) >> shift;
+    return static_cast<uint16_t>(sign | ((shift << 10) + rounded));
+}
+
+static uint16_t sampleLutInterpolated(const uint16_t *table,
+                                      const NVRMDisplayLutUpdate &lut,
+                                      uint32_t outIdx,
+                                      uint32_t outCount) {
+    const uint64_t pos = static_cast<uint64_t>(outIdx) * (lut.entryCount - 1U);
+    const uint32_t denom = outCount > 1U ? outCount - 1U : 1U;
+    const uint32_t idx = static_cast<uint32_t>(pos / denom);
+    const int64_t rem = pos % denom;
+    const auto left = normalizeLutSample(table, idx, lut.bitWidth);
+    if (!rem) {
+        return left;
     }
-    const uint64_t posNum = static_cast<uint64_t>(outIdx) * static_cast<uint64_t>(inCount - 1U);
-    const uint64_t denom = static_cast<uint64_t>(outCount - 1U);
-    const uint32_t idx0 = static_cast<uint32_t>(posNum / denom);
-    const uint64_t rem = posNum % denom;
-    if (idx0 + 1U >= inCount || rem == 0ULL) {
-        return normalizeLutSample(table, (idx0 < inCount) ? idx0 : (inCount - 1U), bitWidth);
+    const auto right = normalizeLutSample(table, idx + 1U, lut.bitWidth);
+    if (lut.isFp16) {
+        return unitsToHalf((halfToUnits(left) * (denom - rem) + halfToUnits(right) * rem) / denom);
     }
-    const uint32_t v0 = normalizeLutSample(table, idx0, bitWidth);
-    const uint32_t v1 = normalizeLutSample(table, idx0 + 1U, bitWidth);
-    return static_cast<uint16_t>(v0 +
-                                 ((static_cast<int64_t>(v1) - static_cast<int64_t>(v0)) * static_cast<int64_t>(rem)) /
-                                     static_cast<int64_t>(denom));
+    return static_cast<uint16_t>(left + (static_cast<int64_t>(right) - left) * rem / denom);
 }
 
 bool rmDisplayHdmi20(NVRMOpenAdapter *adapter) {
@@ -3637,12 +3653,7 @@ void nvkmsDisplaySurfaceDestroy(NVRMOpenAdapter *adapter, NVRMDisplaySurfaceHand
 bool nvkmsUploadLutSurface(NVRMOpenAdapter *adapter,
                            uint32_t headIndex,
                            bool isOlut,
-                           const uint16_t *r,
-                           const uint16_t *g,
-                           const uint16_t *b,
-                           uint32_t entryCount,
-                           uint32_t bitWidth,
-                           bool enabled,
+                           const NVRMDisplayLutUpdate &lut,
                            struct NvKmsKapiSurface **outSurf,
                            uint32_t *outVssSegments,
                            uint32_t *outLutEntries) {
@@ -3670,8 +3681,11 @@ bool nvkmsUploadLutSurface(NVRMOpenAdapter *adapter,
     if (!caps.supported || caps.lutEntries == 0U) {
         return false;
     }
-    if (!enabled) {
+    if (!lut.enabled) {
         return true;
+    }
+    if (!lut.red || !lut.entryCount || (lut.isFp16 && (isOlut || lut.bitWidth != 16U))) {
+        return false;
     }
 
     const struct NvKmsKapiFunctionsTable &kapi = adapter->nvkmsKapiTable;
@@ -3735,14 +3749,12 @@ bool nvkmsUploadLutSurface(NVRMOpenAdapter *adapter,
     // DIRECT10 (1025 entries, vssSegments=0) indexes 0..1023 uniformly over [0..1.0] and replicates entry 1024.
     const bool direct10 = (caps.lutEntries == 1025U);
     const uint32_t activeEntries = direct10 ? 1024U : caps.lutEntries;
-    const bool encodeFp16 = !isOlut;
+    const uint16_t *channels[] {lut.red, lut.green ? lut.green : lut.red, lut.blue ? lut.blue : lut.red};
     for (uint32_t i = 0; i < activeEntries; ++i) {
-        const uint16_t rv = sampleLutInterpolated(r, entryCount, bitWidth, i, activeEntries);
-        const uint16_t gv = sampleLutInterpolated(g != nullptr ? g : r, entryCount, bitWidth, i, activeEntries);
-        const uint16_t bv = sampleLutInterpolated(b != nullptr ? b : r, entryCount, bitWidth, i, activeEntries);
-        dst[i * 4U + 0U] = encodeFp16 ? unorm16ToFp16(rv) : rv;
-        dst[i * 4U + 1U] = encodeFp16 ? unorm16ToFp16(gv) : gv;
-        dst[i * 4U + 2U] = encodeFp16 ? unorm16ToFp16(bv) : bv;
+        for (unsigned c = 0; c < 3; ++c) {
+            const auto value = sampleLutInterpolated(channels[c], lut, i, activeEntries);
+            dst[i * 4U + c] = isOlut || lut.isFp16 ? value : unorm16ToFp16(value);
+        }
         dst[i * 4U + 3U] = 0U;
     }
     if (direct10) {
@@ -3974,8 +3986,11 @@ static bool validateFlipLayers(const NVRMOpenAdapter &adapter,
         changedLayers |= 1U << idx;
     }
 
-    if (req.layerCount && !(changedLayers & (1U << NVKMS_KAPI_LAYER_PRIMARY_IDX)) && !head.layer(0).surface) {
-        return false;
+    if (!(changedLayers & (1U << NVKMS_KAPI_LAYER_PRIMARY_IDX))) {
+        const auto &primary = head.layer(NVKMS_KAPI_LAYER_PRIMARY_IDX);
+        if ((req.layerCount && !primary.surface) || (req.hasPreLut && req.preLut.enabled && primary.fp16)) {
+            return false;
+        }
     }
     return true;
 }
@@ -4100,18 +4115,8 @@ IOReturn nvkmsDisplayFlipEx(NVRMOpenAdapter *adapter, const NVRMDisplayFlipReque
 
     if (req->commit && req->hasPostLut) {
         auto &olut = hc.modeSetConfig.olut;
-        if (!nvkmsUploadLutSurface(adapter,
-                                   req->headIndex,
-                                   true,
-                                   req->postLut.red,
-                                   req->postLut.green,
-                                   req->postLut.blue,
-                                   req->postLut.entryCount,
-                                   req->postLut.bitWidth,
-                                   req->postLut.enabled != 0U,
-                                   &olut.lutSurface,
-                                   &olut.vssSegments,
-                                   &olut.lutEntries)) {
+        if (!nvkmsUploadLutSurface(
+                adapter, req->headIndex, true, req->postLut, &olut.lutSurface, &olut.vssSegments, &olut.lutEntries)) {
             IOLockUnlock(adapter->displayFlipLock);
             return kIOReturnIOError;
         }
@@ -4124,18 +4129,8 @@ IOReturn nvkmsDisplayFlipEx(NVRMOpenAdapter *adapter, const NVRMDisplayFlipReque
     uint32_t preLutEntries = 0U;
     bool havePreLut = false;
     if (req->commit && req->hasPreLut) {
-        havePreLut = nvkmsUploadLutSurface(adapter,
-                                           req->headIndex,
-                                           false,
-                                           req->preLut.red,
-                                           req->preLut.green,
-                                           req->preLut.blue,
-                                           req->preLut.entryCount,
-                                           req->preLut.bitWidth,
-                                           req->preLut.enabled != 0U,
-                                           &preLutSurf,
-                                           &preVssSegs,
-                                           &preLutEntries);
+        havePreLut = nvkmsUploadLutSurface(
+            adapter, req->headIndex, false, req->preLut, &preLutSurf, &preVssSegs, &preLutEntries);
         if (!havePreLut) {
             IOLockUnlock(adapter->displayFlipLock);
             return kIOReturnIOError;
@@ -4279,7 +4274,7 @@ IOReturn nvkmsDisplayFlipEx(NVRMOpenAdapter *adapter, const NVRMDisplayFlipReque
         return kIOReturnIOError;
     }
     if (req->commit) {
-        head.acceptPresentation(hc);
+        head.acceptPresentation(hc, req->hasPostLut);
         flipSeq = head.flip.accept(expected);
         // A native pipe may terminate while the head is still reading its prepared resources.
         if (req->readerOwner && !head.readerOwner && req->layerCount) {

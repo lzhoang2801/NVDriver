@@ -458,9 +458,9 @@ NVDisplayHeadController::Transition NVDisplayHeadController::planTransition(cons
                                                                             bool keepAperture,
                                                                             bool linkChanged) const {
     const bool active = head.drives(display);
-    const auto &hdr = _hdr;
-    const bool hdrChanged = head.committed().hdrEnabled != hdr.enabled ||
-                            (hdr.enabled && memcmp(&head.committed().hdrMeta, &hdr.metadata, sizeof(hdr.metadata)));
+    const bool hdr = hdrEnabled(entry);
+    const bool hdrChanged = head.committed().hdrEnabled != hdr ||
+                            (hdr && memcmp(&head.committed().hdrMeta, &hdrMetadata(), sizeof(hdrMetadata())));
     if (change == HeadChange::Color) {
         return active && hdrChanged ? Transition::ColorUpdate : Transition::NoOp;
     }
@@ -470,7 +470,7 @@ NVDisplayHeadController::Transition NVDisplayHeadController::planTransition(cons
     const auto &wire = entry.kapiMode.timings;
     if (!active ||
         !keepAperture ||
-        _gammaDirty ||
+        (_gammaDirty && !head.pipeOwnsOlut()) ||
         head.committed().activeMode.timings.hVisible != wire.hVisible ||
         head.committed().activeMode.timings.vVisible != wire.vVisible ||
         hdrChanged ||
@@ -547,10 +547,12 @@ IOReturn NVDisplayHeadController::applyHeadUpdate(NvKmsKapiDevice *dev,
     const bool keepPrimary = colorOnly || transition == Transition::RetimeKeepPrimary;
     const bool wasHdr = head.committed().hdrEnabled;
     auto &cfg = hc.modeSetConfig;
-    const bool hdr = hdrEnabled();
+    const bool hdr = hdrEnabled(entry);
     cfg.hdrInfoFrame.enabled = hdr;
     cfg.hdrInfoFrame.eotf = hdr ? NVKMS_INFOFRAME_EOTF_ST2084 : NVKMS_INFOFRAME_EOTF_SDR_GAMMA;
-    cfg.hdrInfoFrame.staticMetadata = _hdr.metadata;
+    if (hdr) {
+        cfg.hdrInfoFrame.staticMetadata = hdrMetadata();
+    }
     cfg.colorimetry = hdr ? NVKMS_OUTPUT_COLORIMETRY_BT2100 : NVKMS_OUTPUT_COLORIMETRY_DEFAULT;
     hc.flags.hdrInfoFrameChanged = !scanoutOnly && (hdr || wasHdr);
     hc.flags.colorimetryChanged = colorOnly ? hdr != wasHdr : hc.flags.hdrInfoFrameChanged;
@@ -574,7 +576,12 @@ IOReturn NVDisplayHeadController::applyHeadUpdate(NvKmsKapiDevice *dev,
         hc.flags.olutFpNormScaleChanged = NV_TRUE;
     }
     head.configureAux(hc, !flipOnly);
-    const bool uploadGamma = !flipOnly && _gammaDirty;
+    if (hdr != wasHdr && !keepPrimary && head.pipeOwnsOlut() && !hc.flags.olutChanged) {
+        // A detached pipe's output curve encodes the previous transfer function.
+        cfg.olut = decltype(cfg.olut) {};
+        hc.flags.olutChanged = NV_TRUE;
+    }
+    const bool uploadGamma = !flipOnly && _gammaDirty && !(keepPrimary && head.pipeOwnsOlut());
     if (uploadGamma) {
         if (!uploadCachedOlut(cfg.olut)) {
             return kIOReturnIOError;
@@ -779,7 +786,13 @@ void NVDisplayHeadController::refreshLinkColor(NvKmsKapiDisplay display) {
     if (NVRMOpenRegistry::nvkmsQueryDpyAttribute(_adapter, display, NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_RANGE, &range)) {
         _limitedRange = range == NV_KMS_DPY_ATTRIBUTE_COLOR_RANGE_LIMITED;
     }
-    NVRM_DBG("head[%u] display=%x output format=%lld bpc=%lld range=%lld", _headIndex, display, format, bpcVal, range);
+    NVRM_DBG("head[%u] display=%x output format=%lld bpc=%lld range=%lld depths=%x",
+             _headIndex,
+             display,
+             format,
+             bpcVal,
+             range,
+             _output.depths());
 }
 
 NVDisplayOutput::Choice NVDisplayHeadController::chooseOutput(NvKmsKapiDevice *dev,
@@ -787,7 +800,7 @@ NVDisplayOutput::Choice NVDisplayHeadController::chooseOutput(NvKmsKapiDevice *d
                                                               const NVDisplayModeEntry &entry) const {
     const auto &wire = entry.kapiMode.timings;
     return _output.choose(
-        wire.pixelClockHz, _hdr.enabled, _output.hdmi() && NVRMOpenRegistry::nvkmsNeeds420(dev, display, wire));
+        wire.pixelClockHz, hdrEnabled(entry), _output.hdmi() && NVRMOpenRegistry::nvkmsNeeds420(dev, display, wire));
 }
 
 void NVDisplayHeadController::describeOutput(NvKmsKapiDisplay display,
@@ -795,7 +808,9 @@ void NVDisplayHeadController::describeOutput(NvKmsKapiDisplay display,
                                              uint16_t &encoding,
                                              uint32_t &bpc) const {
     const auto &timing = mode.kapiMode.timings;
-    if (current() && NVDisplayModeCatalog::sameSignalTimings(current()->kapiMode.timings, timing)) {
+    if (current() &&
+        hdrEnabled(mode) == hdrEnabled(*current()) &&
+        NVDisplayModeCatalog::sameSignalTimings(current()->kapiMode.timings, timing)) {
         encoding = _pixelEncoding;
         bpc = _colorBpc;
         return;
@@ -811,18 +826,15 @@ void NVDisplayHeadController::describeOutput(NvKmsKapiDisplay display,
 }
 
 bool NVDisplayHeadController::uploadCachedOlut(decltype(NvKmsKapiHeadModeSetConfig::olut) &lut) {
-    if (!NVRMOpenRegistry::nvkmsUploadLutSurface(_adapter,
-                                                 _headIndex,
-                                                 true,
-                                                 _gammaCache,
-                                                 _gammaCache + kMaxGammaEntries,
-                                                 _gammaCache + 2U * kMaxGammaEntries,
-                                                 _gammaCount,
-                                                 16U,
-                                                 true,
-                                                 &lut.lutSurface,
-                                                 &lut.vssSegments,
-                                                 &lut.lutEntries)) {
+    NVRMDisplayLutUpdate gamma {};
+    gamma.red = _gammaCache;
+    gamma.green = _gammaCache + kMaxGammaEntries;
+    gamma.blue = _gammaCache + 2U * kMaxGammaEntries;
+    gamma.entryCount = _gammaCount;
+    gamma.bitWidth = 16U;
+    gamma.enabled = 1U;
+    if (!NVRMOpenRegistry::nvkmsUploadLutSurface(
+            _adapter, _headIndex, true, gamma, &lut.lutSurface, &lut.vssSegments, &lut.lutEntries)) {
         return false;
     }
     lut.enabled = NV_TRUE;
@@ -843,7 +855,7 @@ IOReturn NVDisplayHeadController::commitOlutUpdate() {
         return kIOReturnSuccess;
     }
     NVRMHeadDisplayState &head = _adapter->heads[_headIndex];
-    if (!head.hasActiveSink()) {
+    if (!head.hasActiveSink() || head.pipeOwnsOlut()) {
         return kIOReturnSuccess;
     }
     decltype(NvKmsKapiHeadModeSetConfig::olut) lut {};
@@ -917,6 +929,9 @@ IOReturn NVDisplayHeadController::applyDpms(NVDisplaySink sink, bool dpmsOff, NV
 }
 
 IOReturn NVDisplayHeadController::applyHdr(NVDisplaySink sink, const IOFBHDRMetaData *hdr, NVHeadTeardownHandles &td) {
+    if (hdr && !_output.caps().hdrDepths) {
+        return kIOReturnUnsupported;
+    }
     NvKmsHDRStaticMetadata metadata {};
     if (hdr) {
         metadata.displayPrimaries[0].x = hdr->v1.displayPrimary_X0;
@@ -1040,6 +1055,7 @@ NVDisplayLinkState NVDisplayHeadController::copyLinkState(NvKmsKapiDisplay displ
     link.display = display;
     link.online = display || usesFirmware();
     link.modeId = link.online ? modeId() : -1;
+    link.depths = _output.depths();
     link.colorBpc = _colorBpc;
     link.encoding = _pixelEncoding;
     const auto *mode = current();

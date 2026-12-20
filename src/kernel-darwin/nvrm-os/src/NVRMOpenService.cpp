@@ -2326,6 +2326,11 @@ bool NVRMOpen::bringupNvkmsAndDisplay() {
                     // Only a successful query can establish that this GPU has no display heads.
                     _adapter->nvkmsResInfo = resources;
                     const NvU32 n = resources->numHeads;
+                    NVRM_DBG("Display resources: heads=%u cursor=%u ilut=%u olut=%u",
+                             n,
+                             resources->caps.maxCursorSizeInPixels,
+                             resources->lutCaps.layer[NVKMS_KAPI_LAYER_PRIMARY_IDX].ilut.lutEntries,
+                             resources->lutCaps.olut.lutEntries);
                     hwHeadCount = (n <= NVKMS_KAPI_MAX_HEADS) ? n : NVKMS_KAPI_MAX_HEADS;
                     _adapter->info.displayCapability = hwHeadCount ? NVRM_DISPLAY_CAPABLE : NVRM_DISPLAYLESS;
                 } else if (resources) {

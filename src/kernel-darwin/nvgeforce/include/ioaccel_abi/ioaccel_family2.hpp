@@ -589,6 +589,13 @@ protected:
     uint8_t _ioaccel_opaque_IOAccelDisplayPipeGammaTable2[16];
 };
 
+class IOAccelDisplayPipePreCSCLinearizationVID {
+public:
+    uint32_t getPlane() const;
+    uint64_t getType() const;
+    uint64_t getConfigurationID() const;
+};
+
 class IOAccelDisplayPipeTransaction2 : public OSObject {
     OSDeclareDefaultStructors(IOAccelDisplayPipeTransaction2);
 
@@ -610,6 +617,7 @@ public:
     uint32_t getTransactionOptions() const;
     uint32_t getPlaneTransactionOptions(unsigned int plane) const;
     uint64_t getTimeStamp() const;
+    const IOAccelDisplayPipePreCSCLinearizationVID *getPipePreCSCLinearizationVID() const;
     IOAccelDisplayPipeGammaTable2 *getPipePreGammaTable() const;
     IOAccelDisplayPipeGammaTable2 *getPipePostGammaTable() const;
     IOAccelDisplayPipeGammaTable2 *getPlaneGammaTable(unsigned int plane) const;

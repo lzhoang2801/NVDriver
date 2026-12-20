@@ -197,7 +197,8 @@ void NVDADisplayFramebuffer::refreshDisplayState(NvKmsKapiDisplay filterDisplay,
 
     if (delta.changed) {
         if (_pmRegistered) {
-            NVDisplayModeCatalog::publishLimits(this, _adapter->nvkmsResInfo, snap->vrrSupported);
+            NVDisplayModeCatalog::publishLimits(
+                this, _adapter->nvkmsResInfo, snap->vrrSupported, snap->output.hdrDepths);
         }
         setProperty(kIOFBAVSignalTypeKey, static_cast<uint64_t>(snap->avSignalType), 32);
     }
@@ -338,7 +339,8 @@ IOReturn NVDADisplayFramebuffer::enableController() {
             refresh.unlock();
             return replayHead();
         }
-        NVDisplayModeCatalog::publishLimits(this, _adapter->nvkmsResInfo, isVrrSupported());
+        NVDisplayModeCatalog::publishLimits(
+            this, _adapter->nvkmsResInfo, isVrrSupported(), _head.output().caps().hdrDepths);
         NVDisplayTopologyController::publishBus(this, _topology.signalFormat());
         _pmRegistered = true;
     }
@@ -447,7 +449,7 @@ IOReturn NVDADisplayFramebuffer::getTimingInfoForDisplayMode(IODisplayModeID id,
     if (ref.mode && !ref.timing) {
         _head.describeOutput(_topology.displayHandle(), *ref.mode, encoding, bpc);
     }
-    return _catalog.buildTimingInfo(id, ref, encoding, bpc, _head.hdrEnabled(), info);
+    return _catalog.buildTimingInfo(id, ref, encoding, bpc, ref.mode && _head.hdrEnabled(*ref.mode), info);
 }
 
 IOReturn NVDADisplayFramebuffer::validateDetailedTiming(void *description, IOByteCount size) {

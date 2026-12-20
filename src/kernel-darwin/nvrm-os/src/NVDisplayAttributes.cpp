@@ -75,31 +75,41 @@ IOReturn NVDisplayOutput::request(IOSelect attribute, uintptr_t value) {
 }
 
 NVDisplayOutput::Choice NVDisplayOutput::choose(uint64_t clockHz, bool hdr, bool needs420) const {
+    if (hdr && (!_caps.hdrDepths || needs420)) {
+        return {NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_RGB, 0U, false};
+    }
     if (needs420) {
-        return {NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_UNKNOWN, hdr ? 10U : 8U, false};
+        return {NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_UNKNOWN, 8U, false};
     }
-    const bool y422 = _mode == YCbCr422;
-    const bool y444 = _mode == YCbCr444;
-    const unsigned shift = y422 ? 16U : y444 ? 8U : 0U;
-    const auto format = y422   ? NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_YCbCr422
-                        : y444 ? NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_YCbCr444
-                               : NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_RGB;
-    const uint32_t requested = (_depths >> shift) & 0xffU;
-    if (!_caps.hdmi && !requested && _mode == Auto) {
-        return {NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_UNKNOWN, hdr ? 10U : 0U, false};
+    if (!hdr && !_caps.hdmi && !(_depths & 0xffU) && _mode == Auto) {
+        return {NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_UNKNOWN, 0U, false};
     }
-    const uint32_t available = (_caps.depths >> shift) & 0xffU;
-    const uint32_t ceiling = requested ? requested : colorBpcToMask(hdr ? 12U : 8U);
-    for (uint32_t bpc = 12; bpc >= 6; bpc -= 2) {
-        const uint32_t bit = colorBpcToMask(bpc);
-        if (bit > ceiling || !(available & bit) || (hdr && bpc < 10)) {
-            continue;
+    const auto depths = hdr ? _caps.hdrDepths : _caps.depths;
+    auto select = [&](uint32_t mode) -> Choice {
+        const bool y422 = mode == YCbCr422;
+        const bool y444 = mode == YCbCr444;
+        const unsigned shift = y422 ? 16U : y444 ? 8U : 0U;
+        const auto format = y422   ? NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_YCbCr422
+                            : y444 ? NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_YCbCr444
+                                   : NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_RGB;
+        const uint32_t requested = (_depths >> shift) & 0xffU;
+        const uint32_t available = (depths >> shift) & 0xffU;
+        const uint32_t hdrBpc = (available & kIOBitsPerColorComponent10) ? 10U : 12U;
+        const uint32_t ceiling = requested ? requested : colorBpcToMask(hdr ? hdrBpc : 8U);
+        for (uint32_t bpc = 12; bpc >= 6; bpc -= 2) {
+            const uint32_t bit = colorBpcToMask(bpc);
+            if (bit > ceiling || !(available & bit)) {
+                continue;
+            }
+            if (!_caps.tmdsKHz || clockHz <= static_cast<uint64_t>(_caps.tmdsKHz) * 8000U / (y422 ? 8U : bpc)) {
+                return {format, bpc, mode == RGBLimited};
+            }
         }
-        if (!_caps.tmdsKHz || clockHz <= static_cast<uint64_t>(_caps.tmdsKHz) * 8000U / (y422 ? 8U : bpc)) {
-            return {format, bpc, _mode == RGBLimited};
-        }
-    }
-    return {format, 0U, false};
+        return {format, 0U, false};
+    };
+    const auto choice = select(_mode);
+    // HDMI 4:2:2 transports deep color at the pixel clock without the RGB multiplier.
+    return !choice.bpc && hdr && _mode == Auto && _caps.hdmi ? select(YCbCr422) : choice;
 }
 
 IOReturn NVDADisplayFramebuffer::changePower(bool off, const unsigned long *powerState) {
