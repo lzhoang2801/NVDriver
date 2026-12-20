@@ -461,6 +461,7 @@ static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
     NVMTLComputeHazardState _computeHazardState;
     uint64_t _blitByteVolume;
     void *_segmentResourceList;
+    uint8_t *_packetBase;
     NVMTLTrackedResSlot _trackedResCache[kNVMTLTrackedResCacheSize];
 }
 
@@ -1083,6 +1084,12 @@ static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
         [self getCurrentKernelCommandBufferStart:&first current:&current end:&end];
         *start = static_cast<uint8_t *>(first);
         *cur = static_cast<uint8_t *>(current);
+    } else if ([self respondsToSelector:@selector(getCurrentKernelCommandBufferPointer:end:)]) {
+        void *current = nullptr;
+        void *end = nullptr;
+        [self getCurrentKernelCommandBufferPointer:&current end:&end];
+        *start = _packetBase;
+        *cur = static_cast<uint8_t *>(current);
     } else {
         *start = nullptr;
         *cur = nullptr;
@@ -1101,11 +1108,34 @@ static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
     // IOAccel owns submission and completion. Keep every packet invalid until the entire batch is ready.
     const uint32_t pending = type == NVMTL_KERNEL_CMD_GPFIFO_SUBMIT ? UINT32_MAX : 0u;
     memcpy(bytes + 8u, &pending, sizeof(pending));
+    const BOOL hasStartApi = [self respondsToSelector:@selector(getCurrentKernelCommandBufferStart:current:end:)];
+    const BOOL hasPtrApi = [self respondsToSelector:@selector(getCurrentKernelCommandBufferPointer:end:)];
+    size_t usedBefore = 0u;
+    if (!hasStartApi) {
+        if (!hasPtrApi) {
+            _pbOverflowError = YES;
+            return;
+        }
+        void *preCur = nullptr;
+        void *preEnd = nullptr;
+        [self getCurrentKernelCommandBufferPointer:&preCur end:&preEnd];
+        if (!preCur) {
+            _pbOverflowError = YES;
+            return;
+        }
+        auto *preCurBytes = static_cast<uint8_t *>(preCur);
+        if (!_packetBase) {
+            _packetBase = preCurBytes;
+        } else if (preCurBytes < _packetBase) {
+            _pbOverflowError = YES;
+            return;
+        }
+        usedBefore = static_cast<size_t>(preCurBytes - _packetBase);
+    }
     uint8_t *dst = nullptr;
     if ([self respondsToSelector:@selector(_reserveKernelCommandBufferSpace:)]) {
         dst = static_cast<uint8_t *>([self _reserveKernelCommandBufferSpace:size]);
-    } else if ([self respondsToSelector:@selector(getCurrentKernelCommandBufferPointer:end:)] &&
-               [self respondsToSelector:@selector(setCurrentKernelCommandBufferPointer:)]) {
+    } else if (hasPtrApi && [self respondsToSelector:@selector(setCurrentKernelCommandBufferPointer:)]) {
         void *curPtr = nullptr;
         void *endPtr = nullptr;
         [self getCurrentKernelCommandBufferPointer:&curPtr end:&endPtr];
@@ -1131,6 +1161,14 @@ static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
     if (!dst) {
         _pbOverflowError = YES;
         return;
+    }
+    if (!hasStartApi) {
+        if (reinterpret_cast<uintptr_t>(dst) < usedBefore) {
+            _pbOverflowError = YES;
+            return;
+        }
+        // Rebase after a potential grow reallocation because the prefix before dst moved verbatim.
+        _packetBase = dst - usedBefore;
     }
     memcpy(dst, bytes, size);
     uint8_t *start = nullptr;
