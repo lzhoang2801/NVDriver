@@ -267,12 +267,22 @@ void AirToNirConverter::populate_entry_args() {
                 const uint32_t clamped = std::min<uint32_t>(pa.align, 16u);
                 ptr_known_align[vid] = std::max(ptr_known_align[vid], clamped);
             }
-            // A later write through another binding can alias a load moved by NIR or NAK.
+            const bool direct = ep.stage == NVAIR_STAGE_COMPUTE &&
+                                sem == ArgSemantic::Buffer &&
+                                ptr_addrspace[vid] == kAddrSpaceDevice &&
+                                count == 1;
             std::unordered_set<uint64_t> active_pairs;
-            if (ptr_addrspace[vid] == kAddrSpaceConstant ||
-                zero_global_writes ||
-                (pa.is_noalias && !fn_param_may_be_written_or_escape(fn, vid, active_pairs, 0))) {
+            bool ordered = false;
+            const bool writable =
+                (direct || (pa.is_noalias && !zero_global_writes && ptr_addrspace[vid] != kAddrSpaceConstant)) &&
+                fn_param_may_be_written_or_escape(fn, vid, active_pairs, 0, &ordered);
+            if (ptr_addrspace[vid] == kAddrSpaceConstant || zero_global_writes || (pa.is_noalias && !writable))
                 readonly_ptrs.insert(vid);
+            if (direct) {
+                if (writable)
+                    refl.writable_buffer_mask |= 1u << slot;
+                else if (!ordered && !readonly_ptrs.count(vid))
+                    refl.disjoint_ro_buffer_mask |= 1u << slot;
             }
             {
                 auto &rb = refl.bindings[refl.num_bindings++];

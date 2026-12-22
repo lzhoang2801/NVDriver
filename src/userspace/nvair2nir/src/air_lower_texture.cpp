@@ -134,9 +134,13 @@ bool parse_air_texture_call(const std::string &cname, AirTexCallInfo &out) {
     }
 
     if (out.is_depth) {
-        const bool vector = out.op == Op::Gather || out.op == Op::GatherOffsets || out.op == Op::GatherCompareOffsets;
+        // Depth comparisons can name the scalar depth type even when the gather returns four lanes.
+        const bool vector = out.op == Op::Gather ||
+                            out.op == Op::GatherCompare ||
+                            out.op == Op::GatherOffsets ||
+                            out.op == Op::GatherCompareOffsets;
         out.texel_type = nir_type_float32;
-        return name == (vector ? ".v4f32" : ".f32");
+        return name == (vector ? ".v4f32" : ".f32") || (out.op == Op::GatherCompare && name == ".f32");
     }
     if (name == ".v4f32")
         out.texel_type = nir_type_float32;

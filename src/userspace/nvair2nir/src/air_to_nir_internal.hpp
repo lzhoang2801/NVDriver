@@ -639,11 +639,14 @@ struct AirToNirConverter {
     bool fn_may_write_global_memory(const AirFunction &cur_fn,
                                     const std::unordered_map<uint32_t, uint32_t> &seed_aspaces,
                                     std::unordered_set<uint32_t> &active_fns,
-                                    int depth) const;
+                                    int depth,
+                                    std::vector<uint32_t> *destinations = nullptr) const;
+    void analyze_disjoint_buffers();
     bool fn_param_may_be_written_or_escape(const AirFunction &cur_fn,
                                            uint32_t root_vid,
                                            std::unordered_set<uint64_t> &active_pairs,
-                                           int depth) const;
+                                           int depth,
+                                           bool *ordered_read = nullptr) const;
     struct HwCbufCand {
         uint32_t arg_vid = kInvalidId;
         uint32_t slot = 0;

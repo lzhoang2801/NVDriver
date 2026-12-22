@@ -524,6 +524,7 @@ static bool supportsTextureFormat(NVMTLDevice *device, MTLPixelFormat format) {
     }
 
     _nvDevice = device;
+    _hasExternalBacking = noCopy;
     _isVramBacked = useVidMem;
     _isDualBackedManaged = (isManaged && useVidMem);
     if (_isDualBackedManaged) {
@@ -591,6 +592,7 @@ static bool supportsTextureFormat(NVMTLDevice *device, MTLPixelFormat format) {
         return nil;
     }
     _nvDevice = device;
+    _hasExternalBacking = YES;
     return self;
 }
 

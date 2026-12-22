@@ -8,27 +8,18 @@
 #ifndef NVAIR2NIR_NVAIR2NIR_H
 #define NVAIR2NIR_NVAIR2NIR_H
 
-#define NVAIR_CODEGEN_REVISION 92u
+#define NVAIR_CODEGEN_REVISION 94u
 
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-#if defined(_WIN32)
-#if defined(NVAIR2NAK_EXPORTS)
-#define NVAIR_API __declspec(dllexport)
-#elif defined(NVAIR2NAK_SHARED)
-#define NVAIR_API __declspec(dllimport)
-#else
-#define NVAIR_API
-#endif
-#else
 #define NVAIR_API __attribute__((visibility("default")))
-#endif
 
 #define NV_TEXTURE_HANDLE_SWAP_STORE_RB (1u << 31)
 #define NV_TEXTURE_CUBE_FACES 6u
@@ -328,6 +319,7 @@ typedef struct NVAirCompileOptions {
     bool opencl_mode;
     uint16_t gl_point_size_slot; // One-based vec4 index in the default vertex uniforms.
     const char *cache_dir;
+    uint32_t assume_disjoint_ro_buffer_mask;
 } NVAirCompileOptions;
 
 typedef struct NVAirBinding {
@@ -377,6 +369,25 @@ typedef struct NVAirInlineSampler {
     float lod_max_clamp;
 } NVAirInlineSampler;
 
+typedef struct NVAirMeshWorkgroup {
+    uint16_t size[3];
+    uint16_t limit;
+    bool fixed;
+} NVAirMeshWorkgroup;
+
+typedef struct NVAirMeshEntry {
+    NVAirStage stage;
+    NVAirMeshWorkgroup group;
+    uint32_t payload_bytes;
+    uint32_t max_mesh_workgroups;
+} NVAirMeshEntry;
+
+typedef struct NVAirObjectStorage {
+    uint32_t mask;
+    uint32_t payload_bytes;
+    uint32_t arg_index[NV_ROOT_CBUF_MAX_TG_BUFFERS];
+} NVAirObjectStorage;
+
 typedef struct NVAirReflection {
     NVAirStage stage;
     uint16_t air_version[3];
@@ -399,6 +410,12 @@ typedef struct NVAirReflection {
     uint8_t hw_cbuf_slots[NV_MAX_HW_CBUFS];
     uint16_t max_threads_per_threadgroup;
     uint32_t hw_cbuf_max_bytes[NV_MAX_HW_CBUFS];
+    uint32_t disjoint_ro_buffer_mask;
+    uint32_t writable_buffer_mask;
+    bool has_untracked_global_writes;
+    bool requires_disjoint_buffers;
+    NVAirMeshEntry entry;
+    NVAirObjectStorage object_storage;
 } NVAirReflection;
 
 static inline uint32_t nvair_workgroup_threads(uint64_t x, uint64_t y, uint64_t z) {
@@ -414,11 +431,30 @@ static inline uint32_t nvair_workgroup_threads(uint64_t x, uint64_t y, uint64_t 
     return (uint32_t)(x * y * z);
 }
 
-typedef struct NVAirMeshWorkgroup {
-    uint16_t size[3];
-    uint16_t limit;
-    bool fixed;
-} NVAirMeshWorkgroup;
+static inline bool nvair_entry_matches(const NVAirCompileOptions *opts, NVAirStage declared, const NVAirReflection *r) {
+    if ((declared != NVAIR_STAGE_UNKNOWN && declared != r->stage) ||
+        (opts->entry_name &&
+         opts->entry_name[0] &&
+         strncmp(opts->entry_name, r->entry_name, sizeof(r->entry_name) - 1)))
+        return false;
+    if (r->stage != NVAIR_STAGE_COMPUTE && r->stage != NVAIR_STAGE_MESH && r->stage != NVAIR_STAGE_OBJECT)
+        return true;
+    const NVAirMeshWorkgroup *group = &r->entry.group;
+    if (opts->max_total_threads_per_threadgroup &&
+        (!group->limit ||
+         group->limit > opts->max_total_threads_per_threadgroup ||
+         (r->stage != NVAIR_STAGE_COMPUTE && group->limit != opts->max_total_threads_per_threadgroup)))
+        return false;
+    const uint16_t *shape = opts->workgroup_size_override;
+    if (shape[0] || shape[1] || shape[2]) {
+        if (!shape[0] || (r->stage == NVAIR_STAGE_COMPUTE && !group->fixed))
+            return false;
+        for (unsigned i = 0; i < 3; ++i)
+            if (group->size[i] != (shape[i] ? shape[i] : 1u))
+                return false;
+    }
+    return true;
+}
 
 static inline bool nvair_cached_stage_matches(NVAirStage expected,
                                               const NVAirMeshWorkgroup *group,
@@ -427,13 +463,15 @@ static inline bool nvair_cached_stage_matches(NVAirStage expected,
                                               const uint16_t local_size[3]) {
     if (!reflection || actual != expected || reflection->stage != expected)
         return false;
-    if (expected != NVAIR_STAGE_MESH && expected != NVAIR_STAGE_OBJECT)
+    if (expected != NVAIR_STAGE_COMPUTE && expected != NVAIR_STAGE_MESH && expected != NVAIR_STAGE_OBJECT)
         return true;
     if (!group ||
         !local_size ||
         reflection->has_fixed_workgroup_size != group->fixed ||
         reflection->max_threads_per_threadgroup != group->limit)
         return false;
+    if (expected == NVAIR_STAGE_COMPUTE)
+        return !group->fixed || !memcmp(reflection->workgroup_size, group->size, sizeof(group->size));
     const uint32_t count = nvair_workgroup_threads(group->size[0], group->size[1], group->size[2]);
     if (!count || (group->limit && count > group->limit))
         return false;
@@ -644,6 +682,13 @@ NVAIR_API void nvair_arg_buffer_reflection_destroy(NVAirArgBufferReflection *ref
 
 NVAIR_API void nvair_sha256(const void *data, size_t size, uint8_t out_hash[32]);
 
+NVAIR_API NVAirStatus nvair_archive_key(NVAirCompiler *compiler,
+                                        const void *payload,
+                                        size_t size,
+                                        const NVAirCompileOptions *options,
+                                        uint8_t out_key[32],
+                                        NVAirStage *declared);
+
 NVAIR_API NVAirStatus nvair_compute_cache_key(NVAirCompiler *compiler,
                                               const void *payload,
                                               size_t payload_size,
@@ -668,13 +713,6 @@ NVAIR_API NVAirStatus nvair_compute_cache_key_and_constraints(NVAirCompiler *com
                                                               NVAirStage *out_stage,
                                                               NVAirMeshWorkgroup *out_group);
 
-typedef struct NVAirMeshEntry {
-    NVAirStage stage;
-    NVAirMeshWorkgroup group;
-    uint32_t payload_bytes;
-    uint32_t max_mesh_workgroups;
-} NVAirMeshEntry;
-
 NVAIR_API NVAirStatus nvair_mesh_entry_cache_key(NVAirCompiler *compiler,
                                                  const void *payload,
                                                  size_t payload_size,
@@ -682,12 +720,6 @@ NVAIR_API NVAirStatus nvair_mesh_entry_cache_key(NVAirCompiler *compiler,
                                                  const NVAirCompileOptions *options,
                                                  uint8_t out_key[32],
                                                  NVAirMeshEntry *out_entry);
-
-typedef struct NVAirObjectStorage {
-    uint32_t mask;
-    uint32_t payload_bytes;
-    uint32_t arg_index[NV_ROOT_CBUF_MAX_TG_BUFFERS];
-} NVAirObjectStorage;
 
 static inline bool nvair_object_storage_matches(const NVAirObjectStorage *storage,
                                                 const NVAirReflection *reflection,
@@ -731,8 +763,13 @@ NVAIR_API NVAirStatus nvair_result_serialize(const NVAirShaderResult *result,
 NVAIR_API NVAirStatus nvair_result_deserialize(
     const void *data, size_t size, const uint8_t *expected_key, uint8_t expected_sm, NVAirShaderResult **out_result);
 
-NVAIR_API uint8_t nvair_blob_matrix_usage(const void *data, size_t size);
 NVAIR_API void nvair_free_blob(void *blob);
+
+NVAIR_API uint64_t nvair_linked_function_key(const char *name,
+                                             const void *bitcode,
+                                             size_t bitcode_size,
+                                             const NVAirFunctionConstant *fconsts,
+                                             uint32_t num_fconsts);
 
 NVAIR_API uint64_t nvair_visible_function_id(const char *name,
                                              const void *bitcode,

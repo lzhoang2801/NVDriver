@@ -20,6 +20,7 @@
 #include <dlfcn.h>
 #include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
 
 static constexpr uint32_t kTicPoolCapacity = 61440u;
 static constexpr uint32_t kTscPoolCapacity = 3840u;
@@ -150,6 +151,37 @@ static uint32_t readIORegU32(io_service_t port, CFStringRef key, uint32_t fallba
     }
     CFRelease(val);
     return out;
+}
+
+static std::string shaderCacheDirectory() {
+    char path[PATH_MAX];
+    const size_t size = confstr(_CS_DARWIN_USER_CACHE_DIR, path, sizeof(path));
+    if (size <= 1 || size > sizeof(path))
+        return {};
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *root = [fm stringWithFileSystemRepresentation:path length:size - 1];
+    if (!root.isAbsolutePath)
+        return {};
+    auto prepare = [fm](NSString *parent) -> std::string {
+        NSString *dir = [parent stringByAppendingPathComponent:@"com.lzhoang2801.NVMTLDriver"];
+        if (![fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil] ||
+            ![fm isWritableFileAtPath:dir])
+            return {};
+        const char *name = dir.fileSystemRepresentation;
+        return name ? name : "";
+    };
+    auto shared = prepare(root);
+    if (!shared.empty())
+        return shared;
+
+    // Some sandboxed helpers can write only beneath their bundle identifier.
+    NSString *identifier = NSBundle.mainBundle.bundleIdentifier;
+    if (!identifier.length ||
+        [identifier containsString:@"/"] ||
+        [identifier isEqualToString:@"."] ||
+        [identifier isEqualToString:@".."])
+        return {};
+    return prepare([root stringByAppendingPathComponent:identifier]);
 }
 
 static std::string readIORegString(io_service_t port, CFStringRef key, const char *fallback) {
@@ -502,24 +534,7 @@ struct NVMTLShaderUpload {
     _cachedQmdBytes = nvair_qmd_size(_airCompiler);
     _compiler = [[NVMTLCompiler alloc] initWithDevice:self];
 
-    // Skip disk shader cache creation for system daemons rooted at /var/empty (e.g. WindowServer).
-    NSString *homeDir = NSHomeDirectory();
-    if (homeDir && ![homeDir hasPrefix:@"/var/empty"] && ![homeDir hasPrefix:@"/private/var/empty"]) {
-        NSString *cachesDir = nil;
-        NSArray<NSString *> *paths = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES);
-        if (paths.count > 0) {
-            cachesDir = [paths[0] stringByAppendingPathComponent:@"com.lzhoang2801.NVMTLDriver"];
-        } else {
-            cachesDir = [NSTemporaryDirectory() stringByAppendingPathComponent:@"com.lzhoang2801.NVMTLDriver"];
-        }
-        if (cachesDir) {
-            NSFileManager *fm = [NSFileManager defaultManager];
-            if ([fm createDirectoryAtPath:cachesDir withIntermediateDirectories:YES attributes:nil error:nil] &&
-                [fm isWritableFileAtPath:cachesDir]) {
-                _cacheDir = cachesDir.UTF8String;
-            }
-        }
-    }
+    _cacheDir = shaderCacheDirectory();
 
     // Defer descriptor pool allocation until first GPU resource/queue use so
     // GPU-enumerating background processes hold zero BAR1/VRAM budget.

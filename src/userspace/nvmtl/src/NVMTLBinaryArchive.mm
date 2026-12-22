@@ -18,8 +18,6 @@ typedef struct {
 
 static constexpr uint32_t kNVBinaryArchiveMagic = 0x4142564Eu;
 static constexpr uint32_t kNVBinaryArchiveVersion = 4u;
-static constexpr uint32_t kFirstFlaggedVersion = 2u;
-static constexpr uint32_t kFirstRevisionVersion = 4u;
 static constexpr uint32_t kMaxArchiveNameBytes = 4096u;
 static constexpr uint32_t kNamedEntry = 1u;
 static constexpr unsigned kRevisionShift = 1;
@@ -91,7 +89,7 @@ static std::string keyToHexString(const uint8_t key[kNVMTLCacheKeyBytes]) {
     memcpy(&hdr, ptr, sizeof(hdr));
     ptr += sizeof(hdr);
 
-    if (hdr.magic != kNVBinaryArchiveMagic || (hdr.version == 0u || hdr.version > kNVBinaryArchiveVersion)) {
+    if (hdr.magic != kNVBinaryArchiveMagic || hdr.version != kNVBinaryArchiveVersion) {
         if (error) {
             *error = [NSError errorWithDomain:MTLBinaryArchiveDomain
                                          code:MTLBinaryArchiveErrorInvalidFile
@@ -115,8 +113,7 @@ static std::string keyToHexString(const uint8_t key[kNVMTLCacheKeyBytes]) {
 
     std::unordered_map<std::string, NVBinaryArchiveEntry> loaded;
     std::unordered_map<std::string_view, std::string_view> records;
-    const bool hasEntryFlags = hdr.version >= kFirstFlaggedVersion;
-    const size_t entryHeaderBytes = kNVMTLCacheKeyBytes + sizeof(uint32_t) * (hasEntryFlags ? 3u : 2u);
+    const size_t entryHeaderBytes = kNVMTLCacheKeyBytes + sizeof(uint32_t) * 3u;
     for (uint32_t i = 0u; i < hdr.entryCount; ++i) {
         if (static_cast<size_t>(end - ptr) < entryHeaderBytes) {
             if (error) {
@@ -137,14 +134,12 @@ static std::string keyToHexString(const uint8_t key[kNVMTLCacheKeyBytes]) {
         memcpy(&blobLen, ptr, sizeof(blobLen));
         ptr += sizeof(blobLen);
         uint32_t flags = 0u;
-        if (hasEntryFlags) {
-            memcpy(&flags, ptr, sizeof(flags));
-            ptr += sizeof(flags);
-        }
+        memcpy(&flags, ptr, sizeof(flags));
+        ptr += sizeof(flags);
         const bool named = (flags & kNamedEntry) != 0u;
         const uint16_t maxThreads = static_cast<uint16_t>(flags >> kMaxThreadsShift);
         const uint32_t revision = (flags >> kRevisionShift) & kRevisionMask;
-        if ((revision && (!named || hdr.version < kFirstRevisionVersion)) ||
+        if ((named ? revision != NVAIR_CODEGEN_REVISION : revision != 0u) ||
             maxThreads > NVAIR_MAX_WORKGROUP_THREADS ||
             (maxThreads && !named) ||
             nameLen > kMaxArchiveNameBytes ||
@@ -158,7 +153,7 @@ static std::string keyToHexString(const uint8_t key[kNVMTLCacheKeyBytes]) {
             }
             return NO;
         }
-        // Compare serialized bytes before device filtering or revision normalization can hide conflicts.
+        // Compare serialized bytes before device filtering can hide conflicts.
         const size_t payloadBytes = static_cast<size_t>(nameLen) + blobLen;
         const std::string_view record(reinterpret_cast<const char *>(ptr - entryHeaderBytes),
                                       entryHeaderBytes + payloadBytes);
@@ -175,8 +170,7 @@ static std::string keyToHexString(const uint8_t key[kNVMTLCacheKeyBytes]) {
             ptr += payloadBytes;
             continue;
         }
-        // Name lookup bypasses the AIR key, so it must independently match the compiler revision.
-        e.supportsNamedLookup = named && hdr.version == kNVBinaryArchiveVersion && revision == NVAIR_CODEGEN_REVISION;
+        e.supportsNamedLookup = named;
         e.maxThreads = e.supportsNamedLookup ? maxThreads : 0u;
         e.name.assign(reinterpret_cast<const char *>(ptr), nameLen);
         ptr += nameLen;
@@ -290,8 +284,9 @@ static std::string keyToHexString(const uint8_t key[kNVMTLCacheKeyBytes]) {
         return NO;
     }
     NVBinaryArchiveEntry entry {};
-    entry.supportsNamedLookup =
-        name != nil && (result->matrix_usage == NVAIR_MATRIX_NONE || _nvDevice.hwInfo->matrix_k);
+    entry.supportsNamedLookup = name != nil &&
+                                !result->reflection.requires_disjoint_buffers &&
+                                (result->matrix_usage == NVAIR_MATRIX_NONE || _nvDevice.hwInfo->matrix_k);
     entry.maxThreads = entry.supportsNamedLookup ? maxThreads : 0;
     memcpy(entry.key, key, sizeof(entry.key));
     entry.name = name ? name.UTF8String : "";
@@ -485,7 +480,7 @@ static std::string keyToHexString(const uint8_t key[kNVMTLCacheKeyBytes]) {
             nvair_result_deserialize(entry.blob.data(), entry.blob.size(), entry.key, sm, &raw) != NVAIR_OK)
             return Result(nullptr, nvair_result_destroy);
         Result result(raw, nvair_result_destroy);
-        if (result->stage != NVAIR_STAGE_COMPUTE)
+        if (result->stage != NVAIR_STAGE_COMPUTE || result->reflection.requires_disjoint_buffers)
             result.reset();
         return result;
     };

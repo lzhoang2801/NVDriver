@@ -417,7 +417,8 @@ bool AirToNirConverter::is_known_readonly_decl_name(const std::string &cn) {
 bool AirToNirConverter::fn_may_write_global_memory(const AirFunction &cur_fn,
                                                    const std::unordered_map<uint32_t, uint32_t> &seed_aspaces,
                                                    std::unordered_set<uint32_t> &active_fns,
-                                                   int depth) const {
+                                                   int depth,
+                                                   std::vector<uint32_t> *destinations) const {
     if (depth > 12) {
         return true;
     }
@@ -458,12 +459,16 @@ bool AirToNirConverter::fn_may_write_global_memory(const AirFunction &cur_fn,
         }
         return kAddrSpaceDevice;
     };
-    auto is_non_global = [&](uint32_t vid) -> bool {
+    auto covered_write = [&](uint32_t vid) {
+        if (destinations) {
+            destinations->push_back(vid);
+            return true;
+        }
         const uint32_t sp = lookup_aspace(vid);
         return sp == kAddrSpacePrivate || sp == kAddrSpaceThreadgroup || sp == kAddrSpaceObjectPayload;
     };
 
-    for (int pass = 0; pass < 16; ++pass) {
+    for (int pass = 0; !destinations && pass < 16; ++pass) {
         bool changed = false;
         for (const auto &inst : cur_fn.insts) {
             if (inst.op == InstOp::Gep && !inst.operands.empty()) {
@@ -522,11 +527,13 @@ bool AirToNirConverter::fn_may_write_global_memory(const AirFunction &cur_fn,
 
     for (const auto &inst : cur_fn.insts) {
         if (inst.op == InstOp::Store || inst.op == InstOp::AtomicRmw || inst.op == InstOp::CmpXchg) {
-            if (inst.operands.empty() || !is_non_global(inst.operands[0])) {
+            if (inst.operands.empty() || !covered_write(inst.operands[0])) {
                 return true;
             }
+        } else if (destinations && inst.op == InstOp::Load && inst.atomic_ordering && !inst.operands.empty()) {
+            destinations->push_back(inst.operands[0]);
         } else if (inst.op == InstOp::Fence ||
-                   (inst.op == InstOp::Load && (inst.atomic_ordering != 0u || inst.is_volatile))) {
+                   (!destinations && inst.op == InstOp::Load && (inst.atomic_ordering != 0u || inst.is_volatile))) {
             return true;
         } else if (inst.op == InstOp::Cast && static_cast<CastKind>(inst.subop) == CastKind::IntToPtr) {
             return true;
@@ -541,9 +548,24 @@ bool AirToNirConverter::fn_may_write_global_memory(const AirFunction &cur_fn,
             const AirFunction &callee = mod.functions[cv->func_index];
             const std::string &cn = callee.name;
             if (cn.find("llvm.memcpy.") == 0 || cn.find("llvm.memmove.") == 0 || cn.find("llvm.memset.") == 0) {
-                if (inst.operands.size() < 2 || !is_non_global(inst.operands[1])) {
+                if (inst.operands.size() < 2 || !covered_write(inst.operands[1])) {
                     return true;
                 }
+                continue;
+            }
+            if (destinations && cn.starts_with("air.load.device_coherent."))
+                continue;
+            if (destinations && cn.starts_with("air.store.device_coherent.") && inst.operands.size() >= 3) {
+                destinations->push_back(inst.operands[2]);
+                continue;
+            }
+            if (destinations &&
+                cn.starts_with("air.atomic.") &&
+                !cn.starts_with("air.atomic.fence") &&
+                inst.operands.size() >= 2) {
+                destinations->push_back(inst.operands[1]);
+                if (cn.find(".cmpxchg.") != std::string::npos && inst.operands.size() >= 3)
+                    destinations->push_back(inst.operands[2]);
                 continue;
             }
             if (cn.find("air.atomic.") == 0 || cn.find("air.mem_barrier") == 0) {
@@ -603,7 +625,8 @@ bool AirToNirConverter::fn_may_write_global_memory(const AirFunction &cur_fn,
 bool AirToNirConverter::fn_param_may_be_written_or_escape(const AirFunction &cur_fn,
                                                           uint32_t root_vid,
                                                           std::unordered_set<uint64_t> &active_pairs,
-                                                          int depth) const {
+                                                          int depth,
+                                                          bool *ordered_read) const {
     if (depth > 12) {
         return true;
     }
@@ -646,6 +669,12 @@ bool AirToNirConverter::fn_param_may_be_written_or_escape(const AirFunction &cur
     }
 
     for (const auto &inst : cur_fn.insts) {
+        if (ordered_read &&
+            inst.op == InstOp::Load &&
+            (inst.is_volatile || inst.atomic_ordering) &&
+            !inst.operands.empty() &&
+            tracked.count(inst.operands[0]))
+            *ordered_read = true;
         if (inst.op == InstOp::Load ||
             inst.op == InstOp::Gep ||
             inst.op == InstOp::Select ||
@@ -688,6 +717,8 @@ bool AirToNirConverter::fn_param_may_be_written_or_escape(const AirFunction &cur
             }
             const AirFunction &callee = mod.functions[cv->func_index];
             const std::string &cn = callee.name;
+            if (ordered_read && cn.starts_with("air.load.device_coherent."))
+                *ordered_read = true;
             if (cn.find("llvm.lifetime.") == 0 || cn.find("llvm.dbg.") == 0 || cn.find("llvm.invariant.") == 0) {
                 continue;
             }
@@ -750,7 +781,8 @@ bool AirToNirConverter::fn_param_may_be_written_or_escape(const AirFunction &cur
                 if (!active_pairs.insert(key).second) {
                     return true;
                 }
-                const bool bad = fn_param_may_be_written_or_escape(callee, callee.arg_vals[k], active_pairs, depth + 1);
+                const bool bad = fn_param_may_be_written_or_escape(
+                    callee, callee.arg_vals[k], active_pairs, depth + 1, ordered_read);
                 active_pairs.erase(key);
                 if (bad) {
                     return true;
@@ -1793,6 +1825,77 @@ bool AirToNirConverter::propagate_stage_inputs(StageFields *returned) {
     return true;
 }
 
+void AirToNirConverter::analyze_disjoint_buffers() {
+    std::unordered_set<uint32_t> roots;
+    uint32_t slots = 0;
+    bool unknown = opts && opts->num_linked_functions;
+    for (uint32_t i = 0; i < refl.num_bindings; ++i) {
+        const auto &binding = refl.bindings[i];
+        if (binding.kind == NVAIR_BINDING_VISIBLE_FUNCTION_TABLE ||
+            binding.kind == NVAIR_BINDING_INDIRECT_BUFFER ||
+            (binding.kind == NVAIR_BINDING_TEXTURE &&
+             (binding.access == NVAIR_ACCESS_WRITE || binding.access == NVAIR_ACCESS_READ_WRITE)))
+            unknown = true;
+        if (binding.kind == NVAIR_BINDING_THREADGROUP && binding.arg_index < fn.arg_vals.size())
+            roots.insert(fn.arg_vals[binding.arg_index]);
+        if (binding.kind != NVAIR_BINDING_BUFFER)
+            continue;
+        const uint32_t bit = 1u << binding.slot;
+        if (binding.array_size != 1 || (slots & bit))
+            unknown = true;
+        slots |= bit;
+        if ((refl.writable_buffer_mask & bit) && binding.arg_index < fn.arg_vals.size())
+            roots.insert(fn.arg_vals[binding.arg_index]);
+    }
+
+    // Every path to a store must terminate in local storage or a checked writable slot.
+    std::vector<uint32_t> pending;
+    std::unordered_set<uint32_t> active {ep.func_index};
+    unknown = unknown || fn_may_write_global_memory(fn, ptr_addrspace, active, 0, &pending);
+    while (!unknown && !pending.empty()) {
+        const uint32_t vid = pending.back();
+        pending.pop_back();
+        if (!roots.insert(vid).second)
+            continue;
+        auto it = def_inst_map.find(vid);
+        if (it == def_inst_map.end()) {
+            const auto *value = get_value(mod, &fn, vid);
+            unknown = !value || value->kind != ValueKind::GlobalVar || value->addrspace != kAddrSpaceThreadgroup;
+            continue;
+        }
+        const auto &inst = *it->second;
+        const auto &args = inst.operands;
+        if (inst.op == InstOp::Alloca)
+            continue;
+        if ((inst.op == InstOp::Gep ||
+             (inst.op == InstOp::Cast && (static_cast<CastKind>(inst.subop) == CastKind::BitCast ||
+                                          static_cast<CastKind>(inst.subop) == CastKind::AddrSpaceCast))) &&
+            !args.empty())
+            pending.push_back(args.front());
+        else if (inst.op == InstOp::Select && args.size() == 3)
+            pending.insert(pending.end(), args.begin() + 1, args.end());
+        else if (inst.op == InstOp::Phi && !args.empty())
+            pending.insert(pending.end(), args.begin(), args.end());
+        else
+            unknown = true;
+    }
+    refl.has_untracked_global_writes = unknown;
+    if (unknown)
+        refl.disjoint_ro_buffer_mask = 0;
+    const uint32_t assumed =
+        opts && refl.writable_buffer_mask ? opts->assume_disjoint_ro_buffer_mask & refl.disjoint_ro_buffer_mask : 0;
+    if (!assumed)
+        return;
+    for (uint32_t i = 0; i < refl.num_bindings; ++i) {
+        const auto &binding = refl.bindings[i];
+        if (binding.kind == NVAIR_BINDING_BUFFER &&
+            binding.arg_index < fn.arg_vals.size() &&
+            (assumed & (1u << binding.slot)))
+            readonly_ptrs.insert(fn.arg_vals[binding.arg_index]);
+    }
+    refl.requires_disjoint_buffers = true;
+}
+
 void AirToNirConverter::propagate_pointer_provenance() {
     def_inst_map.clear();
     def_inst_map.reserve(fn.insts.size());
@@ -1801,6 +1904,8 @@ void AirToNirConverter::propagate_pointer_provenance() {
             def_inst_map[inst.result_val] = &inst;
         }
     }
+    if (!is_inlined && ep.stage == NVAIR_STAGE_COMPUTE)
+        analyze_disjoint_buffers();
     for (const auto &inst : fn.insts) {
         if (inst.op == InstOp::Alloca) {
             ptr_addrspace[inst.result_val] = kAddrSpacePrivate;

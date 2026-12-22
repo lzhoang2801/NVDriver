@@ -1932,6 +1932,33 @@ static nir_def *bounded_word(nir_builder &b, nir_def *addr, nir_def *condition, 
     return _nir_build_load_global_bounded(&b, 1, 32, base, offset, length, idx);
 }
 
+// A loop back edge can bring a later store ahead of the next iteration's read.
+static bool has_global_write_before(nir_block *block) {
+    std::vector<nir_block *> pending {block};
+    std::unordered_set<nir_block *> seen;
+    while (!pending.empty()) {
+        auto *current = pending.back();
+        pending.pop_back();
+        if (!seen.insert(current).second)
+            continue;
+        nir_foreach_instr(ins, current) {
+            if (ins->type == nir_instr_type_call)
+                return true;
+            if (ins->type != nir_instr_type_intrinsic)
+                continue;
+            auto *op = nir_instr_as_intrinsic(ins);
+            if (op->intrinsic == nir_intrinsic_store_shared ||
+                op->intrinsic == nir_intrinsic_store_scratch ||
+                (op->intrinsic == nir_intrinsic_barrier && nir_intrinsic_memory_modes(op) == nir_var_mem_shared))
+                continue;
+            if (!(nir_intrinsic_infos[op->intrinsic].flags & NIR_INTRINSIC_CAN_ELIMINATE))
+                return true;
+        }
+        nir_foreach_pred(pred, current) pending.push_back(pred);
+    }
+    return false;
+}
+
 static bool predicate_zero_load(nir_builder &b, nir_if *branch, const uint32_t *cbuf_bytes) {
     auto *then_block = nir_if_first_then_block(branch);
     auto *else_block = nir_if_first_else_block(branch);
@@ -1953,23 +1980,18 @@ static bool predicate_zero_load(nir_builder &b, nir_if *branch, const uint32_t *
     }
     auto *load = nir_src_as_intrinsic(nir_phi_get_src_from_block(phi, then_block)->src);
     if (!load ||
-        !((load->intrinsic == nir_intrinsic_load_global && !nir_intrinsic_access(load)) ||
-          (load->intrinsic == nir_intrinsic_load_global_constant && nir_intrinsic_access(load) == kImmutableAccess)) ||
+        (load->intrinsic != nir_intrinsic_load_global && load->intrinsic != nir_intrinsic_load_global_constant) ||
         &load->instr != nir_block_last_instr(then_block) ||
         nir_intrinsic_align(load) < 4u ||
         load->src[0].ssa->bit_size != 64)
         return false;
-    // Mesa's store vectorizer cannot see bounded or predicated reads. A mutable read needs a write-free prefix.
-    if (load->intrinsic == nir_intrinsic_load_global) {
-        auto *entry = nir_start_block(b.impl);
-        if (nir_cf_node_prev(&branch->cf_node) != &entry->cf_node)
-            return false;
-        nir_foreach_instr(ins, entry) {
-            if (ins->type == nir_instr_type_intrinsic &&
-                !(nir_intrinsic_infos[nir_instr_as_intrinsic(ins)->intrinsic].flags & NIR_INTRINSIC_CAN_ELIMINATE))
-                return false;
-        }
-    }
+    const auto flags = nir_intrinsic_access(load);
+    if (flags && flags != ACCESS_CAN_REORDER && flags != kImmutableAccess)
+        return false;
+    // Store vectorization cannot see an intervening bounded or predicated mutable read.
+    const bool immutable = load->intrinsic == nir_intrinsic_load_global_constant || (flags & ACCESS_CAN_REORDER);
+    if (!immutable && has_global_write_before(nir_cf_node_as_block(nir_cf_node_prev(&branch->cf_node))))
+        return false;
     // Only address arithmetic and fixed reads within already bound constant buffers can run on inactive lanes.
     nir_foreach_instr(ins, then_block) {
         if (ins == &load->instr || ins->type == nir_instr_type_load_const || ins->type == nir_instr_type_alu)
@@ -1997,7 +2019,7 @@ static bool predicate_zero_load(nir_builder &b, nir_if *branch, const uint32_t *
     // The LDG predicate suppresses the memory access and returns all-zero bits when false.
     b.cursor = nir_before_cf_node(&branch->cf_node);
     auto *addr = load->src[0].ssa;
-    const auto access = nir_intrinsic_access(load);
+    const auto access = immutable ? kImmutableAccess : flags;
     // Keep loop predicates explicit so read-ahead can mask the final iteration.
     auto *val = branch->cf_node.parent->type == nir_cf_node_function
                     ? bounded_word(b, addr, branch->condition.ssa, access)

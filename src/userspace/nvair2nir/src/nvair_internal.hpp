@@ -10,6 +10,7 @@
 
 #include "nvair2nir/nvair2nir.h"
 
+#include <atomic>
 #include <cstdint>
 #include <list>
 #include <mutex>
@@ -539,11 +540,11 @@ class ShaderCache {
     size_t bytes = 0;
 
 public:
-    static constexpr size_t kMaxEntries = 32;
-    static constexpr size_t kByteBudget = 8u * 1024u * 1024u;
+    static constexpr size_t kByteBudget = 32u * 1024u * 1024u;
 #ifdef DEBUG
     bool count_hits = false;
     uint64_t memory_hits = 0;
+    std::atomic<uint64_t> bitcode_parses {0};
 #endif
     bool load(const uint8_t *key, CacheRecord &out);
     void store(const uint8_t *key, CacheRecord &&record);
@@ -553,17 +554,12 @@ void populate_cache_record(const NVAirShaderResult &res, CacheRecord &out_rec);
 
 void apply_cache_record(const CacheRecord &rec, NVAirShaderResult &out_res);
 
-#if !defined(_WIN32)
-__attribute__((visibility("hidden")))
-#endif
-void compute_compile_cache_key(uint8_t sm,
-                               uint16_t chipset,
-                               const uint8_t *bitcode,
-                               size_t bitcode_size,
-                               const NVAirCompileOptions *opts,
-                               bool revisedMeshStage,
-                               const AirEntryPoint *entry,
-                               uint8_t out_key[32]);
+__attribute__((visibility("hidden"))) void compute_compile_cache_key(uint8_t sm,
+                                                                     uint16_t chipset,
+                                                                     const uint8_t *bitcode,
+                                                                     size_t bitcode_size,
+                                                                     const NVAirCompileOptions *opts,
+                                                                     uint8_t out_key[32]);
 
 bool cache_load_record(const char *cache_dir, const uint8_t key[32], CacheRecord &out_rec);
 

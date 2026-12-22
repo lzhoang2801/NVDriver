@@ -3918,6 +3918,53 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
     _tgMemLengths[index] = length;
 }
 
+- (BOOL)hasDisjointBuffers:(const NVAirReflection &)reflection {
+    const uint32_t reads = reflection.disjoint_ro_buffer_mask;
+    const uint32_t writes = reflection.writable_buffer_mask;
+    if (!reads ||
+        !writes ||
+        (reads & writes) ||
+        ((reads | writes) >> NV_ROOT_CBUF_MAX_BUFFERS) ||
+        reflection.has_untracked_global_writes)
+        return NO;
+    constexpr uint64_t cacheLineBytes = 128;
+    constexpr uint64_t mask = cacheLineBytes - 1;
+    NVMTLVaRange writers[NV_ROOT_CBUF_MAX_BUFFERS];
+    unsigned count = 0;
+    for (uint32_t slots : {writes, reads}) {
+        while (slots) {
+            const unsigned slot = __builtin_ctz(slots);
+            slots &= slots - 1;
+            const uint64_t va = _cbuf.buffers[slot];
+            uint64_t len = _cbuf.buffer_sizes[slot];
+            if (!va || !len)
+                return NO;
+            if (id<MTLBuffer> buffer = _csBufObjs[slot]) {
+                // Imported storage can have distinct VAs for the same physical bytes.
+                if (![buffer isKindOfClass:[NVMTLBuffer class]] ||
+                    static_cast<NVMTLBuffer *>(buffer).hasExternalBacking)
+                    return NO;
+                const uint64_t base = _csBufBaseVa[slot];
+                if (!base || va < base || va - base >= _csBufLen[slot])
+                    return NO;
+                // The root table saturates lengths at UINT32_MAX.
+                len = _csBufLen[slot] - (va - base);
+            }
+            if (len > UINT64_MAX - va || va + len > UINT64_MAX - mask)
+                return NO;
+            const NVMTLVaRange range {va & ~mask, (va + len + mask) & ~mask};
+            if (writes & (1u << slot)) {
+                writers[count++] = range;
+            } else {
+                for (unsigned i = 0; i < count; ++i)
+                    if (range.start < writers[i].end && writers[i].start < range.end)
+                        return NO;
+            }
+        }
+    }
+    return YES;
+}
+
 - (void)dispatchGridGroups:(MTLSize)groups gridThreads:(MTLSize)gridThreads threadsPerGroup:(MTLSize)threadsPerGroup {
     if (_invalidBindings || !groups.width || !groups.height || !groups.depth) {
         return;
@@ -3952,6 +3999,7 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
     const NVMTLComputeBindingSummary *summary = nullptr;
     const NVAirShaderResult *res = [_pipeline airResultForThreadsPerGroup:threadsPerGroup
                                                                nonuniform:plan.needsOrigin()
+                                                          disjointBuffers:[self hasDisjointBuffers:base->reflection]
                                                              outCodeSlice:&slice
                                                           outShaderBuffer:&shBuf
                                                         outBindingSummary:&summary];
@@ -4214,6 +4262,7 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
     }
 #ifdef DEBUG
     if (hz->captureBarriers) {
+        hz->disjointDispatches += res->reflection.requires_disjoint_buffers;
         hz->executionWaits += wait;
         hz->visibilityFlushes += flush;
         hz->constantInvalidations += invConst;
@@ -4307,7 +4356,8 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
     }
     const uint32_t totalTgThreads =
         nvair_workgroup_threads(threadsPerThreadgroup.width, threadsPerThreadgroup.height, threadsPerThreadgroup.depth);
-    if (!_pipeline ||
+    const auto *base = _pipeline.airResult;
+    if (!base ||
         !compatibleFunctionTables(_csTableOwners, _pipeline) ||
         !totalTgThreads ||
         !validIndirectRange(indirectBuffer, indirectBufferOffset, sizeof(MTLDispatchThreadgroupsIndirectArguments))) {
@@ -4333,6 +4383,7 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
     const NVMTLComputeBindingSummary *summary = nullptr;
     const NVAirShaderResult *res = [_pipeline airResultForThreadsPerGroup:threadsPerThreadgroup
                                                                nonuniform:NO
+                                                          disjointBuffers:[self hasDisjointBuffers:base->reflection]
                                                              outCodeSlice:&targetSlice
                                                           outShaderBuffer:&targetShBuf
                                                         outBindingSummary:&summary];
@@ -4478,6 +4529,10 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
     hz->hasDispatched = true;
     hz->anyUnknownWrite = true;
     hz->dirtyConstUnknown = true;
+#ifdef DEBUG
+    if (hz->captureBarriers)
+        hz->disjointDispatches += res->reflection.requires_disjoint_buffers;
+#endif
 }
 
 - (void)setStageInRegion:(MTLRegion)region {

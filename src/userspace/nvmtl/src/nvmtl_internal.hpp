@@ -156,6 +156,7 @@ struct NVMTLComputeHazardState {
     bool needsVisibility = false;
 #ifdef DEBUG
     bool captureBarriers = false;
+    uint32_t disjointDispatches = 0;
     uint32_t executionWaits = 0;
     uint32_t visibilityFlushes = 0;
     uint32_t constantInvalidations = 0;
@@ -414,6 +415,7 @@ struct NVMTLRenderTemplateSnapshot {
 @end
 
 @interface NVMTLBuffer : MTLIOAccelBuffer
+@property(nonatomic, readonly) BOOL hasExternalBacking;
 @property(nonatomic, readonly) BOOL isVramBacked;
 @property(nonatomic, readonly) BOOL isDualBackedManaged;
 @property(nonatomic, readonly) BOOL isBar1Vram;
@@ -949,6 +951,7 @@ struct NVMTLMeshBindings {
 - (const NVAirShaderResult *_Nullable)
     airResultForThreadsPerGroup:(MTLSize)threads
                      nonuniform:(BOOL)nonuniform
+                disjointBuffers:(BOOL)disjointBuffers
                    outCodeSlice:(NVMTLShaderCodeSlice *)outSlice
                 outShaderBuffer:(NVMTLBuffer *__autoreleasing _Nullable *_Nullable)outBuffer
               outBindingSummary:(const NVMTLComputeBindingSummary *_Nullable *_Nullable)outSummary;
