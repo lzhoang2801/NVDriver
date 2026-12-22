@@ -13,6 +13,8 @@
 #include "nvair2nir/nvair2nir.h"
 
 #include <atomic>
+#include <condition_variable>
+#include <memory>
 #include <mutex>
 #include <new>
 #include <string>
@@ -214,7 +216,15 @@ struct NVMTLRenderTemplateSnapshot {
     size_t generation() const { return records.size(); }
 };
 
+// Native submission can synchronously trigger another commit. Only submitters wait for forwarding.
+struct NVMTLFenceOrder {
+    std::mutex commits;
+    std::mutex submissions;
+    std::condition_variable forwarded;
+};
+
 @interface NVMTLDevice : MTLIOAccelDevice
+- (NVMTLFenceOrder &)fenceOrder;
 
 @property(nonatomic, readonly) const NVMTLDeviceInfo *hwInfo;
 @property(nonatomic, readonly) NVAirCompiler *airCompiler;
@@ -475,6 +485,7 @@ struct NVMTLLinearShadowLayout {
 @property(nonatomic, readonly) BOOL isDualBackedManaged;
 @property(nonatomic, readonly) BOOL compressionCandidate;
 - (BOOL)verifyCompressedKind:(uint32_t)kind;
+- (void)invalidateCompressedKind;
 - (nullable NVMTLBuffer *)zcullMetadataForLayout:(const NVMTLZcullLayout &)layout;
 @property(nonatomic, readonly, nullable) NVMTLHeap *parentHeap;
 @property(nonatomic, readonly) NSUInteger heapOffset;
@@ -603,14 +614,30 @@ struct NVMTLFenceState {
     uint32_t stages;
 };
 
+struct NVMTLFenceProducer {
+    uint64_t generation;
+    NVMTLCommandQueue *pendingQueue;
+    uint32_t value;
+    std::shared_ptr<NVMTLFenceProducer> rejectedPredecessor;
+};
+
+struct NVMTLFenceUse {
+    std::shared_ptr<NVMTLFenceProducer> prior, update;
+    NVMTLFenceState signal {};
+    bool waitsForPrior = false;
+};
+
 @interface NVMTLFence : NSObject
+- (void)commitUse:(NVMTLFenceUse &)use queue:(NVMTLCommandQueue *)queue;
+- (void)rejectUse:(const NVMTLFenceUse &)use;
 @property(nonatomic, readonly) id<MTLDevice> device;
 @property(nullable, copy) NSString *label;
 @property(nonatomic, readonly) uint64_t semGpuVa;
 @property(nonatomic, readonly, nullable) NVMTLBuffer *semBackingBuffer;
 - (nullable instancetype)initWithDevice:(NVMTLDevice *)device;
 - (uint32_t)reserveSignal;
-- (void)publishSignal:(NVMTLFenceState)signal;
+- (uint32_t)waitValueForUse:(const NVMTLFenceUse &)use queue:(NVMTLCommandQueue *)queue;
+- (void)publishUse:(const NVMTLFenceUse &)use;
 - (void)retireSignal:(uint32_t)value;
 - (uint32_t)currentSignalValue;
 - (uint32_t)lastUpdatedStages;

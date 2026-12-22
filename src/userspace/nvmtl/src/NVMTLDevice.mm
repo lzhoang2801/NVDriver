@@ -332,6 +332,7 @@ struct NVMTLShaderUpload {
     std::atomic<uint64_t> _tscPoolGeneration;
     std::unordered_map<uint64_t, uint32_t> _inlineSamplerHandles;
     std::unordered_map<NVMTLTscKey, uint32_t, NVMTLTscKeyHash> _clampedTscHandles;
+    NVMTLFenceOrder _fenceOrder;
     NVMTLBuffer *_fenceSemBuffer;
     uint32_t *_fenceSemCpu;
     uint64_t _fenceSemGpu;
@@ -1080,6 +1081,10 @@ static NVMTLBorderColor mapAirInlineBorderColor(uint8_t bc) {
         *transientSlot = slot;
     }
     return handle;
+}
+
+- (NVMTLFenceOrder &)fenceOrder {
+    return _fenceOrder;
 }
 
 - (BOOL)allocFenceSemSlot:(uint32_t *)outSlot

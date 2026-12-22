@@ -1079,7 +1079,8 @@ IOReturn NVChannel::submitGpfifoWithPrologue(const NVGpfifoWireEntry *entries,
                                              int32_t startTsSlot,
                                              uint32_t startTsTag,
                                              bool kickDoorbell,
-                                             bool *outEmitted) {
+                                             bool *outEmitted,
+                                             uint32_t submitFlags) {
     if (outEmitted) {
         *outEmitted = false;
     }
@@ -1092,7 +1093,8 @@ IOReturn NVChannel::submitGpfifoWithPrologue(const NVGpfifoWireEntry *entries,
 
     IOLockLock(_submitLock);
     IOLockLock(_ringLock);
-    if (_sleeping) {
+    const bool computeOnly = (submitFlags & kNVSubmitFlagComputeOnly) != 0;
+    if (_sleeping || ((submitFlags & kNVSubmitFlagReuseChannel) && !metalReady(computeOnly))) {
         IOLockUnlock(_ringLock);
         IOLockUnlock(_submitLock);
         return kIOReturnNotReady;
@@ -1111,6 +1113,9 @@ IOReturn NVChannel::submitGpfifoWithPrologue(const NVGpfifoWireEntry *entries,
     }
     uint32_t submitted = 0;
     rc = appendEntriesLocked(entries, count, startGen, submitted);
+    // A copy can bind subchannels without installing Metal state.
+    if ((submitFlags & kNVSubmitFlagInitChannel) && rc == kIOReturnSuccess && submitted && _resetGeneration == startGen)
+        __atomic_store_n(&_metalReady[computeOnly], true, __ATOMIC_RELEASE);
     if (outEmitted && _resetGeneration == startGen) {
         *outEmitted = submitted > 0 || _gpPut != startPut;
     }
@@ -2144,6 +2149,8 @@ void NVChannel::resumeFromSleep() {
     }
     IOLockLock(_ringLock);
     _extBaseValid = false;
+    for (auto &ready : _metalReady)
+        __atomic_store_n(&ready, false, __ATOMIC_RELEASE);
     __atomic_store_n(&_needSubchBind, true, __ATOMIC_RELEASE);
     _sleeping = _offline || _stopUnconfirmed;
     IOLockUnlock(_ringLock);
@@ -2289,6 +2296,8 @@ bool NVChannel::resetLocked() {
     _pbFenceHead = 0;
     _pbFenceTail = 0;
     _extBaseValid = false;
+    for (auto &ready : _metalReady)
+        __atomic_store_n(&ready, false, __ATOMIC_RELEASE);
     __atomic_store_n(&_needSubchBind, true, __ATOMIC_RELEASE);
     return true;
 }
@@ -2673,7 +2682,7 @@ void NVCommandQueue::processSegmentKernelCommands(IOAccelSegmentResourceList *re
     // A pipelined prologue cannot initialize a channel that its predecessor failed to acquire.
     if (aggFlags & kNVSubmitFlagReuseChannel) {
         NVChannel *prior = wantComputeOnly && _computeChannel ? _computeChannel : _channel;
-        if (!prior || prior->needsSubchBind()) {
+        if (wantAsyncCopy || !prior || !prior->metalReady(wantComputeOnly)) {
             failSubmission(kIOReturnNotReady);
             return;
         }
@@ -2986,7 +2995,8 @@ void NVCommandQueue::processSegmentKernelCommand(IOAccelSegmentResourceList *res
                                                                        startTsSlot,
                                                                        startTsTag,
                                                                        false,
-                                                                       &emitted);
+                                                                       &emitted,
+                                                                       pkt->reserved);
                 if (emitPro) {
                     _needSegmentPrologue = false;
                     _cbNeedStartTimestamp = false;

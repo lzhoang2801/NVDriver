@@ -794,6 +794,11 @@ static bool validLinearRegion(const NVMTLTextureLayout &layout,
     MTLTextureSwizzleChannels _ticSwizzle;
 }
 
+- (void)invalidateCompressedKind {
+    std::lock_guard<std::mutex> lock(_metadataLock);
+    _verifiedKind = 0;
+}
+
 - (BOOL)verifyCompressedKind:(uint32_t)kind {
     std::lock_guard<std::mutex> lock(_metadataLock);
     NVMTLDevice *device = _nvDevice;
@@ -1963,10 +1968,10 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
     }
     if (_backingBuffer.isBar1Vram)
         return MTLPurgeableStateNonVolatile;
-    std::lock_guard<std::mutex> lock(_metadataLock);
+    const auto previous = [super setPurgeableState:state];
     if (state != MTLPurgeableStateKeepCurrent)
-        _verifiedKind = 0;
-    return [super setPurgeableState:state];
+        [self invalidateCompressedKind];
+    return previous;
 }
 
 - (void)replaceRegion:(MTLRegion)region
@@ -2925,7 +2930,11 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
 @implementation NVMTLFence {
     NVMTLDevice *_nvDevice;
     NSString *_label;
-    std::atomic<uint32_t> _issued;
+    uint64_t _nextProducerOrder;
+    std::vector<std::shared_ptr<NVMTLFenceProducer>> _pendingProducers;
+    std::vector<std::shared_ptr<NVMTLFenceProducer>> _pendingWaits;
+    __weak NVMTLCommandQueue *_lastQueue;
+    uint32_t _issued;
     std::atomic<uint32_t> _retired;
     std::atomic<NVMTLFenceState> _committed;
     uint32_t _semSlot;
@@ -2943,7 +2952,6 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
         return nil;
     }
     _nvDevice = device;
-    _issued.store(0, std::memory_order_relaxed);
     _retired.store(0, std::memory_order_relaxed);
     _committed.store(NVMTLFenceState {}, std::memory_order_relaxed);
     _semSlot = 0u;
@@ -2980,21 +2988,67 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
     return _semBackingBuf;
 }
 
-- (uint32_t)reserveSignal {
-    auto prior = _issued.load(std::memory_order_relaxed);
-    uint32_t next;
-    do {
-        next = prior == UINT32_MAX ? 1u : prior + 1u;
-    } while (!_issued.compare_exchange_weak(prior, next, std::memory_order_relaxed));
-    return next;
+// The device commit lock orders registration, cancellation and publication across all queues.
+- (void)commitUse:(NVMTLFenceUse &)use queue:(NVMTLCommandQueue *)queue {
+    if (!use.update) {
+        use.prior = std::make_shared<NVMTLFenceProducer>();
+        use.prior->generation = _nextProducerOrder;
+        use.prior->value = self.currentSignalValue;
+        if (!_pendingProducers.empty())
+            _pendingWaits.push_back(use.prior);
+        return;
+    }
+    use.update->generation = ++_nextProducerOrder;
+    use.update->pendingQueue = queue;
+    _pendingProducers.push_back(use.update);
 }
 
-- (void)publishSignal:(NVMTLFenceState)signal {
-    auto prior = _committed.load(std::memory_order_relaxed);
-    while (!prior.value || static_cast<int32_t>(signal.value - prior.value) > 0) {
-        if (_committed.compare_exchange_weak(prior, signal, std::memory_order_release, std::memory_order_relaxed))
+- (BOOL)hasPendingProducerForUse:(const NVMTLFenceUse &)use queue:(NVMTLCommandQueue *)queue {
+    const uint64_t waitOrder = use.prior->generation;
+    for (const auto &producer : _pendingProducers) {
+        if (producer->generation > waitOrder)
             break;
+        // The native FIFO has already forwarded every earlier buffer on this queue.
+        if (producer->pendingQueue != queue)
+            return YES;
     }
+    return NO;
+}
+
+- (void)removePendingUse:(const NVMTLFenceUse &)use {
+    if (use.prior)
+        std::erase(_pendingWaits, use.prior);
+    if (use.update)
+        std::erase(_pendingProducers, use.update);
+}
+
+- (void)rejectUse:(const NVMTLFenceUse &)use {
+    [self removePendingUse:use];
+    if (use.update)
+        use.update->pendingQueue = nil;
+}
+
+- (uint32_t)reserveSignal {
+    _issued = _issued == UINT32_MAX ? 1u : _issued + 1u;
+    return _issued;
+}
+
+- (uint32_t)waitValueForUse:(const NVMTLFenceUse &)use queue:(NVMTLCommandQueue *)queue {
+    return _lastQueue == queue ? self.currentSignalValue : use.prior->value;
+}
+
+- (void)publishUse:(const NVMTLFenceUse &)use {
+    [self removePendingUse:use];
+    if (!use.update)
+        return;
+    // A later producer can reach the kernel first. Only advance waits that included this update.
+    for (const auto &wait : _pendingWaits) {
+        if (wait->generation >= use.update->generation)
+            wait->value = use.signal.value;
+    }
+    _lastQueue = use.update->pendingQueue;
+    use.update->pendingQueue = nil;
+    _committed.store(use.signal, std::memory_order_release);
 }
 
 - (void)retireSignal:(uint32_t)value {

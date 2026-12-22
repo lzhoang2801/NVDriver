@@ -53,6 +53,7 @@ static constexpr uint32_t kNVSubmitFlagNeedSysmemWrite = (1U << 2);
 static constexpr uint32_t kNVSubmitFlagAsyncCopy = (1U << 3);
 static constexpr uint32_t kNVSubmitFlagComputeOnly = (1U << 4);
 static constexpr uint32_t kNVSubmitFlagReuseChannel = (1U << 5);
+static constexpr uint32_t kNVSubmitFlagInitChannel = (1U << 6);
 
 class NVBlockFence : public IOAccelBlockFence {
     OSDeclareDefaultStructors(NVBlockFence);
@@ -209,6 +210,7 @@ private:
     uint32_t _extendedBase = 0;
     bool _extBaseValid = false;
     bool _needSubchBind = true;
+    bool _metalReady[2] {};
     bool _hasSubmittedStamp = false;
     uint32_t _lastSubmittedStamp = 0;
     uint32_t _resetGeneration = 0;
@@ -281,7 +283,8 @@ public:
                                       int32_t startTsSlot,
                                       uint32_t startTsTag,
                                       bool kickDoorbell = false,
-                                      bool *outEmitted = nullptr);
+                                      bool *outEmitted = nullptr,
+                                      uint32_t submitFlags = 0);
     void flushDoorbell();
     IOReturn emitBarrierAndStamp(const vendevtBarrierRec *barrier,
                                  const vendevtCommandRec *stamp,
@@ -326,6 +329,7 @@ public:
     void resumeFromSleep();
     void setPriority(uint32_t priorityLevel);
     bool hasPendingStamp() const;
+    bool metalReady(bool computeOnly) const { return __atomic_load_n(&_metalReady[computeOnly], __ATOMIC_ACQUIRE); }
     bool needsSubchBind() const { return __atomic_load_n(&_needSubchBind, __ATOMIC_ACQUIRE); }
 
     virtual void free() APPLE_KEXT_OVERRIDE;

@@ -13,6 +13,7 @@
 #include <memory>
 #include <optional>
 #include <stdexcept>
+#include <set>
 #include <utility>
 
 static constexpr size_t kScratchAlignment = 2u * 1024u * 1024u;
@@ -80,13 +81,28 @@ struct NVMTLSlmAllocation {
     uint32_t bytesPerWarp;
 };
 
+struct NVMTLChannelField {
+    uint64_t generation;
+    uint64_t pending;
+    bool valid;
+
+    bool matches(uint64_t current) const { return valid && generation == current; }
+};
+
 struct NVMTLChannelState {
-    bool initialized;
     uint64_t submittedSequence;
-    uint64_t resetGen;
-    uint64_t shaderGen;
-    uint64_t ticGen;
-    uint64_t tscGen;
+    NVMTLChannelField init, shader, tic, tsc;
+
+    void invalidateThrough(uint64_t sequence) {
+        if (submittedSequence <= sequence || (init.pending && init.pending <= sequence)) {
+            *this = NVMTLChannelState {};
+            return;
+        }
+        for (auto *field : {&shader, &tic, &tsc}) {
+            if (field->pending && field->pending <= sequence)
+                *field = NVMTLChannelField {};
+        }
+    }
 };
 
 struct NVMTLSubmissionState {
@@ -97,10 +113,16 @@ struct NVMTLSubmissionState {
     NVMTLChannelState compute;
 };
 
+@interface NVMTLFence (Submission)
+- (BOOL)hasPendingProducerForUse:(const NVMTLFenceUse &)use queue:(NVMTLCommandQueue *)queue;
+@end
+
 @interface NVMTLCommandBuffer ()
 @property(nonatomic, strong) NVMTLCommandBuffer *nextRejected;
 - (void)rejectSubmission;
-- (BOOL)patchFenceOperations __attribute__((objc_direct));
+- (BOOL)hasFenceOperations __attribute__((objc_direct));
+- (void)waitForFenceProducers __attribute__((objc_direct));
+- (void)patchFenceOperations __attribute__((objc_direct));
 - (BOOL)prepareForHardwareSubmissionLockedOnQueue:(NVMTLCommandQueue *)queue
                                         candidate:(NVMTLSubmissionState &)candidate;
 @end
@@ -187,7 +209,12 @@ static void publishPackets(uint8_t *start, const std::vector<NVMTLPendingPacket>
     for (const auto &packet : packets) {
         uint8_t *dst = start + packet.offset;
         if (packet.type == NVMTL_KERNEL_CMD_GPFIFO_SUBMIT) {
-            memcpy(dst + offsetof(NVMTLPacketPrefix, flags), &flags, sizeof(flags));
+            uint32_t packetFlags = flags;
+            if (packet.prologue.valid)
+                flags &= ~NVMTL_SUBMIT_FLAG_INIT_CHANNEL;
+            else
+                packetFlags &= ~NVMTL_SUBMIT_FLAG_INIT_CHANNEL;
+            memcpy(dst + offsetof(NVMTLPacketPrefix, flags), &packetFlags, sizeof(packetFlags));
         }
         memcpy(dst + offsetof(NVMTLPacketPrefix, operand), &packet.operand, sizeof(packet.operand));
     }
@@ -389,10 +416,10 @@ static bool supportsRejectionCallbacks() {
     const uint64_t devShaderGen = _nvDevice.shaderSlabGeneration;
     const uint64_t devTicGen = _nvDevice.ticPoolGeneration;
     const uint64_t devTscGen = _nvDevice.tscPoolGeneration;
-    const bool needInit = !state.initialized || state.resetGen != devResetGen;
-    const bool needIcache = needInit || state.shaderGen != devShaderGen;
-    const bool needTic = needInit || state.ticGen != devTicGen;
-    const bool needTsc = needInit || state.tscGen != devTscGen;
+    const bool needInit = !state.init.matches(devResetGen);
+    const bool needIcache = needInit || !state.shader.matches(devShaderGen);
+    const bool needTic = needInit || !state.tic.matches(devTicGen);
+    const bool needTsc = needInit || !state.tsc.matches(devTscGen);
     if (needInit && ![_nvDevice emitChannelInit:&prologue computeOnly:isComputeOnly])
         return NO;
     // A fallback channel can switch queues between segments, invalidating queue-local scratch state.
@@ -423,13 +450,16 @@ static bool supportsRejectionCallbacks() {
     }
 
     candidate.updatesChannel |= needIcache || needTic || needTsc;
-    if (needInit)
+    if (needInit) {
         state.submittedSequence = 0;
-    state.initialized = true;
-    state.resetGen = devResetGen;
-    state.shaderGen = devShaderGen;
-    state.ticGen = devTicGen;
-    state.tscGen = devTscGen;
+        state.init = NVMTLChannelField {devResetGen, candidate.sequence, true};
+    }
+    if (needIcache)
+        state.shader = NVMTLChannelField {devShaderGen, candidate.sequence, true};
+    if (needTic)
+        state.tic = NVMTLChannelField {devTicGen, candidate.sequence, true};
+    if (needTsc)
+        state.tsc = NVMTLChannelField {devTscGen, candidate.sequence, true};
     outEntry->gpu_va = slice.gpuVa;
     outEntry->dword_count = static_cast<uint32_t>(dw);
     outEntry->flags = needSysmemRead ? NVMTL_GPFIFO_FLAG_SYNC : 0u;
@@ -441,11 +471,17 @@ static bool supportsRejectionCallbacks() {
         return;
     const auto &channel = candidate.usedGraphics ? candidate.graphics : candidate.compute;
     auto &submitted = candidate.usedGraphics ? _channelState.graphics : _channelState.compute;
-    if (!channel.initialized ||
-        candidate.sequence <= submitted.submittedSequence ||
-        channel.resetGen != _nvDevice.liveChannelResetGeneration)
+    if (!channel.init.matches(_nvDevice.liveChannelResetGeneration) ||
+        candidate.sequence <= submitted.submittedSequence)
         return;
-    submitted = channel;
+    // A deferred completion cannot restore inherited state that failed while it was in flight.
+    if (channel.init.pending != candidate.sequence && !submitted.init.matches(channel.init.generation))
+        return;
+    for (auto field :
+         {&NVMTLChannelState::init, &NVMTLChannelState::shader, &NVMTLChannelState::tic, &NVMTLChannelState::tsc}) {
+        if ((channel.*field).pending == candidate.sequence)
+            submitted.*field = channel.*field;
+    }
     submitted.submittedSequence = candidate.sequence;
     _channelState.usedGraphics |= candidate.usedGraphics;
 }
@@ -454,29 +490,48 @@ static bool supportsRejectionCallbacks() {
     std::lock_guard<std::mutex> lock(_queueLock);
     if (success) {
         [self promoteSubmissionLocked:candidate];
+        auto &channel = candidate.usedGraphics ? _channelState.graphics : _channelState.compute;
+        // Only the command that actually emitted a field can confirm it.
+        for (auto *field : {&channel.init, &channel.shader, &channel.tic, &channel.tsc}) {
+            if (field->pending == candidate.sequence)
+                field->pending = 0;
+        }
         return;
     }
     if (candidate.sequence <= _invalidatedSequence)
         return;
     _invalidatedSequence = candidate.sequence;
-    for (auto *channel : {&_channelState.graphics, &_channelState.compute}) {
-        if (channel->submittedSequence <= _invalidatedSequence)
-            *channel = NVMTLChannelState {};
-    }
-    _channelState.usedGraphics = _channelState.graphics.initialized;
+    _channelState.graphics.invalidateThrough(_invalidatedSequence);
+    _channelState.compute.invalidateThrough(_invalidatedSequence);
+    _channelState.usedGraphics = _channelState.graphics.init.valid;
 }
 
 - (void)forwardPreparedCommandBuffers:(const id<MTLCommandBuffer> _Nonnull *_Nonnull)buffers count:(NSUInteger)count {
-    BOOL patched = NO;
+    NSUInteger first = 0;
     for (NSUInteger i = 0; i < count; ++i) {
-        if ([buffers[i] isKindOfClass:[NVMTLCommandBuffer class]])
-            patched |= [static_cast<NVMTLCommandBuffer *>(buffers[i]) patchFenceOperations];
+        if (![buffers[i] isKindOfClass:[NVMTLCommandBuffer class]])
+            continue;
+        auto *buffer = static_cast<NVMTLCommandBuffer *>(buffers[i]);
+        if (![buffer hasFenceOperations])
+            continue;
+        // A later wait can depend on another queue consuming this prefix.
+        if (i > first)
+            [super submitCommandBuffers:buffers + first count:i - first];
+        auto &order = [_nvDevice fenceOrder];
+        [buffer waitForFenceProducers];
+        {
+            // A consumer observing publication still has to acquire this lock after native submission.
+            std::lock_guard<std::mutex> lock(order.submissions);
+            [buffer patchFenceOperations];
+            __builtin_ia32_sfence();
+            std::atomic_thread_fence(std::memory_order_release);
+            [super submitCommandBuffers:buffers + i count:1];
+        }
+        order.forwarded.notify_all();
+        first = i + 1;
     }
-    if (patched) {
-        __builtin_ia32_sfence();
-        std::atomic_thread_fence(std::memory_order_release);
-    }
-    [super submitCommandBuffers:buffers count:count];
+    if (first < count)
+        [super submitCommandBuffers:buffers + first count:count - first];
 }
 
 - (void)submitCommandBuffers:(const id<MTLCommandBuffer> _Nonnull *_Nonnull)commandBuffers count:(NSUInteger)count {
@@ -738,7 +793,10 @@ struct NVMTLCommandGeneration {
     std::vector<NVMTLPendingPacket> packets;
     std::vector<NVMTLFenceOp> fenceOps;
     bool requiresPteAdmission;
-    std::map<NVMTLFence *, NVMTLFenceState> signals;
+    std::set<NVMTLTexture *> compressedTextures;
+    std::map<NVMTLFence *, NVMTLFenceUse> fences;
+    bool enqueued;
+    bool fencesPending;
     NVMTLPushBuf pb;
     size_t flushedDwords;
     std::vector<NVMTLGpfifoWireEntry> pendingGpfifo;
@@ -821,10 +879,51 @@ struct NVMTLCommandGeneration {
     _generation->pbOverflowError = YES;
 }
 
+- (void)cancelFenceOperations {
+    if (!_generation->fencesPending)
+        return;
+    auto &order = [_nvDevice fenceOrder];
+    {
+        std::lock_guard<std::mutex> lock(order.commits);
+        for (const auto &[fence, use] : _generation->fences)
+            [fence rejectUse:use];
+        _generation->fencesPending = false;
+    }
+    order.forwarded.notify_all();
+}
+
 - (void)rejectSubmission {
     _generation->pbOverflowError = YES;
     _generation->phase = NVMTLGenerationPhase::Rejected;
+    [self cancelFenceOperations];
 }
+
+- (void)registerFenceOperationsFrom:(size_t)first {
+    const auto &ops = _generation->fenceOps;
+    if (first == ops.size() || _generation->pbOverflowError || _generation->computePipelineError)
+        return;
+    auto &order = [_nvDevice fenceOrder];
+    try {
+        std::lock_guard<std::mutex> lock(order.commits);
+        _generation->fencesPending = true;
+        for (size_t i = first; i < ops.size(); ++i) {
+            const auto &op = ops[i];
+            auto &use = _generation->fences[op.fence];
+            if (use.update || (use.waitsForPrior && !op.releaseStages))
+                continue;
+            if (op.releaseStages)
+                use.update = std::make_shared<NVMTLFenceProducer>();
+            else
+                use.waitsForPrior = true;
+            [op.fence commitUse:use queue:_nvQueue];
+        }
+    } catch (const std::bad_alloc &) {
+        [self cancelFenceOperations];
+        _generation->fences.clear();
+        _generation->pbOverflowError = YES;
+    }
+}
+
 - (void)keepSampler:(id<MTLSamplerState>)sampler {
     if (_retainedRefs && sampler && _generation->retainedObjects.lastObject != sampler)
         [_generation->retainedObjects addObject:sampler];
@@ -832,33 +931,57 @@ struct NVMTLCommandGeneration {
 - (nullable NVMTLFenceOp *)recordFenceOperation:(const NVMTLFenceOp &)op {
     if (![self canCreateEncoder])
         return nullptr;
+    if (op.fence.device != _nvDevice) {
+        _generation->pbOverflowError = YES;
+        return nullptr;
+    }
     [self trackResource:op.fence.semBackingBuffer access:op.releaseStages ? kNVMTLResAccessWrite : kNVMTLResAccessRead];
     // The operation owns the semaphore slot through retirement, including on unretained command buffers.
     if (_generation->pbOverflowError || !appendCommandRecord(_generation->fenceOps, op)) {
         _generation->pbOverflowError = YES;
         return nullptr;
     }
+    if (_generation->enqueued) {
+        [self registerFenceOperationsFrom:_generation->fenceOps.size() - 1];
+        if (_generation->pbOverflowError)
+            return nullptr;
+    }
     return &_generation->fenceOps.back();
 }
 
-- (BOOL)patchFenceOperations {
+- (BOOL)hasFenceOperations {
+    return !_generation->fences.empty();
+}
+
+- (void)waitForFenceProducers {
+    auto &order = [_nvDevice fenceOrder];
+    std::unique_lock<std::mutex> lock(order.commits);
+    order.forwarded.wait(lock, [&] {
+        for (const auto &[fence, use] : _generation->fences) {
+            if (use.waitsForPrior && [fence hasPendingProducerForUse:use queue:_nvQueue])
+                return false;
+        }
+        return true;
+    });
+}
+
+- (void)patchFenceOperations {
+    std::lock_guard<std::mutex> lock([_nvDevice fenceOrder].commits);
     for (const auto &op : _generation->fenceOps) {
-        auto &signal = _generation->signals.find(op.fence)->second;
+        auto &use = _generation->fences.find(op.fence)->second;
         if (op.releaseStages)
-            signal = NVMTLFenceState {[op.fence reserveSignal], op.releaseStages};
-        *op.payload = signal.value ? signal.value : op.fence.currentSignalValue;
+            use.signal = NVMTLFenceState {[op.fence reserveSignal], op.releaseStages};
+        *op.payload = use.signal.value ? use.signal.value : [op.fence waitValueForUse:use queue:_nvQueue];
     }
-    for (const auto &[fence, signal] : _generation->signals) {
-        if (signal.value)
-            [fence publishSignal:signal];
-    }
-    return !_generation->fenceOps.empty();
+    for (const auto &[fence, use] : _generation->fences)
+        [fence publishUse:use];
+    _generation->fencesPending = false;
 }
 
 - (void)retireFenceSignals {
-    for (const auto &[fence, signal] : _generation->signals) {
-        if (signal.value)
-            [fence retireSignal:signal.value];
+    for (const auto &[fence, use] : _generation->fences) {
+        if (use.signal.value)
+            [fence retireSignal:use.signal.value];
     }
 }
 
@@ -1003,6 +1126,7 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
     std::lock_guard<std::mutex> lock(_releaseLock);
     if (!_generation || _generation->resourcesReleased)
         return NO;
+    [self cancelFenceOperations];
     _generation->resourcesReleased = YES;
     if (_generation->phase != NVMTLGenerationPhase::Failed)
         _generation->phase = NVMTLGenerationPhase::Retired;
@@ -1068,12 +1192,17 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
                                 code:MTLCommandBufferErrorInternal
                             userInfo:@{NSLocalizedDescriptionKey : @"No valid compute pipeline variant for dispatch"}];
     }
+    if (effError) {
+        for (NVMTLTexture *root : _generation->compressedTextures)
+            [root invalidateCompressedKind];
+    }
+    _generation->compressedTextures.clear();
     if (phase == NVMTLGenerationPhase::Submitted) {
         [self retireFenceSignals];
-        if (effError || _generation->requiresPteAdmission)
+        if (effError || _generation->submission.updatesChannel)
             [_nvQueue completeSubmission:_generation->submission success:!effError];
     }
-    _generation->signals.clear();
+    _generation->fences.clear();
     if (reset)
         dispatch_group_enter(reset->teardown);
     retirement.drain();
@@ -1288,6 +1417,7 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
     if (![root verifyCompressedKind:layout->compressed_pte_kind])
         return NO;
     try {
+        _generation->compressedTextures.insert(root);
         requirements.insert(it, NVMTLPteRequirement {resourceId, layout->compressed_pte_kind});
     } catch (const std::bad_alloc &) {
         return NO;
@@ -1890,10 +2020,18 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
         _generation->pbOverflowError ||
         _generation->computePipelineError)
         return NO;
-    _generation->submission.sequence = candidate.sequence;
-    // Synchronous reset already prepared its own cold prologue.
-    if (!std::atomic_load(&_generation->resetCompletion) && ![self prepareSubmission:candidate])
+    auto &prepared = _generation->submission;
+    prepared.sequence = candidate.sequence;
+    if (std::atomic_load(&_generation->resetCompletion)) {
+        // Synchronous reset prepared a cold prologue before the queue assigned its sequence.
+        auto &channel = prepared.usedGraphics ? prepared.graphics : prepared.compute;
+        if (channel.init.valid) {
+            for (auto *field : {&channel.init, &channel.shader, &channel.tic, &channel.tsc})
+                field->pending = candidate.sequence;
+        }
+    } else if (![self prepareSubmission:candidate]) {
         return NO;
+    }
     // A failed PTE prepass can discard initialization or new cache invalidations before the doorbell.
     _generation->requiresPteAdmission &= _generation->submission.updatesChannel;
     if (!_generation->requiresPteAdmission)
@@ -1979,10 +2117,6 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
             entries.push_back({firstEntry, entry});
         }
 
-        // Allocate before publishing packets so patching an accepted run cannot fail.
-        for (const auto &op : _generation->fenceOps)
-            _generation->signals.try_emplace(op.fence);
-
         uint32_t submitFlags = NVMTL_SUBMIT_FLAG_EXPLICIT_COH;
         if (_generation->needSysmemRead) {
             submitFlags |= NVMTL_SUBMIT_FLAG_SYSMEM_READ;
@@ -1992,20 +2126,19 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
         }
         static constexpr uint64_t kInlineSmallBlitMaxBytes = 1ULL << 20;
         const auto &channel = candidate.usedGraphics ? candidate.graphics : candidate.compute;
-        const auto &prepared = _generation->submission;
-        if ((prepared.usedGraphics ? prepared.graphics : prepared.compute).submittedSequence)
-            submitFlags |= NVMTL_SUBMIT_FLAG_REUSE_CHANNEL;
         const BOOL inlineSmallBlit = !queue.isAsyncCopyQueue &&
                                      !_generation->usedNonCopyEngine &&
                                      _generation->hasEncodedWork &&
-                                     channel.initialized &&
-                                     channel.resetGen == _nvDevice.liveChannelResetGeneration &&
+                                     channel.init.matches(_nvDevice.liveChannelResetGeneration) &&
                                      _generation->blitByteVolume < kInlineSmallBlitMaxBytes;
         if (queue.isAsyncCopyQueue ||
             (!_generation->usedNonCopyEngine && _generation->hasEncodedWork && !inlineSmallBlit)) {
             submitFlags |= NVMTL_SUBMIT_FLAG_ASYNC_COPY;
-        } else if ((_generation->usedNonCopyEngine || inlineSmallBlit) && !candidate.usedGraphics) {
-            submitFlags |= NVMTL_SUBMIT_FLAG_COMPUTE_ONLY;
+        } else if (_generation->usedNonCopyEngine || inlineSmallBlit) {
+            if (!candidate.usedGraphics)
+                submitFlags |= NVMTL_SUBMIT_FLAG_COMPUTE_ONLY;
+            submitFlags |= inlineSmallBlit || channel.submittedSequence ? NVMTL_SUBMIT_FLAG_REUSE_CHANNEL
+                                                                        : NVMTL_SUBMIT_FLAG_INIT_CHANNEL;
         }
 
         for (const auto &record : _generation->sealedSegments) {
@@ -2482,8 +2615,11 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
 }
 
 - (void)enqueue {
-    if ([self nv_isRecording])
-        [super enqueue];
+    if (![self nv_isRecording] || _generation->enqueued)
+        return;
+    _generation->enqueued = true;
+    [self registerFenceOperationsFrom:0];
+    [super enqueue];
 }
 
 - (BOOL)commitAndWaitUntilSubmitted {
@@ -2631,6 +2767,8 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
         [super _encodePurgedResources];
         _generation->reservePurge = false;
     }
+    if (!_generation->enqueued)
+        [self registerFenceOperationsFrom:0];
     if (_nvDevice && !_generation->countedInFlight.exchange(true, std::memory_order_acq_rel))
         [_nvDevice commandBufferDidCommit];
     __builtin_ia32_sfence();
