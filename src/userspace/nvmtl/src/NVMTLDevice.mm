@@ -32,6 +32,16 @@ static constexpr size_t kTransientBar1SlabBytes = 0x00040000u;
 static constexpr size_t kIdleBar1Bytes = 2u * kTransientBar1SlabBytes;
 static constexpr size_t kTransientBar1MaxSlabBytes = 0x00400000u;
 static constexpr size_t kTransientPoolMaxBytes = 0x04000000u;
+static constexpr size_t kPersistentSlabAlignment = 64u * 1024u;
+static constexpr size_t kPersistentSlabBytes = 256u * 1024u;
+static constexpr NSUInteger kSupportedFPConfig = 0x7eu;
+static constexpr uint32_t kGpuCompilerCpuType = 0x100004Eu;
+static constexpr unsigned kChipsetShift = 20;
+static constexpr uint32_t kChipsetMask = (1u << 9) - 1u;
+static constexpr size_t kDirtyRingReadOffset = 0x38u;
+static constexpr size_t kDirtyRingWriteOffset = 0x40u;
+static constexpr uint32_t kFirstDirtyOpcode = UINT8_MAX;
+static constexpr NSUInteger kLinearTextureAlignment = 256u;
 static constexpr size_t kFenceSemPoolBytes = 64u * 1024u;
 static constexpr uint32_t kFenceSemCapacity = kFenceSemPoolBytes / 4u;
 static constexpr size_t kClampedTscCacheMax = 512u;
@@ -271,6 +281,8 @@ struct NVMTLComputeUpload {
     uint64_t _descriptorGpu;
 
     std::mutex _poolLock;
+    uint32_t _renderSlmBytesPerLane;
+    uint32_t _renderCrsBytesPerWarp;
     uint32_t _icbSlmBytesPerLane;
     uint32_t _icbCrsBytesPerWarp;
     std::vector<uint32_t> _freeTicSlots;
@@ -344,7 +356,7 @@ struct NVMTLComputeUpload {
     uint32_t sm = readIORegU32(acceleratorPort, CFSTR("NVSMVersion"), 0u);
     uint32_t chipset = readIORegU32(acceleratorPort, CFSTR("NVChipset"), 0u);
     if (!chipset)
-        chipset = (readIORegU32(acceleratorPort, CFSTR("NVPMCBoot0"), 0u) >> 20) & 0x1ffu;
+        chipset = (readIORegU32(acceleratorPort, CFSTR("NVPMCBoot0"), 0u) >> kChipsetShift) & kChipsetMask;
     uint32_t clsGpfifo = readIORegU32(acceleratorPort, CFSTR("NVClassGpfifo"), 0u);
     uint32_t clsEng3D = readIORegU32(acceleratorPort, CFSTR("NVClassEng3D"), 0u);
     uint32_t clsCompute = readIORegU32(acceleratorPort, CFSTR("NVClassCompute"), 0u);
@@ -436,7 +448,7 @@ struct NVMTLComputeUpload {
         if (tda) {
             SEL setCpuTypeSel = sel_registerName("setCpuType:");
             if ([tda respondsToSelector:setCpuTypeSel]) {
-                reinterpret_cast<void (*)(id, SEL, uint32_t)>(objc_msgSend)(tda, setCpuTypeSel, 0x100004Eu);
+                reinterpret_cast<void (*)(id, SEL, uint32_t)>(objc_msgSend)(tda, setCpuTypeSel, kGpuCompilerCpuType);
             }
             SEL setSubTypeSel = sel_registerName("setSubType:");
             if ([tda respondsToSelector:setSubTypeSel]) {
@@ -550,8 +562,8 @@ struct NVMTLComputeUpload {
     }
     abi->sharedSetupDirtyRing(sr);
     const auto *srRaw = reinterpret_cast<const uint8_t *>(sr);
-    const uint64_t readPtrVa = *reinterpret_cast<const uint64_t *>(srRaw + 0x38u);
-    const uint64_t writePtrVa = *reinterpret_cast<const uint64_t *>(srRaw + 0x40u);
+    const uint64_t readPtrVa = *reinterpret_cast<const uint64_t *>(srRaw + kDirtyRingReadOffset);
+    const uint64_t writePtrVa = *reinterpret_cast<const uint64_t *>(srRaw + kDirtyRingWriteOffset);
     if (readPtrVa == 0u || writePtrVa == 0u) {
         return NO;
     }
@@ -592,7 +604,7 @@ struct NVMTLComputeUpload {
 - (void)notifyDirtyVendorCommandForResource:(MTLIOAccelResource *)resource
                                      opcode:(uint32_t)opcode
                                     payload:(uint64_t)payload {
-    if (!resource || opcode < 0xFFu || ![self ensureDirtyRingReady]) {
+    if (!resource || opcode < kFirstDirtyOpcode || ![self ensureDirtyRingReady]) {
         return;
     }
     const NVMTLDynamicABI *abi = nvmtl_get_abi();
@@ -930,7 +942,7 @@ static NVMTLBorderColor mapAirInlineBorderColor(uint8_t bc) {
     NVMTLTscDesc tsc {};
     nvmtl_sampler_pack_tsc(&_hwInfo, &sd, &tsc);
     uint32_t slot = [self allocTscSlotLocked:&tsc];
-    uint32_t handle = (slot & 0xfffu) << 20u;
+    uint32_t handle = nvmtlSamplerHandle(slot);
     if (handle)
         _inlineSamplerHandles[desc->raw_bits] = handle;
     return handle;
@@ -947,7 +959,7 @@ static NVMTLBorderColor mapAirInlineBorderColor(uint8_t bc) {
     NVMTLSamplerState *nvSamp = static_cast<NVMTLSamplerState *>(sampler);
     NVMTLSamplerDesc sd = nvSamp.samplerDesc;
     if (sd.mip_filter == NVMTL_MIP_FILTER_NONE || (sd.lod_min_clamp == lodMin && sd.lod_max_clamp == lodMax)) {
-        return (nvSamp.tscSlot & 0xfffu) << 20u;
+        return nvmtlSamplerHandle(nvSamp.tscSlot);
     }
     sd.lod_min_clamp = lodMin;
     sd.lod_max_clamp = lodMax;
@@ -969,7 +981,7 @@ static NVMTLBorderColor mapAirInlineBorderColor(uint8_t bc) {
     if (slot == 0u) {
         return 0u;
     }
-    uint32_t handle = (slot & 0xfffu) << 20u;
+    uint32_t handle = nvmtlSamplerHandle(slot);
     if (_clampedTscHandles.size() < kClampedTscCacheMax) {
         _clampedTscHandles[key] = handle;
     } else {
@@ -1470,14 +1482,16 @@ static bool copySurfaceRows(IOSurfaceRef surface,
     }
     std::lock_guard<std::mutex> lock(_poolLock);
     if (!_persistentSlabs) {
-        _persistentSlabs = [NSMutableArray array];
+        _persistentSlabs = [[NSMutableArray alloc] init];
     }
-    if ((align & (align - 1u)) || _persistentCursor > SIZE_MAX - (align - 1u) || size > SIZE_MAX - 65535u) {
+    if ((align & (align - 1u)) ||
+        _persistentCursor > SIZE_MAX - (align - 1u) ||
+        size > SIZE_MAX - (kPersistentSlabAlignment - 1u)) {
         return out;
     }
     size_t off = alignUp(_persistentCursor, align);
     if (!_activePersistentSlab || off > _persistentCap || size > _persistentCap - off) {
-        size_t slabBytes = alignUp(size > (256u * 1024u) ? size : (256u * 1024u), 65536u);
+        size_t slabBytes = alignUp(size > kPersistentSlabBytes ? size : kPersistentSlabBytes, kPersistentSlabAlignment);
         NVMTLBuffer *slab = nil;
         if (_staticBar1) {
             slab = [[NVMTLBuffer alloc] initBar1VramWithDevice:self length:slabBytes];
@@ -1511,7 +1525,7 @@ static bool copySurfaceRows(IOSurfaceRef surface,
 }
 
 - (uint64_t)publishComputeTemplate:(const NVAirIcbComputeTemplate *)data shader:(const NVAirShaderResult *)shader {
-    NVMTLGpuSlabAlloc slot = [self allocPersistentGpuBytes:sizeof(*data) align:256u];
+    NVMTLGpuSlabAlloc slot = [self allocPersistentGpuBytes:sizeof(*data) align:kNVMTLSlabAlignment];
     if (!slot.valid) {
         return 0u;
     }
@@ -1543,14 +1557,24 @@ static bool copySurfaceRows(IOSurfaceRef surface,
     }
 }
 
-- (NSArray<NVMTLBuffer *> *)persistentTemplateSlabs NS_RETURNS_RETAINED {
+- (void)publishRenderTemplateSlm:(uint32_t)slm crs:(uint32_t)crs {
     std::lock_guard<std::mutex> lock(_poolLock);
-    return _persistentSlabs ? [_persistentSlabs copy] : @[];
+    _renderSlmBytesPerLane = MAX(_renderSlmBytesPerLane, slm);
+    _renderCrsBytesPerWarp = MAX(_renderCrsBytesPerWarp, crs);
 }
 
-- (NSArray<NVMTLBuffer *> *)shaderSlabsSnapshot NS_RETURNS_RETAINED {
+- (NSArray<NVMTLBuffer *> *)renderTemplateResourcesWithSlm:(uint32_t *)slm crs:(uint32_t *)crs {
+    // A GPU-selected or copied ID can name any previously published render template.
     std::lock_guard<std::mutex> lock(_poolLock);
-    return _shaderSlabs ? [_shaderSlabs copy] : @[];
+    *slm = _renderSlmBytesPerLane;
+    *crs = _renderCrsBytesPerWarp;
+    NSMutableArray<NVMTLBuffer *> *resources =
+        [[NSMutableArray alloc] initWithCapacity:_persistentSlabs.count + _shaderSlabs.count];
+    if (_persistentSlabs)
+        [resources addObjectsFromArray:_persistentSlabs];
+    if (_shaderSlabs)
+        [resources addObjectsFromArray:_shaderSlabs];
+    return resources;
 }
 
 - (nullable NVMTLBuffer *)acquireTransientSlabMinBytes:(size_t)minBytes NS_RETURNS_RETAINED {
@@ -1558,7 +1582,7 @@ static bool copySurfaceRows(IOSurfaceRef surface,
         return nil;
     }
     const size_t defaultSlabBytes = _staticBar1 ? kTransientSlabBytes : kTransientBar1SlabBytes;
-    const size_t wantBytes = alignUp(std::max(minBytes, defaultSlabBytes), 4096u);
+    const size_t wantBytes = alignUp(std::max(minBytes, defaultSlabBytes), kNVMTLPageBytes);
     {
         std::lock_guard<std::mutex> lock(_transientPoolLock);
         NSUInteger bestIdx = NSNotFound;
@@ -1674,8 +1698,7 @@ static bool copySurfaceRows(IOSurfaceRef surface,
 }
 
 - (NVMTLIndirectArgumentBufferCapabilities)indirectArgumentBufferCapabilities {
-    NVMTLIndirectArgumentBufferCapabilities caps {1u, 1u, 1u, 0u};
-    return caps;
+    return NVMTLIndirectArgumentBufferCapabilities {.tier = 1u};
 }
 
 - (nullable id)indirectArgumentBufferDecodingData {
@@ -1766,6 +1789,9 @@ static bool copySurfaceRows(IOSurfaceRef surface,
 - (BOOL)supportsGFXIndirectCommandBuffers {
     return YES;
 }
+- (BOOL)supportsMeshShadersInICB {
+    return NO;
+}
 - (BOOL)supportsMeshShaders {
     return YES;
 }
@@ -1779,6 +1805,9 @@ static bool copySurfaceRows(IOSurfaceRef surface,
     return NO;
 }
 - (BOOL)supportsIndirectTessellation {
+    return NO;
+}
+- (BOOL)supportsRaytracingFromRender {
     return NO;
 }
 - (BOOL)supportsRaytracing {
@@ -1817,6 +1846,15 @@ static bool copySurfaceRows(IOSurfaceRef surface,
 - (BOOL)supportsPrimitiveMotionBlur {
     return NO;
 }
+- (BOOL)supportsSparseTextures {
+    return NO;
+}
+- (BOOL)supportsSparseDepthAttachments {
+    return NO;
+}
+- (BOOL)supportsSparseHeaps {
+    return NO;
+}
 - (BOOL)supportsPlacementSparse {
     return NO;
 }
@@ -1851,7 +1889,8 @@ static bool copySurfaceRows(IOSurfaceRef surface,
     return YES;
 }
 - (BOOL)supportsPipelineLibraries {
-    return YES;
+    // Named lookup currently supports compute pipelines only.
+    return NO;
 }
 - (BOOL)supportsBufferlessClientStorageTexture {
     return NO;
@@ -1928,6 +1967,9 @@ static bool copySurfaceRows(IOSurfaceRef surface,
 - (BOOL)supports32BitFloatFiltering {
     return YES;
 }
+- (BOOL)supports32bpcMSAATextures {
+    return YES;
+}
 - (BOOL)supports32BitMSAA {
     return YES;
 }
@@ -1938,6 +1980,12 @@ static bool copySurfaceRows(IOSurfaceRef surface,
     return YES;
 }
 - (BOOL)supportsShaderBarycentricCoordinates {
+    return YES;
+}
+- (BOOL)supportsCustomBorderColor {
+    return YES;
+}
+- (BOOL)supportsSamplerAddressModeClampToHalfBorder {
     return YES;
 }
 - (BOOL)supportsQueryTextureLOD {
@@ -1972,7 +2020,7 @@ static bool copySurfaceRows(IOSurfaceRef surface,
     return [self maxThreadgroupMemoryLength];
 }
 - (MTLSize)maxThreadsPerThreadgroup {
-    return MTLSizeMake(1024u, 1024u, 64u);
+    return MTLSizeMake(NVAIR_MAX_WORKGROUP_THREADS, NVAIR_MAX_WORKGROUP_THREADS, NVAIR_MAX_WORKGROUP_DEPTH);
 }
 - (NSUInteger)maxBufferLength {
     NSUInteger superMax = [MTLIOAccelDevice instancesRespondToSelector:_cmd] ? [super maxBufferLength] : 0u;
@@ -1980,20 +2028,20 @@ static bool copySurfaceRows(IOSurfaceRef surface,
 }
 - (NSUInteger)minimumLinearTextureAlignmentForPixelFormat:(MTLPixelFormat)format {
     (void)format;
-    return 256u;
+    return kLinearTextureAlignment;
 }
 - (NSUInteger)minimumTextureBufferAlignmentForPixelFormat:(MTLPixelFormat)format {
     (void)format;
     return 16u;
 }
 - (NSUInteger)linearTextureAlignmentBytes {
-    return 256u;
+    return kLinearTextureAlignment;
 }
 - (NSUInteger)deviceLinearTextureAlignmentBytes {
-    return 256u;
+    return kLinearTextureAlignment;
 }
 - (NSUInteger)deviceLinearReadOnlyTextureAlignmentBytes {
-    return 256u;
+    return kLinearTextureAlignment;
 }
 - (NSUInteger)iosurfaceTextureAlignmentBytes {
     return 32u;
@@ -2020,38 +2068,25 @@ static bool copySurfaceRows(IOSurfaceRef surface,
     if (!positions || count == 0u) {
         return;
     }
-    if (count == 2u) {
-        positions[0] = MTLSamplePositionMake(4.0f / 16.0f, 4.0f / 16.0f);
-        positions[1] = MTLSamplePositionMake(12.0f / 16.0f, 12.0f / 16.0f);
-    } else if (count == 4u) {
-        positions[0] = MTLSamplePositionMake(6.0f / 16.0f, 2.0f / 16.0f);
-        positions[1] = MTLSamplePositionMake(14.0f / 16.0f, 6.0f / 16.0f);
-        positions[2] = MTLSamplePositionMake(2.0f / 16.0f, 10.0f / 16.0f);
-        positions[3] = MTLSamplePositionMake(10.0f / 16.0f, 14.0f / 16.0f);
-    } else if (count == 8u) {
-        positions[0] = MTLSamplePositionMake(9.0f / 16.0f, 5.0f / 16.0f);
-        positions[1] = MTLSamplePositionMake(7.0f / 16.0f, 11.0f / 16.0f);
-        positions[2] = MTLSamplePositionMake(13.0f / 16.0f, 9.0f / 16.0f);
-        positions[3] = MTLSamplePositionMake(5.0f / 16.0f, 3.0f / 16.0f);
-        positions[4] = MTLSamplePositionMake(3.0f / 16.0f, 13.0f / 16.0f);
-        positions[5] = MTLSamplePositionMake(1.0f / 16.0f, 7.0f / 16.0f);
-        positions[6] = MTLSamplePositionMake(11.0f / 16.0f, 15.0f / 16.0f);
-        positions[7] = MTLSamplePositionMake(15.0f / 16.0f, 1.0f / 16.0f);
-    } else {
-        for (NSUInteger i = 0u; i < count; ++i) {
-            positions[i] = MTLSamplePositionMake(0.5f, 0.5f);
-        }
+    NVMTLRenderPassDesc rp {};
+    rp.sample_count = static_cast<uint32_t>(count);
+    uint32_t words[4];
+    nvmtl_pack_sample_positions(&rp, words);
+    for (NSUInteger i = 0; i < count; ++i) {
+        const uint8_t xy = reinterpret_cast<const uint8_t *>(words)[i % NV_ROOT_CBUF_SAMPLE_LOCS_COUNT];
+        positions[i] = MTLSamplePositionMake(float(xy & (NVMTL_SAMPLE_GRID - 1)) / float(NVMTL_SAMPLE_GRID),
+                                             float(xy >> NVMTL_SAMPLE_COORD_BITS) / float(NVMTL_SAMPLE_GRID));
     }
 }
 
 - (NSUInteger)halfFPConfig {
-    return 0x7eu;
+    return kSupportedFPConfig;
 }
 - (NSUInteger)singleFPConfig {
-    return 0x7eu;
+    return kSupportedFPConfig;
 }
 - (NSUInteger)doubleFPConfig {
-    return 0x7eu;
+    return kSupportedFPConfig;
 }
 
 - (MTLSizeAndAlign)heapBufferSizeAndAlignWithLength:(NSUInteger)length options:(MTLResourceOptions)options {
@@ -2063,7 +2098,7 @@ static bool copySurfaceRows(IOSurfaceRef surface,
 }
 
 - (MTLSizeAndAlign)heapTextureSizeAndAlignWithDescriptor:(MTLTextureDescriptor *)desc {
-    MTLSizeAndAlign res {4096u, 256u};
+    MTLSizeAndAlign res {kNVMTLPageBytes, kNVMTLSlabAlignment};
     if (!desc) {
         return res;
     }
@@ -2093,7 +2128,7 @@ static bool copySurfaceRows(IOSurfaceRef surface,
 
     NVMTLTextureLayout layout {};
     if (nvmtl_texture_layout_init(&_hwInfo, &td, &layout) && layout.size_bytes > 0u) {
-        NSUInteger align = layout.align_bytes ? static_cast<NSUInteger>(layout.align_bytes) : 256u;
+        NSUInteger align = layout.align_bytes ? static_cast<NSUInteger>(layout.align_bytes) : kLinearTextureAlignment;
         res.size = static_cast<NSUInteger>(layout.size_bytes);
         res.align = align;
     }
@@ -2133,12 +2168,15 @@ static bool copySurfaceRows(IOSurfaceRef surface,
     return [self sparseTileSizeWithTextureType:textureType pixelFormat:pixelFormat sampleCount:sampleCount];
 }
 
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#pragma clang diagnostic ignored "-Wdeprecated-implementations"
 - (BOOL)supportsFamily:(MTLGPUFamily)gpuFamily {
     switch (static_cast<NSInteger>(gpuFamily)) {
     case MTLGPUFamilyCommon1:
     case MTLGPUFamilyCommon2:
     case MTLGPUFamilyCommon3:
-    case 2001: // MTLGPUFamilyMac1
+    case MTLGPUFamilyMac1:
     case MTLGPUFamilyMac2:
     case MTLGPUFamilyMetal3:
         return YES;
@@ -2147,17 +2185,14 @@ static bool copySurfaceRows(IOSurfaceRef surface,
     }
 }
 
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-#pragma clang diagnostic ignored "-Wdeprecated-implementations"
 - (BOOL)supportsFeatureSet:(MTLFeatureSet)featureSet {
     switch (static_cast<NSUInteger>(featureSet)) {
-    case 10000: // macOS_GPUFamily1_v1
-    case 10001: // macOS_GPUFamily1_v2
-    case 10002: // macOS_ReadWriteTextureTier2
-    case 10003: // macOS_GPUFamily1_v3
-    case 10004: // macOS_GPUFamily1_v4
-    case 10005: // macOS_GPUFamily2_v1
+    case MTLFeatureSet_macOS_GPUFamily1_v1:
+    case MTLFeatureSet_macOS_GPUFamily1_v2:
+    case MTLFeatureSet_macOS_ReadWriteTextureTier2:
+    case MTLFeatureSet_macOS_GPUFamily1_v3:
+    case MTLFeatureSet_macOS_GPUFamily1_v4:
+    case MTLFeatureSet_macOS_GPUFamily2_v1:
         return YES;
     default:
         return NO;
@@ -2298,8 +2333,11 @@ static bool copySurfaceRows(IOSurfaceRef surface,
 
 - (nullable id<MTLVisibleFunctionTable>)newVisibleFunctionTableWithDescriptor:
     (MTLVisibleFunctionTableDescriptor *)descriptor {
-    return static_cast<id<MTLVisibleFunctionTable>>([[NVMTLVisibleFunctionTable alloc] initWithDevice:self
-                                                                                           descriptor:descriptor]);
+    return static_cast<id<MTLVisibleFunctionTable>>([[NVMTLVisibleFunctionTable alloc]
+        initWithDevice:self
+            descriptor:descriptor
+              pipeline:nil
+                 stage:NVAIR_STAGE_UNKNOWN]);
 }
 
 static NSData *extractLibraryContainerData(id<MTLLibrary> library) {
@@ -2448,7 +2486,6 @@ static NSData *extractLibraryContainerData(id<MTLLibrary> library) {
 
 - (BOOL)supportsCounterSampling:(MTLCounterSamplingPoint)samplingPoint {
     switch (samplingPoint) {
-    case MTLCounterSamplingPointAtStageBoundary:
     case MTLCounterSamplingPointAtDrawBoundary:
     case MTLCounterSamplingPointAtDispatchBoundary:
     case MTLCounterSamplingPointAtBlitBoundary:
@@ -2895,15 +2932,14 @@ static NVAirStage airStageFromMtlFunctionType(MTLFunctionType fnType) {
                                      options:(MTLPipelineOption)options
                                   reflection:(MTLAutoreleasedRenderPipelineReflection *_Nullable)reflection
                                        error:(NSError *_Nullable *_Nullable)error {
-    id<MTLRenderPipelineState> pso =
-        static_cast<id<MTLRenderPipelineState>>([[NVMTLRenderPipelineState alloc] initWithDevice:self
-                                                                                  meshDescriptor:descriptor
-                                                                                         options:options
-                                                                                           error:error]);
+    NVMTLRenderPipelineState *pso = [[NVMTLRenderPipelineState alloc] initWithDevice:self
+                                                                      meshDescriptor:descriptor
+                                                                             options:options
+                                                                               error:error];
     if (reflection) {
-        *reflection = nil;
+        *reflection = pso.synthesizedReflection;
     }
-    return pso;
+    return static_cast<id<MTLRenderPipelineState>>(pso);
 }
 
 - (void)newRenderPipelineStateWithMeshDescriptor:(MTLMeshRenderPipelineDescriptor *)descriptor

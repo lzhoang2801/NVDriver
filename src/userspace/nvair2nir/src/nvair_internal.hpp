@@ -17,7 +17,7 @@
 
 namespace nvair {
 
-static constexpr uint32_t kInvalidId = 0xFFFFFFFFu;
+static constexpr uint32_t kInvalidId = UINT32_MAX;
 
 enum class TypeKind : uint8_t {
     Void = 0,
@@ -116,6 +116,43 @@ enum class InstOp : uint8_t {
     CmpXchg,
     Fence,
     Freeze,
+};
+
+enum AirCmpPredicate : uint32_t {
+    FCmpFalse = 0,
+    FCmpOeq = 1,
+    FCmpOgt = 2,
+    FCmpOge = 3,
+    FCmpOlt = 4,
+    FCmpOle = 5,
+    FCmpOne = 6,
+    FCmpOrd = 7,
+    FCmpUno = 8,
+    FCmpUeq = 9,
+    FCmpUgt = 10,
+    FCmpUge = 11,
+    FCmpUlt = 12,
+    FCmpUle = 13,
+    FCmpUne = 14,
+    FCmpTrue = 15,
+    ICmpEq = 32,
+    ICmpNe = 33,
+    ICmpUgt = 34,
+    ICmpUge = 35,
+    ICmpUlt = 36,
+    ICmpUle = 37,
+    ICmpSgt = 38,
+    ICmpSge = 39,
+    ICmpSlt = 40,
+    ICmpSle = 41,
+};
+
+enum AirConstExprOp : uint32_t {
+    ConstCast = 11,
+    ConstGep = 12,
+    ConstInboundsGep = 20,
+    ConstInrangeGep = 24,
+    ConstOldGep = 26,
 };
 
 enum class BinOpKind : uint8_t {
@@ -311,6 +348,7 @@ enum class ArgSemantic : uint8_t {
     ObjectPayload,
     Mesh,
     MeshGridProperties,
+    VisibleFunctionTable,
     Unused,
 };
 
@@ -349,6 +387,7 @@ struct AirArgDesc {
     InterpLoc interp_loc = InterpLoc::Center;
     uint32_t location_index = 0;
     uint32_t location_global_val = kInvalidId;
+    bool has_location = false;
     uint32_t array_size = 1;
     uint32_t address_space = 0;
     uint32_t elem_size = 0;
@@ -384,6 +423,9 @@ struct AirOutDesc {
 };
 
 struct AirEntryPoint {
+    uint32_t max_mesh_workgroups = 0;
+    NVAirObjectStorage object_storage {};
+    bool metal_instance_id = false;
     NVAirStage stage = NVAIR_STAGE_UNKNOWN;
     uint32_t func_index = kInvalidId;
     std::string name;
@@ -466,11 +508,16 @@ void populate_cache_record(const NVAirShaderResult &res, CacheRecord &out_rec);
 
 void apply_cache_record(const CacheRecord &rec, NVAirShaderResult &out_res);
 
+#if !defined(_WIN32)
+__attribute__((visibility("hidden")))
+#endif
 void compute_compile_cache_key(uint8_t sm,
                                uint16_t chipset,
                                const uint8_t *bitcode,
                                size_t bitcode_size,
                                const NVAirCompileOptions *opts,
+                               bool revisedMeshStage,
+                               const AirEntryPoint *entry,
                                uint8_t out_key[32]);
 
 bool cache_load_record(const char *cache_dir, const uint8_t key[32], CacheRecord &out_rec);

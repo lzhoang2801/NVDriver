@@ -33,12 +33,13 @@
 
 namespace nvair {
 
+static constexpr uint32_t kMaxSectionBytes = 64u * 1024u * 1024u;
 static constexpr uint32_t kCacheMagic = 0x4E565343u;
 static constexpr uint32_t kLegacyCacheFormatVersion = 37u;
 static constexpr uint32_t kPreMatrixCacheVersion = 42u;
 static constexpr uint32_t kMatrixCacheVersion = 43u;
 static constexpr uint32_t kCacheFormatVersion = 44u;
-static constexpr uint32_t kDiskCacheVersion = 68u;
+static constexpr uint32_t kDiskCacheVersion = NVAIR_CODEGEN_REVISION;
 
 #ifdef __APPLE__
 using Sha256Ctx = CC_SHA256_CTX;
@@ -172,15 +173,15 @@ static void sha256_final(Sha256Ctx &ctx, uint8_t out[32]) {
 
     uint8_t len_be[8];
     for (int i = 0; i < 8; ++i) {
-        len_be[i] = static_cast<uint8_t>((bits >> (56 - i * 8)) & 0xFFu);
+        len_be[i] = static_cast<uint8_t>((bits >> (56 - i * 8)) & UINT8_MAX);
     }
     sha256_update(ctx, len_be, 8);
 
     for (int i = 0; i < 8; ++i) {
-        out[i * 4 + 0] = static_cast<uint8_t>((ctx.state[i] >> 24) & 0xFFu);
-        out[i * 4 + 1] = static_cast<uint8_t>((ctx.state[i] >> 16) & 0xFFu);
-        out[i * 4 + 2] = static_cast<uint8_t>((ctx.state[i] >> 8) & 0xFFu);
-        out[i * 4 + 3] = static_cast<uint8_t>(ctx.state[i] & 0xFFu);
+        out[i * 4 + 0] = static_cast<uint8_t>((ctx.state[i] >> 24) & UINT8_MAX);
+        out[i * 4 + 1] = static_cast<uint8_t>((ctx.state[i] >> 16) & UINT8_MAX);
+        out[i * 4 + 2] = static_cast<uint8_t>((ctx.state[i] >> 8) & UINT8_MAX);
+        out[i * 4 + 3] = static_cast<uint8_t>(ctx.state[i] & UINT8_MAX);
     }
 }
 
@@ -188,10 +189,13 @@ static void sha256_final(Sha256Ctx &ctx, uint8_t out[32]) {
 
 static std::string hex_key(const uint8_t key[32]) {
     static const char kHex[] = "0123456789abcdef";
-    std::string s(64, '0');
-    for (int i = 0; i < 32; ++i) {
-        s[static_cast<size_t>(i * 2 + 0)] = kHex[(key[i] >> 4) & 0xFu];
-        s[static_cast<size_t>(i * 2 + 1)] = kHex[key[i] & 0xFu];
+    constexpr size_t keyBytes = sizeof(NVAirShaderResult::cache_key);
+    constexpr unsigned digitBits = 4;
+    constexpr unsigned digitMask = (1u << digitBits) - 1;
+    std::string s(keyBytes * 2, '0');
+    for (size_t i = 0; i < keyBytes; ++i) {
+        s[i * 2] = kHex[key[i] >> digitBits];
+        s[i * 2 + 1] = kHex[key[i] & digitMask];
     }
     return s;
 }
@@ -403,10 +407,24 @@ void compute_compile_cache_key(uint8_t sm,
                                const uint8_t *bitcode,
                                size_t bitcode_size,
                                const NVAirCompileOptions *opts,
+                               bool revisedMeshStage,
+                               const AirEntryPoint *entry,
                                uint8_t out_key[32]) {
     Sha256Ctx ctx;
     sha256_init(ctx);
     sha256_update(ctx, &kDiskCacheVersion, sizeof(kDiskCacheVersion));
+    if (revisedMeshStage) {
+        static constexpr char revision[] = "mesh-workgroup-v1";
+        sha256_update(ctx, revision, sizeof(revision));
+    }
+    if (entry && entry->metal_instance_id) {
+        static constexpr char revision[] = "metal-instance-id-v1";
+        sha256_update(ctx, revision, sizeof(revision));
+    }
+    if (entry && entry->object_storage.mask) {
+        static constexpr char revision[] = "object-threadgroup-v1";
+        sha256_update(ctx, revision, sizeof(revision));
+    }
     sha256_update(ctx, &sm, sizeof(sm));
     sha256_update(ctx, &chipset, sizeof(chipset));
     if (bitcode && bitcode_size > 0) {
@@ -484,6 +502,9 @@ void compute_compile_cache_key(uint8_t sm,
             }
         }
         sha256_update(ctx, opts->prev_stage_prim_omap, sizeof(opts->prev_stage_prim_omap));
+        if (opts->gl_point_size_slot) {
+            sha256_update(ctx, &opts->gl_point_size_slot, sizeof(opts->gl_point_size_slot));
+        }
     }
     sha256_final(ctx, out_key);
 }
@@ -509,11 +530,12 @@ bool cache_load_record(const char *cache_dir, const uint8_t key[32], CacheRecord
         return false;
     }
     if ((hdr.version >= kMatrixCacheVersion && hdr.matrix_usage > NVAIR_MATRIX_UNKNOWN) ||
-        (hdr.version >= kCacheFormatVersion && hdr.reflection.max_threads_per_threadgroup > 1024u) ||
+        (hdr.version >= kCacheFormatVersion &&
+         hdr.reflection.max_threads_per_threadgroup > NVAIR_MAX_WORKGROUP_THREADS) ||
         hdr.code_size == 0 ||
-        hdr.code_size > (64u * 1024u * 1024u) ||
-        hdr.rodata_size > (64u * 1024u * 1024u) ||
-        hdr.asm_size > (64u * 1024u * 1024u)) {
+        hdr.code_size > kMaxSectionBytes ||
+        hdr.rodata_size > kMaxSectionBytes ||
+        hdr.asm_size > kMaxSectionBytes) {
         return false;
     }
 
@@ -555,7 +577,7 @@ bool cache_store_record(const char *cache_dir, const uint8_t key[32], const Cach
 
     DiskHeader hdr {};
     pack_disk_header(key, rec, hdr);
-    // Explicit binary archives retain their format and lookup key across codegen revisions.
+    // Disk entries and archive keys share the codegen revision. Archive blobs use a separate format version.
     hdr.version = kDiskCacheVersion;
 
     {
@@ -593,9 +615,9 @@ bool cache_store_record(const char *cache_dir, const uint8_t key[32], const Cach
 bool cache_serialize_record(const uint8_t key[32], const CacheRecord &rec, std::vector<uint8_t> &out_blob) {
     if (!key ||
         rec.code.empty() ||
-        rec.code.size() > (64u * 1024u * 1024u) ||
-        rec.rodata.size() > (64u * 1024u * 1024u) ||
-        rec.asm_str.size() > (64u * 1024u * 1024u)) {
+        rec.code.size() > kMaxSectionBytes ||
+        rec.rodata.size() > kMaxSectionBytes ||
+        rec.asm_str.size() > kMaxSectionBytes) {
         return false;
     }
 
@@ -636,11 +658,12 @@ bool cache_deserialize_record(
         return false;
     }
     if ((hdr.version >= kMatrixCacheVersion && hdr.matrix_usage > NVAIR_MATRIX_UNKNOWN) ||
-        (hdr.version >= kCacheFormatVersion && hdr.reflection.max_threads_per_threadgroup > 1024u) ||
+        (hdr.version >= kCacheFormatVersion &&
+         hdr.reflection.max_threads_per_threadgroup > NVAIR_MAX_WORKGROUP_THREADS) ||
         hdr.code_size == 0 ||
-        hdr.code_size > (64u * 1024u * 1024u) ||
-        hdr.rodata_size > (64u * 1024u * 1024u) ||
-        hdr.asm_size > (64u * 1024u * 1024u)) {
+        hdr.code_size > kMaxSectionBytes ||
+        hdr.rodata_size > kMaxSectionBytes ||
+        hdr.asm_size > kMaxSectionBytes) {
         return false;
     }
     const size_t need = sizeof(hdr) +

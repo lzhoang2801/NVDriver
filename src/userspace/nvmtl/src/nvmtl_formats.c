@@ -9,168 +9,245 @@
 
 #include <string.h>
 
+#include "clc597.h"
 #include "nil.h"
 #include "util/format/u_format.h"
 
+// Metal headers require Objective-C. Keep these C values in sync with the SDK.
+enum NVMTLPixelFormat {
+    NVMTLPixelFormatA8Unorm = 1,
+    NVMTLPixelFormatR8Unorm = 10,
+    NVMTLPixelFormatR8Unorm_sRGB = 11,
+    NVMTLPixelFormatR8Snorm = 12,
+    NVMTLPixelFormatR8Uint = 13,
+    NVMTLPixelFormatR8Sint = 14,
+    NVMTLPixelFormatR16Unorm = 20,
+    NVMTLPixelFormatR16Snorm = 22,
+    NVMTLPixelFormatR16Uint = 23,
+    NVMTLPixelFormatR16Sint = 24,
+    NVMTLPixelFormatR16Float = 25,
+    NVMTLPixelFormatRG8Unorm = 30,
+    NVMTLPixelFormatRG8Unorm_sRGB = 31,
+    NVMTLPixelFormatRG8Snorm = 32,
+    NVMTLPixelFormatRG8Uint = 33,
+    NVMTLPixelFormatRG8Sint = 34,
+    NVMTLPixelFormatB5G6R5Unorm = 40,
+    NVMTLPixelFormatA1BGR5Unorm = 41,
+    NVMTLPixelFormatABGR4Unorm = 42,
+    NVMTLPixelFormatBGR5A1Unorm = 43,
+    NVMTLPixelFormatR32Uint = 53,
+    NVMTLPixelFormatR32Sint = 54,
+    NVMTLPixelFormatR32Float = 55,
+    NVMTLPixelFormatRG16Unorm = 60,
+    NVMTLPixelFormatRG16Snorm = 62,
+    NVMTLPixelFormatRG16Uint = 63,
+    NVMTLPixelFormatRG16Sint = 64,
+    NVMTLPixelFormatRG16Float = 65,
+    NVMTLPixelFormatRGBA8Unorm = 70,
+    NVMTLPixelFormatRGBA8Unorm_sRGB = 71,
+    NVMTLPixelFormatRGBA8Snorm = 72,
+    NVMTLPixelFormatRGBA8Uint = 73,
+    NVMTLPixelFormatRGBA8Sint = 74,
+    NVMTLPixelFormatBGRA8Unorm = 80,
+    NVMTLPixelFormatBGRA8Unorm_sRGB = 81,
+    NVMTLPixelFormatRGB10A2Unorm = 90,
+    NVMTLPixelFormatRGB10A2Uint = 91,
+    NVMTLPixelFormatRG11B10Float = 92,
+    NVMTLPixelFormatRGB9E5Float = 93,
+    NVMTLPixelFormatBGR10A2Unorm = 94,
+    NVMTLPixelFormatRG32Uint = 103,
+    NVMTLPixelFormatRG32Sint = 104,
+    NVMTLPixelFormatRG32Float = 105,
+    NVMTLPixelFormatRGBA16Unorm = 110,
+    NVMTLPixelFormatRGBA16Snorm = 112,
+    NVMTLPixelFormatRGBA16Uint = 113,
+    NVMTLPixelFormatRGBA16Sint = 114,
+    NVMTLPixelFormatRGBA16Float = 115,
+    NVMTLPixelFormatRGBA32Uint = 123,
+    NVMTLPixelFormatRGBA32Sint = 124,
+    NVMTLPixelFormatRGBA32Float = 125,
+    NVMTLPixelFormatBC1_RGBA = 130,
+    NVMTLPixelFormatBC1_RGBA_sRGB = 131,
+    NVMTLPixelFormatBC2_RGBA = 132,
+    NVMTLPixelFormatBC2_RGBA_sRGB = 133,
+    NVMTLPixelFormatBC3_RGBA = 134,
+    NVMTLPixelFormatBC3_RGBA_sRGB = 135,
+    NVMTLPixelFormatBC4_RUnorm = 140,
+    NVMTLPixelFormatBC4_RSnorm = 141,
+    NVMTLPixelFormatBC5_RGUnorm = 142,
+    NVMTLPixelFormatBC5_RGSnorm = 143,
+    NVMTLPixelFormatBC6H_RGBFloat = 150,
+    NVMTLPixelFormatBC6H_RGBUfloat = 151,
+    NVMTLPixelFormatBC7_RGBAUnorm = 152,
+    NVMTLPixelFormatBC7_RGBAUnorm_sRGB = 153,
+    NVMTLPixelFormatDepth16Unorm = 250,
+    NVMTLPixelFormatDepth32Float = 252,
+    NVMTLPixelFormatStencil8 = 253,
+    NVMTLPixelFormatDepth24Unorm_Stencil8 = 255,
+    NVMTLPixelFormatDepth32Float_Stencil8 = 260,
+    NVMTLPixelFormatX32_Stencil8 = 261,
+    NVMTLPixelFormatX24_Stencil8 = 262,
+};
+
 static enum pipe_format mtl_to_pipe_format(uint64_t fmt) {
     switch (fmt) {
-    case 1:
+    case NVMTLPixelFormatA8Unorm:
         return PIPE_FORMAT_A8_UNORM;
-    case 10:
+    case NVMTLPixelFormatR8Unorm:
         return PIPE_FORMAT_R8_UNORM;
-    case 11:
+    case NVMTLPixelFormatR8Unorm_sRGB:
         return PIPE_FORMAT_R8_SRGB;
-    case 12:
+    case NVMTLPixelFormatR8Snorm:
         return PIPE_FORMAT_R8_SNORM;
-    case 13:
+    case NVMTLPixelFormatR8Uint:
         return PIPE_FORMAT_R8_UINT;
-    case 14:
+    case NVMTLPixelFormatR8Sint:
         return PIPE_FORMAT_R8_SINT;
 
-    case 20:
+    case NVMTLPixelFormatR16Unorm:
         return PIPE_FORMAT_R16_UNORM;
-    case 22:
+    case NVMTLPixelFormatR16Snorm:
         return PIPE_FORMAT_R16_SNORM;
-    case 23:
+    case NVMTLPixelFormatR16Uint:
         return PIPE_FORMAT_R16_UINT;
-    case 24:
+    case NVMTLPixelFormatR16Sint:
         return PIPE_FORMAT_R16_SINT;
-    case 25:
+    case NVMTLPixelFormatR16Float:
         return PIPE_FORMAT_R16_FLOAT;
 
-    case 30:
+    case NVMTLPixelFormatRG8Unorm:
         return PIPE_FORMAT_R8G8_UNORM;
-    case 31:
-        return PIPE_FORMAT_R8G8_UNORM;
-    case 32:
+    case NVMTLPixelFormatRG8Unorm_sRGB:
+        return PIPE_FORMAT_R8G8_SRGB;
+    case NVMTLPixelFormatRG8Snorm:
         return PIPE_FORMAT_R8G8_SNORM;
-    case 33:
+    case NVMTLPixelFormatRG8Uint:
         return PIPE_FORMAT_R8G8_UINT;
-    case 34:
+    case NVMTLPixelFormatRG8Sint:
         return PIPE_FORMAT_R8G8_SINT;
 
-    case 40:
+    case NVMTLPixelFormatB5G6R5Unorm:
         return PIPE_FORMAT_B5G6R5_UNORM;
-    case 41:
+    case NVMTLPixelFormatA1BGR5Unorm:
         return PIPE_FORMAT_A1B5G5R5_UNORM;
-    case 42:
+    case NVMTLPixelFormatABGR4Unorm:
         return PIPE_FORMAT_A4B4G4R4_UNORM;
-    case 43:
+    case NVMTLPixelFormatBGR5A1Unorm:
         return PIPE_FORMAT_B5G5R5A1_UNORM;
 
-    case 53:
+    case NVMTLPixelFormatR32Uint:
         return PIPE_FORMAT_R32_UINT;
-    case 54:
+    case NVMTLPixelFormatR32Sint:
         return PIPE_FORMAT_R32_SINT;
-    case 55:
+    case NVMTLPixelFormatR32Float:
         return PIPE_FORMAT_R32_FLOAT;
 
-    case 60:
+    case NVMTLPixelFormatRG16Unorm:
         return PIPE_FORMAT_R16G16_UNORM;
-    case 62:
+    case NVMTLPixelFormatRG16Snorm:
         return PIPE_FORMAT_R16G16_SNORM;
-    case 63:
+    case NVMTLPixelFormatRG16Uint:
         return PIPE_FORMAT_R16G16_UINT;
-    case 64:
+    case NVMTLPixelFormatRG16Sint:
         return PIPE_FORMAT_R16G16_SINT;
-    case 65:
+    case NVMTLPixelFormatRG16Float:
         return PIPE_FORMAT_R16G16_FLOAT;
 
-    case 70:
+    case NVMTLPixelFormatRGBA8Unorm:
     case NVMTL_PIXEL_FORMAT_ARGB8_UNORM:
         return PIPE_FORMAT_R8G8B8A8_UNORM;
-    case 71:
+    case NVMTLPixelFormatRGBA8Unorm_sRGB:
         return PIPE_FORMAT_R8G8B8A8_SRGB;
-    case 72:
+    case NVMTLPixelFormatRGBA8Snorm:
         return PIPE_FORMAT_R8G8B8A8_SNORM;
-    case 73:
+    case NVMTLPixelFormatRGBA8Uint:
         return PIPE_FORMAT_R8G8B8A8_UINT;
-    case 74:
+    case NVMTLPixelFormatRGBA8Sint:
         return PIPE_FORMAT_R8G8B8A8_SINT;
 
-    case 80:
+    case NVMTLPixelFormatBGRA8Unorm:
         return PIPE_FORMAT_B8G8R8A8_UNORM;
-    case 81:
+    case NVMTLPixelFormatBGRA8Unorm_sRGB:
         return PIPE_FORMAT_B8G8R8A8_SRGB;
 
-    case 90:
+    case NVMTLPixelFormatRGB10A2Unorm:
         return PIPE_FORMAT_R10G10B10A2_UNORM;
-    case 91:
+    case NVMTLPixelFormatRGB10A2Uint:
         return PIPE_FORMAT_R10G10B10A2_UINT;
-    case 92:
+    case NVMTLPixelFormatRG11B10Float:
         return PIPE_FORMAT_R11G11B10_FLOAT;
-    case 93:
+    case NVMTLPixelFormatRGB9E5Float:
         return PIPE_FORMAT_R9G9B9E5_FLOAT;
-    case 94:
+    case NVMTLPixelFormatBGR10A2Unorm:
         return PIPE_FORMAT_B10G10R10A2_UNORM;
 
-    case 103:
+    case NVMTLPixelFormatRG32Uint:
         return PIPE_FORMAT_R32G32_UINT;
-    case 104:
+    case NVMTLPixelFormatRG32Sint:
         return PIPE_FORMAT_R32G32_SINT;
-    case 105:
+    case NVMTLPixelFormatRG32Float:
         return PIPE_FORMAT_R32G32_FLOAT;
 
-    case 110:
+    case NVMTLPixelFormatRGBA16Unorm:
         return PIPE_FORMAT_R16G16B16A16_UNORM;
-    case 112:
+    case NVMTLPixelFormatRGBA16Snorm:
         return PIPE_FORMAT_R16G16B16A16_SNORM;
-    case 113:
+    case NVMTLPixelFormatRGBA16Uint:
         return PIPE_FORMAT_R16G16B16A16_UINT;
-    case 114:
+    case NVMTLPixelFormatRGBA16Sint:
         return PIPE_FORMAT_R16G16B16A16_SINT;
-    case 115:
+    case NVMTLPixelFormatRGBA16Float:
         return PIPE_FORMAT_R16G16B16A16_FLOAT;
 
-    case 123:
+    case NVMTLPixelFormatRGBA32Uint:
         return PIPE_FORMAT_R32G32B32A32_UINT;
-    case 124:
+    case NVMTLPixelFormatRGBA32Sint:
         return PIPE_FORMAT_R32G32B32A32_SINT;
-    case 125:
+    case NVMTLPixelFormatRGBA32Float:
         return PIPE_FORMAT_R32G32B32A32_FLOAT;
 
-    case 130:
+    case NVMTLPixelFormatBC1_RGBA:
         return PIPE_FORMAT_DXT1_RGBA;
-    case 131:
+    case NVMTLPixelFormatBC1_RGBA_sRGB:
         return PIPE_FORMAT_DXT1_SRGBA;
-    case 132:
+    case NVMTLPixelFormatBC2_RGBA:
         return PIPE_FORMAT_DXT3_RGBA;
-    case 133:
+    case NVMTLPixelFormatBC2_RGBA_sRGB:
         return PIPE_FORMAT_DXT3_SRGBA;
-    case 134:
+    case NVMTLPixelFormatBC3_RGBA:
         return PIPE_FORMAT_DXT5_RGBA;
-    case 135:
+    case NVMTLPixelFormatBC3_RGBA_sRGB:
         return PIPE_FORMAT_DXT5_SRGBA;
-    case 140:
+    case NVMTLPixelFormatBC4_RUnorm:
         return PIPE_FORMAT_RGTC1_UNORM;
-    case 141:
+    case NVMTLPixelFormatBC4_RSnorm:
         return PIPE_FORMAT_RGTC1_SNORM;
-    case 142:
+    case NVMTLPixelFormatBC5_RGUnorm:
         return PIPE_FORMAT_RGTC2_UNORM;
-    case 143:
+    case NVMTLPixelFormatBC5_RGSnorm:
         return PIPE_FORMAT_RGTC2_SNORM;
-    case 150:
+    case NVMTLPixelFormatBC6H_RGBFloat:
         return PIPE_FORMAT_BPTC_RGB_FLOAT;
-    case 151:
+    case NVMTLPixelFormatBC6H_RGBUfloat:
         return PIPE_FORMAT_BPTC_RGB_UFLOAT;
-    case 152:
+    case NVMTLPixelFormatBC7_RGBAUnorm:
         return PIPE_FORMAT_BPTC_RGBA_UNORM;
-    case 153:
+    case NVMTLPixelFormatBC7_RGBAUnorm_sRGB:
         return PIPE_FORMAT_BPTC_SRGBA;
 
-    case 250:
+    case NVMTLPixelFormatDepth16Unorm:
         return PIPE_FORMAT_Z16_UNORM;
-    case 252:
+    case NVMTLPixelFormatDepth32Float:
         return PIPE_FORMAT_Z32_FLOAT;
-    case 253:
+    case NVMTLPixelFormatStencil8:
         return PIPE_FORMAT_S8_UINT;
-    case 255:
+    case NVMTLPixelFormatDepth24Unorm_Stencil8:
         return PIPE_FORMAT_Z24_UNORM_S8_UINT;
-    case 260:
+    case NVMTLPixelFormatDepth32Float_Stencil8:
         return PIPE_FORMAT_Z32_FLOAT_S8X24_UINT;
-    case 261:
+    case NVMTLPixelFormatX32_Stencil8:
         return PIPE_FORMAT_X32_S8X24_UINT;
-    case 262:
+    case NVMTLPixelFormatX24_Stencil8:
         return PIPE_FORMAT_X24S8_UINT;
 
     default:
@@ -194,17 +271,6 @@ bool nvmtl_format_lookup_for_device(const NVMTLDeviceInfo *dev, uint64_t mtl_pix
         return false;
     }
 
-    out->mtl_format = mtl_pixel_format;
-    out->pipe_format = (uint32_t)pf;
-    out->block_bytes = util_format_get_blocksize(pf);
-    out->block_width = (uint8_t)desc->block.width;
-    out->block_height = (uint8_t)desc->block.height;
-    out->is_depth = util_format_has_depth(desc);
-    out->is_stencil = util_format_has_stencil(desc);
-    out->is_srgb = util_format_is_srgb(pf) || (mtl_pixel_format == 31u);
-    out->is_compressed = util_format_is_compressed(pf);
-    out->is_integer = util_format_is_pure_integer(pf);
-
     struct nv_device_info fallback_dev;
     const struct nv_device_info *nvdev = NULL;
     if (dev && dev->sm >= 75u) {
@@ -212,9 +278,24 @@ bool nvmtl_format_lookup_for_device(const NVMTLDeviceInfo *dev, uint64_t mtl_pix
     } else {
         memset(&fallback_dev, 0, sizeof(fallback_dev));
         fallback_dev.sm = 75u;
-        fallback_dev.cls_eng3d = 0xc597u;
+        fallback_dev.cls_eng3d = TURING_A;
         nvdev = &fallback_dev;
     }
+
+    if (pf == PIPE_FORMAT_R8G8_SRGB && !nil_format_supports_texturing(nvdev, pf)) {
+        return false;
+    }
+
+    out->mtl_format = mtl_pixel_format;
+    out->pipe_format = (uint32_t)pf;
+    out->block_bytes = util_format_get_blocksize(pf);
+    out->block_width = (uint8_t)desc->block.width;
+    out->block_height = (uint8_t)desc->block.height;
+    out->is_depth = util_format_has_depth(desc);
+    out->is_stencil = util_format_has_stencil(desc);
+    out->is_srgb = util_format_is_srgb(pf);
+    out->is_compressed = util_format_is_compressed(pf);
+    out->is_integer = util_format_is_pure_integer(pf);
 
     if (out->is_depth || out->is_stencil) {
         if (nil_format_supports_depth_stencil(nvdev, pf)) {

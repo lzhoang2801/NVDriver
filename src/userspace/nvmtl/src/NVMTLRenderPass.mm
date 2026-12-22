@@ -1,0 +1,326 @@
+//
+// NVMTLRenderPass.mm
+// NVMTLDriver
+//
+// Copyright © 2026 lzhoang2801. All rights reserved.
+//
+
+#import "NVMTLRenderPass.hpp"
+#import <objc/message.h>
+
+#include <algorithm>
+#include <cmath>
+
+static bool readFlag(id object, SEL selector) {
+    return [object respondsToSelector:selector] && reinterpret_cast<BOOL (*)(id, SEL)>(objc_msgSend)(object, selector);
+}
+
+struct NVMTLSubresource {
+    NVMTLTexture *texture;
+    uint32_t level;
+    uint32_t slice;
+    uint32_t width;
+    uint32_t height;
+
+    bool select(id<MTLTexture> view, NSUInteger mip, NSUInteger arraySlice, NSUInteger depthPlane, uint32_t layers) {
+        if (![view isKindOfClass:[NVMTLTexture class]] || mip >= view.mipmapLevelCount) {
+            return false;
+        }
+        texture = static_cast<NVMTLTexture *>(view);
+        const NVMTLTextureLayout *layout = texture.hwLayout;
+        const uint32_t baseLevel = texture.ticBaseLevel;
+        if (!layout ||
+            !layout->width ||
+            !layout->height ||
+            !texture.textureGpuVa ||
+            !layout->sample_count ||
+            layout->sample_count != view.sampleCount ||
+            baseLevel >= layout->mip_levels ||
+            mip >= layout->mip_levels - baseLevel ||
+            layout->mip_levels > NVMTL_MAX_MIP_LEVELS) {
+            return false;
+        }
+        level = baseLevel + static_cast<uint32_t>(mip);
+        const bool volume = view.textureType == MTLTextureType3D;
+        const NSUInteger first = volume ? depthPlane : arraySlice;
+        const NSUInteger count = volume ? std::max<NSUInteger>(1u, view.depth >> mip) : texture.ticSliceCount;
+        const uint32_t available =
+            layout->dim == NVMTL_TEX_DIM_3D ? std::max(1u, layout->depth >> level) : layout->array_len;
+        const uint32_t baseSlice = texture.ticBaseSlice;
+        if ((volume ? arraySlice : depthPlane) ||
+            first >= count ||
+            layers > count - first ||
+            baseSlice >= available ||
+            first >= available - baseSlice ||
+            layers > available - baseSlice - first) {
+            return false;
+        }
+        slice = baseSlice + static_cast<uint32_t>(first);
+        width = std::max(1u, layout->width >> level);
+        height = std::max(1u, layout->height >> level);
+        return true;
+    }
+
+    void bindColor(NVMTLRenderPassDesc &rp, uint32_t index) const {
+        auto &dst = rp.color[index];
+        dst.enabled = true;
+        dst.is_compressed = texture.isCompressedVram;
+        dst.layout = texture.hwLayout;
+        dst.mtl_pixel_format = texture.pixelFormat;
+        dst.gpu_va = texture.textureGpuVa;
+        dst.mip_level = level;
+        dst.base_slice = slice;
+        dst.slice_count = rp.layer_count;
+        rp.color_count = index + 1u;
+    }
+
+    void bindDepthStencil(NVMTLRenderPassDesc &rp, bool stencil) const {
+        auto &dst = rp.depth_stencil;
+        if (stencil)
+            dst.has_stencil = true;
+        else
+            dst.has_depth = true;
+        if (stencil && dst.has_depth) {
+            dst.stencil_is_compressed = texture.isCompressedVram;
+            dst.stencil_layout = texture.hwLayout;
+            dst.stencil_gpu_va = texture.textureGpuVa;
+            dst.stencil_mip_level = level;
+            dst.stencil_base_slice = slice;
+        } else {
+            dst.is_compressed = texture.isCompressedVram;
+            dst.layout = texture.hwLayout;
+            dst.gpu_va = texture.textureGpuVa;
+            dst.mip_level = level;
+            dst.base_slice = slice;
+            dst.slice_count = rp.layer_count;
+        }
+    }
+};
+
+static NVMTLLoadAction toHwLoadAction(MTLLoadAction action) {
+    switch (action) {
+    case MTLLoadActionLoad:
+        return NVMTL_LOAD_LOAD;
+    case MTLLoadActionClear:
+        return NVMTL_LOAD_CLEAR;
+    default:
+        return NVMTL_LOAD_DONT_CARE;
+    }
+}
+
+std::unique_ptr<NVMTLRenderPass> NVMTLRenderPass::prepare(NVMTLDevice *dev, MTLRenderPassDescriptor *descriptor) {
+    // Bound attachmentless passes by the same limits as NIL texture creation.
+    if (!dev ||
+        !descriptor ||
+        descriptor.renderTargetWidth > NVMTL_MAX_2D_DIMENSION ||
+        descriptor.renderTargetHeight > NVMTL_MAX_2D_DIMENSION ||
+        descriptor.renderTargetArrayLength > NVMTL_MAX_ARRAY_LAYERS) {
+        return nullptr;
+    }
+    auto pass = std::make_unique<NVMTLRenderPass>();
+    auto &rp = pass->hw;
+    rp.layer_count = static_cast<uint32_t>(std::max<NSUInteger>(1u, descriptor.renderTargetArrayLength));
+    auto attach = [&](MTLRenderPassAttachmentDescriptor *att, Attachment &slot, NVMTLSubresource &src) {
+        if (!src.select(att.texture, att.level, att.slice, att.depthPlane, rp.layer_count) ||
+            (rp.sample_count && rp.sample_count != src.texture.sampleCount) ||
+            descriptor.renderTargetWidth > src.width ||
+            descriptor.renderTargetHeight > src.height) {
+            return false;
+        }
+        rp.sample_count = static_cast<uint32_t>(src.texture.sampleCount);
+        rp.render_width = rp.render_width ? std::min(rp.render_width, src.width) : src.width;
+        rp.render_height = rp.render_height ? std::min(rp.render_height, src.height) : src.height;
+        slot.texture = src.texture;
+        slot.store = att.storeAction;
+        slot.resolve = ResolveTarget {att.resolveTexture,
+                                      att.resolveLevel,
+                                      att.resolveSlice,
+                                      att.resolveDepthPlane,
+                                      readFlag(att, sel_registerName("yInvert")),
+                                      false};
+        return true;
+    };
+    for (uint32_t i = 0; i < NVMTL_MAX_COLOR_TARGETS; ++i) {
+        MTLRenderPassColorAttachmentDescriptor *att = descriptor.colorAttachments[i];
+        if (!att.texture)
+            continue;
+        NVMTLSubresource src {};
+        if (!attach(att, pass->color[i], src))
+            return nullptr;
+        src.bindColor(rp, i);
+        auto &dst = rp.color[i];
+        dst.load_action = toHwLoadAction(att.loadAction);
+        const MTLClearColor clear = att.clearColor;
+        dst.clear_color[0] = clear.red;
+        dst.clear_color[1] = clear.green;
+        dst.clear_color[2] = clear.blue;
+        dst.clear_color[3] = clear.alpha;
+    }
+    auto &ds = rp.depth_stencil;
+    MTLRenderPassDepthAttachmentDescriptor *datt = descriptor.depthAttachment;
+    if (datt.texture) {
+        NVMTLSubresource src {};
+        NVMTLFormatInfo fmt {};
+        if (!attach(datt, pass->depth, src) ||
+            !nvmtl_format_lookup_for_device(dev.hwInfo, src.texture.pixelFormat, &fmt) ||
+            !fmt.is_depth)
+            return nullptr;
+        src.bindDepthStencil(rp, false);
+        ds.depth_load_action = toHwLoadAction(datt.loadAction);
+        ds.clear_depth = static_cast<float>(datt.clearDepth);
+        pass->depthFilter = datt.depthResolveFilter;
+    }
+    MTLRenderPassStencilAttachmentDescriptor *satt = descriptor.stencilAttachment;
+    if (satt.texture) {
+        NVMTLSubresource src {};
+        NVMTLFormatInfo fmt {};
+        if (!attach(satt, pass->stencil, src) ||
+            !nvmtl_format_lookup_for_device(dev.hwInfo, src.texture.pixelFormat, &fmt) ||
+            !fmt.is_stencil)
+            return nullptr;
+        src.bindDepthStencil(rp, true);
+        ds.stencil_load_action = toHwLoadAction(satt.loadAction);
+        ds.clear_stencil = static_cast<uint8_t>(satt.clearStencil);
+    }
+
+    if (descriptor.renderTargetWidth)
+        rp.render_width = static_cast<uint32_t>(descriptor.renderTargetWidth);
+    if (descriptor.renderTargetHeight)
+        rp.render_height = static_cast<uint32_t>(descriptor.renderTargetHeight);
+    const NSUInteger samples =
+        rp.sample_count ? rp.sample_count : std::max<NSUInteger>(1u, descriptor.defaultRasterSampleCount);
+    if (!rp.render_width || !rp.render_height || ![dev supportsSampleCount:samples])
+        return nullptr;
+    rp.sample_count = static_cast<uint32_t>(samples);
+    const NSUInteger count = [descriptor getSamplePositions:nullptr count:0u];
+    if (count == samples && count <= 8u) {
+        MTLSamplePosition positions[8] {};
+        if ([descriptor getSamplePositions:positions count:count] == count) {
+            rp.has_custom_sample_positions = true;
+            auto quantize = [](float coord) {
+                return static_cast<uint8_t>(
+                    lroundf(fminf(NVMTL_SAMPLE_GRID - 1, fmaxf(0.0f, coord * float(NVMTL_SAMPLE_GRID)))));
+            };
+            for (uint32_t i = 0; i < count; ++i) {
+                rp.sample_pos_x[i] = quantize(positions[i].x);
+                rp.sample_pos_y[i] = quantize(positions[i].y);
+            }
+        }
+    }
+    if (!nvmtl_render_pass_is_valid(dev.hwInfo, &rp))
+        return nullptr;
+    pass->visibilityBuffer = descriptor.visibilityResultBuffer;
+    pass->openGLMode = readFlag(descriptor, sel_registerName("openGLModeEnabled"));
+    pass->pointCoordYFlip = readFlag(descriptor, sel_registerName("pointCoordYFlipEnabled"));
+    return pass;
+}
+
+bool NVMTLRenderPass::begin(NVMTLCommandBuffer *cmdBuf, MTLRenderPassDescriptor *descriptor) {
+    for (uint32_t i = 0; i < hw.color_count; ++i) {
+        if (color[i].texture)
+            [cmdBuf trackResource:color[i].texture];
+    }
+    if (depth.texture)
+        [cmdBuf trackResource:depth.texture];
+    if (stencil.texture && stencil.texture != depth.texture)
+        [cmdBuf trackResource:stencil.texture];
+    if (visibilityBuffer)
+        [cmdBuf trackResource:visibilityBuffer];
+
+    const size_t needDw =
+        312u + hw.color_count * 24u + static_cast<size_t>(hw.layer_count) * (hw.color_count + 2u) * 6u;
+    const NVMTLDeviceInfo *dev = cmdBuf.nvDevice.hwInfo;
+    if (!nvmtl_emit_render_pass_begin(dev, [cmdBuf ensurePushSpaceDwords:needDw], &hw))
+        return false;
+
+    MTLRenderPassSampleBufferAttachmentDescriptorArray *buffers = descriptor.sampleBufferAttachments;
+    for (NSUInteger i = 0; i < 4u; ++i) {
+        MTLRenderPassSampleBufferAttachmentDescriptor *att = buffers[i];
+        if (![att.sampleBuffer isKindOfClass:[NVMTLCounterSampleBuffer class]])
+            continue;
+        auto *buffer = static_cast<NVMTLCounterSampleBuffer *>(att.sampleBuffer);
+        [cmdBuf trackResource:buffer];
+        for (NSUInteger index : {att.startOfVertexSampleIndex, att.startOfFragmentSampleIndex}) {
+            if (index < buffer.sampleCount &&
+                !nvmtl_emit_timestamp_3d(
+                    dev, [cmdBuf ensurePushSpaceDwords:16u], buffer.backingGpuVa + index * 16u, true))
+                return false;
+        }
+        for (NSUInteger index : {att.endOfVertexSampleIndex, att.endOfFragmentSampleIndex}) {
+            if (index < buffer.sampleCount)
+                endSamples.push_back(EndSample {buffer, index});
+        }
+    }
+    return true;
+}
+
+void NVMTLRenderPass::ResolveChanges::apply(NVMTLRenderPass &pass) const {
+    auto update = [](Attachment &slot, const ResolveTarget &change) {
+        if (change.texture || change.removed)
+            slot.resolve = change;
+    };
+    for (uint32_t i = 0; i < NVMTL_MAX_COLOR_TARGETS; ++i)
+        update(pass.color[i], color[i]);
+    update(pass.depth, depth);
+    update(pass.stencil, stencil);
+}
+
+bool NVMTLRenderPass::planStores(const NVMTLDeviceInfo *dev, NVMTLRenderPassDesc &resolves) const {
+    resolves.render_width = hw.render_width;
+    resolves.render_height = hw.render_height;
+    resolves.layer_count = hw.layer_count;
+    resolves.sample_count = 1u;
+    auto plan = [&](const Attachment &slot, uint32_t srcLevel, uint32_t index) {
+        if (!slot.texture)
+            return true;
+        const bool isDepth = &slot == &depth;
+        switch (slot.store) {
+        case MTLStoreActionDontCare:
+        case MTLStoreActionStore:
+            return true;
+        case MTLStoreActionCustomSampleDepthStore:
+            return isDepth;
+        case MTLStoreActionMultisampleResolve:
+        case MTLStoreActionStoreAndMultisampleResolve:
+            break;
+        default:
+            return false;
+        }
+        const auto &target = slot.resolve;
+        // A nil setter cancels a pending resolve. An omitted required destination is an error.
+        if (target.removed)
+            return true;
+        if (&slot == &stencil)
+            return false;
+        NVMTLSubresource dst {};
+        const auto *layout = slot.texture.hwLayout;
+        NVMTLFormatInfo fmt {};
+        if (hw.sample_count <= 1u ||
+            !dst.select(target.texture, target.level, target.slice, target.depthPlane, hw.layer_count) ||
+            dst.texture.sampleCount != 1u ||
+            dst.texture.pixelFormat != slot.texture.pixelFormat ||
+            dst.width != std::max(1u, layout->width >> srcLevel) ||
+            dst.height != std::max(1u, layout->height >> srcLevel) ||
+            !nvmtl_format_lookup_for_device(dev, dst.texture.pixelFormat, &fmt)) {
+            return false;
+        }
+        if (isDepth) {
+            if (!fmt.is_depth || !fmt.zs_format || depthFilter > MTLMultisampleDepthResolveFilterMax)
+                return false;
+            dst.bindDepthStencil(resolves, false);
+        } else {
+            // The built-in color shader averages float samples.
+            if (!fmt.rt_format || fmt.is_integer || fmt.is_depth || fmt.is_stencil || fmt.is_compressed)
+                return false;
+            dst.bindColor(resolves, index);
+        }
+        return true;
+    };
+    for (uint32_t i = 0; i < hw.color_count; ++i) {
+        if (!plan(color[i], hw.color[i].mip_level, i))
+            return false;
+    }
+    return plan(depth, hw.depth_stencil.mip_level, 0u) &&
+           plan(stencil, 0u, 0u) &&
+           (!(resolves.color_count || resolves.depth_stencil.has_depth) || nvmtl_render_pass_is_valid(dev, &resolves));
+}

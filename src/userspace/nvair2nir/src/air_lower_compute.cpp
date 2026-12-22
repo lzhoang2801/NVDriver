@@ -7,6 +7,8 @@
 
 #include "air_to_nir_internal.hpp"
 
+#include "nouveau/compiler/nak_private.h"
+
 namespace nvair {
 
 void AirToNirConverter::emit_inline_return(const AirInst &inst) {
@@ -898,10 +900,12 @@ void AirToNirConverter::lower_simdgroup_matrix_call(const AirInst &inst, const s
             nir_def *zd = nir_imm_floatN_t(&b, 0.0, dst_bits);
             nir_def *hmma_c = nir_vec4(&b, nir_channel(&b, mat_c, 0), nir_channel(&b, mat_c, 1), zd, zd);
 
-            // Bitfield layout matches struct nak_nir_cmat_mul_add_flags (M16N8K8_FLOAT = 3).
-            const uint32_t cmat_flags = 3u |
-                                        ((static_cast<uint32_t>(GLSL_TYPE_FLOAT16) & 0x1Fu) << 3) |
-                                        ((static_cast<uint32_t>(GLSL_TYPE_FLOAT16) & 0x1Fu) << 8);
+            nak_nir_cmat_mul_add_flags flags {};
+            flags.cmat_type = NAK_CMAT_TYPE_M16N8K8_FLOAT;
+            flags.a_type = flags.b_type = GLSL_TYPE_FLOAT16;
+            uint32_t cmat_flags;
+            static_assert(sizeof(flags) == sizeof(cmat_flags));
+            std::memcpy(&cmat_flags, &flags, sizeof(flags));
             nir_intrinsic_instr *mma = nir_intrinsic_instr_create(nir, nir_intrinsic_cmat_muladd_nv);
             mma->num_components = 4;
             mma->src[0] = nir_src_for_ssa(hmma_a);
@@ -1042,7 +1046,8 @@ void AirToNirConverter::lower_memory_call(const AirInst &inst, bool fill, bool m
         if (fill) {
             nir_def *word = byte;
             if (bits > 8u)
-                word = nir_imul_imm(&b, nir_u2uN(&b, byte, bits), bits == 16u ? 0x101u : 0x1010101u);
+                word = nir_imul_imm(
+                    &b, nir_u2uN(&b, byte, bits), bits == 16u ? UINT16_MAX / UINT8_MAX : UINT32_MAX / UINT8_MAX);
             value = comps == 1u ? word : nir_replicate(&b, word, comps);
         } else if (immediate) {
             value = bytes_to_nir_imm(immediate, width, comps, bits);
@@ -1124,7 +1129,7 @@ void AirToNirConverter::lower_memory_call(const AirInst &inst, bool fill, bool m
 }
 
 nir_def *AirToNirConverter::dispatch_size() {
-    if (ep.stage == NVAIR_STAGE_COMPUTE && opts && opts->nonuniform_dispatch) {
+    if ((ep.stage == NVAIR_STAGE_COMPUTE || ep.stage == NVAIR_STAGE_OBJECT) && opts && opts->nonuniform_dispatch) {
         return emit_ldc(&b, 3, 32, NV_ROOT_CBUF_INDEX, nir_imm_int(&b, NV_ROOT_CBUF_DISPATCH_TG_OFFSET), 4);
     }
     return nir_load_workgroup_size(&b);
@@ -1132,7 +1137,7 @@ nir_def *AirToNirConverter::dispatch_size() {
 
 nir_def *AirToNirConverter::group_position() {
     nir_def *group = nir_load_workgroup_id(&b);
-    if (ep.stage == NVAIR_STAGE_COMPUTE && opts && opts->nonuniform_dispatch) {
+    if ((ep.stage == NVAIR_STAGE_COMPUTE || ep.stage == NVAIR_STAGE_OBJECT) && opts && opts->nonuniform_dispatch) {
         nir_def *origin = emit_ldc(&b, 3, 32, NV_ROOT_CBUF_INDEX, nir_imm_int(&b, NV_ROOT_CBUF_GROUP_ORIGIN_OFFSET), 4);
         group = nir_iadd(&b, group, origin);
     }
@@ -1141,7 +1146,7 @@ nir_def *AirToNirConverter::group_position() {
 
 nir_def *AirToNirConverter::global_position() {
     // A short edge group starts at the nominal stride but local indices use its physical size.
-    if (ep.stage == NVAIR_STAGE_COMPUTE && opts && opts->nonuniform_dispatch) {
+    if ((ep.stage == NVAIR_STAGE_COMPUTE || ep.stage == NVAIR_STAGE_OBJECT) && opts && opts->nonuniform_dispatch) {
         return nir_iadd(&b, nir_imul(&b, group_position(), dispatch_size()), nir_load_local_invocation_id(&b));
     }
     return nir_load_global_invocation_id(&b, 32);
@@ -1646,7 +1651,7 @@ void AirToNirConverter::lower_call(const AirInst &inst) {
             st32(coerce_bits(&b, arg(3), 32, false), NV_ICB_OFF_P2);
             st32(nir_imm_int(&b, 0), NV_ICB_OFF_P3);
             st64(coerce_bits(&b, arg(4), 64, false), NV_ICB_OFF_INDEX_VA);
-            st64(nir_imm_int64(&b, 0x100000000ull), NV_ICB_OFF_INDEX_SIZE);
+            st64(nir_imm_int64(&b, uint64_t {1} << 32), NV_ICB_OFF_INDEX_SIZE);
             st32(coerce_bits(&b, arg(5), 32, false), NV_ICB_OFF_P4);
             st32(coerce_bits(&b, arg(6), 32, true), NV_ICB_OFF_P5);
             st32(coerce_bits(&b, arg(7), 32, false), NV_ICB_OFF_P6);
@@ -2129,7 +2134,8 @@ void AirToNirConverter::lower_call(const AirInst &inst) {
         m = m.substr(5);
 
     const uint32_t saved_fp = b.fp_math_ctrl;
-    const bool is_fast_call = is_fast_prefix || (!is_precise_prefix && ((inst.fast_math & (0x01u | 0x10u)) != 0u));
+    const bool is_fast_call =
+        is_fast_prefix || (!is_precise_prefix && ((inst.fast_math & (Fast | AllowReciprocal)) != 0u));
     if (is_precise_prefix) {
         b.fp_math_ctrl = nir_fp_no_fast_math;
     } else if (is_fast_prefix) {
@@ -2350,7 +2356,8 @@ void AirToNirConverter::lower_call(const AirInst &inst) {
         } else if (m.find("copysign.") == 0) {
             nir_def *x = arg(0), *y = arg(1);
             const unsigned bs = x->bit_size;
-            const uint64_t sign_bit = (bs == 16) ? 0x8000ULL : ((bs == 64) ? (1ULL << 63) : 0x80000000ULL);
+            const unsigned width = bs == 16 || bs == 64 ? bs : 32;
+            const uint64_t sign_bit = uint64_t {1} << (width - 1);
             res = nir_ior(&b,
                           nir_iand(&b, x, nir_imm_intN_t(&b, static_cast<int64_t>(~sign_bit), bs)),
                           nir_iand(&b, y, nir_imm_intN_t(&b, static_cast<int64_t>(sign_bit), bs)));

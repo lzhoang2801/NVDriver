@@ -28,9 +28,9 @@
 namespace nvair {
 
 constexpr uint32_t kAddrSpacePrivate = 0;
-constexpr uint32_t kAddrSpaceDevice = 1;
-constexpr uint32_t kAddrSpaceConstant = 2;
-constexpr uint32_t kAddrSpaceThreadgroup = 3;
+constexpr uint32_t kAddrSpaceDevice = NVAIR_ADDRESS_SPACE_DEVICE;
+constexpr uint32_t kAddrSpaceConstant = NVAIR_ADDRESS_SPACE_CONSTANT;
+constexpr uint32_t kAddrSpaceThreadgroup = NVAIR_ADDRESS_SPACE_THREADGROUP;
 constexpr uint32_t kAddrSpaceObjectPayload = 6;
 constexpr uint32_t kAddrSpaceMesh = 7;
 static inline bool is_32bit_addrspace(uint32_t as) {
@@ -43,6 +43,18 @@ static inline bool is_32bit_addrspace(uint32_t as) {
 mesa_shader_stage map_stage(NVAirStage st);
 unsigned normalize_nir_components(unsigned n);
 bool is_handle_pointer_type(const AirModule &mod, uint32_t ty_id);
+static inline ArgSemantic graphics_arg_semantic(const AirModule &mod, uint32_t type, const AirArgDesc *arg) {
+    if (arg && arg->semantic != ArgSemantic::Unknown)
+        return arg->semantic;
+    if (type >= mod.types.size())
+        return ArgSemantic::Unknown;
+    const AirType &t = mod.types[type];
+    if (t.kind != TypeKind::Pointer && t.kind != TypeKind::OpaquePointer)
+        return ArgSemantic::Unknown;
+    if (is_handle_pointer_type(mod, type))
+        return t.addrspace == kAddrSpaceConstant ? ArgSemantic::Sampler : ArgSemantic::Texture;
+    return t.addrspace == kAddrSpaceThreadgroup ? ArgSemantic::Threadgroup : ArgSemantic::Buffer;
+}
 unsigned scalar_bit_size(const AirModule &mod, uint32_t ty_id);
 unsigned value_num_components(const AirModule &mod, uint32_t ty_id);
 bool is_float_type(const AirModule &mod, uint32_t ty_id);
@@ -105,12 +117,13 @@ nir_def *coerce_bits(nir_builder *b, nir_def *v, unsigned target_bits, bool is_s
 nir_def *coerce_for_var(nir_builder *b, nir_variable *var, nir_def *val);
 void store_var_typed(nir_builder *b, nir_variable *var, nir_def *val);
 nir_def *make_zero_def(nir_builder *b, const AirModule &mod, uint32_t ty_id);
-float fp16_to_f32(uint16_t h);
 NVAirInlineSampler decode_air_inline_sampler(uint64_t bits);
 
 struct StageInRef {
     nir_variable *var = nullptr;
     uint32_t comp_offset = 0;
+    const AirArgDesc *input = nullptr;
+    TypeKind scalar = TypeKind::Void;
 };
 
 enum class AirTexCallOp : uint8_t {
@@ -153,6 +166,20 @@ struct AggValue {
     std::vector<nir_def *> fields;
     std::vector<AggLeafMeta> meta;
 };
+
+constexpr uint32_t kDefaultPayloadBytes = 256u;
+inline uint32_t payload_arg_bytes(const AirArgDesc *arg) {
+    return arg && arg->elem_size ? arg->elem_size : kDefaultPayloadBytes;
+}
+
+#if defined(__GNUC__)
+__attribute__((visibility("hidden")))
+#endif
+void evaluate_air_globals(const AirModule &mod,
+                          const NVAirCompileOptions *opts,
+                          std::unordered_map<uint32_t, std::vector<uint8_t>> &const_global_bytes,
+                          std::unordered_set<uint32_t> &defined_func_const_globals,
+                          std::unordered_set<uint32_t> *unresolved);
 
 struct AirToNirConverter {
     const AirModule &mod;
@@ -276,9 +303,9 @@ struct AirToNirConverter {
     nir_def *f32_to_bf16(nir_def *v32) {
         nir_def *is_nan = nir_fneu(&b, v32, v32);
         nir_def *hi16 = nir_u2u16(&b, nir_ushr_imm(&b, v32, 16));
-        nir_def *qnan = nir_ior_imm(&b, hi16, 0x0040u);
+        nir_def *qnan = nir_ior_imm(&b, hi16, 1u << 6);
         nir_def *lsb = nir_iand_imm(&b, nir_ushr_imm(&b, v32, 16), 1u);
-        nir_def *rounded = nir_iadd(&b, v32, nir_iadd_imm(&b, lsb, 0x7fffu));
+        nir_def *rounded = nir_iadd(&b, v32, nir_iadd_imm(&b, lsb, INT16_MAX));
         nir_def *rne = nir_u2u16(&b, nir_ushr_imm(&b, rounded, 16));
         return nir_bcsel(&b, is_nan, qnan, rne);
     }
@@ -410,7 +437,6 @@ struct AirToNirConverter {
         multi_block = fn.blocks.size() > 1;
     }
 
-    void serialize_const_val(uint32_t vid, uint32_t ty_id, uint8_t *dst, size_t dst_sz) const;
     nir_def *bytes_to_nir_imm(const uint8_t *src, size_t src_sz, unsigned comps, unsigned bits) {
         nir_const_value cv[16] {};
         const unsigned n = std::min<unsigned>(comps, 16u);
@@ -615,22 +641,31 @@ struct AirToNirConverter {
     void populate_entry_args();
     nir_variable *get_or_create_output_var(uint32_t out_idx, uint32_t val_ty);
     void emit_return_outputs(const AirInst &inst);
+    enum FastMathFlag : uint32_t {
+        Fast = 1u << 0,
+        NoNaNs = 1u << 1,
+        NoInfs = 1u << 2,
+        NoSignedZeros = 1u << 3,
+        AllowReciprocal = 1u << 4,
+        AllowContract = 1u << 5,
+        AllowReassoc = 1u << 7,
+    };
     static uint32_t air_fmf_to_nir_fp_ctrl(uint32_t fmf) {
-        if ((fmf & 0x01u) != 0u) {
+        if ((fmf & Fast) != 0u) {
             return nir_fp_fast_math;
         }
         uint32_t ctrl = 0u;
-        if ((fmf & 0x08u) == 0u)
+        if ((fmf & NoSignedZeros) == 0u)
             ctrl |= nir_fp_preserve_signed_zero;
-        if ((fmf & 0x04u) == 0u)
+        if ((fmf & NoInfs) == 0u)
             ctrl |= nir_fp_preserve_inf;
-        if ((fmf & 0x02u) == 0u)
+        if ((fmf & NoNaNs) == 0u)
             ctrl |= nir_fp_preserve_nan;
-        if ((fmf & 0x20u) == 0u)
+        if ((fmf & AllowContract) == 0u)
             ctrl |= nir_fp_no_contract | nir_fp_no_transform;
-        if ((fmf & 0x80u) == 0u)
+        if ((fmf & AllowReassoc) == 0u)
             ctrl |= nir_fp_no_reassoc | nir_fp_no_transform;
-        if ((fmf & 0x10u) == 0u)
+        if ((fmf & AllowReciprocal) == 0u)
             ctrl |= nir_fp_no_transform;
         return ctrl;
     }
@@ -641,6 +676,7 @@ struct AirToNirConverter {
     bool resolve_const_global_ptr(uint32_t vid, ConstGlobalPtr &out) const;
     nir_def *lower_gep(const AirInst &inst);
     void lower_texture_call(const AirInst &inst, const std::string &cname, const AirTexCallInfo &tc);
+    nir_intrinsic_op interpolation_op(const AirInst &inst, std::string_view name, const StageInRef &ref) const;
     bool lower_graphics_call(const AirInst &inst, const std::string &cname);
     void emit_inline_return(const AirInst &inst);
     static std::string strip_visible_fn_suffix(const std::string &name);
@@ -764,6 +800,7 @@ struct AirToNirConverter {
 
     void store_alloca_agg(nir_deref_instr *d, uint32_t ty_id, const AggValue &av, size_t &cursor);
     void find_escaped_allocas();
+    void propagate_interpolant_spills();
     void propagate_pointer_provenance();
     void run_body();
     NVAirStatus run() {

@@ -35,7 +35,7 @@ uint32_t AirToNirConverter::get_ptr_max_align(uint32_t vid, int depth) const {
         return normalize_align_mul(static_cast<uint32_t>(a > 16ULL ? 16ULL : a), 8u);
     }
     if (v->kind == ValueKind::ConstExpr) {
-        if (v->expr_op == 11 && v->expr_operands.size() >= 3) {
+        if (v->expr_op == ConstCast && v->expr_operands.size() >= 3) {
             return get_ptr_max_align(v->expr_operands[2], depth + 1);
         }
         uint32_t base_vid = kInvalidId;
@@ -360,7 +360,7 @@ uint32_t AirToNirConverter::get_known_ptr_align(uint32_t vid, int depth) const {
         return static_cast<uint32_t>(a > 16ULL ? 16ULL : a);
     }
     if (v->kind == ValueKind::ConstExpr) {
-        if (v->expr_op == 11 && v->expr_operands.size() >= 3) {
+        if (v->expr_op == ConstCast && v->expr_operands.size() >= 3) {
             return get_known_ptr_align(v->expr_operands[2], depth + 1);
         }
         uint32_t base_vid = kInvalidId;
@@ -571,8 +571,8 @@ bool AirToNirConverter::fn_may_write_global_memory(const AirFunction &cur_fn,
                 continue;
             }
             if (callee.is_declaration) {
-                const AirParamAttr fn_pa = mod.get_param_attr(callee.param_attr_id, 0xFFFFFFFFu);
-                const AirParamAttr cs_pa = mod.get_param_attr(inst.param_attr_id, 0xFFFFFFFFu);
+                const AirParamAttr fn_pa = mod.get_param_attr(callee.param_attr_id, UINT32_MAX);
+                const AirParamAttr cs_pa = mod.get_param_attr(inst.param_attr_id, UINT32_MAX);
                 if (fn_pa.is_readnone ||
                     fn_pa.is_readonly ||
                     cs_pa.is_readnone ||
@@ -712,8 +712,8 @@ bool AirToNirConverter::fn_param_may_be_written_or_escape(const AirFunction &cur
                 if (cn.find("air.simdgroup_matrix_8x8_load") == 0) {
                     continue;
                 }
-                const AirParamAttr fn_pa = mod.get_param_attr(callee.param_attr_id, 0xFFFFFFFFu);
-                const AirParamAttr cs_pa = mod.get_param_attr(inst.param_attr_id, 0xFFFFFFFFu);
+                const AirParamAttr fn_pa = mod.get_param_attr(callee.param_attr_id, UINT32_MAX);
+                const AirParamAttr cs_pa = mod.get_param_attr(inst.param_attr_id, UINT32_MAX);
                 if (fn_pa.is_readnone ||
                     fn_pa.is_readonly ||
                     cs_pa.is_readnone ||
@@ -985,8 +985,8 @@ bool AirToNirConverter::fn_params_reads_precede_all_global_writes(
                 return false;
             }
             if (callee.is_declaration) {
-                const AirParamAttr fn_pa = mod.get_param_attr(callee.param_attr_id, 0xFFFFFFFFu);
-                const AirParamAttr cs_pa = mod.get_param_attr(inst.param_attr_id, 0xFFFFFFFFu);
+                const AirParamAttr fn_pa = mod.get_param_attr(callee.param_attr_id, UINT32_MAX);
+                const AirParamAttr cs_pa = mod.get_param_attr(inst.param_attr_id, UINT32_MAX);
                 if (fn_pa.is_readnone ||
                     fn_pa.is_readonly ||
                     cs_pa.is_readnone ||
@@ -1410,7 +1410,7 @@ void AirToNirConverter::analyze_hw_cbuf_fn(const AirFunction &cur_fn,
                         const uint32_t param_idx = static_cast<uint32_t>(oi - 1u);
                         const uint64_t vkey = (static_cast<uint64_t>(cv->func_index) << 32) |
                                               (static_cast<uint64_t>(param_idx) << 16) |
-                                              static_cast<uint64_t>(it->second.cand_idx & 0xFFFFu);
+                                              static_cast<uint64_t>(it->second.cand_idx & UINT16_MAX);
                         if (active_stack.count(vkey)) {
                             cands[it->second.cand_idx].disqualified = true;
                             rec_ok = false;
@@ -1827,6 +1827,137 @@ void AirToNirConverter::find_escaped_allocas() {
     }
 }
 
+void AirToNirConverter::propagate_interpolant_spills() {
+    if (ep.stage != NVAIR_STAGE_FRAGMENT || stage_in_vars.empty() || alloca_paths.empty() || fn.blocks.empty()) {
+        return;
+    }
+
+    using Spills = std::unordered_map<uint32_t, uint32_t>;
+    auto transfer = [&](const AirBasicBlock &block, Spills &spills, bool bindLoads) {
+        for (uint32_t ii : block.insts) {
+            const AirInst &inst = fn.insts[ii];
+            if ((inst.op != InstOp::Store && inst.op != InstOp::Load) || inst.operands.empty()) {
+                continue;
+            }
+            const uint32_t ptr = inst.operands[0];
+            auto it = alloca_paths.find(ptr);
+            if (it == alloca_paths.end()) {
+                continue;
+            }
+            const AllocaPath &path = it->second;
+            if (inst.op == InstOp::Store) {
+                spills.erase(path.root_alloca);
+            }
+            if (ptr != path.root_alloca ||
+                path.is_counted_array ||
+                path.cur_air_ty >= mod.types.size() ||
+                inst.is_volatile ||
+                inst.atomic_ordering) {
+                continue;
+            }
+            const TypeKind kind = mod.types[path.cur_air_ty].kind;
+            if (kind != TypeKind::Pointer && kind != TypeKind::OpaquePointer) {
+                continue;
+            }
+            if (inst.op == InstOp::Store && inst.operands.size() == 2) {
+                const uint32_t src = inst.operands[1];
+                const AirValue *val = get_value(mod, &fn, src);
+                if (!val || val->type_id != path.cur_air_ty) {
+                    continue;
+                }
+                if (stage_in_vars.count(src)) {
+                    spills[ptr] = src;
+                } else if (auto reload = spills.find(src); reload != spills.end() && !alloca_paths.count(src)) {
+                    spills[ptr] = reload->second;
+                }
+            } else if (inst.op == InstOp::Load && inst.type_id == path.cur_air_ty) {
+                auto src = spills.find(ptr);
+                if (src != spills.end()) {
+                    // A re-spill copies the loaded value even if its original slot is overwritten.
+                    const uint32_t input = src->second;
+                    spills[inst.result_val] = input;
+                    if (bindLoads) {
+                        stage_in_vars[inst.result_val] = stage_in_vars.at(input);
+                    }
+                }
+            }
+        }
+    };
+
+    // GL-AIR spills opaque inputs before branching. Bind reloads only after every
+    // reachable predecessor, including loop back-edges, agrees on the same input.
+    std::vector<Spills> incoming(fn.blocks.size());
+    std::vector<bool> reached(fn.blocks.size());
+    std::vector<uint32_t> pending {0u};
+    reached[0] = true;
+    while (!pending.empty()) {
+        const uint32_t bi = pending.back();
+        pending.pop_back();
+        Spills out = incoming[bi];
+        transfer(fn.blocks[bi], out, false);
+        for (uint32_t succ : fn.blocks[bi].succs) {
+            Spills &in = incoming[succ];
+            if (!reached[succ]) {
+                reached[succ] = true;
+                in = out;
+                pending.push_back(succ);
+                continue;
+            }
+            const size_t count = in.size();
+            for (auto it = in.begin(); it != in.end();) {
+                auto src = out.find(it->first);
+                if (src == out.end() || src->second != it->second) {
+                    it = in.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            if (in.size() != count) {
+                pending.push_back(succ);
+            }
+        }
+    }
+    for (size_t bi = 0; bi < fn.blocks.size(); ++bi) {
+        if (reached[bi]) {
+            transfer(fn.blocks[bi], incoming[bi], true);
+        }
+    }
+}
+
+static bool advance_stage_input(StageInRef &ref, const AirValue *index, uint64_t lanes = UINT64_MAX) {
+    if (!index || (index->kind != ValueKind::ConstInt && index->kind != ValueKind::ConstNull))
+        return false;
+    const uint64_t component = index->kind == ValueKind::ConstInt ? index->int_val : 0;
+    const unsigned width = glsl_get_components(ref.var->type);
+    if (component >= lanes || ref.comp_offset >= width || component >= width - ref.comp_offset)
+        return false;
+    ref.comp_offset += static_cast<uint32_t>(component);
+    return true;
+}
+
+static bool stage_input_gep(const AirModule &mod, const AirFunction &fn, const AirInst &inst, StageInRef &ref) {
+    if (inst.explicit_type_id >= mod.types.size() || inst.operands.size() < 2)
+        return false;
+    const auto &type = mod.types[inst.explicit_type_id];
+    const AirValue *outer = get_value(mod, &fn, inst.operands[1]);
+    if (ref.scalar != TypeKind::Float && ref.scalar != TypeKind::Half)
+        return false;
+    if (type.kind != TypeKind::Vector)
+        return type.kind == ref.scalar && inst.operands.size() == 2 && advance_stage_input(ref, outer);
+
+    // The first index steps by whole vectors. Only a lane of the current vector is proven.
+    if (type.elem_type >= mod.types.size() ||
+        mod.types[type.elem_type].kind != ref.scalar ||
+        !outer ||
+        (outer->kind != ValueKind::ConstNull && (outer->kind != ValueKind::ConstInt || outer->int_val)) ||
+        !type.num_elems ||
+        type.num_elems > glsl_get_components(ref.var->type) - ref.comp_offset)
+        return false;
+    if (inst.operands.size() == 2)
+        return true;
+    return inst.operands.size() == 3 && advance_stage_input(ref, get_value(mod, &fn, inst.operands[2]), type.num_elems);
+}
+
 void AirToNirConverter::propagate_pointer_provenance() {
     def_inst_map.clear();
     def_inst_map.reserve(fn.insts.size());
@@ -1851,6 +1982,7 @@ void AirToNirConverter::propagate_pointer_provenance() {
             }
         }
     }
+    propagate_interpolant_spills();
     // Greatest fixed point for read-only provenance so loop-carried pointer PHIs
     // (p = phi [ro_base, gep(p, stride)]) keep read-only provenance while any mixed
     // non-readonly branch is pruned in the subsequent refinement pass.
@@ -2101,8 +2233,7 @@ void AirToNirConverter::propagate_pointer_provenance() {
                 }
             }
 
-            // Propagate fragment stage-in variable provenance through GEP/Load/Cast/Extract/Select/Phi
-            // so explicit interpolation intrinsics resolve directly to the NIR shader input variable.
+            // Unproven component paths must reach interpolation without a binding.
             if (inst.result_val != kInvalidId && !stage_in_vars.count(inst.result_val)) {
                 auto try_propagate = [&](const StageInRef &ref) {
                     if (ref.var) {
@@ -2114,31 +2245,8 @@ void AirToNirConverter::propagate_pointer_provenance() {
                     auto sit = stage_in_vars.find(inst.operands[0]);
                     if (sit != stage_in_vars.end() && sit->second.var) {
                         StageInRef derived = sit->second;
-                        uint32_t cur_ty = inst.explicit_type_id;
-                        for (size_t oi = 2; oi < inst.operands.size(); ++oi) {
-                            if (cur_ty >= mod.types.size()) {
-                                break;
-                            }
-                            const AirType &t = mod.types[cur_ty];
-                            const AirValue *iv = get_value(mod, &fn, inst.operands[oi]);
-                            const bool is_c =
-                                iv && (iv->kind == ValueKind::ConstInt || iv->kind == ValueKind::ConstNull);
-                            const uint32_t cidx =
-                                (iv && iv->kind == ValueKind::ConstInt) ? static_cast<uint32_t>(iv->int_val) : 0u;
-                            if (t.kind == TypeKind::Vector) {
-                                if (is_c && derived.comp_offset + cidx < 4u) {
-                                    derived.comp_offset += cidx;
-                                }
-                                cur_ty = t.elem_type;
-                            } else if (t.kind == TypeKind::Struct && is_c && cidx < t.fields.size()) {
-                                cur_ty = t.fields[cidx];
-                            } else if (t.kind == TypeKind::Array) {
-                                cur_ty = t.elem_type;
-                            } else {
-                                break;
-                            }
-                        }
-                        try_propagate(derived);
+                        if (stage_input_gep(mod, fn, inst, derived))
+                            try_propagate(derived);
                     }
                 } else if (inst.op == InstOp::Load && !inst.operands.empty()) {
                     auto sit = stage_in_vars.find(inst.operands[0]);
@@ -2161,14 +2269,9 @@ void AirToNirConverter::propagate_pointer_provenance() {
                 } else if (inst.op == InstOp::ExtractElt && inst.operands.size() >= 2) {
                     auto sit = stage_in_vars.find(inst.operands[0]);
                     if (sit != stage_in_vars.end() && sit->second.var) {
-                        const AirValue *iv = get_value(mod, &fn, inst.operands[1]);
-                        if (iv && (iv->kind == ValueKind::ConstInt || iv->kind == ValueKind::ConstNull)) {
-                            const uint32_t cidx =
-                                (iv->kind == ValueKind::ConstInt) ? static_cast<uint32_t>(iv->int_val) : 0u;
-                            if (sit->second.comp_offset + cidx < 4u) {
-                                try_propagate(StageInRef {sit->second.var, sit->second.comp_offset + cidx});
-                            }
-                        }
+                        StageInRef derived = sit->second;
+                        if (advance_stage_input(derived, get_value(mod, &fn, inst.operands[1])))
+                            try_propagate(derived);
                     }
                 } else if (inst.op == InstOp::Select && inst.operands.size() >= 3) {
                     auto is_null_or_undef = [&](uint32_t vid) -> bool {
