@@ -153,10 +153,11 @@ enum AirCmpPredicate : uint32_t {
 
 enum AirConstExprOp : uint32_t {
     ConstCast = 11,
-    ConstGep = 12,
+    ConstOldGep = 12,
     ConstInboundsGep = 20,
-    ConstInrangeGep = 24,
-    ConstOldGep = 26,
+    ConstOldInrangeGep = 24,
+    ConstInrangeGep = 31,
+    ConstGep = 32,
 };
 
 enum class BinOpKind : uint8_t {

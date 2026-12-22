@@ -100,6 +100,14 @@ struct FixedCbufReads {
     void apply(NVAirReflection &refl) const;
 };
 
+inline bool is_shared_access(nir_intrinsic_op op) {
+    return op == nir_intrinsic_load_shared ||
+           op == nir_intrinsic_store_shared ||
+           op == nir_intrinsic_shared_atomic ||
+           op == nir_intrinsic_shared_atomic_swap;
+}
+
+void nvair_guard_shared(nir_shader *shader);
 void nvair_opt_predicate_zero_loads(nir_shader *shader, const NVAirReflection &refl, const FixedCbufReads &reads);
 void nvair_opt_conditional_accumulations(nir_shader *shader);
 unsigned nvair_opt_global_chunks(nir_shader *shader);

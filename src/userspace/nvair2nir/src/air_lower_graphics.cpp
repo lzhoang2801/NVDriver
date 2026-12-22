@@ -350,6 +350,7 @@ void AirToNirConverter::populate_entry_args() {
             break;
         }
         case ArgSemantic::Threadgroup: {
+            dynamic_shared = true;
             const uint32_t slot = loc;
             const uint32_t off = NV_ROOT_CBUF_TG_OFFSETS_OFFSET + slot * 4u;
             arg_def = emit_ldc(&b, 1, 32, NV_ROOT_CBUF_INDEX, nir_imm_int(&b, static_cast<int>(off)), 4);

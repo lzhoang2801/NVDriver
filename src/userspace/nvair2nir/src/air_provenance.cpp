@@ -1825,6 +1825,70 @@ bool AirToNirConverter::propagate_stage_inputs(StageFields *returned) {
     return true;
 }
 
+SharedRange AirToNirConverter::shared_range(uint32_t vid) {
+    auto found = shared_ranges.find(vid);
+    if (found != shared_ranges.end())
+        return found->second;
+
+    // Follow back edges once. A merge has an object bound only if every root agrees.
+    std::vector<uint32_t> pending {vid};
+    std::unordered_set<uint32_t> seen;
+    SharedRange result {};
+    while (!pending.empty()) {
+        const uint32_t id = pending.back();
+        pending.pop_back();
+        if (!seen.insert(id).second)
+            continue;
+        if (auto it = shared_ranges.find(id); it != shared_ranges.end()) {
+            const auto range = it->second;
+            if (range.offset == kInvalidId || (result.offset != kInvalidId && result.offset != range.offset))
+                return {};
+            result = range;
+            continue;
+        }
+        auto it = def_inst_map.find(id);
+        if (it != def_inst_map.end()) {
+            const auto &inst = *it->second;
+            const auto &a = inst.operands;
+            if (!a.empty() &&
+                (inst.op == InstOp::Gep ||
+                 inst.op == InstOp::Freeze ||
+                 (inst.op == InstOp::Cast && (static_cast<CastKind>(inst.subop) == CastKind::BitCast ||
+                                              static_cast<CastKind>(inst.subop) == CastKind::AddrSpaceCast))))
+                pending.push_back(a[0]);
+            else if (inst.op == InstOp::Select && a.size() == 3)
+                pending.insert(pending.end(), a.begin() + 1, a.end());
+            else if (inst.op == InstOp::Phi && !a.empty())
+                pending.insert(pending.end(), a.begin(), a.end());
+            else
+                return {};
+            continue;
+        }
+        const auto *v = get_value(mod, &fn, id);
+        if (!v)
+            return {};
+        if (v->kind == ValueKind::ConstExpr) {
+            uint32_t base;
+            uint64_t offset;
+            if (v->expr_op == ConstCast && v->expr_operands.size() >= 3)
+                pending.push_back(v->expr_operands[2]);
+            else if (decode_const_gep(mod, fn, *v, base, offset))
+                pending.push_back(base);
+            else
+                return {};
+            continue;
+        }
+        if (v->kind != ValueKind::GlobalVar || v->addrspace != kAddrSpaceThreadgroup)
+            return {};
+        const auto range = shared_global(id);
+        if (range.offset == kInvalidId || (result.offset != kInvalidId && result.offset != range.offset))
+            return {};
+        result = range;
+    }
+    shared_ranges[vid] = result;
+    return result;
+}
+
 void AirToNirConverter::analyze_disjoint_buffers() {
     std::unordered_set<uint32_t> roots;
     uint32_t slots = 0;

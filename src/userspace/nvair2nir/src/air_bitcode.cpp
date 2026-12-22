@@ -18,6 +18,7 @@ static constexpr uint32_t kBitcodeWrapperMagic = 0x0B17C0DEu;
 static constexpr uint32_t kInstLoadAtomic = 41;
 static constexpr uint32_t kInstStoreAtomicOld = 42;
 static constexpr uint32_t kInstStoreAtomic = 45;
+static constexpr uint32_t kInstAtomicRmw = 59;
 
 enum BlockId : uint32_t {
     BLK_BLOCKINFO = 0,
@@ -728,7 +729,7 @@ struct BitcodeParser {
                 v.kind = ValueKind::ConstNull;
                 break;
             case 3:  // UNDEF
-            case 25: // POISON
+            case 26: // POISON
                 v.kind = ValueKind::ConstUndef;
                 break;
             case 4: // INTEGER
@@ -765,16 +766,18 @@ struct BitcodeParser {
                 break;
             case 10: // CE_BINOP
             case 11: // CE_CAST
-            case 12: // CE_GEP
+            case ConstOldGep:
             case 13: // CE_SELECT
             case 14: // CE_EXTRACTELT
             case 15: // CE_INSERTELT
             case 16: // CE_SHUFFLEVEC
             case 17: // CE_CMP
-            case 20: // CE_INBOUNDS_GEP
-            case 24: // CE_GEP_WITH_INRANGE_INDEX
-            case 26: // CE_GEP_OLD
-            case 27: // CE_UNOP
+            case ConstInboundsGep:
+            case ConstOldInrangeGep:
+            case ConstInrangeGep:
+            case ConstGep:
+            case 25: // CE_UNOP
+            case 27: // DSO_LOCAL_EQUIVALENT
                 v.kind = ValueKind::ConstExpr;
                 v.expr_op = code;
                 if (!ops.empty()) {
@@ -1775,13 +1778,12 @@ struct BitcodeParser {
                 break;
             }
             case 38: // INST_ATOMICRMW_OLD
-            case 55: // INST_ATOMICRMW
-            {
+            case kInstAtomicRmw: {
                 uint32_t ptr = 0, ptr_ty = kInvalidId, val = 0, val_ty = kInvalidId;
                 if (!decode_val_type_pair(ops, oi, ptr, ptr_ty)) {
                     return false;
                 }
-                if (code == 55) {
+                if (code == kInstAtomicRmw) {
                     if (!decode_val_type_pair(ops, oi, val, val_ty)) {
                         return false;
                     }

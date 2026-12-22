@@ -166,7 +166,13 @@ struct AirTexCallInfo {
 
 bool parse_air_texture_call(const std::string &cname, AirTexCallInfo &out);
 
+struct SharedRange {
+    uint32_t offset = kInvalidId;
+    uint32_t size = 0;
+};
+
 struct AggLeafMeta {
+    SharedRange shared;
     uint32_t addrspace = 0;
     uint32_t known_align = 0;
     uint32_t max_align = 0;
@@ -281,7 +287,16 @@ struct AirToNirConverter {
 
     std::unordered_set<uint32_t> lifetime_only_casts;
 
-    std::unordered_map<uint32_t, uint32_t> shared_global_offsets;
+    std::unordered_map<uint32_t, SharedRange> shared_globals;
+    std::unordered_map<uint32_t, SharedRange> shared_ranges;
+    std::unordered_map<nir_def *, nir_def *> shared_displacements;
+    nir_variable *shared_capacity = nullptr;
+    bool dynamic_shared = false;
+    SharedRange shared_global(uint32_t gid);
+    SharedRange shared_range(uint32_t vid);
+    nir_def *shared_condition(uint32_t vid, nir_def *&addr, nir_def *bytes, bool whole);
+    nir_if *begin_shared(uint32_t vid, nir_def *&addr, uint64_t bytes, bool whole = false);
+    nir_def *end_shared(nir_if *guard, nir_def *value = nullptr);
 
     std::map<std::pair<uint32_t, uint32_t>, nir_variable *> out_vars;
 
@@ -385,7 +400,8 @@ struct AirToNirConverter {
                             uint8_t src_cbuf_bank,
                             uint32_t total_bytes,
                             bool src_volatile = false,
-                            bool dst_volatile = false);
+                            bool dst_volatile = false,
+                            nir_def *readable = nullptr);
     void mark_scratch_regions_dynamic(uint64_t mask) {
         if (!scratch_layout) {
             return;
@@ -529,8 +545,10 @@ struct AirToNirConverter {
         return nir_undef(&b, 1, scalar_bit_size(mod, v ? v->type_id : kInvalidId));
     }
 
-    AggLeafMeta capture_leaf_meta(uint32_t vid) const;
+    AggLeafMeta capture_leaf_meta(uint32_t vid);
     void apply_leaf_meta(uint32_t vid, const AggLeafMeta &m) {
+        if (m.shared.offset != kInvalidId)
+            shared_ranges[vid] = m.shared;
         if (m.has_addrspace) {
             ptr_addrspace[vid] = m.addrspace;
         }
@@ -560,6 +578,8 @@ struct AirToNirConverter {
             out.has_addrspace = true;
             out.addrspace = a.addrspace;
         }
+        if (a.shared.offset == b_meta.shared.offset)
+            out.shared = a.shared;
         out.is_readonly = a.is_readonly && b_meta.is_readonly;
         out.known_align = std::min(a.known_align, b_meta.known_align);
         const uint32_t ma = a.max_align ? a.max_align : 16u;
@@ -850,6 +870,10 @@ struct AirToNirConverter {
             return fatal_status;
         }
 
+        if (shared_capacity) {
+            b.cursor = nir_before_impl(b.impl);
+            nir_store_var(&b, shared_capacity, nir_imm_int(&b, nir->info.shared_size), 1);
+        }
         if (nir->info.stage == MESA_SHADER_FRAGMENT) {
             nir_lower_returns(nir);
         }
@@ -863,9 +887,13 @@ struct AirToNirConverter {
             bool progress = false;
             progress |= nir_opt_copy_prop(nir);
             progress |= nir_opt_constant_folding(nir);
-            if (!mod.func_const_globals.empty()) {
+            if (nir->info.shared_size || !mod.func_const_globals.empty()) {
                 progress |= nir_opt_remove_phis(nir);
                 progress |= nir_opt_algebraic(nir);
+            }
+            if (nir->info.shared_size) {
+                const nir_opt_uub_options options {};
+                progress |= nir_opt_uub(nir, &options);
             }
             progress |= nir_opt_dce(nir);
             progress |= nir_opt_dead_cf(nir);
@@ -873,6 +901,8 @@ struct AirToNirConverter {
                 break;
             }
         }
+        if (!dynamic_shared)
+            nvair_guard_shared(nir);
         if (!unavailable_values.empty()) {
             nir_foreach_block(block, b.impl) {
                 nir_foreach_instr(instr, block) {

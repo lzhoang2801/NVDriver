@@ -23,6 +23,82 @@
 
 namespace nvair {
 
+void nvair_guard_shared(nir_shader *shader) {
+    auto *impl = nir_shader_get_entrypoint(shader);
+    struct Check {
+        nir_intrinsic_instr *op;
+        uint32_t first;
+        uint32_t count;
+    };
+    std::vector<Check> pending;
+    struct hash_table ranges;
+    _mesa_pointer_hash_table_init(&ranges, nullptr);
+    nir_foreach_block(block, impl) {
+        nir_foreach_instr(ins, block) {
+            if (ins->type != nir_instr_type_intrinsic)
+                continue;
+            auto *op = nir_instr_as_intrinsic(ins);
+            if (!is_shared_access(op->intrinsic))
+                continue;
+            const bool store = op->intrinsic == nir_intrinsic_store_shared;
+            const auto access = nir_intrinsic_access(op);
+            if (access & ACCESS_IN_BOUNDS) {
+                nir_intrinsic_set_access(op, static_cast<gl_access_qualifier>(access & ~ACCESS_IN_BOUNDS));
+                continue;
+            }
+            const auto &addr = op->src[store ? 1 : 0];
+            auto *data = store ? op->src[0].ssa : &op->def;
+            const int64_t base = nir_intrinsic_base(op);
+            const unsigned components = store ? std::bit_width(nir_intrinsic_write_mask(op)) : data->num_components;
+            const int64_t bytes = components * data->bit_size / 8u;
+            const int64_t last = shader->info.shared_size - base - bytes;
+            const int64_t first = std::max<int64_t>(0, -base);
+            if (nir_src_is_const(addr)) {
+                const int64_t offset = nir_src_as_uint(addr);
+                if (offset < first || offset > last)
+                    pending.push_back({op, 0, 0});
+            } else if (first ||
+                       last < 0 ||
+                       nir_unsigned_upper_bound(shader, &ranges, nir_get_scalar(addr.ssa, 0)) > last) {
+                pending.push_back(
+                    {op, static_cast<uint32_t>(first), static_cast<uint32_t>(std::max<int64_t>(0, last - first + 1))});
+            }
+        }
+    }
+    _mesa_hash_table_fini(&ranges, nullptr);
+    if (pending.empty())
+        return;
+    nir_builder b = nir_builder_create(impl);
+    for (auto [op, first, count] : pending) {
+        const bool store = op->intrinsic == nir_intrinsic_store_shared;
+        auto *addr = op->src[store ? 1 : 0].ssa;
+        auto *data = store ? op->src[0].ssa : &op->def;
+        b.cursor = nir_before_instr(&op->instr);
+        if (!count) {
+            if (!store)
+                nir_def_rewrite_uses(data, nir_imm_zero(&b, data->num_components, data->bit_size));
+            nir_instr_remove(&op->instr);
+            continue;
+        }
+        auto *guard = nir_push_if(&b, nir_ult_imm(&b, nir_iadd_imm(&b, addr, -int64_t {first}), count));
+        nir_instr_move(b.cursor, &op->instr);
+        nir_def *zero = nullptr;
+        if (!store) {
+            nir_push_else(&b, guard);
+            zero = nir_imm_zero(&b, data->num_components, data->bit_size);
+        }
+        nir_pop_if(&b, guard);
+        if (!store) {
+            nir_def *phi = nir_if_phi(&b, data, zero);
+            nir_foreach_use_including_if_safe(use, data) {
+                if (nir_src_is_if(use) || nir_src_use_instr(use) != nir_def_instr(phi))
+                    nir_src_rewrite(use, phi);
+            }
+        }
+    }
+    nir_progress(true, impl, nir_metadata_none);
+}
+
 bool trace_scratch_addr_rec(nir_def *d,
                             const nvair::ScratchLayoutInfo &layout,
                             std::vector<bool> &out,
