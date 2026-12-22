@@ -2378,7 +2378,7 @@ NVChannel *NVCommandQueue::ensureGrChannel() {
             return _channel;
         }
     }
-    return _computeChannel;
+    return nullptr;
 }
 
 NVChannel *NVCommandQueue::ensureComputeChannel() {
@@ -2618,6 +2618,7 @@ void NVCommandQueue::processSegmentKernelCommands(IOAccelSegmentResourceList *re
     bool hasRequirements = false;
     bool hasExplicitFlags = false;
     bool hasGpfifo = false;
+    bool needsChannel = false;
     bool hasKernelSyncCmd = false;
     bool allAsyncCopy = true;
     bool allComputeOnly = true;
@@ -2633,6 +2634,7 @@ void NVCommandQueue::processSegmentKernelCommands(IOAccelSegmentResourceList *re
                 failSubmission(kIOReturnBadArgument);
                 return;
             }
+            needsChannel |= c->type >= kNVKernelCmdGpfifoSubmit && c->type != kNVKernelCmdRequirePteKinds;
             if (c->type == kNVKernelCmdRequirePteKinds) {
                 // IOAccel has prepared this list. Check the entire segment before its first GPFIFO write.
                 auto *task = OSDynamicCast(NVTask, getGPUTask());
@@ -2675,6 +2677,12 @@ void NVCommandQueue::processSegmentKernelCommands(IOAccelSegmentResourceList *re
         _coalescedChannel != nullptr &&
         (_coalescedChannel != activeCh || hasKernelSyncCmd || _coalescedResListCount >= kMaxCoalescedResLists)) {
         flushCoalescedBatch();
+        if (submissionStatus() != 0)
+            return;
+    }
+    if (needsChannel && !activeCh) {
+        failSubmission(kIOReturnNoResources);
+        return;
     }
 
     const bool usingSharedCh = (_channelIsShared && activeCh != nullptr && activeCh == _channel);
@@ -2689,7 +2697,7 @@ void NVCommandQueue::processSegmentKernelCommands(IOAccelSegmentResourceList *re
     _activeChannel = activeCh;
 
     _cbNeedStartTimestamp = false;
-    if (hasGpfifo && activeCh != nullptr && _currentCbFence != nullptr) {
+    if (hasGpfifo && _currentCbFence != nullptr) {
         if (_cbTsSlot < 0 || _cbTsChannel != activeCh) {
             uint32_t tag = 0;
             const int32_t slot = activeCh->allocTimestampSlot(&tag);
@@ -2932,7 +2940,8 @@ void NVCommandQueue::processSegmentKernelCommand(IOAccelSegmentResourceList *res
         return;
     }
 
-    NVChannel *activeCh = (_activeChannel != nullptr) ? _activeChannel : ensureGrChannel();
+    // Only the channel registered for this segment can retire its resources.
+    NVChannel *activeCh = _activeChannel;
     if (activeCh == nullptr) {
         failSubmission(kIOReturnNoResources);
         return;

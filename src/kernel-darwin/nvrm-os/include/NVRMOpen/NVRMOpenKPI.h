@@ -153,6 +153,7 @@ typedef struct NVRMChannelInfo {
 #define NVRM_MEM_FLAG_DEPTH_MASK (0x1FU << 10)
 #define NVRM_MEM_FLAG_BLOCK_LINEAR (1U << 15)
 #define NVRM_MEM_FLAG_SCANOUT (1U << 16)
+#define NVRM_MEM_FLAG_ALLOW_4K (1U << 17)
 
 typedef struct NVRMMemoryDesc {
     uint64_t sizeBytes;

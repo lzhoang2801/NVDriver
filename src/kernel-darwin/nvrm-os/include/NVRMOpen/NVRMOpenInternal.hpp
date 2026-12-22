@@ -829,14 +829,15 @@ struct NVRMOpenAdapter {
     bool pmumonClkUnsupported;
     bool gpumonUtilUnsupported;
     bool rusdPollUnsupported;
+    bool rusdDisablePending;
     bool suspended;
     uint32_t copyEngines[kNVRMMaxCopyEngines];
     uint32_t asyncCopyEngines[kNVRMMaxCopyEngines];
     uint32_t asyncCopyEngineCount;
     uint32_t copyEngineCount;
     volatile uint32_t asyncCopyEngineCursor;
-    uint32_t grEngines[kNVRMMaxGrEngines];
-    uint32_t grEngineCount;
+    uint32_t secondaryGrEngines[kNVRMMaxGrEngines];
+    uint32_t secondaryGrEngineCount;
     volatile uint32_t asyncComputeGrCursor;
     uint32_t nvdecEngines[NV2080_ENGINE_TYPE_NVDEC_SIZE];
     uint32_t nvencEngines[NV2080_ENGINE_TYPE_NVENC_SIZE];

@@ -67,9 +67,15 @@ static bool validRasterSampleCount(NVMTLDevice *device, NSUInteger count, NSErro
 }
 
 template <typename Descriptor>
-static bool renderTargetFormats(Descriptor *descriptor, NVAirRenderTargetFormats &formats, NSError **error) {
-    auto record = [&](MTLPixelFormat format, uint16_t &slot) {
-        if (format > UINT16_MAX) {
+static bool renderTargetFormats(const NVMTLDeviceInfo *hw,
+                                Descriptor *descriptor,
+                                NVAirRenderTargetFormats &formats,
+                                NSError **error) {
+    auto record = [&](MTLPixelFormat format, uint16_t &slot, bool color) {
+        NVMTLFormatInfo info {};
+        if (format > UINT16_MAX ||
+            (format != MTLPixelFormatInvalid &&
+             (!nvmtl_format_lookup_for_device(hw, format, &info) || (color && !info.rt_format)))) {
             if (error)
                 *error = [NSError errorWithDomain:@"NVMTLDriver"
                                              code:NVAIR_ERR_INVALID_ARG
@@ -80,10 +86,10 @@ static bool renderTargetFormats(Descriptor *descriptor, NVAirRenderTargetFormats
         return true;
     };
     for (unsigned i = 0; i < NVMTL_MAX_COLOR_TARGETS; ++i)
-        if (!record(descriptor.colorAttachments[i].pixelFormat, formats.color[i]))
+        if (!record(descriptor.colorAttachments[i].pixelFormat, formats.color[i], true))
             return false;
-    return record(descriptor.depthAttachmentPixelFormat, formats.depth) &&
-           record(descriptor.stencilAttachmentPixelFormat, formats.stencil);
+    return record(descriptor.depthAttachmentPixelFormat, formats.depth, false) &&
+           record(descriptor.stencilAttachmentPixelFormat, formats.stencil, false);
 }
 
 static bool validRenderStages(MTLRenderPipelineDescriptor *descriptor, NSError **error) {
@@ -1557,6 +1563,8 @@ struct NVMTLRenderFunctionStage {
 
     _nvDevice = device;
     memset(&_hwPipeline, 0, sizeof(_hwPipeline));
+    if (!renderTargetFormats(device.hwInfo, descriptor, _hwPipeline.formats, error))
+        return nil;
     memset(_vsInlineSamplers, 0, sizeof(_vsInlineSamplers));
     memset(_fsInlineSamplers, 0, sizeof(_fsInlineSamplers));
     memset(_objInlineSamplers, 0, sizeof(_objInlineSamplers));
@@ -1761,8 +1769,6 @@ struct NVMTLRenderFunctionStage {
                 reinterpret_cast<BOOL (*)(id, SEL)>(objc_msgSend)(descriptor, dsWriteDisSel) ? true : false;
         }
     }
-    if (!renderTargetFormats(descriptor, _hwPipeline.formats, error))
-        return nil;
     _hwPipeline.sample_count = static_cast<uint32_t>(samples);
     if (_hwPipeline.opengl_mode &&
         _hwPipeline.sample_count > 1u &&
@@ -1937,6 +1943,8 @@ struct NVMTLRenderFunctionStage {
     _meshGridLimit = program.gridLimit;
     _nvDevice = device;
     memset(&_hwPipeline, 0, sizeof(_hwPipeline));
+    if (!renderTargetFormats(device.hwInfo, descriptor, _hwPipeline.formats, error))
+        return nil;
     memset(_vsInlineSamplers, 0, sizeof(_vsInlineSamplers));
     memset(_fsInlineSamplers, 0, sizeof(_fsInlineSamplers));
     memset(_objInlineSamplers, 0, sizeof(_objInlineSamplers));
@@ -2191,8 +2199,6 @@ struct NVMTLRenderFunctionStage {
                 reinterpret_cast<BOOL (*)(id, SEL)>(objc_msgSend)(descriptor, dsWriteDisSel) ? true : false;
         }
     }
-    if (!renderTargetFormats(descriptor, _hwPipeline.formats, error))
-        return nil;
     _hwPipeline.sample_count = static_cast<uint32_t>(samples);
 
     uint32_t colorCount = 0u;

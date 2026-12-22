@@ -1889,7 +1889,7 @@ bool NVAccelerator::allocVramSubAlloc(uint64_t sizeBytes,
         _rmAdapter == nullptr ||
         _pagingChannel == nullptr ||
         sizeBytes == 0 ||
-        sizeBytes > kVramSubAllocMaxBytes ||
+        sizeBytes > NV_VRAM_SUBALLOC_MAX_BYTES ||
         outRmMem == nullptr ||
         outDesc == nullptr ||
         outOffset == nullptr ||

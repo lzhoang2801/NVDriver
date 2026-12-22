@@ -13,6 +13,7 @@
 #include <memory>
 #include <optional>
 #include <stdexcept>
+#include <utility>
 
 static constexpr size_t kScratchAlignment = 2u * 1024u * 1024u;
 static constexpr size_t kEncoderTransitionDwords = 24u;
@@ -644,19 +645,6 @@ static bool readCursor(MTLIOAccelCommandBuffer *cb, NVMTLKernelCursor &cursor) {
            (!cursor.hasStart || (cursor.start && cursor.start <= cursor.current));
 }
 
-// An inherited protocol stub can have the right signature and still raise doesNotRecognizeSelector:.
-struct NVMTLCommandHook {
-    SEL selector;
-    SEL wrapper;
-    bool allowInherited = false;
-};
-
-static std::vector<SEL> unsupportedCommands;
-
-static bool supportsCommand(SEL selector) {
-    return std::find(unsupportedCommands.begin(), unsupportedCommands.end(), selector) == unsupportedCommands.end();
-}
-
 struct NVMTLRetirement {
     uint64_t generation;
     NVMTLDevice *device;
@@ -701,52 +689,6 @@ struct NVMTLScheduledEvent {
     id options;
     MTLCommandBufferHandler handler;
 };
-
-// A synchronous Metal call may issue one specific nested operation on its own buffer.
-struct NVMTLNativeCall {
-    enum class Kind : uint8_t { None, Presentation, Timestamp, PurgeReservation };
-    static thread_local NVMTLNativeCall *current;
-    static inline const void *metalImage;
-    NVMTLNativeCall *previous;
-    NVMTLCommandBuffer *__unsafe_unretained buffer;
-    Kind kind;
-    id<MTLDrawable> __unsafe_unretained remap;
-
-    NVMTLNativeCall(NVMTLCommandBuffer *owner, Kind operation, id<MTLDrawable> drawable = nil)
-        : previous(current), buffer(owner), kind(operation), remap(drawable) {
-        current = this;
-    }
-    ~NVMTLNativeCall() { current = previous; }
-
-    static bool fromMetal(const void *address) {
-        Dl_info info {};
-        return metalImage && dladdr(address, &info) && info.dli_fbase == metalImage;
-    }
-
-    static bool consume(NVMTLCommandBuffer *owner, Kind operation, MTLCommandBufferHandler handler = nil) {
-        if (!current || current->buffer != owner || current->kind != operation)
-            return false;
-        if (operation == Kind::Presentation) {
-            // A drawable can re-enter before Metal registers its block. Check the Clang block ABI invoke image first.
-            if (!handler)
-                return false;
-            struct BlockPrefix {
-                void *isa;
-                int flags;
-                int reserved;
-                void (*invoke)(void *, id<MTLCommandBuffer>);
-            } block;
-            memcpy(&block, (__bridge const void *)handler, sizeof(block));
-            if (!fromMetal(reinterpret_cast<const void *>(block.invoke)))
-                return false;
-        }
-        current->kind = Kind::None;
-        current->remap = nil;
-        return true;
-    }
-};
-
-thread_local NVMTLNativeCall *NVMTLNativeCall::current;
 
 struct NVMTLCommandGeneration {
     NVMTLSubmissionState submission {};
@@ -799,6 +741,9 @@ struct NVMTLCommandGeneration {
     uintptr_t packetBase;
     NVMTLCommandBuffer *nextRejected;
     std::vector<NVMTLScheduledEvent> pendingScheduledEvents;
+    const NVMTLScheduledEvent *replaying;
+    bool reservePurge;
+    bool collectTimestamp;
     bool pendingPurge;
     NSError *failure;
 };
@@ -810,6 +755,12 @@ struct NVMTLCommandGeneration {
     BOOL _nvSynchronousDebugMode;
     std::mutex _releaseLock;
     std::optional<NVMTLCommandGeneration> _generation;
+}
+
+- (BOOL)respondsToSelector:(SEL)selector {
+    if (selector == @selector(encodeWaitForEvent:value:timeout:) || selector == @selector(presentDrawable:options:))
+        return [MTLIOAccelCommandBuffer instancesRespondToSelector:selector];
+    return [super respondsToSelector:selector];
 }
 
 - (BOOL)nv_isRecording {
@@ -1723,8 +1674,13 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
     return YES;
 }
 
-- (void *)nv__reserveKernelCommandBufferSpace:(NSUInteger)size {
-    if (![self nv_isRecording] && !NVMTLNativeCall::consume(self, NVMTLNativeCall::Kind::PurgeReservation))
+- (BOOL)hasKernelReservation {
+    return [MTLIOAccelCommandBuffer instancesRespondToSelector:@selector(_reserveKernelCommandBufferSpace:)] &&
+           [self respondsToSelector:@selector(_reserveKernelCommandBufferSpace:)];
+}
+
+- (void *)_reserveKernelCommandBufferSpace:(NSUInteger)size {
+    if (![self nv_isRecording] && (!_generation || !std::exchange(_generation->reservePurge, false)))
         return nullptr;
     return [self reservePacketSpace:size];
 }
@@ -1756,7 +1712,7 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
 
     uint8_t *dst = nullptr;
     NVMTLKernelCursor cursor {};
-    if ([self respondsToSelector:@selector(_reserveKernelCommandBufferSpace:)]) {
+    if ([self hasKernelReservation]) {
         dst = static_cast<uint8_t *>([self reservePacketSpace:size]);
     } else if ([self respondsToSelector:@selector(setCurrentKernelCommandBufferPointer:)] &&
                [self ensureKernelRoom:size] &&
@@ -2390,77 +2346,22 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
     return nil;
 }
 
-+ (void)initialize {
-    if (self != [NVMTLCommandBuffer class])
-        return;
-    Method commit = class_getInstanceMethod(objc_lookUpClass("_MTLCommandBuffer"), @selector(commit));
-    Dl_info info {};
-    if (commit && dladdr(reinterpret_cast<const void *>(method_getImplementation(commit)), &info))
-        NVMTLNativeCall::metalImage = info.dli_fbase;
-
-    const NVMTLCommandHook commandHooks[] {
-        {@selector(progressTrackingBlitCommandEncoder), @selector(nv_progressTrackingBlitCommandEncoder), true},
-        {@selector(progressTrackingComputeCommandEncoder), @selector(nv_progressTrackingComputeCommandEncoder), true},
-        {@selector(progressTrackingRenderCommandEncoder), @selector(nv_progressTrackingRenderCommandEncoder), true},
-        {@selector(commitEncoder), @selector(nv_commitEncoder)},
-        {@selector(setProtectionOptions:), @selector(nv_setProtectionOptions:)},
-        {@selector(_debugBytes:length:output_type:), @selector(nv__debugBytes:length:output_type:)},
-        {@selector(encodeSubmitSleepMS:), @selector(nv_encodeSubmitSleepMS:)},
-        {@selector(encodeSignalEvent:value:), @selector(nv_encodeSignalEvent:value:)},
-        {@selector(encodeWaitForEvent:value:), @selector(nv_encodeWaitForEvent:value:)},
-        {@selector(encodeWaitForEvent:value:timeout:), @selector(nv_encodeWaitForEvent:value:timeout:)},
-        {@selector(encodeConditionalAbortEvent:), @selector(nv_encodeConditionalAbortEvent:)},
-        {@selector(setSegmentListLockedPeerIndex:), @selector(nv_setSegmentListLockedPeerIndex:)},
-        {@selector(_encodePurgedResources), @selector(nv__encodePurgedResources)},
-        {@selector(kernelCommandCollectTimeStamp), @selector(nv_kernelCommandCollectTimeStamp)},
-        {@selector(_reserveKernelCommandBufferSpace:), @selector(nv__reserveKernelCommandBufferSpace:)},
-        {@selector(commitAndWaitUntilSubmitted), @selector(nv_commitAndWaitUntilSubmitted), true},
-        {@selector(commitAndHold), @selector(nv_commitAndHold), true},
-        {@selector(commitWithDeadline:), @selector(nv_commitWithDeadline:), true},
-        {@selector(commitAndWaitUntilSubmittedWithDeadline:),
-         @selector(nv_commitAndWaitUntilSubmittedWithDeadline:),
-         true},
-        {@selector(addSynchronizationNotification:), @selector(nv_addSynchronizationNotification:), true},
-        {@selector(addPurgedResource:), @selector(nv_addPurgedResource:)},
-        {@selector(addPurgedHeap:), @selector(nv_addPurgedHeap:)},
-        {@selector(commitAndReset), @selector(nv_commitAndReset)},
-        {@selector(presentDrawable:options:), @selector(nv_presentDrawable:options:), true},
-    };
-
-    Class base = class_getSuperclass(self);
-    for (const auto &hook : commandHooks) {
-        Method native = class_getInstanceMethod(base, hook.selector);
-        Method wrapper = class_getInstanceMethod(self, hook.wrapper);
-        Method inherited = class_getInstanceMethod(class_getSuperclass(base), hook.selector);
-        if (!native ||
-            !wrapper ||
-            (!hook.allowInherited &&
-             inherited &&
-             method_getImplementation(native) == method_getImplementation(inherited)) ||
-            strcmp(method_getTypeEncoding(native), method_getTypeEncoding(wrapper)) ||
-            !class_addMethod(self, hook.selector, method_getImplementation(wrapper), method_getTypeEncoding(native)))
-            unsupportedCommands.push_back(hook.selector);
-    }
+- (nullable id<MTLBlitCommandEncoder>)progressTrackingBlitCommandEncoder {
+    return [self canCreateEncoder] && [MTLIOAccelCommandBuffer instancesRespondToSelector:_cmd]
+               ? [super progressTrackingBlitCommandEncoder]
+               : nil;
 }
 
-+ (BOOL)instancesRespondToSelector:(SEL)selector {
-    return supportsCommand(selector) && [super instancesRespondToSelector:selector];
+- (nullable id<MTLComputeCommandEncoder>)progressTrackingComputeCommandEncoder {
+    return [self canCreateEncoder] && [MTLIOAccelCommandBuffer instancesRespondToSelector:_cmd]
+               ? [super progressTrackingComputeCommandEncoder]
+               : nil;
 }
 
-- (BOOL)respondsToSelector:(SEL)selector {
-    return supportsCommand(selector) && [super respondsToSelector:selector];
-}
-
-- (nullable id<MTLBlitCommandEncoder>)nv_progressTrackingBlitCommandEncoder {
-    return [self canCreateEncoder] ? [super progressTrackingBlitCommandEncoder] : nil;
-}
-
-- (nullable id<MTLComputeCommandEncoder>)nv_progressTrackingComputeCommandEncoder {
-    return [self canCreateEncoder] ? [super progressTrackingComputeCommandEncoder] : nil;
-}
-
-- (nullable id<MTLRenderCommandEncoder>)nv_progressTrackingRenderCommandEncoder {
-    return [self canCreateEncoder] ? [super progressTrackingRenderCommandEncoder] : nil;
+- (nullable id<MTLRenderCommandEncoder>)progressTrackingRenderCommandEncoder {
+    return [self canCreateEncoder] && [MTLIOAccelCommandBuffer instancesRespondToSelector:_cmd]
+               ? [super progressTrackingRenderCommandEncoder]
+               : nil;
 }
 
 - (void)finishVendorEncoder:(id)encoder {
@@ -2483,7 +2384,7 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
     return YES;
 }
 
-- (void)nv_commitEncoder {
+- (void)commitEncoder {
     if (![self nv_isRecording] || ![self closeVendorSegment])
         return;
     [super commitEncoder];
@@ -2493,84 +2394,88 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
     if (![self nv_isRecording] || ![self closeVendorSegment])
         return NO;
     // Pointer-only storage needs the native reservation result to relocate earlier packets.
-    if (_generation->packetBase && ![self respondsToSelector:@selector(_reserveKernelCommandBufferSpace:)]) {
+    if (_generation->packetBase && ![self hasKernelReservation]) {
         _generation->pbOverflowError = YES;
         return NO;
     }
     return YES;
 }
 
-- (void)nv_setProtectionOptions:(NSUInteger)options {
+- (void)setProtectionOptions:(NSUInteger)options {
     if (![self prepareKernelWriter])
         return;
     [super setProtectionOptions:options];
 }
 
-- (void)nv__debugBytes:(const char *)bytes length:(NSUInteger)length output_type:(unsigned int)type {
+- (void)_debugBytes:(const char *)bytes length:(NSUInteger)length output_type:(unsigned int)type {
     if (![self prepareKernelWriter])
         return;
     [super _debugBytes:bytes length:length output_type:type];
 }
 
-- (void)nv_encodeSubmitSleepMS:(unsigned int)milliseconds {
+- (void)encodeSubmitSleepMS:(unsigned int)milliseconds {
     if (![self prepareKernelWriter])
         return;
     [super encodeSubmitSleepMS:milliseconds];
 }
 
-- (void)nv_encodeSignalEvent:(id<MTLEvent>)event value:(uint64_t)value {
+- (void)encodeSignalEvent:(id<MTLEvent>)event value:(uint64_t)value {
     if (![self prepareKernelWriter])
         return;
     [super encodeSignalEvent:event value:value];
 }
 
-- (void)nv_encodeWaitForEvent:(id<MTLEvent>)event value:(uint64_t)value {
+- (void)encodeWaitForEvent:(id<MTLEvent>)event value:(uint64_t)value {
     if (![self prepareKernelWriter])
         return;
     [super encodeWaitForEvent:event value:value];
 }
 
-- (void)nv_encodeWaitForEvent:(id<MTLEvent>)event value:(uint64_t)value timeout:(unsigned int)timeout {
+- (void)encodeWaitForEvent:(id<MTLEvent>)event value:(uint64_t)value timeout:(unsigned int)timeout {
     if (![self prepareKernelWriter])
         return;
+    if (![MTLIOAccelCommandBuffer instancesRespondToSelector:_cmd]) {
+        _generation->pbOverflowError = YES;
+        return;
+    }
     [super encodeWaitForEvent:event value:value timeout:timeout];
 }
 
-- (void)nv_encodeConditionalAbortEvent:(id<MTLEvent>)event {
+- (void)encodeConditionalAbortEvent:(id<MTLEvent>)event {
     if (![self prepareKernelWriter])
         return;
     [super encodeConditionalAbortEvent:event];
 }
 
-- (void)nv_setSegmentListLockedPeerIndex:(unsigned int)index {
+- (void)setSegmentListLockedPeerIndex:(unsigned int)index {
     if (![self prepareKernelWriter])
         return;
     [super setSegmentListLockedPeerIndex:index];
 }
 
-- (void)nv_addPurgedResource:(id)resource {
+- (void)addPurgedResource:(id)resource {
     if ([self nv_isRecording]) {
         [super addPurgedResource:resource];
         _generation->pendingPurge = true;
     }
 }
 
-- (void)nv_addPurgedHeap:(id)heap {
+- (void)addPurgedHeap:(id)heap {
     if ([self nv_isRecording] && [heap isKindOfClass:[MTLIOAccelHeap class]]) {
         [super addPurgedHeap:heap];
         _generation->pendingPurge = true;
     }
 }
 
-- (void)nv__encodePurgedResources {
+- (void)_encodePurgedResources {
     if (![self prepareKernelWriter])
         return;
     _generation->pendingPurge = false;
     [super _encodePurgedResources];
 }
 
-- (void)nv_kernelCommandCollectTimeStamp {
-    if (![self nv_isRecording] && !NVMTLNativeCall::consume(self, NVMTLNativeCall::Kind::Timestamp))
+- (void)kernelCommandCollectTimeStamp {
+    if (![self nv_isRecording] && (!_generation || !std::exchange(_generation->collectTimestamp, false)))
         return;
     if (![self closeVendorSegment] || ![self ensureKernelRoom:sizeof(NVMTLTimestampCommand)]) {
         _generation->pbOverflowError = YES;
@@ -2584,22 +2489,30 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
         [super enqueue];
 }
 
-- (BOOL)nv_commitAndWaitUntilSubmitted {
+- (BOOL)commitAndWaitUntilSubmitted {
     return [self nv_isRecording] && [super commitAndWaitUntilSubmitted];
 }
 
-- (void)nv_commitAndHold {
+- (void)commitAndHold {
     if ([self nv_isRecording])
         [super commitAndHold];
 }
 
-- (void)nv_commitWithDeadline:(uint64_t)deadline {
-    if ([self nv_isRecording])
+- (void)commitWithDeadline:(uint64_t)deadline {
+    if (![self nv_isRecording])
+        return;
+    if ([MTLIOAccelCommandBuffer instancesRespondToSelector:_cmd])
         [super commitWithDeadline:deadline];
+    else
+        [self commit];
 }
 
-- (BOOL)nv_commitAndWaitUntilSubmittedWithDeadline:(uint64_t)deadline {
-    return [self nv_isRecording] && [super commitAndWaitUntilSubmittedWithDeadline:deadline];
+- (BOOL)commitAndWaitUntilSubmittedWithDeadline:(uint64_t)deadline {
+    if (![self nv_isRecording])
+        return NO;
+    return [MTLIOAccelCommandBuffer instancesRespondToSelector:_cmd]
+               ? [super commitAndWaitUntilSubmittedWithDeadline:deadline]
+               : [super commitAndWaitUntilSubmitted];
 }
 
 - (void)pushDebugGroup:(NSString *)string {
@@ -2612,7 +2525,7 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
         [super popDebugGroup];
 }
 
-- (void)nv_addSynchronizationNotification:(BOOL (^)(id, const void *))notification {
+- (void)addSynchronizationNotification:(BOOL (^)(id, const void *))notification {
     if ([self nv_isRecording])
         [super addSynchronizationNotification:notification];
 }
@@ -2624,9 +2537,7 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
 
 - (void)addScheduledHandler:(MTLCommandBufferHandler)block {
     if (![self nv_isRecording]) {
-        if (_generation &&
-            _generation->phase == NVMTLGenerationPhase::Preparing &&
-            NVMTLNativeCall::consume(self, NVMTLNativeCall::Kind::Presentation, block))
+        if (block && _generation && std::exchange(_generation->replaying, nullptr))
             [super addScheduledHandler:block];
         return;
     }
@@ -2642,10 +2553,6 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
 - (void)recordPresentation:(NVMTLScheduledEvent)event {
     if (![self nv_isRecording])
         return;
-    if (!NVMTLNativeCall::metalImage) {
-        _generation->pbOverflowError = YES;
-        return;
-    }
     [self flushPendingGpfifoToStorage];
     if (!appendCommandRecord(_generation->pendingScheduledEvents, std::move(event)))
         _generation->pbOverflowError = YES;
@@ -2664,30 +2571,27 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
                                  NVMTLScheduledEvent::Kind::AfterMinimumDuration, drawable, duration, nil, nil}];
 }
 
-- (void)nv_presentDrawable:(id<MTLDrawable>)drawable options:(id)options {
-    auto *call = NVMTLNativeCall::current;
-    // On x86_64 objc_msgSend tail-jumps to the IMP, preserving the caller of the options remap.
-    if (call &&
-        call->buffer == self &&
-        drawable &&
-        call->remap == drawable &&
-        NVMTLNativeCall::fromMetal(__builtin_return_address(0))) {
-        call->remap = nil;
+- (void)presentDrawable:(id<MTLDrawable>)drawable options:(id)options {
+    // Metal may remap an immediate or timed presentation to the options selector.
+    if (_generation && _generation->replaying && drawable && _generation->replaying->drawable == drawable) {
         [super presentDrawable:drawable options:options];
         return;
     }
-    if ([self nv_isRecording])
-        [self recordPresentation:NVMTLScheduledEvent {
-                                     NVMTLScheduledEvent::Kind::Options, drawable, 0, [options copy], nil}];
+    if (![self nv_isRecording])
+        return;
+    if (![MTLIOAccelCommandBuffer instancesRespondToSelector:_cmd]) {
+        _generation->pbOverflowError = YES;
+        return;
+    }
+    [self
+        recordPresentation:NVMTLScheduledEvent {NVMTLScheduledEvent::Kind::Options, drawable, 0, [options copy], nil}];
 }
 
 - (void)replayScheduledEvents {
     // Native presentation handlers retain the buffer. Defer the FIFO suffix until commit.
     using Kind = NVMTLScheduledEvent::Kind;
     for (const auto &event : _generation->pendingScheduledEvents) {
-        const auto operation =
-            event.kind == Kind::Handler ? NVMTLNativeCall::Kind::None : NVMTLNativeCall::Kind::Presentation;
-        NVMTLNativeCall call(self, operation, event.kind == Kind::Options ? nil : event.drawable);
+        _generation->replaying = event.kind == Kind::Handler ? nullptr : &event;
         switch (event.kind) {
         case Kind::Immediate:
             [super presentDrawable:event.drawable];
@@ -2705,6 +2609,7 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
             [super addScheduledHandler:event.handler];
             break;
         }
+        _generation->replaying = nullptr;
     }
     _generation->pendingScheduledEvents.clear();
 }
@@ -2725,8 +2630,9 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
     // Drain the native purge list before admission so commit callbacks cannot reserve storage.
     if (_generation->pendingPurge) {
         _generation->pendingPurge = false;
-        NVMTLNativeCall call(self, NVMTLNativeCall::Kind::PurgeReservation);
+        _generation->reservePurge = true;
         [super _encodePurgedResources];
+        _generation->reservePurge = false;
     }
     if (_nvDevice && !_generation->countedInFlight.exchange(true, std::memory_order_acq_rel))
         [_nvDevice commandBufferDidCommit];
@@ -2744,7 +2650,7 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
     _generation->phase = NVMTLGenerationPhase::Failed;
 }
 
-- (void)nv_commitAndReset {
+- (void)commitAndReset {
     if (![self nv_isRecording])
         return;
     // Metal's synchronous reset requires a debug semaphore and detaches presentation handlers.
@@ -2779,10 +2685,9 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
     _generation->packetBase = 0;
     reset->generation = _generation->number;
     std::atomic_store(&_generation->resetCompletion, reset);
-    {
-        NVMTLNativeCall call(self, profiling ? NVMTLNativeCall::Kind::Timestamp : NVMTLNativeCall::Kind::None);
-        [super commitAndReset];
-    }
+    _generation->collectTimestamp = profiling;
+    [super commitAndReset];
+    _generation->collectTimestamp = false;
     auto *storage = resolveCmdBufStorage(self);
     NVMTLKernelCursor cursor {};
     if (_generation->phase != NVMTLGenerationPhase::Retired ||
@@ -2804,8 +2709,9 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
         !_generation->phase.compare_exchange_strong(prepared, NVMTLGenerationPhase::Submitted))
         return;
     const bool profiling = [self respondsToSelector:@selector(isProfilingEnabled)] && [self isProfilingEnabled];
-    NVMTLNativeCall call(self, profiling ? NVMTLNativeCall::Kind::Timestamp : NVMTLNativeCall::Kind::None);
+    _generation->collectTimestamp = profiling;
     [super commit];
+    _generation->collectTimestamp = false;
 }
 
 @end

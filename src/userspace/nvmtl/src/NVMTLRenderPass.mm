@@ -236,7 +236,7 @@ static bool supportsZcull(const NVMTLRenderPass &pass) {
     const auto &ds = hw.depth_stencil;
     const auto *layout = ds.layout;
     NVMTLTexture *root = pass.depth.texture;
-    constexpr auto allowed = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    constexpr auto allowed = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
     return ds.has_depth &&
            root &&
            layout &&

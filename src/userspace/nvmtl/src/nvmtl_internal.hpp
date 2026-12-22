@@ -480,7 +480,7 @@ struct NVMTLLinearShadowLayout {
 @property(nonatomic, readonly, nullable) NVMTLBuffer *backingBuffer;
 @property(nonatomic, readonly, nullable) NVMTLTexture *parentTexture;
 
-- (nullable instancetype)initWithDevice:(NVMTLDevice *)device descriptor:(MTLTextureDescriptor *)descriptor;
++ (nullable instancetype)newTextureWithDevice:(NVMTLDevice *)device descriptor:(MTLTextureDescriptor *)descriptor;
 + (nullable instancetype)newTextureWithDevice:(NVMTLDevice *)device
                                    descriptor:(MTLTextureDescriptor *)descriptor
                                     iosurface:(IOSurfaceRef)iosurface

@@ -29,7 +29,7 @@ extern "C" size_t IOSurfaceGetOffsetOfPlane(IOSurfaceRef surface, size_t plane) 
 - (void)didModifyData;
 @end
 
-static constexpr uint64_t kBar1ChargeMask = (64ull * 1024ull) - 1;
+static constexpr uint64_t kBigPageMask = (64ull * 1024ull) - 1;
 static constexpr uint64_t kPageMask4K = kNVMTLPageBytes - 1;
 static constexpr uint32_t kIcbHeaderMagic = 0x4E564943u;
 enum : uint32_t {
@@ -45,6 +45,11 @@ static uint32_t resourceCacheMode(MTLResourceOptions options) {
 }
 
 static uint64_t pageAlign4K(uint64_t bytes) { return (bytes + kPageMask4K) & ~kPageMask4K; }
+
+static uint64_t privateVramSize(uint64_t bytes, bool dedicated) {
+    const uint64_t mask = dedicated || bytes > NV_VRAM_SUBALLOC_MAX_BYTES ? kBigPageMask : kPageMask4K;
+    return bytes > UINT64_MAX - mask ? 0 : (bytes + mask) & ~mask;
+}
 
 bool nvmtl_preflight_zcull(const NVMTLDeviceInfo *dev, uint32_t width, uint32_t height, NVMTLZcullLayout *out) {
     if (!dev || !out || !width || !height || width > NVMTL_MAX_2D_DIMENSION || height > NVMTL_MAX_2D_DIMENSION)
@@ -287,6 +292,11 @@ static NVMTLStencilOp toHwStencilOp(MTLStencilOperation op) {
     }
 }
 
+static bool supportsTextureFormat(NVMTLDevice *device, MTLPixelFormat format) {
+    NVMTLFormatInfo info {};
+    return device && nvmtl_format_lookup_for_device(device.hwInfo, format, &info);
+}
+
 @implementation NVMTLBuffer {
     __weak NVMTLDevice *_nvDevice;
     NVMTLHeap *_parentHeap;
@@ -388,7 +398,7 @@ static NVMTLStencilOp toHwStencilOp(MTLStencilOperation op) {
 }
 
 - (nullable instancetype)initBar1VramWithDevice:(NVMTLDevice *)device length:(NSUInteger)length {
-    if (!device || length == 0u || length > UINT64_MAX - kBar1ChargeMask || device.bar1WcRingCap == 0u) {
+    if (!device || length == 0u || length > UINT64_MAX - kBigPageMask || device.bar1WcRingCap == 0u) {
         return nil;
     }
     const NVMTLDynamicABI *abi = nvmtl_get_abi();
@@ -405,7 +415,7 @@ static NVMTLStencilOp toHwStencilOp(MTLStencilOperation op) {
     args.base.data.resident_size = alignedLen;
     args.nvMagic = kNVResArgsMagic;
     args.nvFlags = kNVResFlagBar1CpuVisible;
-    const uint64_t charge = (length + kBar1ChargeMask) & ~kBar1ChargeMask;
+    const uint64_t charge = (length + kBigPageMask) & ~kBigPageMask;
     if (!charge || ![device reserveBar1Bytes:charge]) {
         return nil;
     }
@@ -490,7 +500,9 @@ static NVMTLStencilOp toHwStencilOp(MTLStencilOperation op) {
     BOOL isManaged = (sm == MTLStorageModeManaged);
     BOOL useVidMem = (isPrivate || isManaged);
 
-    const NSUInteger alignedLen = static_cast<NSUInteger>(pageAlign4K(static_cast<uint64_t>(length)));
+    const NSUInteger alignedLen = isPrivate && !noCopy ? privateVramSize(length, false) : pageAlign4K(length);
+    if (!alignedLen)
+        return nil;
     IOAccelNewResourceArgs args {};
     args.data.type = useVidMem ? kVideoMemory : kSystemMemory;
     args.data.cache_mode = resourceCacheMode(options);
@@ -594,6 +606,8 @@ static NVMTLStencilOp toHwStencilOp(MTLStencilOperation op) {
 - (nullable id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
                                              offset:(NSUInteger)offset
                                         bytesPerRow:(NSUInteger)bytesPerRow {
+    if (!descriptor || !supportsTextureFormat(_nvDevice, descriptor.pixelFormat))
+        return nil;
     return static_cast<id<MTLTexture>>([[NVMTLTexture alloc] initWithBuffer:self
                                                                  descriptor:descriptor
                                                                      offset:offset
@@ -603,6 +617,8 @@ static NVMTLStencilOp toHwStencilOp(MTLStencilOperation op) {
 - (nullable id<MTLTexture>)newTiledTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
                                                   offset:(NSUInteger)offset
                                              bytesPerRow:(NSUInteger)bytesPerRow {
+    if (!descriptor || !supportsTextureFormat(_nvDevice, descriptor.pixelFormat))
+        return nil;
     return static_cast<id<MTLTexture>>([[NVMTLTexture alloc] initTiledWithBuffer:self
                                                                       descriptor:descriptor
                                                                           offset:offset
@@ -1175,7 +1191,6 @@ static bool canUseCompressedVramTexture(const NVMTLDeviceInfo &hw,
            !fi.is_depth &&
            !fi.is_stencil &&
            !fi.is_compressed &&
-           !fi.is_srgb &&
            fi.block_width == 1 &&
            fi.block_height == 1 &&
            layout.compressed_pte_kind == NV_MMU_PTE_KIND_GENERIC_MEMORY_COMPRESSIBLE;
@@ -1219,13 +1234,9 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
            reinterpret_cast<BOOL (*)(id, SEL, id)>(objc_msgSend)(descriptor, sel, device);
 }
 
-- (nullable instancetype)initWithDevice:(NVMTLDevice *)device descriptor:(MTLTextureDescriptor *)descriptor {
-    if (!device || !descriptor) {
++ (nullable instancetype)newTextureWithDevice:(NVMTLDevice *)device descriptor:(MTLTextureDescriptor *)descriptor {
+    if (!device || !descriptor)
         return nil;
-    }
-    if (!validateTextureDescriptorForDevice(descriptor, device)) {
-        return nil;
-    }
 
     NVMTLTextureDesc td {};
     td.mtl_pixel_format = static_cast<uint64_t>(descriptor.pixelFormat);
@@ -1242,10 +1253,16 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
     td.linear = false;
 
     NVMTLTextureLayout layout {};
-    if (!nvmtl_texture_layout_init(device.hwInfo, &td, &layout)) {
+    // Unsupported formats can abort native validation. IOAccel also requires initialization before deallocation.
+    if (!nvmtl_texture_layout_init(device.hwInfo, &td, &layout) ||
+        !validateTextureDescriptorForDevice(descriptor, device))
         return nil;
-    }
+    return [[self alloc] initWithDevice:device descriptor:descriptor layout:layout];
+}
 
+- (nullable instancetype)initWithDevice:(NVMTLDevice *)device
+                             descriptor:(MTLTextureDescriptor *)descriptor
+                                 layout:(const NVMTLTextureLayout &)layout {
     BOOL isPrivate = (descriptor.storageMode == MTLStorageModePrivate);
     BOOL isManaged = (descriptor.storageMode == MTLStorageModeManaged);
     BOOL useVidMem = (isPrivate || isManaged);
@@ -1319,16 +1336,18 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
         }
     }
 
-    const uint64_t vidAlignedSize = useVidMem ? pageAlign4K(layout.size_bytes) : 0ull;
-    const uint64_t sysRawSize = canLinearShadow ? linearShadow.total_bytes : layout.size_bytes;
-    const uint64_t sysAlignedSize =
-        useVidMem ? (isManaged ? pageAlign4K(sysRawSize) : vidAlignedSize) : pageAlign4K(sysRawSize);
     const uint32_t depthFlag = useVidMem ? depthAllocationFlags(layout) : 0u;
     const char *process = getprogname();
     const bool reqCompressed = device.compressionSupported &&
                                process &&
                                std::strcmp(process, "WindowServer") &&
                                canUseCompressedVramTexture(*device.hwInfo, descriptor, layout, depthFlag);
+    const uint64_t vidAlignedSize = isPrivate ? privateVramSize(layout.size_bytes, reqCompressed || depthFlag)
+                                              : (isManaged ? pageAlign4K(layout.size_bytes) : 0);
+    const uint64_t sysRawSize = canLinearShadow ? linearShadow.total_bytes : layout.size_bytes;
+    const uint64_t sysAlignedSize = isPrivate ? vidAlignedSize : pageAlign4K(sysRawSize);
+    if (!sysAlignedSize || (useVidMem && !vidAlignedSize))
+        return nil;
     const BOOL useVendorExt = (reqCompressed || canLinearShadow || depthFlag != 0u);
 
     NVAccelNewTextureResourceArgs extArgs {};
@@ -1474,7 +1493,7 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
                                    descriptor:(MTLTextureDescriptor *)descriptor
                                     iosurface:(IOSurfaceRef)iosurface
                                         plane:(NSUInteger)plane {
-    if (!iosurface || !validateTextureDescriptorForDevice(descriptor, device)) {
+    if (!iosurface || !descriptor || !device) {
         return nil;
     }
 
@@ -1506,7 +1525,7 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
 
     uint32_t bpp = 0;
     NVMTLFormatInfo fi {};
-    if (nvmtl_format_lookup(static_cast<uint64_t>(descriptor.pixelFormat), &fi) &&
+    if (nvmtl_format_lookup_for_device(device.hwInfo, td.mtl_pixel_format, &fi) &&
         !fi.is_compressed &&
         fi.block_width == 1u &&
         fi.block_height == 1u) {
@@ -1517,9 +1536,9 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
         return nil;
 
     NVMTLTextureLayout layout {};
-    if (!nvmtl_texture_layout_init(device.hwInfo, &td, &layout)) {
+    if (!nvmtl_texture_layout_init(device.hwInfo, &td, &layout) ||
+        !validateTextureDescriptorForDevice(descriptor, device))
         return nil;
-    }
 
     const size_t surfAlloc = IOSurfaceGetAllocSize(iosurface);
     if (surfAlloc > UINT64_MAX - kPageMask4K)
@@ -2296,7 +2315,8 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
     if (sliced && !textureRangeFits(sliceRange, _layout.depth))
         return nil;
     const NSRange slices = NSMakeRange(_ticBaseSlice + sliceRange.location, sliceRange.length);
-    if (!validTextureViewGeometry(_layout, textureType, levels, slices) || !self.device)
+    if (!validTextureViewGeometry(_layout, textureType, levels, slices) ||
+        !supportsTextureFormat(static_cast<NVMTLDevice *>(self.device), pixelFormat))
         return nil;
     return static_cast<id<MTLTexture>>([[NVMTLTexture alloc] initWithParentTexture:self
                                                                        pixelFormat:pixelFormat
@@ -2655,7 +2675,9 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
 }
 
 - (nullable id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor {
-    if (!descriptor || !_nvDevice || descriptor.storageMode == MTLStorageModeMemoryless) {
+    if (!descriptor ||
+        descriptor.storageMode == MTLStorageModeMemoryless ||
+        !supportsTextureFormat(_nvDevice, descriptor.pixelFormat)) {
         return nil;
     }
     MTLTextureDescriptor *effDesc = descriptor;
@@ -2686,7 +2708,9 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
 }
 
 - (nullable id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor offset:(NSUInteger)offset {
-    if (!descriptor || !_nvDevice || descriptor.storageMode == MTLStorageModeMemoryless) {
+    if (!descriptor ||
+        descriptor.storageMode == MTLStorageModeMemoryless ||
+        !supportsTextureFormat(_nvDevice, descriptor.pixelFormat)) {
         return nil;
     }
     MTLTextureDescriptor *effDesc = descriptor;

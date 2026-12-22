@@ -514,6 +514,7 @@ private:
     uint32_t _purgeGeneration = 0;
     bool _purgeable = false;
 
+    bool isPrivateAllocation();
     bool readResetGeneration(uint32_t &generation) const;
     uint32_t verifiedKindLocked(NVRMVASpaceHandle *vas) const;
     bool growBindingsLocked();
@@ -559,6 +560,10 @@ public:
     void lockMaps();
     void unlockMaps();
 
+    virtual IOAccelMemoryMap *createMappingInTaskAtAddressLength(IOAccelTask *task,
+                                                                 unsigned int options,
+                                                                 unsigned long long address,
+                                                                 unsigned long long length) APPLE_KEXT_OVERRIDE;
     virtual void unwire() APPLE_KEXT_OVERRIDE;
     virtual void free() APPLE_KEXT_OVERRIDE;
     virtual bool init(IOGraphicsAccelerator2 *accel,

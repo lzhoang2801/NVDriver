@@ -347,7 +347,6 @@ public:
     bool canAdmitVramAllocation(uint64_t bytes) const;
     void accountVramAlloc(uint64_t bytes);
     void accountVramFree(uint64_t bytes);
-    static constexpr uint64_t kVramSubAllocMaxBytes = 512ULL << 10;
 
     bool allocVramSubAlloc(uint64_t sizeBytes,
                            NVRMMemoryHandle **outRmMem,

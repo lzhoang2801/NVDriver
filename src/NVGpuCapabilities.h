@@ -10,6 +10,8 @@
 
 #include <stdint.h>
 
+enum { NV_VRAM_SUBALLOC_MAX_BYTES = 512U << 10 };
+
 typedef struct NVGpuProfile {
     uint8_t sm;
     uint16_t chipset;

@@ -2406,7 +2406,7 @@ static bool copySurfaceRows(IOSurfaceRef surface,
 }
 
 - (nullable id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor {
-    return static_cast<id<MTLTexture>>([[NVMTLTexture alloc] initWithDevice:self descriptor:descriptor]);
+    return static_cast<id<MTLTexture>>([NVMTLTexture newTextureWithDevice:self descriptor:descriptor]);
 }
 
 - (nullable id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
