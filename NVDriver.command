@@ -17,10 +17,11 @@ plist() {
 coretypes=/System/Library/CoreServices/CoreTypes.bundle/Contents/Library
 bridge=AMDRadeonVADriver2
 encoder="$coretypes/NVVADriver.bundle/Contents/MacOS/NVVADriver"
+angle_agent=/Library/LaunchAgents/com.lzhoang2801.nvdriver.angle.plist
 components=(/Library/Extensions/NVRMOpen.kext /Library/Extensions/NVGeForce.kext
             "$coretypes/NVMTLDriver.bundle" "$coretypes/NVVADriver.bundle")
 paths=("${components[@]}" /Library/GPUBundles/NVMTLDriver.bundle /Library/GPUBundles/NVVADriver.bundle
-       "/Library/GPUBundles/$bridge.bundle")
+       "/Library/GPUBundles/$bridge.bundle" "$angle_agent")
 changed=()
 mounted=()
 uninstall=0
@@ -330,6 +331,8 @@ is_driver_path() {
     local dest="$target_root$1" name=${1##*/} binary="Contents/MacOS/$bridge" extra
     if [[ -L "$dest" ]]; then
         [[ "$1" = /Library/GPUBundles/NV*.bundle && "$(stat -f %Y "$dest")" = "$coretypes/$name" ]]
+    elif [[ "$1" = "$angle_agent" ]]; then
+        [[ -f "$dest" && "$(plist "$dest" Label 2>/dev/null || true)" = com.lzhoang2801.nvdriver.angle ]]
     elif [[ "$name" = "$bridge.bundle" ]]; then
         [[ ! -L "$dest/Contents" && ! -L "$dest/Contents/MacOS" ]] || return 1
         if [[ ! -L "$dest/$binary" ]]; then
@@ -351,7 +354,7 @@ prepare_target() {
     [[ -d "$library" && ! -L "$library" ]] || fail "Missing target Library."
     dest="$target_root$coretypes"
     [[ "$(cd -P "$dest" && pwd -P)" = "$dest" ]] || fail "Invalid target: $dest"
-    for dir in Extensions GPUBundles KernelCollections; do
+    for dir in Extensions GPUBundles KernelCollections LaunchAgents; do
         dest="$library/$dir"
         [[ ! -L "$dest" && ( ! -e "$dest" || -d "$dest" ) ]] || fail "Invalid target: $dest"
         if (( ! uninstall )) && [[ ! -d "$dest" ]]; then mkdir -m 755 "$dest"; fi
@@ -435,9 +438,32 @@ stage_driver() {
     # Links must resolve on the next boot, without the Recovery mount point.
     (
         umask 022
-        mkdir -p "$links/$bridge.bundle/Contents/MacOS"
+        mkdir -p "$links/$bridge.bundle/Contents/MacOS" "$new/Library/LaunchAgents"
         ln -s "$coretypes/NVMTLDriver.bundle" "$coretypes/NVVADriver.bundle" "$links/"
         ln -s "$encoder" "$links/$bridge.bundle/Contents/MacOS/$bridge"
+        cat > "$new$angle_agent" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.lzhoang2801.nvdriver.angle</string>
+    <key>LimitLoadToSessionType</key>
+    <string>Aqua</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/launchctl</string>
+        <string>setenv</string>
+        <string>ANGLE_FEATURE_OVERRIDES_DISABLED</string>
+        <string>disableMetalOnNvidia</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+</dict>
+</plist>
+EOF
+        chown root:wheel "$new$angle_agent"
+        chmod 644 "$new$angle_agent"
     )
 }
 
