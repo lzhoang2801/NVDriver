@@ -15,6 +15,10 @@ namespace nvair {
 
 static constexpr uint32_t kBitcodeWrapperMagic = 0x0B17C0DEu;
 
+static constexpr uint32_t kInstLoadAtomic = 41;
+static constexpr uint32_t kInstStoreAtomicOld = 42;
+static constexpr uint32_t kInstStoreAtomic = 45;
+
 enum BlockId : uint32_t {
     BLK_BLOCKINFO = 0,
     BLK_MODULE = 8,
@@ -1583,8 +1587,7 @@ struct BitcodeParser {
                 break;
             }
             case 20: // INST_LOAD
-            case 40: // INST_LOADATOMIC
-            {
+            case kInstLoadAtomic: {
                 uint32_t ptr = 0, ptr_ty = kInvalidId;
                 if (!decode_val_type_pair(ops, oi, ptr, ptr_ty)) {
                     err = "malformed INST_LOAD";
@@ -1594,7 +1597,7 @@ struct BitcodeParser {
                 inst.op = InstOp::Load;
                 inst.operands.assign({ptr});
                 const size_t rem = ops.size() - oi;
-                const size_t expected_no_ty = (code == 40) ? 4u : 2u;
+                const size_t expected_no_ty = (code == kInstLoadAtomic) ? 4u : 2u;
                 if (rem > expected_no_ty) {
                     inst.type_id = static_cast<uint32_t>(ops[oi++]);
                 } else {
@@ -1607,7 +1610,7 @@ struct BitcodeParser {
                 if (oi < ops.size()) {
                     inst.is_volatile = (ops[oi++] != 0);
                 }
-                if (code == 40 && oi < ops.size()) {
+                if (code == kInstLoadAtomic && oi < ops.size()) {
                     inst.atomic_ordering = static_cast<uint32_t>(ops[oi++]);
                 }
                 emit_inst(std::move(inst), true, false);
@@ -1615,15 +1618,14 @@ struct BitcodeParser {
             }
             case 24: // INST_STORE_OLD
             case 44: // INST_STORE
-            case 41: // INST_STOREATOMIC_OLD
-            case 45: // INST_STOREATOMIC
-            {
+            case kInstStoreAtomicOld:
+            case kInstStoreAtomic: {
                 uint32_t ptr = 0, ptr_ty = kInvalidId, val = 0, val_ty = kInvalidId;
                 if (!decode_val_type_pair(ops, oi, ptr, ptr_ty)) {
                     err = "malformed INST_STORE ptr";
                     return false;
                 }
-                if (code == 44 || code == 45) {
+                if (code == 44 || code == kInstStoreAtomic) {
                     if (!decode_val_type_pair(ops, oi, val, val_ty)) {
                         err = "malformed INST_STORE val";
                         return false;
@@ -1643,7 +1645,7 @@ struct BitcodeParser {
                 if (oi < ops.size()) {
                     inst.is_volatile = (ops[oi++] != 0);
                 }
-                if ((code == 41 || code == 45) && oi < ops.size()) {
+                if ((code == kInstStoreAtomicOld || code == kInstStoreAtomic) && oi < ops.size()) {
                     inst.atomic_ordering = static_cast<uint32_t>(ops[oi++]);
                 }
                 emit_inst(std::move(inst), false, false);

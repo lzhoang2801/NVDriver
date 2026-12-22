@@ -267,17 +267,11 @@ void AirToNirConverter::populate_entry_args() {
                 const uint32_t clamped = std::min<uint32_t>(pa.align, 16u);
                 ptr_known_align[vid] = std::max(ptr_known_align[vid], clamped);
             }
-            // Allow ACCESS_CAN_REORDER / LDG.CONSTANT only for constant-space buffers, zero-write kernels,
-            // explicit noalias+unwritten params, or unwritten params whose reads strictly precede all global writes.
-            bool is_ro_seed = (ptr_addrspace[vid] == kAddrSpaceConstant) || zero_global_writes;
-            if (!is_ro_seed) {
-                std::unordered_set<uint64_t> active_pairs;
-                if (!fn_param_may_be_written_or_escape(fn, vid, active_pairs, 0) &&
-                    (pa.is_noalias || fn_param_reads_precede_all_global_writes(fn, vid, entry_aspaces))) {
-                    is_ro_seed = true;
-                }
-            }
-            if (is_ro_seed) {
+            // A later write through another binding can alias a load moved by NIR or NAK.
+            std::unordered_set<uint64_t> active_pairs;
+            if (ptr_addrspace[vid] == kAddrSpaceConstant ||
+                zero_global_writes ||
+                (pa.is_noalias && !fn_param_may_be_written_or_escape(fn, vid, active_pairs, 0))) {
                 readonly_ptrs.insert(vid);
             }
             {

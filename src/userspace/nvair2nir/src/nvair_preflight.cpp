@@ -211,9 +211,14 @@ static bool validate_alu_instr(const nir_alu_instr *alu, std::string &out_err) {
             return false;
         }
     }
+    const bool word_op = alu->op == nir_op_prmt_nv || alu->op == nir_op_shfr || alu->op == nir_op_urol;
     const unsigned nsrcs = op_info.num_inputs;
     for (unsigned i = 0u; i < nsrcs; ++i) {
         if (!validate_src_shape(alu->src[i].src, out_err)) {
+            return false;
+        }
+        if (word_op && (alu->def.bit_size != 32 || alu->src[i].src.ssa->bit_size != 32)) {
+            out_err = "NAK pre-flight: expected 32-bit permute or funnel operands";
             return false;
         }
         if (nir_alu_type_get_base_type(op_info.input_types[i]) == nir_type_float) {

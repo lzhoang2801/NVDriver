@@ -57,7 +57,7 @@ struct NVMTLRenderPass {
     std::vector<SampleAttachment> samples;
 
     static std::unique_ptr<NVMTLRenderPass> prepare(NVMTLCommandBuffer *cmdBuf, MTLRenderPassDescriptor *descriptor);
-    bool begin(NVMTLCommandBuffer *cmdBuf);
+    bool begin(NVMTLCommandBuffer *cmdBuf, bool parallel);
     bool planStores(const NVMTLDeviceInfo *dev, NVMTLRenderPassDesc &resolves) const;
 };
 

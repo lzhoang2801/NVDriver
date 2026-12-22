@@ -362,7 +362,10 @@ nir_def *emit_load_global(nir_builder *b,
     nir_intrinsic_instr *intrin = nir_intrinsic_instr_create(b->shader, op);
     intrin->num_components = static_cast<uint8_t>(comps);
     intrin->src[0] = nir_src_for_ssa(addr);
-    nir_intrinsic_set_align_mul(intrin, is_bool ? 1u : effective_access_align(comps, mem_bits, align));
+    const bool triple = comps == 3 && bit_size >= 16 && !is_coherent && !is_volatile;
+    const auto load_align = triple ? std::min(normalize_align_mul(align, mem_bits), 2 * mem_bits / CHAR_BIT)
+                                   : effective_access_align(comps, mem_bits, align);
+    nir_intrinsic_set_align_mul(intrin, is_bool ? 1u : load_align);
     nir_intrinsic_set_align_offset(intrin, 0);
     unsigned acc = 0u;
     if (use_const) {
@@ -380,6 +383,8 @@ nir_def *emit_load_global(nir_builder *b,
     }
     nir_def_init(&intrin->instr, &intrin->def, comps, mem_bits);
     nir_builder_instr_insert(b, &intrin->instr);
+    if (is_coherent || is_volatile)
+        nir_use(b, &intrin->def);
     return is_bool ? nir_ine_imm(b, &intrin->def, 0) : &intrin->def;
 }
 
@@ -392,8 +397,17 @@ void emit_store_global(
     intrin->src[0] = nir_src_for_ssa(mval);
     intrin->src[1] = nir_src_for_ssa(addr);
     nir_intrinsic_set_write_mask(intrin, (1u << mval->num_components) - 1u);
-    nir_intrinsic_set_align_mul(intrin,
-                                is_bool ? 1u : effective_access_align(mval->num_components, mval->bit_size, align));
+    unsigned store_align = effective_access_align(mval->num_components, mval->bit_size, align);
+    if (mval->num_components == 3 &&
+        !is_coherent &&
+        !is_volatile &&
+        nir_def_instr(mval)->type == nir_instr_type_intrinsic) {
+        auto *src = nir_def_as_intrinsic(mval);
+        if (src->intrinsic == nir_intrinsic_load_global || src->intrinsic == nir_intrinsic_load_global_constant)
+            store_align =
+                std::max(store_align, std::min(normalize_align_mul(align, mval->bit_size), nir_intrinsic_align(src)));
+    }
+    nir_intrinsic_set_align_mul(intrin, is_bool ? 1u : store_align);
     nir_intrinsic_set_align_offset(intrin, 0);
     unsigned acc = 0u;
     if (is_coherent || is_volatile) {
@@ -423,6 +437,8 @@ nir_def *emit_load_shared(
     }
     nir_def_init(&intrin->instr, &intrin->def, comps, mem_bits);
     nir_builder_instr_insert(b, &intrin->instr);
+    if (is_volatile)
+        nir_use(b, &intrin->def);
     return is_bool ? nir_ine_imm(b, &intrin->def, 0) : &intrin->def;
 }
 
@@ -789,7 +805,9 @@ void AirToNirConverter::emit_mem_copy_loop(uint32_t dst_aspace,
                                            bool src_is_ro,
                                            bool src_is_hw_cbuf,
                                            uint8_t src_cbuf_bank,
-                                           uint32_t total_bytes) {
+                                           uint32_t total_bytes,
+                                           bool src_volatile,
+                                           bool dst_volatile) {
     if (total_bytes == 0u) {
         return;
     }
@@ -805,20 +823,20 @@ void AirToNirConverter::emit_mem_copy_loop(uint32_t dst_aspace,
         if (src_aspace == kAddrSpaceObjectPayload)
             return emit_load_task_payload(&b, 1, lbits, a, la);
         if (src_aspace == kAddrSpaceThreadgroup)
-            return emit_load_shared(&b, 1, lbits, a, la);
+            return emit_load_shared(&b, 1, lbits, a, la, src_volatile);
         if (src_aspace == kAddrSpacePrivate)
             return emit_load_scratch(&b, 1, lbits, a, la);
-        return emit_load_global(&b, 1, lbits, a, la, src_is_ro);
+        return emit_load_global(&b, 1, lbits, a, la, src_is_ro, false, src_volatile);
     };
     auto do_store = [&](nir_def *v, nir_def *a, uint32_t sa) {
         if (dst_aspace == kAddrSpaceObjectPayload)
             emit_store_task_payload(&b, v, a, sa);
         else if (dst_aspace == kAddrSpaceThreadgroup)
-            emit_store_shared(&b, v, a, sa);
+            emit_store_shared(&b, v, a, sa, dst_volatile);
         else if (dst_aspace == kAddrSpacePrivate)
             emit_store_scratch(&b, v, a, sa);
         else
-            emit_store_global(&b, v, a, sa);
+            emit_store_global(&b, v, a, sa, false, dst_volatile);
     };
     if (main_bytes > 0u) {
         nir_variable *iv = nir_local_variable_create(b.impl, glsl_uint_type(), "agg_cp_i");
@@ -2686,6 +2704,11 @@ void AirToNirConverter::lower_instruction(const AirInst &inst) {
             break;
         }
         if (is_aggregate_type(mod, inst.type_id)) {
+            if (is_atomic_ld) {
+                fatal_status = NVAIR_ERR_UNSUPPORTED_IR;
+                err = "Atomic aggregate access cannot be split";
+                return;
+            }
             auto ap = alloca_paths.find(ptr_vid);
             if (ap != alloca_paths.end()) {
                 nir_deref_instr *deref = materialize_alloca_deref(ap->second);
@@ -2720,7 +2743,8 @@ void AirToNirConverter::lower_instruction(const AirInst &inst) {
                                    is_ro,
                                    is_hw_cbuf,
                                    is_hw_cbuf ? hcit->second.bank : 0u,
-                                   sz);
+                                   sz,
+                                   is_vol);
                 oversized_agg_slots[inst.result_val] = OversizedAggSlot {soff, sz, inst.type_id};
                 break;
             }
@@ -2793,7 +2817,7 @@ void AirToNirConverter::lower_instruction(const AirInst &inst) {
             }
         }
         const uint32_t aspace = get_ptr_space(ptr_vid);
-        if (inst.atomic_ordering == 7u) {
+        if (inst.atomic_ordering == kSequentiallyConsistent) {
             emit_atomic_ordering_pre_barrier(inst.atomic_ordering, aspace);
         }
         nir_def *addr = get_val(ptr_vid);
@@ -2858,6 +2882,11 @@ void AirToNirConverter::lower_instruction(const AirInst &inst) {
         }
         const AirValue *sv = get_value(mod, &fn, inst.operands[1]);
         if (sv && is_aggregate_type(mod, sv->type_id)) {
+            if (is_atomic_st) {
+                fatal_status = NVAIR_ERR_UNSUPPORTED_IR;
+                err = "Atomic aggregate access cannot be split";
+                return;
+            }
             auto ap = alloca_paths.find(ptr_vid);
             if (ap != alloca_paths.end()) {
                 nir_deref_instr *deref = materialize_alloca_deref(ap->second);
@@ -2886,7 +2915,9 @@ void AirToNirConverter::lower_instruction(const AirInst &inst) {
                                    false,
                                    false,
                                    0u,
-                                   oit->second.byte_size);
+                                   oit->second.byte_size,
+                                   false,
+                                   is_vol);
                 break;
             }
             std::vector<uint32_t> leaf_tys;
@@ -2948,7 +2979,7 @@ void AirToNirConverter::lower_instruction(const AirInst &inst) {
         } else {
             emit_store_global(&b, val, coerce_bits(&b, addr, 64, false), align, is_atomic_st, is_vol);
         }
-        if (inst.atomic_ordering == 7u) {
+        if (inst.atomic_ordering == kSequentiallyConsistent) {
             emit_atomic_ordering_post_barrier(inst.atomic_ordering, aspace);
         }
         break;
@@ -3473,6 +3504,17 @@ static bool promote_constant_read(nir_builder *b, nir_intrinsic_instr *load, voi
 void FixedCbufReads::lower(nir_shader *nir, const NVAirReflection &refl) {
     if (refl.num_hw_cbufs >= NV_MAX_HW_CBUFS) {
         return;
+    }
+    // After inlining, a coherent or volatile use may share a root with an ordinary fixed read.
+    nir_foreach_block(block, nir_shader_get_entrypoint(nir)) {
+        nir_foreach_instr(ins, block) {
+            if (ins->type != nir_instr_type_intrinsic)
+                continue;
+            auto *op = nir_instr_as_intrinsic(ins);
+            if (op->intrinsic == nir_intrinsic_load_global &&
+                (nir_intrinsic_access(op) & (ACCESS_COHERENT | ACCESS_VOLATILE)))
+                return;
+        }
     }
     FixedReadState state {*this, refl.num_hw_cbufs, {}};
     bool seen[NV_ROOT_CBUF_MAX_BUFFERS] {};

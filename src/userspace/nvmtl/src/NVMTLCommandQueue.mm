@@ -726,6 +726,12 @@ struct NVMTLCommandGeneration {
     BOOL pbOverflowError;
     BOOL computePipelineError;
     NVMTLEncoderKind lastEncoderKind;
+    bool clearOnly;
+#ifdef DEBUG
+    bool captureTransitions;
+    uint32_t scopedTransitions;
+    uint32_t fullTransitions;
+#endif
     BOOL resourcesReleased;
     std::atomic<bool> countedInFlight;
     NSMutableArray *retainedObjects;
@@ -907,6 +913,9 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
 }
 
 - (NVMTLPushBuf *)ensurePushSpaceDwords:(size_t)needDwords {
+    // Any command after the pass header can introduce shader writes or explicit synchronization.
+    if (_generation->liveEncoder)
+        _generation->clearOnly = false;
     auto &pb = _generation->pb;
     if (!hasPushSpace(&pb, needDwords)) {
         [self flushPushBufferToGpfifoWithSync:NO];
@@ -1962,16 +1971,32 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
     return encoder;
 }
 
-- (BOOL)beginRenderEncodingWithDwords:(size_t)dwords {
+- (BOOL)beginRenderEncodingWithDwords:(size_t)dwords directClear:(BOOL)directClear {
     auto *pb = [self reserveEncoderSpace:dwords];
     if (!pb)
         return NO;
     if (_generation->hasEncodedWork) {
-        if (_generation->lastEncoderKind == NVMTLEncoderKind::Blit && !nvmtl_emit_copy_barrier(_nvDevice.hwInfo, pb))
+        const bool blit = _generation->lastEncoderKind == NVMTLEncoderKind::Blit;
+        if (blit && !nvmtl_emit_copy_barrier(_nvDevice.hwInfo, pb))
             return NO;
-        if (!nvmtl_emit_barrier(_nvDevice.hwInfo, pb))
+        const bool producer = blit ? !_generation->usedNonCopyEngine
+                                   : _generation->lastEncoderKind == NVMTLEncoderKind::Render && _generation->clearOnly;
+        // The reserved pass header invalidates the GR texture cache before clears and any late-bound draw.
+        const bool scoped = directClear &&
+                            producer &&
+                            _generation->fenceOps.empty() &&
+                            _generation->pendingGpfifo.empty() &&
+                            _generation->packets.empty();
+        if (!nvmtl_emit_render_transition(pb, scoped))
             return NO;
+#ifdef DEBUG
+        if (_generation->captureTransitions) {
+            _generation->scopedTransitions += scoped;
+            _generation->fullTransitions += !scoped;
+        }
+#endif
     }
+    _generation->clearOnly = directClear;
     _generation->computeHazardState.resetAll();
     _generation->hasEncodedWork = YES;
     _generation->usedNonCopyEngine = YES;
@@ -2187,6 +2212,7 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
 - (BOOL)closeVendorSegment {
     if (_generation->liveEncoder)
         _generation->pbOverflowError = YES;
+    _generation->clearOnly = false;
     [self flushPendingGpfifoToStorage];
     [self finishActiveSegmentWithStorage:resolveCmdBufStorage(self)];
     _generation->computeHazardState.resetAll();

@@ -728,6 +728,8 @@ bool nvmtl_emit_compute_cache_flush(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb
 
 bool nvmtl_emit_compute_barrier(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb);
 
+bool nvmtl_emit_compute_wfi(NVMTLPushBuf *pb);
+
 bool nvmtl_emit_compute_barrier_scoped(
     const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, bool flush_data, bool inv_data, bool inv_tex, bool inv_const);
 
@@ -850,6 +852,8 @@ bool nvmtl_emit_copy_texture(const NVMTLDeviceInfo *dev,
                              uint32_t width_px,
                              uint32_t height_px,
                              uint32_t depth_or_layers);
+
+bool nvmtl_emit_render_transition(NVMTLPushBuf *pb, bool pass_invalidates_texture);
 
 bool nvmtl_emit_barrier(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb);
 

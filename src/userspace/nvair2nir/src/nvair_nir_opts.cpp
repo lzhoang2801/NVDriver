@@ -8,6 +8,7 @@
 #include "air_nir_bridge.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cstdint>
 #include <cstring>
 #include <functional>
@@ -1483,6 +1484,67 @@ static bool strip_mine_loop(nir_shader *nir, nir_loop *loop) {
     return true;
 }
 
+unsigned nvair_opt_global_chunks(nir_shader *shader) {
+    nir_load_store_vectorize_options options {};
+    options.modes = nir_var_mem_global;
+    options.callback = [](unsigned mul,
+                          unsigned offset,
+                          unsigned bits,
+                          unsigned count,
+                          int64_t hole,
+                          nir_intrinsic_instr *low,
+                          nir_intrinsic_instr *high,
+                          void *) {
+        const unsigned bytes = count * (bits / CHAR_BIT);
+        return hole <= 0 &&
+               (count <= 4 || std::has_single_bit(count)) &&
+               bytes <= sizeof(uint32_t) * 4 &&
+               bytes <= nir_combined_align(mul, offset) &&
+               !((nir_intrinsic_access(low) | nir_intrinsic_access(high)) & (ACCESS_VOLATILE | ACCESS_COHERENT));
+    };
+    nir_opt_load_store_vectorize(shader, &options);
+
+    // The backend recovers alignment from address arithmetic. Freeze the selected widths before splitting.
+    unsigned triples = 0;
+    bool split = false;
+    nir_foreach_block(block, nir_shader_get_entrypoint(shader)) {
+        nir_foreach_instr(ins, block) {
+            if (ins->type != nir_instr_type_intrinsic)
+                continue;
+            auto *op = nir_instr_as_intrinsic(ins);
+            if (op->intrinsic != nir_intrinsic_load_global && op->intrinsic != nir_intrinsic_load_global_constant)
+                continue;
+            nir_intrinsic_set_access(op,
+                                     static_cast<gl_access_qualifier>(nir_intrinsic_access(op) | ACCESS_KEEP_SCALAR));
+            split |= !std::has_single_bit(unsigned(op->num_components));
+#ifdef DEBUG
+            triples += op->num_components == 3;
+#endif
+        }
+    }
+    if (split) {
+        nir_lower_mem_access_bit_sizes_options exact {};
+        exact.modes = static_cast<nir_variable_mode>(nir_var_mem_global | nir_var_mem_constant);
+        exact.callback = [](nir_intrinsic_op op,
+                            uint8_t bytes,
+                            uint8_t bits,
+                            uint32_t,
+                            uint32_t,
+                            bool,
+                            gl_access_qualifier,
+                            const void *) {
+            auto count = static_cast<uint8_t>(bytes * CHAR_BIT / bits);
+            if (op == nir_intrinsic_load_global || op == nir_intrinsic_load_global_constant)
+                count = std::bit_floor(count);
+            return nir_mem_access_size_align {count, bits, 1, nir_mem_access_shift_method_scalar};
+        };
+        nir_lower_mem_access_bit_sizes(shader, &exact);
+    }
+    return triples;
+}
+
+static constexpr auto kImmutableAccess = static_cast<gl_access_qualifier>(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+
 static bool pipeline_shared_reads(nir_shader *shader, nir_loop *loop) {
     auto *test = read_loop_exit(loop);
     if (!test)
@@ -1547,7 +1609,10 @@ static bool pipeline_shared_reads(nir_shader *shader, nir_loop *loop) {
                 shared.push_back(instr);
                 continue;
             case nir_intrinsic_load_global_nv:
-                if (barriers || nir_intrinsic_access(op) || op->def.num_components != 1 || op->def.bit_size != 32)
+                if (barriers ||
+                    (nir_intrinsic_access(op) && nir_intrinsic_access(op) != kImmutableAccess) ||
+                    op->def.num_components != 1 ||
+                    op->def.bit_size != 32)
                     return false;
                 ++loads;
                 break;
@@ -1796,7 +1861,7 @@ static bool is_tile_mask(nir_if *branch) {
     return false;
 }
 
-void nvair_opt_pipeline_tiles(nir_shader *shader) {
+bool nvair_opt_pipeline_tiles(nir_shader *shader) {
     auto *impl = nir_shader_get_entrypoint(shader);
     bool flatten = false;
     nir_foreach_loop(loop, impl) {
@@ -1812,7 +1877,59 @@ void nvair_opt_pipeline_tiles(nir_shader *shader) {
     }
     bool progress = false;
     nir_foreach_loop(loop, impl) { progress |= pipeline_shared_reads(shader, loop); }
-    nir_progress(progress, impl, nir_metadata_none);
+    return nir_progress(progress, impl, nir_metadata_none);
+}
+
+// Recognize the last byte of a naturally aligned word. NAK may add width - 1 in 32 bits.
+static nir_def *bounded_word(nir_builder &b, nir_def *addr, nir_def *condition, gl_access_qualifier access) {
+    constexpr unsigned width = sizeof(uint32_t);
+    auto *cmp = nir_def_as_alu_or_null(condition);
+    if (!cmp || (cmp->op != nir_op_ult && cmp->op != nir_op_uge))
+        return nullptr;
+    const bool inclusive = cmp->op == nir_op_uge;
+    auto &len = cmp->src[!inclusive];
+    auto &limit = cmp->src[inclusive];
+    if (len.src.ssa->bit_size != 32 || limit.src.ssa->num_components != 1)
+        return nullptr;
+    nir_def *base = addr, *offset = nullptr;
+    if (nir_src_is_const(limit.src) && nir_alu_src_as_uint(limit) == width - !inclusive) {
+        offset = nir_imm_int(&b, 0);
+    } else {
+        auto *last = nir_def_as_alu_or_null(limit.src.ssa);
+        auto *add = nir_def_as_alu_or_null(addr);
+        if (inclusive ||
+            !last ||
+            last->op != nir_op_iadd ||
+            last->src[1].src.ssa->num_components != 1 ||
+            !nir_src_is_const(last->src[1].src) ||
+            nir_alu_src_as_uint(last->src[1]) != width - 1 ||
+            !add ||
+            add->op != nir_op_iadd ||
+            add->src[0].src.ssa->num_components != 1 ||
+            add->src[1].src.ssa->num_components != 1)
+            return nullptr;
+        offset = last->src[0].src.ssa;
+        auto *wide = nir_def_as_alu_or_null(add->src[1].src.ssa);
+        unsigned remainder;
+        if (!wide ||
+            wide->op != nir_op_u2u64 ||
+            wide->src[0].src.ssa != offset ||
+            offset->num_components != 1 ||
+            !nir_mod_analysis(nir_get_scalar(offset, 0), nir_type_uint32, width, &remainder) ||
+            remainder)
+            return nullptr;
+        base = add->src[0].src.ssa;
+    }
+    auto *length = nir_channel(&b, len.src.ssa, len.swizzle[0]);
+    if (access == kImmutableAccess) {
+        _nir_load_global_constant_bounded_indices idx {};
+        idx.access = access;
+        idx.align_mul = width;
+        return _nir_build_load_global_constant_bounded(&b, 1, 32, base, offset, length, idx);
+    }
+    _nir_load_global_bounded_indices idx {};
+    idx.align_mul = width;
+    return _nir_build_load_global_bounded(&b, 1, 32, base, offset, length, idx);
 }
 
 static bool predicate_zero_load(nir_builder &b, nir_if *branch, const uint32_t *cbuf_bytes) {
@@ -1836,12 +1953,23 @@ static bool predicate_zero_load(nir_builder &b, nir_if *branch, const uint32_t *
     }
     auto *load = nir_src_as_intrinsic(nir_phi_get_src_from_block(phi, then_block)->src);
     if (!load ||
-        load->intrinsic != nir_intrinsic_load_global ||
+        !((load->intrinsic == nir_intrinsic_load_global && !nir_intrinsic_access(load)) ||
+          (load->intrinsic == nir_intrinsic_load_global_constant && nir_intrinsic_access(load) == kImmutableAccess)) ||
         &load->instr != nir_block_last_instr(then_block) ||
-        nir_intrinsic_access(load) ||
         nir_intrinsic_align(load) < 4u ||
         load->src[0].ssa->bit_size != 64)
         return false;
+    // Mesa's store vectorizer cannot see bounded or predicated reads. A mutable read needs a write-free prefix.
+    if (load->intrinsic == nir_intrinsic_load_global) {
+        auto *entry = nir_start_block(b.impl);
+        if (nir_cf_node_prev(&branch->cf_node) != &entry->cf_node)
+            return false;
+        nir_foreach_instr(ins, entry) {
+            if (ins->type == nir_instr_type_intrinsic &&
+                !(nir_intrinsic_infos[nir_instr_as_intrinsic(ins)->intrinsic].flags & NIR_INTRINSIC_CAN_ELIMINATE))
+                return false;
+        }
+    }
     // Only address arithmetic and fixed reads within already bound constant buffers can run on inactive lanes.
     nir_foreach_instr(ins, then_block) {
         if (ins == &load->instr || ins->type == nir_instr_type_load_const || ins->type == nir_instr_type_alu)
@@ -1868,11 +1996,19 @@ static bool predicate_zero_load(nir_builder &b, nir_if *branch, const uint32_t *
     }
     // The LDG predicate suppresses the memory access and returns all-zero bits when false.
     b.cursor = nir_before_cf_node(&branch->cf_node);
-    _nir_load_global_nv_indices idx {};
-    idx.align_mul = nir_intrinsic_align_mul(load);
-    idx.align_offset = nir_intrinsic_align_offset(load);
-    auto *val =
-        _nir_build_load_global_nv(&b, 1, 32, load->src[0].ssa, nir_imm_int64(&b, 0), branch->condition.ssa, idx);
+    auto *addr = load->src[0].ssa;
+    const auto access = nir_intrinsic_access(load);
+    // Keep loop predicates explicit so read-ahead can mask the final iteration.
+    auto *val = branch->cf_node.parent->type == nir_cf_node_function
+                    ? bounded_word(b, addr, branch->condition.ssa, access)
+                    : nullptr;
+    if (!val) {
+        _nir_load_global_nv_indices idx {};
+        idx.access = access;
+        idx.align_mul = nir_intrinsic_align_mul(load);
+        idx.align_offset = nir_intrinsic_align_offset(load);
+        val = _nir_build_load_global_nv(&b, 1, 32, addr, nir_imm_int64(&b, 0), branch->condition.ssa, idx);
+    }
     nir_def_replace(&phi->def, val);
     nir_cf_node_remove(&branch->cf_node);
     return true;
@@ -1897,7 +2033,10 @@ void nvair_opt_predicate_zero_loads(nir_shader *shader, const NVAirReflection &r
             progress = true;
         }
     }
-    nir_progress(progress, impl, nir_metadata_none);
+    if (nir_progress(progress, impl, nir_metadata_none)) {
+        nir_opt_cse(shader);
+        nir_opt_dce(shader);
+    }
 }
 
 void nvair_opt_strip_mine_loops(nir_shader *nir) {

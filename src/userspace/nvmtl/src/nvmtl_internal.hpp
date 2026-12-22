@@ -152,12 +152,20 @@ struct NVMTLComputeHazardState {
     bool anyUnknownWrite = false;
     bool wroteAnyTex = false;
     bool dirtyConstUnknown = false;
+    bool needsVisibility = false;
+#ifdef DEBUG
+    bool captureBarriers = false;
+    uint32_t executionWaits = 0;
+    uint32_t visibilityFlushes = 0;
+    uint32_t constantInvalidations = 0;
+#endif
 
     void resetAfterBarrier(bool invalidatedConst) {
         writtenBufRanges.clear();
         readBufRanges.clear();
         writtenTexRanges.clear();
         readTexRanges.clear();
+        needsVisibility = false;
         hasDispatched = false;
         anyUnknownWrite = false;
         wroteAnyTex = false;
@@ -1058,7 +1066,7 @@ template <class T> static bool appendCommandRecord(std::vector<T> &records, T va
                           length:(uint64_t)length;
 - (NVMTLGpuSlabAlloc)allocTransientBytes:(size_t)size align:(size_t)align;
 
-- (BOOL)beginRenderEncodingWithDwords:(size_t)dwords;
+- (BOOL)beginRenderEncodingWithDwords:(size_t)dwords directClear:(BOOL)directClear;
 - (BOOL)beginComputeEncodingWithDispatchType:(MTLDispatchType)dispatchType dwords:(size_t)dwords;
 - (BOOL)beginBlitEncodingWithDwords:(size_t)dwords;
 - (nullable id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:

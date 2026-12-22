@@ -234,7 +234,7 @@ std::unique_ptr<NVMTLRenderPass> NVMTLRenderPass::prepare(NVMTLCommandBuffer *cm
     return pass;
 }
 
-bool NVMTLRenderPass::begin(NVMTLCommandBuffer *cmdBuf) {
+bool NVMTLRenderPass::begin(NVMTLCommandBuffer *cmdBuf, bool parallel) {
     static constexpr size_t kPassDwords = 312u;
     static constexpr size_t kColorTargetDwords = 24u;
     static constexpr size_t kDepthStencilAspects = 2u;
@@ -256,7 +256,24 @@ bool NVMTLRenderPass::begin(NVMTLCommandBuffer *cmdBuf) {
 
     for (const auto &sample : samples)
         [cmdBuf trackResource:sample.buffer access:kNVMTLResAccessWrite];
-    if (![cmdBuf beginRenderEncodingWithDwords:needDw + timestampDw])
+    auto *target = color[0].texture;
+    const bool directClear = !parallel &&
+                             hw.color_count == 1 &&
+                             target &&
+                             !depth.texture &&
+                             !stencil.texture &&
+                             hw.color[0].load_action == NVMTL_LOAD_CLEAR &&
+                             color[0].store == MTLStoreActionStore &&
+                             !color[0].resolve.texture &&
+                             !visibilityBuffer &&
+                             samples.empty() &&
+                             target.sampleCount == 1 &&
+                             target.rootTexture == target &&
+                             !target.backingBuffer &&
+                             !target.parentHeap &&
+                             !target.surfaceRef &&
+                             target.storageMode == MTLStorageModePrivate;
+    if (![cmdBuf beginRenderEncodingWithDwords:needDw + timestampDw directClear:directClear])
         return false;
     const NVMTLDeviceInfo *dev = cmdBuf.nvDevice.hwInfo;
     if (!nvmtl_emit_render_pass_begin(dev, [cmdBuf ensurePushSpaceDwords:needDw], &hw))

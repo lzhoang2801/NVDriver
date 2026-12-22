@@ -484,8 +484,7 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
                                       uint32_t slot,
                                       uint32_t required,
                                       Allocate allocate,
-                                      bool &didCopy,
-                                      bool requireCopy = false) {
+                                      bool &didCopy) {
     const uint64_t va = slot < NV_ROOT_CBUF_MAX_BUFFERS ? root.buffers[slot] : 0ull;
     const uint32_t len = slot < NV_ROOT_CBUF_MAX_BUFFERS ? root.buffer_sizes[slot] : 0u;
     if (va && len) {
@@ -500,11 +499,7 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
         const uint32_t copyBytes = len < bounded ? len : bounded;
         const uint32_t allocBytes = (bounded + kNVMTLSlabMask) & ~kNVMTLSlabMask;
         NVMTLGpuSlabAlloc tmp = allocate(allocBytes);
-        if (tmp.valid &&
-            tmp.gpuVa &&
-            (!requireCopy || tmp.size >= allocBytes) &&
-            pb &&
-            (tmp.cpuPtr || allocBytes == copyBytes)) {
+        if (tmp.valid && tmp.gpuVa && tmp.size >= allocBytes && pb && (tmp.cpuPtr || allocBytes == copyBytes)) {
             if (allocBytes > copyBytes) {
                 memset(static_cast<uint8_t *>(tmp.cpuPtr) + copyBytes, 0, allocBytes - copyBytes);
             }
@@ -513,8 +508,7 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
                 return {tmp.gpuVa, allocBytes};
             }
         }
-        if (requireCopy)
-            return {};
+        return {};
     }
     const uint32_t size = required >= kNVMTLPageBytes ? kNVMTLPageBytes : (required + kNVMTLSlabMask) & ~kNVMTLSlabMask;
     return {dev.zeroPageGpuVa, size ? size : kNVMTLSlabAlignment};
@@ -992,7 +986,7 @@ struct NVMTLDispatchPlan {
     _nvDevice = commandBuffer.nvDevice;
     _isDetached = NO;
 
-    if (!pass->begin(_cmdBuf)) {
+    if (!pass->begin(_cmdBuf, false)) {
         [_cmdBuf markPushBufferError];
         [super endEncoding];
         return nil;
@@ -1129,7 +1123,7 @@ struct NVMTLDispatchPlan {
     auto allocate = [&](uint32_t bytes) { return [self allocTempBytes:bytes align:kNVMTLSlabAlignment]; };
     for (uint32_t k = 0u; k < n; ++k) {
         bindings[k] =
-            resolveHwCbuf(_nvDevice, pb, *rootCbuf, hwCbufs->slots[k], hwCbufs->max_bytes[k], allocate, didCopy, true);
+            resolveHwCbuf(_nvDevice, pb, *rootCbuf, hwCbufs->slots[k], hwCbufs->max_bytes[k], allocate, didCopy);
         if (!bindings[k].va)
             return false;
     }
@@ -3418,7 +3412,7 @@ struct NVMTLDispatchPlan {
     _cmdBuf = commandBuffer;
     _nvDevice = commandBuffer.nvDevice;
     _subEncoders = [[NSMutableArray alloc] initWithCapacity:4];
-    if (!pass->begin(_cmdBuf)) {
+    if (!pass->begin(_cmdBuf, true)) {
         [_cmdBuf markPushBufferError];
         [super endEncoding];
         return nil;
@@ -3636,10 +3630,6 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
     return _dispatchType;
 }
 
-- (void)resetHazardTracking {
-    [_cmdBuf resetComputeHazardState];
-}
-
 - (nullable instancetype)initWithCommandBuffer:(NVMTLCommandBuffer *)commandBuffer
                                   dispatchType:(MTLDispatchType)dispatchType
                                     descriptor:(nullable MTLComputePassDescriptor *)descriptor {
@@ -3782,26 +3772,27 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
     _cbuf.buffer_sizes[index] = static_cast<uint32_t>(length);
 }
 
-- (void)populateHwCbufsOnQmd:(NVAirQmdDesc *)qd forResult:(const NVAirShaderResult *)res pushBuf:(NVMTLPushBuf *)pb {
-    if (!qd || !res || res->reflection.num_hw_cbufs == 0u) {
-        return;
-    }
-    const uint32_t n = res->reflection.num_hw_cbufs > NV_MAX_HW_CBUFS ? NV_MAX_HW_CBUFS : res->reflection.num_hw_cbufs;
+- (BOOL)populateHwCbufsOnQmd:(NVAirQmdDesc *)qd forResult:(const NVAirShaderResult *)res pushBuf:(NVMTLPushBuf *)pb {
+    const uint32_t n = res->reflection.num_hw_cbufs;
+    if (n > NV_MAX_HW_CBUFS || qd->num_cbufs > std::size(qd->cbufs) - n)
+        return NO;
     bool didCopy = false;
     auto allocate = [&](uint32_t bytes) { return [_cmdBuf allocTransientBytes:bytes align:kNVMTLSlabAlignment]; };
-    for (uint32_t k = 0u; k < n && qd->num_cbufs < 8u; ++k) {
+    for (uint32_t k = 0u; k < n; ++k) {
         const uint32_t slot = res->reflection.hw_cbuf_slots[k];
         const uint32_t req = res->reflection.hw_cbuf_max_bytes[k];
-        const NVMTLCbufBinding binding = resolveHwCbuf(_nvDevice, pb, _cbuf, slot, req, allocate, didCopy);
-        const uint32_t dstIdx = qd->num_cbufs++;
-        qd->cbufs[dstIdx].index = 1u + k;
-        qd->cbufs[dstIdx].size = binding.size;
-        qd->cbufs[dstIdx].addr = binding.va;
+        if (slot >= NV_ROOT_CBUF_MAX_BUFFERS || req > NV_HW_CBUF_MAX_BYTES)
+            return NO;
+        const auto binding = resolveHwCbuf(_nvDevice, pb, _cbuf, slot, req, allocate, didCopy);
+        if (!binding.va || !binding.size)
+            return NO;
+        auto &dst = qd->cbufs[qd->num_cbufs++];
+        dst.index = 1u + k;
+        dst.size = binding.size;
+        dst.addr = binding.va;
     }
-    if (didCopy && pb) {
-        nvmtl_emit_copy_barrier(_nvDevice.hwInfo, pb);
-        nvmtl_emit_compute_barrier_scoped(_nvDevice.hwInfo, pb, false, false, false, true);
-    }
+    return !didCopy || (nvmtl_emit_copy_barrier(_nvDevice.hwInfo, pb) &&
+                        nvmtl_emit_compute_barrier_scoped(_nvDevice.hwInfo, pb, false, false, false, true));
 }
 
 - (void)setTexture:(nullable id<MTLTexture>)texture atIndex:(NSUInteger)index {
@@ -3939,6 +3930,7 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
     uint32_t nCurWriteTexs = 0u;
     // Fail closed when bindings are absent, explicit tracking overflowed, or indirect argument buffers may alias.
     bool thisUnknownWrite = incomplete || _explicitUnknownWrite;
+    bool needsVisibility = _dispatchType != MTLDispatchTypeSerial || _hasExplicitRanges || res->reflection.num_hw_cbufs;
     bool thisWroteTex = !_explicitWriteTexRanges.empty();
     uint64_t storageMask[2] {};
 
@@ -3954,7 +3946,10 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
         [_cmdBuf trackResource:buf access:acc];
         uint64_t va = _cbuf.buffers[i];
         uint64_t sz = _cbuf.buffer_sizes[i];
-        if (va != 0u && sz > 0u) {
+        if (!va || !sz || sz > UINT64_MAX - va || _csBufLen[i] > UINT32_MAX) {
+            thisUnknownWrite = true;
+        } else {
+            needsVisibility |= buf.storageMode != MTLStorageModePrivate;
             NVMTLVaRange r {va, va + sz};
             if (acc & kNVMTLResAccessWrite)
                 curWriteBufs[nCurWriteBufs++] = r;
@@ -3972,6 +3967,7 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
             if (!tex) {
                 continue;
             }
+            needsVisibility = true;
             const uint32_t acc = incomplete ? kNVMTLResAccessReadWrite : summary->texAcc[i];
             [_cmdBuf trackResource:tex access:acc];
             if ([tex isKindOfClass:sClsTex]) {
@@ -3982,7 +3978,9 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
                     storageMask[word] |= uint64_t {1} << bit;
                 uint64_t va = nvTex.textureGpuVa;
                 uint64_t sz = (layout && layout->size_bytes > 0u) ? layout->size_bytes : kNVMTLPageBytes;
-                if (va != 0u) {
+                if (!va || !layout || !layout->size_bytes || sz > UINT64_MAX - va) {
+                    thisUnknownWrite = true;
+                } else {
                     NVMTLVaRange r {va, va + sz};
                     if (acc & kNVMTLResAccessWrite) {
                         curWriteTexs[nCurWriteTexs++] = r;
@@ -3992,7 +3990,7 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
                         curReadTexs[nCurReadTexs++] = r;
                     }
                 }
-            } else if (acc & kNVMTLResAccessWrite) {
+            } else {
                 thisUnknownWrite = true;
                 thisWroteTex = true;
             }
@@ -4067,6 +4065,10 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
         if (eff > NV_HW_CBUF_MAX_BYTES) {
             eff = NV_HW_CBUF_MAX_BYTES;
         }
+        if (eff > UINT64_MAX - va) {
+            thisUnknownWrite = true;
+            continue;
+        }
         curHwCbufs[nCurHwCbufs++] = NVMTLVaRange {va, va + static_cast<uint64_t>(eff)};
     }
 
@@ -4074,10 +4076,10 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
     [_cmdBuf recordSlmForBytesPerLane:res->slm_size crsBytesPerWarp:res->crs_size];
     const bool hwCbufDirty =
         (nCurHwCbufs > 0u) && (hz->dirtyConstUnknown || hz->dirtyConstBufRanges.overlapsSpan(curHwCbufs, nCurHwCbufs));
+    bool wait = false, flush = false, invTex = false, invConst = hwCbufDirty;
     if (hz->hasDispatched && _dispatchType == MTLDispatchTypeSerial) {
         bool bufHazard = hz->writtenBufRanges.overlapsSpan(curReadBufs, nCurReadBufs) ||
                          hz->writtenBufRanges.overlapsSpan(curWriteBufs, nCurWriteBufs) ||
-                         hz->readBufRanges.overlapsSpan(curWriteBufs, nCurWriteBufs) ||
                          hz->writtenBufRanges.overlapsSpan(curHwCbufs, nCurHwCbufs);
         bool texHazard = hz->writtenTexRanges.overlapsSpan(curReadTexs, nCurReadTexs) ||
                          hz->writtenTexRanges.overlapsSpan(curWriteTexs, nCurWriteTexs) ||
@@ -4106,21 +4108,22 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
                           hz->writtenTexRanges.overlapsSet(_explicitWriteBufRanges) ||
                           hz->readTexRanges.overlapsSet(_explicitWriteBufRanges);
         }
-        bool needBarrier = hz->anyUnknownWrite || thisUnknownWrite || bufHazard || texHazard || crossHazard;
-        if (needBarrier) {
-            bool invTex = texHazard || crossHazard || hz->wroteAnyTex || hz->anyUnknownWrite || thisUnknownWrite;
-            bool invConst = hwCbufDirty || hz->anyUnknownWrite || thisUnknownWrite;
-            nvmtl_emit_compute_barrier_scoped(_nvDevice.hwInfo, pb, true, true, invTex, invConst);
-            hz->resetAfterBarrier(invConst);
-        } else if (hwCbufDirty) {
-            nvmtl_emit_compute_barrier_scoped(_nvDevice.hwInfo, pb, false, false, false, true);
-            hz->dirtyConstBufRanges.clear();
-            hz->dirtyConstUnknown = false;
-        }
-    } else if (hwCbufDirty) {
-        nvmtl_emit_compute_barrier_scoped(_nvDevice.hwInfo, pb, false, false, false, true);
-        hz->dirtyConstBufRanges.clear();
-        hz->dirtyConstUnknown = false;
+        const bool war = hz->readBufRanges.overlapsSpan(curWriteBufs, nCurWriteBufs);
+        const bool unknown = hz->anyUnknownWrite || thisUnknownWrite;
+        flush = unknown ||
+                bufHazard ||
+                texHazard ||
+                crossHazard ||
+                (war && (hz->needsVisibility || needsVisibility || hwCbufDirty || hz->dirtyConstUnknown));
+        wait = war && !flush;
+        invTex = flush && (texHazard || crossHazard || hz->wroteAnyTex || unknown);
+        invConst |= unknown;
+    }
+    if ((wait && !nvmtl_emit_compute_wfi(pb)) ||
+        ((flush || invConst) &&
+         !nvmtl_emit_compute_barrier_scoped(_nvDevice.hwInfo, pb, flush, flush, invTex, invConst))) {
+        [_cmdBuf markComputePipelineError];
+        return;
     }
 
     NVAirQmdDesc qd {};
@@ -4129,7 +4132,10 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
     qd.num_cbufs = 1u;
     qd.cbufs[0].index = NV_ROOT_CBUF_INDEX;
     qd.cbufs[0].size = NV_ROOT_CBUF_TOTAL_SIZE;
-    [self populateHwCbufsOnQmd:&qd forResult:res pushBuf:pb];
+    if (![self populateHwCbufsOnQmd:&qd forResult:res pushBuf:pb]) {
+        [_cmdBuf markComputePipelineError];
+        return;
+    }
 
     root.rodata_va = slice.rodataGpuVa;
     // Prepare every immutable root and QMD before publishing any part of the logical dispatch.
@@ -4149,6 +4155,24 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
             return;
         }
     }
+    if (flush) {
+        hz->resetAfterBarrier(invConst);
+    } else if (wait) {
+        // WFI retires readers, but earlier writes still require a visibility barrier.
+        hz->readBufRanges.clear();
+        hz->readTexRanges.clear();
+    } else if (invConst) {
+        hz->dirtyConstBufRanges.clear();
+        hz->dirtyConstUnknown = false;
+    }
+#ifdef DEBUG
+    if (hz->captureBarriers) {
+        hz->executionWaits += wait;
+        hz->visibilityFlushes += flush;
+        hz->constantInvalidations += invConst;
+    }
+#endif
+    hz->needsVisibility |= needsVisibility;
     hz->hasDispatched = true;
 
     auto appendRangesBounded = [](NVMTLRangeSet &dst, const NVMTLVaRange *src, uint32_t n, bool &overflowFlag) {
@@ -4332,9 +4356,10 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
     NVMTLComputeHazardState *hz = [_cmdBuf computeHazardState];
     [_cmdBuf recordSlmForBytesPerLane:reqSlm crsBytesPerWarp:reqCrs];
     NVMTLPushBuf *pb = [_cmdBuf ensurePushSpaceDwords:(res->reflection.num_hw_cbufs > 0u) ? 192u : 64u];
-    if (hz->hasDispatched && _dispatchType == MTLDispatchTypeSerial) {
-        nvmtl_emit_compute_barrier(_nvDevice.hwInfo, pb);
-        [self resetHazardTracking];
+    const bool flush = hz->hasDispatched && _dispatchType == MTLDispatchTypeSerial;
+    if (!pb || (flush && !nvmtl_emit_compute_barrier(_nvDevice.hwInfo, pb))) {
+        [_cmdBuf markComputePipelineError];
+        return;
     }
 
     NVAirQmdDesc targetQd {};
@@ -4350,8 +4375,8 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
     targetQd.cbufs[0].index = NV_ROOT_CBUF_INDEX;
     targetQd.cbufs[0].size = NV_ROOT_CBUF_TOTAL_SIZE;
     targetQd.cbufs[0].addr = targetCbSlab.gpuVa;
-    [self populateHwCbufsOnQmd:&targetQd forResult:res pushBuf:pb];
-    if (nvair_fill_qmd(_nvDevice.airCompiler, res, &targetQd, targetQmdSlab.cpuPtr, qmdBytes) != NVAIR_OK) {
+    if (![self populateHwCbufsOnQmd:&targetQd forResult:res pushBuf:pb] ||
+        nvair_fill_qmd(_nvDevice.airCompiler, res, &targetQd, targetQmdSlab.cpuPtr, qmdBytes) != NVAIR_OK) {
         [_cmdBuf markComputePipelineError];
         return;
     }
@@ -4393,9 +4418,16 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
         return;
     }
 
-    nvmtl_emit_compute_dispatch(_nvDevice.hwInfo, pb, prepQmdSlab.gpuVa);
-    nvmtl_emit_indirect_push_barrier(_nvDevice.hwInfo, pb);
+    if (!nvmtl_emit_compute_dispatch(_nvDevice.hwInfo, pb, prepQmdSlab.gpuVa) ||
+        !nvmtl_emit_indirect_push_barrier(_nvDevice.hwInfo, pb)) {
+        [_cmdBuf markComputePipelineError];
+        return;
+    }
     [_cmdBuf appendIndirectPushGpuVa:outPushSlab.gpuVa dwordCount:4u syncWait:YES];
+    if (![_cmdBuf canCreateEncoder])
+        return;
+    if (flush)
+        hz->resetAll();
     hz->hasDispatched = true;
     hz->anyUnknownWrite = true;
     hz->dirtyConstUnknown = true;
@@ -4579,13 +4611,21 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
     NVMTLComputeHazardState *hz = [_cmdBuf computeHazardState];
     [_cmdBuf recordSlmForBytesPerLane:prepRes->slm_size crsBytesPerWarp:prepRes->crs_size];
     NVMTLPushBuf *pb = [_cmdBuf ensurePushSpaceDwords:40u];
-    if (hz->hasDispatched && _dispatchType == MTLDispatchTypeSerial) {
-        nvmtl_emit_compute_barrier(_nvDevice.hwInfo, pb);
-        [self resetHazardTracking];
+    const bool flush = hz->hasDispatched && _dispatchType == MTLDispatchTypeSerial;
+    if (!pb || (flush && !nvmtl_emit_compute_barrier(_nvDevice.hwInfo, pb))) {
+        [_cmdBuf markComputePipelineError];
+        return;
     }
-    nvmtl_emit_compute_dispatch(_nvDevice.hwInfo, pb, prepQmdSlab.gpuVa);
-    nvmtl_emit_indirect_push_barrier(_nvDevice.hwInfo, pb);
+    if (!nvmtl_emit_compute_dispatch(_nvDevice.hwInfo, pb, prepQmdSlab.gpuVa) ||
+        !nvmtl_emit_indirect_push_barrier(_nvDevice.hwInfo, pb)) {
+        [_cmdBuf markComputePipelineError];
+        return;
+    }
     [_cmdBuf appendIndirectPushGpuVa:outPushSlab.gpuVa dwordCount:static_cast<uint32_t>(totalPushDwords) syncWait:YES];
+    if (![_cmdBuf canCreateEncoder])
+        return;
+    if (flush)
+        hz->resetAll();
     hz->hasDispatched = true;
     hz->anyUnknownWrite = true;
     hz->dirtyConstUnknown = true;
@@ -4690,8 +4730,11 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
 
 - (void)memoryBarrierWithScope:(MTLBarrierScope)scope {
     (void)scope;
-    nvmtl_emit_compute_barrier(_nvDevice.hwInfo, [_cmdBuf ensurePushSpaceDwords:16u]);
-    [self resetHazardTracking];
+    if (!nvmtl_emit_compute_barrier(_nvDevice.hwInfo, [_cmdBuf ensurePushSpaceDwords:16u])) {
+        [_cmdBuf markPushBufferError];
+        return;
+    }
+    [_cmdBuf resetComputeHazardState];
 }
 
 - (void)memoryBarrierWithResources:(const id<MTLResource> _Nonnull *_Nonnull)resources count:(NSUInteger)count {
@@ -4723,7 +4766,7 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
         [_cmdBuf markPushBufferError];
         return;
     }
-    [self resetHazardTracking];
+    [_cmdBuf resetComputeHazardState];
 }
 
 - (void)waitForFence:(id<MTLFence>)fence {
@@ -4734,7 +4777,7 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
         [_cmdBuf markPushBufferError];
         return;
     }
-    [self resetHazardTracking];
+    [_cmdBuf resetComputeHazardState];
 }
 
 - (void)enableNullBufferBinds:(BOOL)enable {

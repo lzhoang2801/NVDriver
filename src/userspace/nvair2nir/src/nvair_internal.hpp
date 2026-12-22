@@ -211,6 +211,14 @@ enum class AtomicOpKind : uint8_t {
     FMin = 14,
 };
 
+// LLVM bitcode encodes acquire through seq_cst one below the in-memory AtomicOrdering values.
+enum BitcodeOrdering : uint32_t {
+    kAcquire = 3,
+    kRelease = 4,
+    kAcquireRelease = 5,
+    kSequentiallyConsistent = 6,
+};
+
 struct AirInst {
     InstOp op = InstOp::Nop;
     uint32_t result_val = kInvalidId;

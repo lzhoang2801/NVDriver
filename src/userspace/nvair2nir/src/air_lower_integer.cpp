@@ -62,7 +62,10 @@ bool AirToNirConverter::lower_integer_call(const AirInst &inst, const std::strin
     }
     auto *x = args[0], *y = args[1], *z = args[2];
     nir_def *result = nullptr;
-    if (swap) {
+    if (swap && bits == 32) {
+        static constexpr uint32_t kReverseBytes = 0x0123u;
+        result = nir_prmt_nv(&b, nir_imm_int(&b, kReverseBytes), x, x);
+    } else if (swap) {
         for (unsigned i = 0; i < bits; i += CHAR_BIT) {
             auto *byte = nir_iand_imm(&b, nir_ushr_imm(&b, x, i), UINT8_MAX);
             auto *word = nir_ishl_imm(&b, byte, bits - CHAR_BIT - i);

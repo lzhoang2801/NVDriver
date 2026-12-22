@@ -2373,24 +2373,30 @@ void AirToNirConverter::lower_call(const AirInst &inst) {
         } else if (m.find("subsat.") == 0 || m.find("usub.sat.") == 0 || m.find("ssub.sat.") == 0) {
             res = (m.find(".s.") != std::string::npos || m.find("ssub.") == 0) ? nir_isub_sat(&b, arg(0), arg(1))
                                                                                : nir_usub_sat(&b, arg(0), arg(1));
-        } else if (m.find("fshl.") == 0) {
-            nir_def *hi = arg(0), *lo = arg(1);
-            const unsigned bs = hi->bit_size;
-            nir_def *sh = nir_iand_imm(&b, coerce_bits(&b, arg(2), 32u, false), static_cast<int64_t>(bs - 1u));
-            nir_def *inv = nir_isub(&b, nir_imm_int(&b, static_cast<int>(bs)), sh);
-            res = nir_bcsel(&b, nir_ieq_imm(&b, sh, 0), hi, nir_ior(&b, nir_ishl(&b, hi, sh), nir_ushr(&b, lo, inv)));
-        } else if (m.find("fshr.") == 0) {
-            nir_def *hi = arg(0), *lo = arg(1);
-            const unsigned bs = lo->bit_size;
-            nir_def *sh = nir_iand_imm(&b, coerce_bits(&b, arg(2), 32u, false), static_cast<int64_t>(bs - 1u));
-            nir_def *inv = nir_isub(&b, nir_imm_int(&b, static_cast<int>(bs)), sh);
-            res = nir_bcsel(&b, nir_ieq_imm(&b, sh, 0), lo, nir_ior(&b, nir_ushr(&b, lo, sh), nir_ishl(&b, hi, inv)));
-        } else if (m.find("rotate.") == 0) {
-            nir_def *v = arg(0);
-            const unsigned bs = v->bit_size;
-            nir_def *sh = nir_iand_imm(&b, coerce_bits(&b, arg(1), 32u, false), static_cast<int64_t>(bs - 1u));
-            nir_def *inv = nir_isub(&b, nir_imm_int(&b, static_cast<int>(bs)), sh);
-            res = nir_bcsel(&b, nir_ieq_imm(&b, sh, 0), v, nir_ior(&b, nir_ishl(&b, v, sh), nir_ushr(&b, v, inv)));
+        } else if (m.find("fshl.") == 0 || m.find("fshr.") == 0 || m.find("rotate.") == 0) {
+            const bool rotate = m.find("rotate.") == 0;
+            const bool right = m.find("fshr.") == 0;
+            nir_def *hi = arg(0), *lo = rotate ? hi : arg(1);
+            const unsigned bits = hi->bit_size;
+            auto *amount = coerce_bits(&b, arg(rotate ? 1 : 2), 32, false);
+            if (bits == 32 &&
+                amount->num_components == 1 &&
+                nir_src_is_const(nir_src_for_ssa(amount)) &&
+                nir_src_as_uint(nir_src_for_ssa(amount)) % bits == 0) {
+                res = right ? lo : hi;
+            } else if (bits == 32 && right) {
+                res = nir_shfr(&b, hi, lo, amount);
+            } else if (bits == 32 && hi == lo) {
+                res = nir_urol(&b, hi, amount);
+            } else {
+                auto *sh = nir_iand_imm(&b, amount, bits - 1u);
+                auto *inv = nir_isub(&b, nir_imm_int(&b, bits), sh);
+                // SHF wraps its shift count. A zero left shift selects the high word.
+                auto *value = bits == 32
+                                  ? nir_shfr(&b, hi, lo, inv)
+                                  : nir_ior(&b, nir_ishl(&b, hi, right ? inv : sh), nir_ushr(&b, lo, right ? sh : inv));
+                res = nir_bcsel(&b, nir_ieq_imm(&b, sh, 0), right ? lo : hi, value);
+            }
         } else if (m.find("exp2.") == 0) {
             res = nir_fexp2(&b, arg(0));
         } else if (m.find("exp10.") == 0) {

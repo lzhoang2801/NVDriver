@@ -3588,6 +3588,15 @@ bool nvmtl_emit_compute_cache_flush(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb
     return true;
 }
 
+bool nvmtl_emit_compute_wfi(NVMTLPushBuf *pb) {
+    struct nv_push p;
+    if (!push_begin(pb, 1u, &p))
+        return false;
+    P_IMMD_WORD(&p, NVA0C0, WAIT_FOR_IDLE, 0u);
+    push_end(pb, &p);
+    return true;
+}
+
 bool nvmtl_emit_compute_barrier_scoped(
     const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, bool flush_data, bool inv_data, bool inv_tex, bool inv_const) {
     (void)dev;
@@ -3662,9 +3671,10 @@ bool nvmtl_emit_copy_barrier(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb) {
 
 bool nvmtl_emit_barrier(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb) {
     (void)dev;
-    if (!pb) {
-        return false;
-    }
+    return nvmtl_emit_render_transition(pb, false);
+}
+
+bool nvmtl_emit_render_transition(NVMTLPushBuf *pb, bool pass_invalidates_texture) {
 
     struct nv_push p;
     if (!push_begin(pb, 14u, &p)) {
@@ -3689,12 +3699,13 @@ bool nvmtl_emit_barrier(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb) {
                .constant = CONSTANT_TRUE,
                .flush_data = FLUSH_DATA_TRUE,
            });
-    P_IMMD(&p,
-           NV9097,
-           INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI,
-           {
-               .lines = LINES_ALL,
-           });
+    if (!pass_invalidates_texture)
+        P_IMMD(&p,
+               NV9097,
+               INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI,
+               {
+                   .lines = LINES_ALL,
+               });
     P_IMMD(&p,
            NVA0C0,
            INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI,

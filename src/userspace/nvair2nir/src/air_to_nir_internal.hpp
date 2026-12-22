@@ -332,8 +332,7 @@ struct AirToNirConverter {
     }
 
     void emit_atomic_ordering_pre_barrier(uint32_t ordering, uint32_t aspace) {
-        // LLVM AtomicOrdering: 5 = Release, 6 = AcqRel, 7 = SeqCst.
-        if (ordering < 5u) {
+        if (ordering < kRelease) {
             return;
         }
         const bool is_tg = (aspace == kAddrSpaceThreadgroup || aspace == kAddrSpaceObjectPayload);
@@ -350,8 +349,7 @@ struct AirToNirConverter {
     }
 
     void emit_atomic_ordering_post_barrier(uint32_t ordering, uint32_t aspace) {
-        // LLVM AtomicOrdering: 4 = Acquire, 6 = AcqRel, 7 = SeqCst.
-        if (ordering != 4u && ordering != 6u && ordering != 7u) {
+        if (ordering != kAcquire && ordering != kAcquireRelease && ordering != kSequentiallyConsistent) {
             return;
         }
         const bool is_tg = (aspace == kAddrSpaceThreadgroup || aspace == kAddrSpaceObjectPayload);
@@ -385,7 +383,9 @@ struct AirToNirConverter {
                             bool src_is_ro,
                             bool src_is_hw_cbuf,
                             uint8_t src_cbuf_bank,
-                            uint32_t total_bytes);
+                            uint32_t total_bytes,
+                            bool src_volatile = false,
+                            bool dst_volatile = false);
     void mark_scratch_regions_dynamic(uint64_t mask) {
         if (!scratch_layout) {
             return;
@@ -644,16 +644,6 @@ struct AirToNirConverter {
                                            uint32_t root_vid,
                                            std::unordered_set<uint64_t> &active_pairs,
                                            int depth) const;
-    bool fn_param_reads_precede_all_global_writes(const AirFunction &cur_fn,
-                                                  uint32_t root_vid,
-                                                  const std::unordered_map<uint32_t, uint32_t> &seed_aspaces) const;
-    bool fn_params_reads_precede_all_global_writes(const AirFunction &cur_fn,
-                                                   const std::unordered_set<uint32_t> &root_vids,
-                                                   const std::unordered_map<uint32_t, uint32_t> &seed_aspaces,
-                                                   std::unordered_set<uint32_t> &active_fns,
-                                                   int depth,
-                                                   bool *out_reads_any,
-                                                   bool *out_writes_any) const;
     struct HwCbufCand {
         uint32_t arg_vid = kInvalidId;
         uint32_t slot = 0;

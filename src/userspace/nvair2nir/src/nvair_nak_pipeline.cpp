@@ -822,6 +822,59 @@ static bool localize_mesh_offset(nir_builder *b, nir_intrinsic_instr *intrin, vo
     return true;
 }
 
+// NIR and NAK can eliminate even a volatile load. Keep its full value live through a private per-lane store
+// after scratch promotion, unless an unconditional store already consumes it.
+static bool lower_ordered_reads(nir_shader *shader, uint32_t limit) {
+    auto *impl = nir_shader_get_entrypoint(shader);
+    nir_builder b = nir_builder_create(impl);
+    constexpr uint32_t alignment = sizeof(uint64_t);
+    const uint64_t offset = (uint64_t(shader->scratch_size) + alignment - 1) & ~uint64_t(alignment - 1);
+    bool progress = false;
+    nir_foreach_block(block, impl) {
+        nir_foreach_instr_safe(ins, block) {
+            if (ins->type != nir_instr_type_intrinsic || nir_instr_as_intrinsic(ins)->intrinsic != nir_intrinsic_use)
+                continue;
+            auto *value = nir_instr_as_intrinsic(ins)->src[0].ssa;
+            b.cursor = nir_instr_remove(ins);
+            progress = true;
+            bool stored = false;
+            nir_foreach_use(src, value) {
+                auto *user = nir_src_use_instr(src);
+                if (user->block != block || user->type != nir_instr_type_intrinsic)
+                    continue;
+                auto *op = nir_instr_as_intrinsic(user);
+                if ((op->intrinsic == nir_intrinsic_store_global || op->intrinsic == nir_intrinsic_store_shared) &&
+                    src == &op->src[0] &&
+                    nir_intrinsic_write_mask(op) == nir_component_mask(value->num_components)) {
+                    // A later overlapping store must not erase this use during vectorization.
+                    nir_intrinsic_set_access(
+                        op, static_cast<gl_access_qualifier>(nir_intrinsic_access(op) | ACCESS_KEEP_SCALAR));
+                    stored = true;
+                    break;
+                }
+            }
+            if (stored)
+                continue;
+            const auto end = offset + (value->bit_size == 64 ? sizeof(uint64_t) : sizeof(uint32_t));
+            if (end > limit)
+                return false;
+            shader->scratch_size = std::max(shader->scratch_size, static_cast<uint32_t>(end));
+            // Already-lowered stores cannot be merged when successive reads share this slot.
+            _nir_store_scratch_nv_indices idx {};
+            idx.align_mul = alignment;
+            auto *addr = nir_imm_int(&b, static_cast<int>(offset));
+            auto *zero = nir_imm_int(&b, 0);
+            for (unsigned i = 0; i < value->num_components; ++i) {
+                auto *lane = nir_channel(&b, value, i);
+                auto *word = lane->bit_size == 64 ? nir_unpack_64_2x32(&b, lane) : nir_u2u32(&b, lane);
+                _nir_build_store_scratch_nv(&b, word, addr, zero, idx);
+            }
+        }
+    }
+    nir_progress(progress, impl, nir_metadata_control_flow);
+    return true;
+}
+
 NVAirStatus compile_checked(NVAirCompiler *compiler,
                             nir_shader *nir,
                             const NVAirCompileOptions *options,
@@ -851,6 +904,58 @@ NVAirStatus compile_checked(NVAirCompiler *compiler,
     }
     return NVAIR_OK;
 }
+
+#ifdef DEBUG
+static void append_memory_stats(std::string &dump, nir_function_impl *cimpl) {
+    unsigned immutable = 0, ordered = 0, volatile_reads = 0, volatile_writes = 0;
+    unsigned prmt = 0, shfr = 0, urol = 0;
+    nir_foreach_block(block, cimpl) {
+        nir_foreach_instr(ins, block) {
+            if (ins->type == nir_instr_type_alu) {
+                auto op = nir_instr_as_alu(ins)->op;
+                prmt += op == nir_op_prmt_nv;
+                shfr += op == nir_op_shfr;
+                urol += op == nir_op_urol;
+            }
+            if (ins->type != nir_instr_type_intrinsic)
+                continue;
+            auto *op = nir_instr_as_intrinsic(ins);
+            immutable += op->intrinsic == nir_intrinsic_load_global_constant;
+            ordered += op->intrinsic == nir_intrinsic_load_global;
+            if (nir_intrinsic_has_access(op) && (nir_intrinsic_access(op) & ACCESS_VOLATILE)) {
+                volatile_reads +=
+                    op->intrinsic == nir_intrinsic_load_global || op->intrinsic == nir_intrinsic_load_shared;
+                volatile_writes +=
+                    op->intrinsic == nir_intrinsic_store_global || op->intrinsic == nir_intrinsic_store_shared;
+            }
+        }
+    }
+    dump += "\nprmt=" + std::to_string(prmt) + " shfr=" + std::to_string(shfr) + " urol=" + std::to_string(urol);
+    dump += "\nimmutable_loads=" +
+            std::to_string(immutable) +
+            " ordered_loads=" +
+            std::to_string(ordered) +
+            " volatile_reads=" +
+            std::to_string(volatile_reads) +
+            " volatile_writes=" +
+            std::to_string(volatile_writes) +
+            "\n";
+}
+
+static void append_bounds_stats(std::string &dump, nir_function_impl *impl) {
+    unsigned bounded = 0, immutable = 0;
+    nir_foreach_block(block, impl) {
+        nir_foreach_instr(ins, block) {
+            if (ins->type != nir_instr_type_intrinsic)
+                continue;
+            auto op = nir_instr_as_intrinsic(ins)->intrinsic;
+            bounded += op == nir_intrinsic_load_global_bounded;
+            immutable += op == nir_intrinsic_load_global_constant_bounded;
+        }
+    }
+    dump += "bounded_loads=" + std::to_string(bounded) + " bounded_immutable=" + std::to_string(immutable) + "\n";
+}
+#endif
 
 NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
                                  const uint8_t *bc,
@@ -1028,6 +1133,9 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
             char *s = nir_shader_as_str(cand, nullptr);
             if (s) {
                 *out_nir_dump = s;
+#ifdef DEBUG
+                append_memory_stats(*out_nir_dump, cimpl);
+#endif
                 ralloc_free(s);
             }
         }
@@ -1057,6 +1165,10 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
         if (cand->info.stage == MESA_SHADER_COMPUTE) {
             nvair_opt_conditional_accumulations(cand);
             nvair_opt_predicate_zero_loads(cand, refl, reads);
+#ifdef DEBUG
+            if (capture_nir && out_nir_dump)
+                append_bounds_stats(*out_nir_dump, cimpl);
+#endif
         }
 
         if (cand->info.stage == MESA_SHADER_COMPUTE && !pol.max_unroll_override) {
@@ -1144,8 +1256,13 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
         }
 
         // Four loop-carried values can push a 64-warp target past its 32-register occupancy limit.
-        if (cand->info.stage == MESA_SHADER_COMPUTE && compiler->dev.max_warps_per_mp <= 48u)
-            nvair_opt_pipeline_tiles(cand);
+        [[maybe_unused]] const bool pipelined = cand->info.stage == MESA_SHADER_COMPUTE &&
+                                                compiler->dev.max_warps_per_mp <= 48u &&
+                                                nvair_opt_pipeline_tiles(cand);
+#ifdef DEBUG
+        if (pipelined && capture_nir && out_nir_dump)
+            *out_nir_dump += "pipelined_tiles=1\n";
+#endif
 
         // Split 64-bit phis into 32-bit halves so late peephole_select inside NAK postprocess
         // cannot synthesize 64-bit bcsel after nir_lower_int64 has already run.
@@ -1173,6 +1290,17 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
         nak_lower_nir_before_linking(cand, compiler->nak);
         cand->info.io_lowered = true;
         lower_nvair_mesh_task_payload(cand, has_task);
+        if (!lower_ordered_reads(cand, nv_max_slm_per_lane(compiler->dev.cls_compute))) {
+            preflight_err_st = NVAIR_ERR_UNSUPPORTED_IR;
+            preflight_err_msg = "Ordered read exceeds the per-lane scratch limit";
+            cand->options = orig_opts;
+            return nullptr;
+        }
+        [[maybe_unused]] const unsigned triples = nvair_opt_global_chunks(cand);
+#ifdef DEBUG
+        if (capture_nir && out_nir_dump)
+            *out_nir_dump += "split_triples=" + std::to_string(triples) + "\n";
+#endif
 
         struct nak_shader_bin *out_bin = nullptr;
         std::string verr;
