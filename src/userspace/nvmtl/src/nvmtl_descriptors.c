@@ -11,6 +11,7 @@
 #include <string.h>
 
 #include "cl9097.h"
+#include "cl9297.h"
 #include "clcb97.h"
 #include "clcd97.h"
 #include "cl9097tex.h"
@@ -120,6 +121,69 @@ bool nvmtl_device_info_from_desc(const NVAirDeviceDesc *desc, const char *chip_n
     out->vram_bytes = dev.vram_size_B;
     memcpy(out->nv_dev_raw, &dev, sizeof(dev));
     return true;
+}
+
+bool nvmtl_zcull_layout(const NVMTLDeviceInfo *dev, uint32_t width, uint32_t height, NVMTLZcullLayout *out) {
+    _Static_assert(NVMTL_ZCULL_MAX_SUBREGIONS == nil_MAX_SUBREGIONS, "NIL subregion count");
+    _Static_assert(sizeof(NVMTLZcullInfo) == offsetof(struct nv_zcull_device_info, ctxsw_size), "RM topology");
+    NVMTLZcullLayout layout = {0};
+    if (!out || !nvmtl_preflight_zcull(dev, width, height, &layout))
+        return false;
+    struct nv_zcull_device_info info = {0};
+    memcpy(&info, &dev->zcull, sizeof(dev->zcull));
+    const struct nil_zcull z = nil_zcull_new(&info, 0, 0, width, height);
+    if (z.x ||
+        z.y ||
+        z.width != layout.width ||
+        z.height != layout.height ||
+        z.normalized_aliquots != layout.normalized ||
+        !z.aliquot_count ||
+        z.aliquot_count > info.aliquot_total ||
+        z.subregion_count != info.subregion_count ||
+        z.region_format != NV9097_SET_ZCULL_REGION_FORMAT_TYPE_Z_4X4 ||
+        z.subregion_algorithm > NV9297_ASSIGN_ZCULL_SUBREGIONS_ALGORITHM_Adaptive ||
+        !z.align_B ||
+        (z.align_B & (z.align_B - 1)) ||
+        z.size_B != z.aliquot_count * info.zcull_region_byte_multiplier +
+                        info.zcull_region_header_size +
+                        info.zcull_subregion_header_size)
+        return false;
+    uint32_t total = 0;
+    for (uint32_t i = 0; i < z.subregion_count; ++i) {
+        const uint32_t word = z.subregions[i];
+        const uint32_t count = NVVAL_GET(word, NV9297, SET_ZCULL_SUBREGION_ALLOCATION, ALIQUOTS);
+        const uint32_t format = NVVAL_GET(word, NV9297, SET_ZCULL_SUBREGION_ALLOCATION, FORMAT);
+        if (NVVAL_GET(word, NV9297, SET_ZCULL_SUBREGION_ALLOCATION, SUBREGION_ID) != i ||
+            (word >> (DRF_HI(NV9297_SET_ZCULL_SUBREGION_ALLOCATION_FORMAT) + 1)) ||
+            (!count) != (format == NV9297_SET_ZCULL_SUBREGION_ALLOCATION_FORMAT_NONE) ||
+            (count &&
+             format != NV9297_SET_ZCULL_SUBREGION_ALLOCATION_FORMAT_Z_4X8_2X2 &&
+             format != NV9297_SET_ZCULL_SUBREGION_ALLOCATION_FORMAT_Z_8X8_4X2 &&
+             format != NV9297_SET_ZCULL_SUBREGION_ALLOCATION_FORMAT_Z_16X16_4X2 &&
+             format != NV9297_SET_ZCULL_SUBREGION_ALLOCATION_FORMAT_Z_16X16X2_4X4))
+            return false;
+        total += count;
+        layout.subregions[i] = word;
+    }
+    if (total != z.aliquot_count)
+        return false;
+    layout.aliquots = total;
+    layout.size = z.size_B;
+    layout.alignment = z.align_B;
+    layout.count = z.subregion_count;
+    layout.algorithm = z.subregion_algorithm;
+    *out = layout;
+    return true;
+}
+
+bool nvmtl_zcull_address_valid(const NVMTLZcullLayout *layout, uint64_t address) {
+    const uint64_t limit = (DRF_MASK(NV9097_SET_ZCULL_STORAGE_C_LIMIT_ADDRESS_UPPER) << 32) | UINT32_MAX;
+    return layout &&
+           layout->size &&
+           layout->alignment &&
+           address &&
+           !(address % layout->alignment) &&
+           address <= limit - layout->size;
 }
 
 static inline uint64_t align64_pow2(uint64_t val, uint64_t align) { return (val + align - 1ull) & ~(align - 1ull); }
@@ -532,6 +596,7 @@ bool nvmtl_texture_layout_init(const NVMTLDeviceInfo *dev, const NVMTLTextureDes
     out->align_bytes = img.align_B;
     out->tile_mode = img.tile_mode;
     out->pte_kind = img.pte_kind;
+    out->compressed_pte_kind = img.compressed_pte_kind;
     out->sample_layout = img.sample_layout;
 
     for (uint32_t i = 0; i < img.num_levels && i < NVMTL_MAX_MIP_LEVELS; ++i) {
@@ -553,7 +618,10 @@ bool nvmtl_texture_layout_init(const NVMTLDeviceInfo *dev, const NVMTLTextureDes
         }
         struct nil_image st_img;
         memset(&st_img, 0, sizeof(st_img));
-        if (nil_image_init(nvdev, &st_img, &st_info) != NIL_IMAGE_ERROR_SUCCESS) {
+        // Both planes share one allocation and one uniform mapping kind.
+        if (nil_image_init(nvdev, &st_img, &st_info) != NIL_IMAGE_ERROR_SUCCESS ||
+            st_img.pte_kind != img.pte_kind ||
+            st_img.compressed_pte_kind != img.compressed_pte_kind) {
             return false;
         }
         uint64_t st_align =

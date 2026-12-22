@@ -64,7 +64,6 @@ struct NVMTLSubresource {
     void bindColor(NVMTLRenderPassDesc &rp, uint32_t index) const {
         auto &dst = rp.color[index];
         dst.enabled = true;
-        dst.is_compressed = texture.isCompressedVram;
         dst.layout = texture.hwLayout;
         dst.mtl_pixel_format = texture.pixelFormat;
         dst.gpu_va = texture.textureGpuVa;
@@ -81,13 +80,11 @@ struct NVMTLSubresource {
         else
             dst.has_depth = true;
         if (stencil && dst.has_depth) {
-            dst.stencil_is_compressed = texture.isCompressedVram;
             dst.stencil_layout = texture.hwLayout;
             dst.stencil_gpu_va = texture.textureGpuVa;
             dst.stencil_mip_level = level;
             dst.stencil_base_slice = slice;
         } else {
-            dst.is_compressed = texture.isCompressedVram;
             dst.layout = texture.hwLayout;
             dst.gpu_va = texture.textureGpuVa;
             dst.mip_level = level;
@@ -234,6 +231,39 @@ std::unique_ptr<NVMTLRenderPass> NVMTLRenderPass::prepare(NVMTLCommandBuffer *cm
     return pass;
 }
 
+static bool supportsZcull(const NVMTLRenderPass &pass) {
+    const auto &hw = pass.hw;
+    const auto &ds = hw.depth_stencil;
+    const auto *layout = ds.layout;
+    NVMTLTexture *root = pass.depth.texture;
+    constexpr auto allowed = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    return ds.has_depth &&
+           root &&
+           layout &&
+           !pass.depth.resolve.texture &&
+           (!pass.stencil.texture || pass.stencil.texture == root) &&
+           (ds.depth_load_action == NVMTL_LOAD_LOAD ||
+            (ds.depth_load_action == NVMTL_LOAD_CLEAR && (ds.clear_depth == 0.f || ds.clear_depth == 1.f))) &&
+           hw.sample_count == 1 &&
+           hw.layer_count == 1 &&
+           !ds.mip_level &&
+           !ds.base_slice &&
+           hw.render_width == layout->width &&
+           hw.render_height == layout->height &&
+           !layout->is_linear &&
+           layout->mip_levels == 1 &&
+           layout->array_len == 1 &&
+           root.textureType == MTLTextureType2D &&
+           root.rootTexture == root &&
+           !root.backingBuffer &&
+           !root.parentHeap &&
+           !root.surfaceRef &&
+           root.isVramBacked &&
+           root.storageMode == MTLStorageModePrivate &&
+           (root.usage & MTLTextureUsageRenderTarget) &&
+           !(root.usage & ~allowed);
+}
+
 bool NVMTLRenderPass::begin(NVMTLCommandBuffer *cmdBuf, bool parallel) {
     static constexpr size_t kPassDwords = 312u;
     static constexpr size_t kColorTargetDwords = 24u;
@@ -243,14 +273,23 @@ bool NVMTLRenderPass::begin(NVMTLCommandBuffer *cmdBuf, bool parallel) {
     const size_t needDw = kPassDwords + hw.color_count * kColorTargetDwords + clearDw;
     const size_t timestampDw = samples.size() * SampleAttachment::kStageCount * kNVMTLTimestampDwords;
     auto trackAttachment = [&](NVMTLTexture *texture, NVMTLLoadAction load) {
-        if (texture)
-            [cmdBuf trackResource:texture
-                           access:load == NVMTL_LOAD_LOAD ? kNVMTLResAccessReadWrite : kNVMTLResAccessWrite];
+        if (!texture)
+            return false;
+        uint32_t access = load == NVMTL_LOAD_LOAD ? kNVMTLResAccessReadWrite : kNVMTLResAccessWrite;
+        if (texture == depth.texture)
+            access |= kNVMTLDepthAttachment;
+        [cmdBuf trackResource:texture access:access];
+        return [cmdBuf trackCompressedAttachment:texture] != NO;
     };
     for (uint32_t i = 0; i < hw.color_count; ++i)
-        trackAttachment(color[i].texture, hw.color[i].load_action);
-    trackAttachment(depth.texture, hw.depth_stencil.depth_load_action);
-    trackAttachment(stencil.texture, hw.depth_stencil.stencil_load_action);
+        hw.color[i].is_compressed = trackAttachment(color[i].texture, hw.color[i].load_action);
+    auto &ds = hw.depth_stencil;
+    ds.is_compressed = trackAttachment(depth.texture, ds.depth_load_action);
+    ds.stencil_is_compressed = trackAttachment(stencil.texture, ds.stencil_load_action);
+    if (!ds.has_depth)
+        ds.is_compressed = ds.stencil_is_compressed;
+    else if (ds.has_stencil && ds.gpu_va == ds.stencil_gpu_va)
+        ds.is_compressed &= ds.stencil_is_compressed;
     if (visibilityBuffer)
         [cmdBuf trackResource:visibilityBuffer access:kNVMTLResAccessWrite];
 
@@ -278,6 +317,11 @@ bool NVMTLRenderPass::begin(NVMTLCommandBuffer *cmdBuf, bool parallel) {
     const NVMTLDeviceInfo *dev = cmdBuf.nvDevice.hwInfo;
     if (!nvmtl_emit_render_pass_begin(dev, [cmdBuf ensurePushSpaceDwords:needDw], &hw))
         return false;
+
+    if (dev->zcull.subregionCount) {
+        zcullCandidate = !parallel && supportsZcull(*this);
+        zcullCandidate = [cmdBuf beginZcullForPass:*this];
+    }
 
     for (const auto &sample : samples) {
         for (NSUInteger index : sample.start) {

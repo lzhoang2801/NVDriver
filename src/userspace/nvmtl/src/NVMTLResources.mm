@@ -8,9 +8,15 @@
 #import "nvmtl_internal.hpp"
 #import <objc/message.h>
 
+#include "../../../NVGpuCapabilities.h"
+#include "cl9097.h"
+#include "cl9297.h"
 #include "clb097tex.h"
 #include "clcb97.h"
 #include "clcb97tex.h"
+#include "clcd97.h"
+#include "clce97.h"
+#include "nvidia/hwref/turing/tu102/dev_mmu.h"
 #include "drf.h"
 #include <algorithm>
 #include <cstring>
@@ -40,19 +46,75 @@ static uint32_t resourceCacheMode(MTLResourceOptions options) {
 
 static uint64_t pageAlign4K(uint64_t bytes) { return (bytes + kPageMask4K) & ~kPageMask4K; }
 
-static uint32_t depthResFlagForPixelFormat(MTLPixelFormat fmt) {
-    switch (fmt) {
+bool nvmtl_preflight_zcull(const NVMTLDeviceInfo *dev, uint32_t width, uint32_t height, NVMTLZcullLayout *out) {
+    if (!dev || !out || !width || !height || width > NVMTL_MAX_2D_DIMENSION || height > NVMTL_MAX_2D_DIMENSION)
+        return false;
+    const auto *profile = nv_gpu_profile(dev->sm);
+    const auto &t = dev->zcull;
+    if (!profile ||
+        profile->classes.eng3d != dev->cls_eng3d ||
+        !t.widthAlignPixels ||
+        !t.heightAlignPixels ||
+        !t.subregionWidthAlignPixels ||
+        !t.subregionHeightAlignPixels ||
+        !t.pixelSquaresByAliquots ||
+        !t.aliquotTotal ||
+        t.aliquotTotal > DRF_MASK(NV9097_SET_ZCULL_REGION_LOCATION_ALIQUOT_COUNT) ||
+        !t.zcullRegionByteMultiplier ||
+        !t.zcullRegionHeaderSize ||
+        !t.zcullSubregionHeaderSize ||
+        !t.subregionCount ||
+        t.subregionCount > NVMTL_ZCULL_MAX_SUBREGIONS)
+        return false;
+    auto ceilDiv = [](uint64_t n, uint32_t d) { return n / d + (n % d != 0); };
+    const uint64_t w = ceilDiv(width, t.subregionWidthAlignPixels) * t.subregionWidthAlignPixels;
+    const uint64_t h = ceilDiv(height, t.subregionHeightAlignPixels) * t.subregionHeightAlignPixels;
+    if (w > DRF_MASK(NV9097_SET_ZCULL_REGION_SIZE_A_WIDTH) || h > DRF_MASK(NV9097_SET_ZCULL_REGION_SIZE_B_HEIGHT))
+        return false;
+    const uint64_t q = ceilDiv(ceilDiv(w * h, t.pixelSquaresByAliquots), t.subregionCount);
+    const uint64_t normalized = q * t.subregionCount;
+    // NIL tries at most 8q / 2 aliquots per subregion and only packs allocations within the remaining budget.
+    constexpr uint64_t maxFactor = 8;
+    const uint64_t maxPacked = std::min(q * maxFactor / 2, uint64_t(t.aliquotTotal));
+    const uint64_t maxBytes =
+        uint64_t(t.aliquotTotal) * t.zcullRegionByteMultiplier + t.zcullRegionHeaderSize + t.zcullSubregionHeaderSize;
+    if (!q ||
+        ceilDiv(q, 2) > t.aliquotTotal ||
+        normalized > DRF_MASK(NV9297_SET_ZCULL_SUBREGION_NORMALIZED_ALIQUOTS) ||
+        maxPacked > DRF_MASK(NV9297_SET_ZCULL_SUBREGION_ALLOCATION_ALIQUOTS) ||
+        maxBytes > UINT32_MAX)
+        return false;
+    out->width = static_cast<uint32_t>(w);
+    out->height = static_cast<uint32_t>(h);
+    out->normalized = static_cast<uint32_t>(normalized);
+    return true;
+}
+
+static uint32_t depthAllocationFlags(const NVMTLTextureLayout &layout) {
+    // NIL uses generic block-linear storage for D32F and both Blackwell planes.
+    switch (layout.mtl_pixel_format) {
     case MTLPixelFormatDepth16Unorm:
-        return kNVResFlagDepthZ16;
     case MTLPixelFormatDepth24Unorm_Stencil8:
-        return kNVResFlagDepthZ24S8;
-    // Depth32Float uses generic memory PTE kinds across Turing through Blackwell.
+    case MTLPixelFormatDepth32Float:
     case MTLPixelFormatDepth32Float_Stencil8:
-        return kNVResFlagDepthZ32FS8;
     case MTLPixelFormatStencil8:
-        return kNVResFlagStencilS8;
+        break;
     default:
-        return 0u;
+        return 0;
+    }
+    switch (layout.pte_kind) {
+    case NV_MMU_PTE_KIND_Z16:
+        return kNVResFlagDepthZ16;
+    case NV_MMU_PTE_KIND_S8Z24:
+        return kNVResFlagDepthZ24S8;
+    case NV_MMU_PTE_KIND_ZF32_X24S8:
+        return kNVResFlagDepthZ32FS8;
+    case NV_MMU_PTE_KIND_S8:
+        return kNVResFlagStencilS8;
+    case NV_MMU_PTE_KIND_GENERIC_MEMORY:
+        return kNVResFlagBlockLinear;
+    default:
+        return 0;
     }
 }
 
@@ -696,7 +758,7 @@ static bool validLinearRegion(const NVMTLTextureLayout &layout,
     NSUInteger _heapOffset;
     BOOL _isVramBacked;
     BOOL _isDualBackedManaged;
-    BOOL _isCompressedVram;
+    BOOL _compressionCandidate;
     MTLPixelFormat _ticPixelFormat;
     MTLTextureType _ticTextureType;
     uint32_t _ticBaseLevel;
@@ -769,13 +831,6 @@ static bool validLinearRegion(const NVMTLTextureLayout &layout,
     if (_parentHeap)
         return _parentHeap.isDualBackedManaged;
     return _isDualBackedManaged;
-}
-- (BOOL)isCompressedVram {
-    if (_parentTex)
-        return _parentTex.isCompressedVram;
-    if (_parentHeap)
-        return NO;
-    return _isCompressedVram;
 }
 - (nullable NVMTLHeap *)parentHeap {
     return _parentHeap;
@@ -1083,36 +1138,47 @@ static MTLTextureSwizzleChannels composeSwizzleChannels(MTLTextureSwizzleChannel
     }
 }
 
-static BOOL canUseCompressedVramTexture(NVMTLDevice *device,
+static bool canUseCompressedVramTexture(const NVMTLDeviceInfo &hw,
                                         MTLTextureDescriptor *descriptor,
                                         const NVMTLTextureLayout &layout,
-                                        BOOL allowManagedLinearShadow) {
-    static constexpr uint64_t kMinCompressibleBytes = 64ull * 1024ull;
-    if (!device ||
-        !descriptor ||
-        !device.compressionSupported ||
+                                        uint32_t depthFlags) {
+    constexpr uint64_t minDepthBytes = 64ull * 1024;
+    constexpr uint64_t minColorBytes = 256ull * 1024;
+    constexpr MTLTextureUsage allowed =
+        MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
+    if (descriptor.storageMode != MTLStorageModePrivate ||
+        descriptor.textureType != MTLTextureType2D ||
+        !(descriptor.usage & MTLTextureUsageRenderTarget) ||
+        (descriptor.usage & ~allowed) ||
         layout.is_linear ||
-        layout.size_bytes < kMinCompressibleBytes) {
-        return NO;
-    }
-    const MTLStorageMode mode = descriptor.storageMode;
-    if (mode != MTLStorageModePrivate && !(allowManagedLinearShadow && mode == MTLStorageModeManaged)) {
-        return NO;
+        layout.sample_count != 1 ||
+        layout.mip_levels != 1 ||
+        layout.array_len != 1 ||
+        layout.size_bytes < (depthFlags ? minDepthBytes : minColorBytes) ||
+        !layout.compressed_pte_kind ||
+        layout.compressed_pte_kind == layout.pte_kind)
+        return false;
+    if (depthFlags) {
+        const auto *profile = nv_gpu_profile(hw.sm);
+        if (!profile)
+            return false;
+        if (profile->classes.eng3d >= BLACKWELL_A)
+            return profile->classes.eng3d == BLACKWELL_B &&
+                   hw.cls_eng3d == BLACKWELL_B &&
+                   layout.pte_kind == NV_MMU_PTE_KIND_GENERIC_MEMORY &&
+                   layout.compressed_pte_kind == NV_MMU_PTE_KIND_GENERIC_MEMORY_COMPRESSIBLE;
+        return hw.cls_eng3d < BLACKWELL_A;
     }
     NVMTLFormatInfo fi {};
-    if (!nvmtl_format_lookup(layout.mtl_pixel_format, &fi) ||
-        fi.is_compressed ||
-        fi.block_width != 1u ||
-        fi.block_height != 1u) {
-        return NO;
-    }
-    // Turing/Ampere/Ada use GENERIC_MEMORY_COMPRESSIBLE for color and Depth32Float;
-    // Blackwell uses it for all formats.
-    if (device.hwInfo->sm < 100u &&
-        (fi.is_stencil || (fi.is_depth && descriptor.pixelFormat != MTLPixelFormatDepth32Float))) {
-        return NO;
-    }
-    return YES;
+    return nvmtl_format_lookup_for_device(&hw, layout.mtl_pixel_format, &fi) &&
+           fi.rt_format &&
+           !fi.is_depth &&
+           !fi.is_stencil &&
+           !fi.is_compressed &&
+           !fi.is_srgb &&
+           fi.block_width == 1 &&
+           fi.block_height == 1 &&
+           layout.compressed_pte_kind == NV_MMU_PTE_KIND_GENERIC_MEMORY_COMPRESSIBLE;
 }
 
 static void fillLinearShadowArgs(NVAccelNewTextureResourceArgs &extArgs,
@@ -1257,8 +1323,12 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
     const uint64_t sysRawSize = canLinearShadow ? linearShadow.total_bytes : layout.size_bytes;
     const uint64_t sysAlignedSize =
         useVidMem ? (isManaged ? pageAlign4K(sysRawSize) : vidAlignedSize) : pageAlign4K(sysRawSize);
-    const BOOL reqCompressed = (useVidMem && canUseCompressedVramTexture(device, descriptor, layout, canLinearShadow));
-    const uint32_t depthFlag = useVidMem ? depthResFlagForPixelFormat(descriptor.pixelFormat) : 0u;
+    const uint32_t depthFlag = useVidMem ? depthAllocationFlags(layout) : 0u;
+    const char *process = getprogname();
+    const bool reqCompressed = device.compressionSupported &&
+                               process &&
+                               std::strcmp(process, "WindowServer") &&
+                               canUseCompressedVramTexture(*device.hwInfo, descriptor, layout, depthFlag);
     const BOOL useVendorExt = (reqCompressed || canLinearShadow || depthFlag != 0u);
 
     NVAccelNewTextureResourceArgs extArgs {};
@@ -1275,7 +1345,7 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
     if (useVendorExt) {
         extArgs.header.nvMagic = kNVResArgsMagic;
         if (reqCompressed) {
-            extArgs.header.nvFlags |= kNVResFlagCompressed;
+            extArgs.header.nvFlags |= kNVResFlagCompressed | kNVResFlagBlockLinear;
         }
         extArgs.header.nvFlags |= depthFlag;
         argsSize = sizeof(extArgs.header);
@@ -1311,14 +1381,7 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
 
     const NVMTLDynamicABI *abi = nvmtl_get_abi();
     IOAccelResourceRef resRef = nvmtl_resolve_resource_ref(self);
-    if (reqCompressed && resRef && abi->resourceGetInfo) {
-        NVResourceInfoReturn info {};
-        if (abi->resourceGetInfo(resRef, &info, sizeof(info)) &&
-            info.magic == kNVResInfoMagic &&
-            (info.flags & kNVResInfoFlagCompressed) != 0u) {
-            _isCompressedVram = YES;
-        }
-    }
+    _compressionCandidate = reqCompressed;
     if (!isPrivate) {
         if ([self respondsToSelector:@selector(virtualAddress)]) {
             _cpuBase = [self virtualAddress];
@@ -1521,7 +1584,6 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
     if (!_layout.is_linear) {
         _usesLockedSurfaceAccess = supportsLockedSurfaceAccess(iosurface, plane, descriptor);
         _isVramBacked = YES;
-        _isCompressedVram = (info.flags & kNVResInfoFlagCompressed) != 0u;
     }
     if (_baseGpuVa == 0u && resRef && abi && abi->resourceGetGpuVa) {
         _baseGpuVa = abi->resourceGetGpuVa(resRef);
@@ -1804,7 +1866,6 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
     _layout = *parent.hwLayout;
     _isVramBacked = parent.isVramBacked;
     _isDualBackedManaged = parent.isDualBackedManaged;
-    _isCompressedVram = parent.isCompressedVram;
     _baseGpuVa = parent.textureGpuVa;
     _cpuBase = parent.mappedCpuBase;
 
@@ -2802,14 +2863,10 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
 
 @end
 
-struct NVMTLFenceState {
-    uint32_t value;
-    uint32_t stages;
-};
-
 @implementation NVMTLFence {
     NVMTLDevice *_nvDevice;
     NSString *_label;
+    std::atomic<uint32_t> _issued;
     std::atomic<NVMTLFenceState> _committed;
     uint32_t _semSlot;
     uint64_t _semGpuVa;
@@ -2826,6 +2883,7 @@ struct NVMTLFenceState {
         return nil;
     }
     _nvDevice = device;
+    _issued.store(0, std::memory_order_relaxed);
     _committed.store(NVMTLFenceState {}, std::memory_order_relaxed);
     _semSlot = 0u;
     _semGpuVa = 0u;
@@ -2861,13 +2919,28 @@ struct NVMTLFenceState {
     return _semBackingBuf;
 }
 
-- (uint32_t)commitSignalForStages:(uint32_t)stageMask {
-    auto prior = _committed.load(std::memory_order_relaxed);
-    NVMTLFenceState next {};
+- (uint32_t)reserveSignal {
+    auto prior = _issued.load(std::memory_order_relaxed);
+    uint32_t next;
     do {
-        next = NVMTLFenceState {prior.value == UINT32_MAX ? 1u : prior.value + 1u, stageMask};
-    } while (!_committed.compare_exchange_weak(prior, next, std::memory_order_release, std::memory_order_relaxed));
-    return next.value;
+        next = prior == UINT32_MAX ? 1u : prior + 1u;
+    } while (!_issued.compare_exchange_weak(prior, next, std::memory_order_relaxed));
+    return next;
+}
+
+- (void)publishSignal:(NVMTLFenceState)signal {
+    // A timeout can retire the queue stamp without executing the semaphore release.
+    const auto *slots = static_cast<const uint32_t *>(_semBackingBuf.contents);
+    const uint32_t value = slots ? __atomic_load_n(&slots[_semSlot], __ATOMIC_ACQUIRE) : 0u;
+    if (!value || static_cast<int32_t>(value - signal.value) < 0)
+        return;
+
+    // An earlier submission can complete after a later release has already been published.
+    auto prior = _committed.load(std::memory_order_relaxed);
+    while (!prior.value || static_cast<int32_t>(signal.value - prior.value) > 0) {
+        if (_committed.compare_exchange_weak(prior, signal, std::memory_order_release, std::memory_order_relaxed))
+            break;
+    }
 }
 
 - (uint32_t)currentSignalValue {

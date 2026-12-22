@@ -23,6 +23,7 @@
 #include "clc86f.h"
 #include "clc96f.h"
 #include "cl9097.h"
+#include "cl9297.h"
 #include "cl90b5.h"
 #include "cl90c0.h"
 #include "clb197.h"
@@ -46,6 +47,7 @@
 #include "nv_push_cl906f.h"
 #include "nv_push_clc86f.h"
 #include "nv_push_cl9097.h"
+#include "nv_push_cl9297.h"
 #include "nv_push_cla097.h"
 #include "nv_push_cl90b5.h"
 #include "nv_push_cl90c0.h"
@@ -381,11 +383,11 @@ bool nvmtl_emit_channel_init(const NVMTLDeviceInfo *dev,
     }
 
     P_IMMD(&p, NV9097, SET_RENDER_ENABLE_C, MODE_TRUE);
-    P_IMMD(&p, NV9097, SET_Z_COMPRESSION, ENABLE_TRUE);
-    P_IMMD(&p, NVB197, SET_STENCIL_COMPRESSION, ENABLE_TRUE);
+    P_IMMD(&p, NV9097, SET_Z_COMPRESSION, ENABLE_FALSE);
+    P_IMMD(&p, NVB197, SET_STENCIL_COMPRESSION, ENABLE_FALSE);
     P_MTHD(&p, NV9097, SET_COLOR_COMPRESSION(0));
     for (uint32_t i = 0u; i < NVMTL_MAX_COLOR_TARGETS; ++i) {
-        P_NV9097_SET_COLOR_COMPRESSION(&p, i, ENABLE_TRUE);
+        P_NV9097_SET_COLOR_COMPRESSION(&p, i, ENABLE_FALSE);
     }
     P_IMMD(&p, NV9097, SET_SHADER_LOCAL_MEMORY_WINDOW, (uint32_t)lmem_win);
     P_IMMD(&p, NV9097, SET_SHADER_CACHE_CONTROL, dev->cls_eng3d >= ADA_A);
@@ -562,21 +564,7 @@ bool nvmtl_emit_channel_init(const NVMTLDeviceInfo *dev,
                .high = NVMTL_PS_HIGH_WATERMARK,
            });
 
-    P_IMMD(&p, NV9097, SET_ZCULL_STATS, ENABLE_TRUE);
-    P_IMMD(&p,
-           NV9097,
-           SET_ZCULL_BOUNDS,
-           {
-               .z_min_unbounded_enable = false,
-               .z_max_unbounded_enable = false,
-           });
-    P_IMMD(&p,
-           NV9097,
-           SET_ZCULL,
-           {
-               .z_enable = true,
-               .stencil_enable = false,
-           });
+    P_IMMD(&p, NV9097, SET_ACTIVE_ZCULL_REGION, DRF_MASK(NV9097_SET_ACTIVE_ZCULL_REGION_ID));
     P_IMMD(&p, NV9097, SET_OPPORTUNISTIC_EARLY_Z_HYSTERESIS, ACCUMULATED_PRIM_AREA_THRESHOLD__512);
     P_MTHD(&p, NVC397, SET_SUBTILING_PERF_KNOB_A);
     P_NV9097_SET_SUBTILING_PERF_KNOB_A(
@@ -920,6 +908,68 @@ bool nvmtl_render_pass_is_valid(const NVMTLDeviceInfo *dev, const NVMTLRenderPas
     return validate_render_targets(dev, rp, formats, &zs_fmt);
 }
 
+bool nvmtl_emit_zcull_begin(
+    NVMTLPushBuf *pb, const NVMTLZcullLayout *layout, uint64_t address, bool z32, bool reverse, bool load) {
+    struct nv_push p;
+    if (!nvmtl_zcull_address_valid(layout, address) ||
+        !layout->count ||
+        layout->count > NVMTL_ZCULL_MAX_SUBREGIONS ||
+        !push_begin(pb, NVMTL_ZCULL_MAX_DWORDS, &p))
+        return false;
+    const uint64_t end = address + layout->size;
+    P_IMMD(&p, NV9097, SET_ACTIVE_ZCULL_REGION, 0);
+    P_MTHD(&p, NV9097, SET_ZCULL_REGION_LOCATION);
+    P_NV9097_SET_ZCULL_REGION_LOCATION(&p, {.start_aliquot = 0, .aliquot_count = layout->aliquots});
+    P_NV9097_SET_ZCULL_REGION_ALIQUOTS(&p, layout->aliquots);
+    P_MTHD(&p, NV9097, SET_ZCULL_STORAGE_A);
+    P_NV9097_SET_ZCULL_STORAGE_A(&p, address >> 32);
+    P_NV9097_SET_ZCULL_STORAGE_B(&p, address & UINT32_MAX);
+    P_NV9097_SET_ZCULL_STORAGE_C(&p, end >> 32);
+    P_NV9097_SET_ZCULL_STORAGE_D(&p, end & UINT32_MAX);
+    P_IMMD(&p, NV9097, SET_ZCULL_REGION_FORMAT, TYPE_Z_4X4);
+    P_MTHD(&p, NV9097, SET_ZCULL_REGION_SIZE_A);
+    P_NV9097_SET_ZCULL_REGION_SIZE_A(&p, layout->width);
+    P_NV9097_SET_ZCULL_REGION_SIZE_B(&p, layout->height);
+    P_NV9097_SET_ZCULL_REGION_SIZE_C(&p, 1);
+    P_NV9097_SET_ZCULL_REGION_PIXEL_OFFSET_C(&p, 0);
+    P_MTHD(&p, NV9097, SET_ZCULL_REGION_PIXEL_OFFSET_A);
+    P_NV9097_SET_ZCULL_REGION_PIXEL_OFFSET_A(&p, 0);
+    P_NV9097_SET_ZCULL_REGION_PIXEL_OFFSET_B(&p, 0);
+    P_IMMD(&p, NV9297, SET_ZCULL_SUBREGION, {.enable = true, .normalized_aliquots = layout->normalized});
+    P_IMMD(&p, NV9097, SET_ZCULL_CRITERION, {.sfunc = SFUNC_NEVER});
+    const uint32_t direction =
+        reverse ? NV9097_SET_ZCULL_DIR_FORMAT_ZDIR_GREATER : NV9097_SET_ZCULL_DIR_FORMAT_ZDIR_LESS;
+    const uint32_t format = z32 ? NV9097_SET_ZCULL_DIR_FORMAT_ZFORMAT_ZF32_1 : NV9097_SET_ZCULL_DIR_FORMAT_ZFORMAT_FP;
+    P_IMMD(&p, NV9097, SET_ZCULL_DIR_FORMAT, {.zdir = direction, .zformat = format});
+    P_0INC(&p, NV9297, SET_ZCULL_SUBREGION_ALLOCATION);
+    for (uint32_t i = 0; i < layout->count; ++i)
+        nv_push_val(&p, NV9297_SET_ZCULL_SUBREGION_ALLOCATION, layout->subregions[i]);
+    P_IMMD(&p, NV9297, ASSIGN_ZCULL_SUBREGIONS, layout->algorithm);
+    P_IMMD(&p, NV9297, SET_ZCULL_SUBREGION_REPORT_TYPE, {.enable = true, .type = TYPE_DEPTH_TEST});
+    P_IMMD(&p, NV9097, SET_ZCULL_STATS, ENABLE_TRUE);
+    P_IMMD(&p, NV9097, SET_ZCULL_BOUNDS, {.z_min_unbounded_enable = false, .z_max_unbounded_enable = false});
+    P_IMMD(&p, NV9097, SET_ZCULL, {.z_enable = true, .stencil_enable = false});
+    if (load) {
+        P_IMMD(&p, NV9097, LOAD_ZCULL, 0);
+    } else {
+        P_IMMD(&p, NV9097, SET_Z_CLEAR_VALUE, float_bits(reverse ? 0.0f : 1.0f));
+        P_IMMD(&p, NV9097, CLEAR_ZCULL_REGION, {.z_enable = true, .make_conservative = true});
+    }
+    push_end(pb, &p);
+    return true;
+}
+
+bool nvmtl_emit_zcull_end(NVMTLPushBuf *pb, bool store) {
+    struct nv_push p;
+    if (!push_begin(pb, NVMTL_ZCULL_END_DWORDS, &p))
+        return false;
+    if (store)
+        P_IMMD(&p, NV9097, STORE_ZCULL, 0);
+    P_IMMD(&p, NV9097, SET_ACTIVE_ZCULL_REGION, DRF_MASK(NV9097_SET_ACTIVE_ZCULL_REGION_ID));
+    push_end(pb, &p);
+    return true;
+}
+
 bool nvmtl_emit_render_pass_begin(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, const NVMTLRenderPassDesc *rp) {
     NVMTLFormatInfo formats[NVMTL_MAX_COLOR_TARGETS];
     uint32_t zs_fmt = 0u;
@@ -1052,7 +1102,7 @@ bool nvmtl_emit_render_pass_begin(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, 
             P_NV9097_SET_COLOR_TARGET_THIRD_DIMENSION(&p, i, layer_count);
             P_NV9097_SET_COLOR_TARGET_ARRAY_PITCH(&p, i, 0u);
             P_NV9097_SET_COLOR_TARGET_LAYER(&p, i, 0u);
-            P_IMMD(&p, NV9097, SET_COLOR_COMPRESSION(i), ENABLE_TRUE);
+            P_IMMD(&p, NV9097, SET_COLOR_COMPRESSION(i), ENABLE_FALSE);
         }
     }
 
@@ -1103,11 +1153,12 @@ bool nvmtl_emit_render_pass_begin(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, 
                                    .control = CONTROL_THIRD_DIMENSION_DEFINES_ARRAY_SIZE,
                                });
         P_IMMD(&p, NV9097, SET_ZT_LAYER, ds->base_slice);
-        P_IMMD(&p, NV9097, SET_Z_COMPRESSION, ds->is_compressed ? ENABLE_TRUE : ENABLE_FALSE);
+        P_IMMD(&p, NV9097, SET_Z_COMPRESSION, ds->has_depth && ds->is_compressed ? ENABLE_TRUE : ENABLE_FALSE);
         P_IMMD(&p,
                NVB197,
                SET_STENCIL_COMPRESSION,
-               (separate_st_att ? ds->stencil_is_compressed : ds->is_compressed) ? ENABLE_TRUE : ENABLE_FALSE);
+               ds->has_stencil && (separate_st_att ? ds->stencil_is_compressed : ds->is_compressed) ? ENABLE_TRUE
+                                                                                                    : ENABLE_FALSE);
         P_IMMD(&p, NVC597, SET_ZT_SPARSE, {.enable = ENABLE_FALSE});
 
         if (dev->cls_eng3d >= BLACKWELL_A &&
@@ -1153,6 +1204,8 @@ bool nvmtl_emit_render_pass_begin(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, 
             P_NVCD97_SET_ST_SIZE_B(&p, st_ext_sa.height);
         }
     } else {
+        P_IMMD(&p, NV9097, SET_Z_COMPRESSION, ENABLE_FALSE);
+        P_IMMD(&p, NVB197, SET_STENCIL_COMPRESSION, ENABLE_FALSE);
         P_IMMD(&p, NV9097, SET_ZT_SELECT, 0u);
     }
 
@@ -1815,13 +1868,6 @@ bool nvmtl_emit_render_pipeline(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, co
                NV9097,
                SET_API_MANDATED_EARLY_Z,
                pipe->fragment_shader.early_fragment_tests ? ENABLE_TRUE : ENABLE_FALSE);
-        P_IMMD(&p,
-               NV9097,
-               SET_ZCULL_BOUNDS,
-               {
-                   .z_min_unbounded_enable = pipe->fragment_shader.writes_depth && !pipe->fragment_shader.z_min_bounded,
-                   .z_max_unbounded_enable = pipe->fragment_shader.writes_depth && !pipe->fragment_shader.z_max_bounded,
-               });
     }
 
     P_IMMD(&p, NV9097, SET_RASTER_ENABLE, pipe->rasterization_enabled ? V_TRUE : V_FALSE);

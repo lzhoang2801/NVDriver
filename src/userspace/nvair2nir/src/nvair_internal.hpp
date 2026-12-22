@@ -11,6 +11,8 @@
 #include "nvair2nir/nvair2nir.h"
 
 #include <cstdint>
+#include <list>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -524,6 +526,27 @@ struct CacheRecord {
     std::vector<uint8_t> code;
     std::vector<uint8_t> rodata;
     std::string asm_str;
+};
+
+class ShaderCache {
+    struct Entry {
+        uint8_t key[sizeof(NVAirShaderResult::cache_key)];
+        CacheRecord record;
+        size_t bytes;
+    };
+    std::mutex mutex;
+    std::list<Entry> entries;
+    size_t bytes = 0;
+
+public:
+    static constexpr size_t kMaxEntries = 32;
+    static constexpr size_t kByteBudget = 8u * 1024u * 1024u;
+#ifdef DEBUG
+    bool count_hits = false;
+    uint64_t memory_hits = 0;
+#endif
+    bool load(const uint8_t *key, CacheRecord &out);
+    void store(const uint8_t *key, CacheRecord &&record);
 };
 
 void populate_cache_record(const NVAirShaderResult &res, CacheRecord &out_rec);

@@ -122,6 +122,32 @@ IOAccelResource2 *NVSegmentResourceList::findResourceById(uint32_t resourceId) c
     return nullptr;
 }
 
+bool NVSegmentResourceList::matchesPteKinds(const IOAccelKernelCommand *command,
+                                            uint32_t size,
+                                            NVRMVASpaceHandle *vas) const {
+    if (size < sizeof(NVKernelCmdRequirePteKinds))
+        return false;
+    const auto *pkt = reinterpret_cast<const NVKernelCmdRequirePteKinds *>(command);
+    const uint32_t count = pkt->count;
+    if (pkt->version != kNVPteRequirementsVersion ||
+        !count ||
+        count > getResourceCount() ||
+        size != sizeof(*pkt) + sizeof(NVPteRequirement) * count)
+        return false;
+    const auto *requirements = reinterpret_cast<const NVPteRequirement *>(pkt + 1);
+    uint32_t previous = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto item = requirements[i];
+        if (item.resourceId <= previous)
+            return false;
+        auto *root = OSDynamicCast(NVResource, findResourceById(item.resourceId));
+        if (!root || !root->matchesPreparedKind(vas, item.kind))
+            return false;
+        previous = item.resourceId;
+    }
+    return true;
+}
+
 OSDefineMetaClassAndStructors(NVBlockFence, super);
 
 NVBlockFence *NVBlockFence::withAccelerator(NVAccelerator *accel) {
@@ -260,6 +286,9 @@ static constexpr uint32_t kSemExecAcqCircGeq32 =
     0x3U | (1U << 12); // OPERATION_ACQ_CIRC_GEQ | ACQUIRE_SWITCH_TSG_EN | PAYLOAD_SIZE_32BIT
 
 static constexpr uint32_t kGpEntry1OpcodeSetPbExtBase = 0x4U;
+// Reserve one cache line for the packet and its GPU-written release word outside the circular allocator.
+static constexpr uint32_t kProgressPacketDwords = 8U;
+static constexpr uint32_t kProgressDwords = 2U * kProgressPacketDwords;
 
 static inline uint32_t makeIncMethodHeader(uint32_t subch, uint32_t byteOffset, uint32_t count) {
     return (0x1U << 29) | ((count & 0x1FFFU) << 16) | ((subch & 0x7U) << 13) | ((byteOffset >> 2) & 0xFFFU);
@@ -329,6 +358,15 @@ NVChannel *NVChannel::withAccelerator(NVAccelerator *accel,
     }
 
     ch->_usablePushbufDwords = ch->_chanInfo.pushbufDwords;
+    if (!ch->hasHardwareGpGet()) {
+        if (!ch->_chanInfo.pushbufCpuAddr ||
+            !ch->_chanInfo.pushbufGpuVa ||
+            ch->_usablePushbufDwords <= kProgressDwords) {
+            ch->release();
+            return nullptr;
+        }
+        ch->_usablePushbufDwords -= kProgressDwords;
+    }
     const uint64_t tsPoolBase =
         (tsPoolBaseGpuVa != 0) ? tsPoolBaseGpuVa : ((vaspace == nullptr) ? accel->getTsPoolBaseGpuVa() : 0ULL);
     uint8_t *tsPoolCpu = accel->getTsPoolCpuPtr();
@@ -470,6 +508,10 @@ void NVChannel::sweepRetiredPushbufLocked() {
     }
 }
 
+bool NVChannel::hasHardwareGpGet() const {
+    return _chanInfo.clsGpfifo < kClsGpfifoBlackwellA && _chanInfo.userdCpuAddr;
+}
+
 IOReturn NVChannel::waitForGpfifoSpaceLocked(uint32_t neededSlots) {
     if (_chanInfo.gpfifoEntries == 0) {
         return kIOReturnSuccess;
@@ -483,7 +525,7 @@ IOReturn NVChannel::waitForGpfifoSpaceLocked(uint32_t neededSlots) {
         return kIOReturnBadArgument;
     }
 
-    const bool hasHwGpGet = (_chanInfo.clsGpfifo < kClsGpfifoBlackwellA) && (_chanInfo.userdCpuAddr != nullptr);
+    const bool hasHwGpGet = hasHardwareGpGet();
     const uint32_t startGen = _resetGeneration;
     bool kicked = false;
     uint64_t finalDeadline = 0;
@@ -547,11 +589,10 @@ IOReturn NVChannel::waitForStampValueLocked(uint32_t targetStamp, bool allowWhil
         return kIOReturnNotReady;
     }
 
-    auto stampReached = [&]() -> bool {
-        const uint32_t cur = *reinterpret_cast<volatile uint32_t *>(base + off);
-        return static_cast<int32_t>(targetStamp - cur) <= 0;
-    };
+    return waitForSemaphoreLocked(reinterpret_cast<volatile uint32_t *>(base + off), targetStamp, allowWhileSleeping);
+}
 
+IOReturn NVChannel::waitForSemaphoreLocked(volatile uint32_t *word, uint32_t target, bool allowWhileSleeping) {
     const uint32_t startGen = _resetGeneration;
     bool kicked = false;
     uint64_t finalDeadline = 0;
@@ -565,7 +606,7 @@ IOReturn NVChannel::waitForStampValueLocked(uint32_t targetStamp, bool allowWhil
         if (_resetGeneration != startGen) {
             return kIOReturnAborted;
         }
-        if (stampReached()) {
+        if (static_cast<int32_t>(target - *word) <= 0) {
             sweepRetiredPushbufLocked();
             return kIOReturnSuccess;
         }
@@ -647,7 +688,56 @@ IOReturn NVChannel::reservePushbufSpaceLocked(uint32_t dwords, uint32_t *outStar
     }
 }
 
+IOReturn NVChannel::drainGpfifoLocked() {
+    if (_stopUnconfirmed || !_accel || !_rmChannel)
+        return kIOReturnNotReady;
+    // The private release covers this prefix only. Publishing the command's event here would retire live resources.
+    auto *pb = _chanInfo.pushbufCpuAddr + _usablePushbufDwords;
+    const uint64_t va = _chanInfo.pushbufGpuVa + _usablePushbufDwords * sizeof(uint32_t);
+    volatile uint32_t *word = pb + kProgressPacketDwords;
+    if (!_progressTarget) {
+        const uint64_t semVa = va + kProgressPacketDwords * sizeof(uint32_t);
+        const uint32_t next = *word + 1U;
+        const uint32_t target = next ? next : 1U;
+        pb[0] = makeImmdMethodHeader(0, kHostMethodWfi, 1U);
+        pb[1] = makeIncMethodHeader(0, kHostMethodSemAddrLo, 5);
+        pb[2] = static_cast<uint32_t>(semVa);
+        pb[3] = static_cast<uint32_t>(semVa >> 32);
+        pb[4] = target;
+        pb[5] = 0;
+        pb[6] = kSemExecReleaseNoWfi32;
+        pb[7] = makeImmdMethodHeader(0, kHostMethodNonStallIntr, 0U);
+        const IOReturn rc = writeGpfifoLocked(va, kProgressPacketDwords, true);
+        if (rc != kIOReturnSuccess)
+            return rc;
+        _progressTarget = target;
+    }
+    const IOReturn rc = waitForSemaphoreLocked(word, _progressTarget, false);
+    if (rc != kIOReturnSuccess)
+        return rc;
+    _progressTarget = 0;
+    _retiredGpGet = _lastStampGpPut = _gpPut;
+    _pbFenceHead = _pbFenceTail;
+    _pbRetiredTotal = _pbPutTotal;
+    return kIOReturnSuccess;
+}
+
 IOReturn NVChannel::appendGpfifoLocked(uint64_t gpuVa, uint32_t dwordCount, bool sync) {
+    if (!hasHardwareGpGet()) {
+        const uint32_t mask = _chanInfo.gpfifoEntries - 1U;
+        const uint32_t unstamped = (_gpPut - _lastStampGpPut) & mask;
+        // Both the next entry and the private release may need SET_PB_SEGMENT_EXTENDED_BASE.
+        const uint32_t maxSlots = _chanInfo.extendedBaseSupported ? 2U : 1U;
+        if (_progressTarget || unstamped + 2U * maxSlots > mask) {
+            const IOReturn rc = drainGpfifoLocked();
+            if (rc != kIOReturnSuccess)
+                return rc;
+        }
+    }
+    return writeGpfifoLocked(gpuVa, dwordCount, sync);
+}
+
+IOReturn NVChannel::writeGpfifoLocked(uint64_t gpuVa, uint32_t dwordCount, bool sync) {
     auto *ring = static_cast<volatile uint64_t *>(_chanInfo.gpfifoCpuAddr);
     const uint32_t mask = _chanInfo.gpfifoEntries - 1U;
 
@@ -680,6 +770,25 @@ IOReturn NVChannel::appendGpfifoLocked(uint64_t gpuVa, uint32_t dwordCount, bool
     return kIOReturnSuccess;
 }
 
+IOReturn NVChannel::appendEntriesLocked(const NVGpfifoWireEntry *entries,
+                                        uint32_t count,
+                                        uint32_t generation,
+                                        uint32_t &submitted) {
+    const bool zcull = _chanInfo.zcullReady && *_chanInfo.zcullReady;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (_resetGeneration != generation)
+            return kIOReturnAborted;
+        const auto &entry = entries[i];
+        if (!entry.gpuVa || !entry.dwordCount || (!zcull && (entry.flags & kNVGpfifoOptionalZcull)))
+            continue;
+        const auto rc = appendGpfifoLocked(entry.gpuVa, entry.dwordCount, (entry.flags & kNVGpfifoSync) != 0);
+        if (rc != kIOReturnSuccess)
+            return rc;
+        ++submitted;
+    }
+    return kIOReturnSuccess;
+}
+
 IOReturn NVChannel::submitGpfifoEntries(const NVGpfifoWireEntry *entries, uint32_t count, bool kickDoorbell) {
     if (entries == nullptr || count == 0 || _rmChannel == nullptr || _chanInfo.gpfifoCpuAddr == nullptr) {
         return kIOReturnBadArgument;
@@ -696,23 +805,8 @@ IOReturn NVChannel::submitGpfifoEntries(const NVGpfifoWireEntry *entries, uint32
         return kIOReturnNotReady;
     }
     const uint32_t startGen = _resetGeneration;
-    IOReturn rc = kIOReturnSuccess;
     uint32_t submitted = 0;
-    for (uint32_t i = 0; i < count; ++i) {
-        const NVGpfifoWireEntry &e = entries[i];
-        if (e.gpuVa == 0 || e.dwordCount == 0) {
-            continue;
-        }
-        if (_resetGeneration != startGen) {
-            rc = kIOReturnAborted;
-            break;
-        }
-        rc = appendGpfifoLocked(e.gpuVa, e.dwordCount, (e.flags & 1U) != 0);
-        if (rc != kIOReturnSuccess) {
-            break;
-        }
-        ++submitted;
-    }
+    const IOReturn rc = appendEntriesLocked(entries, count, startGen, submitted);
     if (submitted > 0 && kickDoorbell && _resetGeneration == startGen && !_sleeping) {
         nvrm_kpi_channel_kick_doorbell(_accel->getRmAdapter(), _rmChannel, _gpPut);
     }
@@ -1016,21 +1110,7 @@ IOReturn NVChannel::submitGpfifoWithPrologue(const NVGpfifoWireEntry *entries,
         }
     }
     uint32_t submitted = 0;
-    for (uint32_t i = 0; i < count; ++i) {
-        const NVGpfifoWireEntry &e = entries[i];
-        if (e.gpuVa == 0 || e.dwordCount == 0) {
-            continue;
-        }
-        if (_resetGeneration != startGen) {
-            rc = kIOReturnAborted;
-            break;
-        }
-        rc = appendGpfifoLocked(e.gpuVa, e.dwordCount, (e.flags & 1U) != 0);
-        if (rc != kIOReturnSuccess) {
-            break;
-        }
-        ++submitted;
-    }
+    rc = appendEntriesLocked(entries, count, startGen, submitted);
     if (outEmitted && _resetGeneration == startGen) {
         *outEmitted = submitted > 0 || _gpPut != startPut;
     }
@@ -2199,6 +2279,7 @@ bool NVChannel::resetLocked() {
         return false;
     }
     _unfenced = false;
+    _progressTarget = 0;
     const uint32_t mask = (_chanInfo.gpfifoEntries > 0) ? (_chanInfo.gpfifoEntries - 1U) : 0U;
     _gpPut = hwGpGet & mask;
     _retiredGpGet = _gpPut;
@@ -2533,6 +2614,8 @@ void NVCommandQueue::processSegmentKernelCommands(IOAccelSegmentResourceList *re
     _pendingBarrier.count = 0;
     _needSegmentPrologue = false;
 
+    auto *nvResList = OSDynamicCast(NVSegmentResourceList, resourceList);
+    bool hasRequirements = false;
     bool hasExplicitFlags = false;
     bool hasGpfifo = false;
     bool hasKernelSyncCmd = false;
@@ -2542,12 +2625,26 @@ void NVCommandQueue::processSegmentKernelCommands(IOAccelSegmentResourceList *re
     if (cmdStart != nullptr && cmdEnd != nullptr && cmdStart < cmdEnd) {
         const auto *cur = reinterpret_cast<const uint8_t *>(cmdStart);
         const auto *end = reinterpret_cast<const uint8_t *>(cmdEnd);
-        while (cur + sizeof(IOAccelKernelCommand) <= end) {
+        while (cur < end) {
             const auto *c = reinterpret_cast<const IOAccelKernelCommand *>(cur);
-            if (c->size < sizeof(IOAccelKernelCommand) || cur + c->size > end) {
-                break;
+            const size_t remaining = static_cast<size_t>(end - cur);
+            const uint32_t size = remaining < sizeof(*c) ? 0 : c->size;
+            if (size < sizeof(*c) || size > remaining || size % alignof(uint32_t)) {
+                failSubmission(kIOReturnBadArgument);
+                return;
             }
-            if (c->type == kNVKernelCmdGpfifoSubmit && c->size >= sizeof(NVKernelCmdGpfifoSubmit)) {
+            if (c->type == kNVKernelCmdRequirePteKinds) {
+                // IOAccel has prepared this list. Check the entire segment before its first GPFIFO write.
+                auto *task = OSDynamicCast(NVTask, getGPUTask());
+                if (hasRequirements ||
+                    !nvResList ||
+                    !task ||
+                    !nvResList->matchesPteKinds(c, size, task->getRmVASpace())) {
+                    failSubmission(kIOReturnNotReady);
+                    return;
+                }
+                hasRequirements = true;
+            } else if (c->type == kNVKernelCmdGpfifoSubmit && size >= sizeof(NVKernelCmdGpfifoSubmit)) {
                 const auto *pkt = reinterpret_cast<const NVKernelCmdGpfifoSubmit *>(c);
                 hasGpfifo = true;
                 if ((pkt->reserved & kNVSubmitFlagExplicitCoherency) != 0) {
@@ -2563,7 +2660,7 @@ void NVCommandQueue::processSegmentKernelCommands(IOAccelSegmentResourceList *re
             } else {
                 hasKernelSyncCmd = true;
             }
-            cur += c->size;
+            cur += size;
         }
     }
 
@@ -2608,8 +2705,6 @@ void NVCommandQueue::processSegmentKernelCommands(IOAccelSegmentResourceList *re
             }
         }
     }
-
-    auto *nvResList = OSDynamicCast(NVSegmentResourceList, resourceList);
 
     if (activeCh != nullptr && _accel != nullptr) {
         NVEventMachine *em = _accel->getEventMachine();
@@ -2830,6 +2925,8 @@ void NVCommandQueue::processSegmentKernelCommand(IOAccelSegmentResourceList *res
         return;
     }
 
+    if (cmdStart->type == kNVKernelCmdRequirePteKinds)
+        return;
     if (cmdStart->type < kNVKernelCmdGpfifoSubmit) {
         super::processSegmentKernelCommand(resourceList, cmdStart, cmdEnd);
         return;

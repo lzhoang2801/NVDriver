@@ -70,6 +70,7 @@ static constexpr size_t kNVMTLCacheKeyBytes = sizeof(NVAirShaderResult::cache_ke
 static constexpr uint32_t kNVMTLResAccessWrite = 0x1u;
 static constexpr uint32_t kNVMTLResAccessRead = 0x2u;
 static constexpr uint32_t kNVMTLResAccessReadWrite = 0x3u;
+static constexpr uint32_t kNVMTLDepthAttachment = 1u << 2;
 
 struct NVMTLVaRange {
     uint64_t start;
@@ -218,12 +219,8 @@ struct NVMTLRenderTemplateSnapshot {
 @property(nonatomic, readonly) NVAirCompiler *airCompiler;
 @property(nonatomic, readonly) uint32_t qmdSizeBytes;
 @property(nonatomic, readonly) const char *shaderCacheDir;
-@property(nonatomic, readonly) uint64_t ticPoolGpuVa;
-@property(nonatomic, readonly) uint32_t ticPoolCapacity;
-@property(nonatomic, readonly) uint64_t tscPoolGpuVa;
-@property(nonatomic, readonly) uint32_t tscPoolCapacity;
+- (BOOL)emitChannelInit:(NVMTLPushBuf *)pb computeOnly:(BOOL)computeOnly;
 @property(nonatomic, readonly) uint64_t zeroPageGpuVa;
-@property(nonatomic, readonly) uint64_t drawCb0GpuVa;
 @property(nonatomic, readonly) uint64_t shaderSlabGeneration;
 @property(nonatomic, readonly) uint64_t ticPoolGeneration;
 @property(nonatomic, readonly) uint64_t tscPoolGeneration;
@@ -475,7 +472,7 @@ struct NVMTLLinearShadowLayout {
 @property(nonatomic, readonly) uint64_t textureGpuVa;
 @property(nonatomic, readonly) BOOL isVramBacked;
 @property(nonatomic, readonly) BOOL isDualBackedManaged;
-@property(nonatomic, readonly) BOOL isCompressedVram;
+@property(nonatomic, readonly) BOOL compressionCandidate;
 @property(nonatomic, readonly, nullable) NVMTLHeap *parentHeap;
 @property(nonatomic, readonly) NSUInteger heapOffset;
 @property(nonatomic, readonly) NVMTLTexture *rootTexture;
@@ -598,13 +595,19 @@ static constexpr uint32_t kNVMTLFenceStageRenderFragment = (1u << 1);
 static constexpr uint32_t kNVMTLFenceStageCompute = (1u << 2);
 static constexpr uint32_t kNVMTLFenceStageBlit = (1u << 3);
 
+struct NVMTLFenceState {
+    uint32_t value;
+    uint32_t stages;
+};
+
 @interface NVMTLFence : NSObject
 @property(nonatomic, readonly) id<MTLDevice> device;
 @property(nullable, copy) NSString *label;
 @property(nonatomic, readonly) uint64_t semGpuVa;
 @property(nonatomic, readonly, nullable) NVMTLBuffer *semBackingBuffer;
 - (nullable instancetype)initWithDevice:(NVMTLDevice *)device;
-- (uint32_t)commitSignalForStages:(uint32_t)stageMask;
+- (uint32_t)reserveSignal;
+- (void)publishSignal:(NVMTLFenceState)signal;
 - (uint32_t)currentSignalValue;
 - (uint32_t)lastUpdatedStages;
 @end
@@ -613,10 +616,6 @@ struct NVMTLFenceOp {
     NVMTLFence *fence;
     uint32_t *payload;
     uint32_t releaseStages; // Zero denotes an acquire. Releases always have a producer stage.
-
-    void publish() const noexcept {
-        *payload = releaseStages ? [fence commitSignalForStages:releaseStages] : fence.currentSignalValue;
-    }
 };
 
 @interface NVMTLCounter : NSObject
@@ -1032,6 +1031,7 @@ template <class T> static bool appendCommandRecord(std::vector<T> &records, T va
 - (BOOL)canCreateEncoder;
 - (NVMTLPushBuf *)pushBuffer;
 - (NVMTLPushBuf *)ensurePushSpaceDwords:(size_t)needDwords;
+- (BOOL)trackCompressedAttachment:(NVMTLTexture *)texture;
 - (void)trackResource:(nullable id)resource;
 - (void)trackResource:(nullable id)resource access:(uint32_t)access;
 - (void)trackRawResource:(nullable id)resource access:(uint32_t)access;
@@ -1054,7 +1054,6 @@ template <class T> static bool appendCommandRecord(std::vector<T> &records, T va
 - (void)markComputePipelineError;
 - (void)markPushBufferError;
 - (void)finishVendorEncoder:(id)encoder;
-- (void)flushPushBufferToGpfifoWithSync:(BOOL)sync;
 - (void)appendIndirectPushGpuVa:(uint64_t)gpuVa dwordCount:(uint32_t)dwords syncWait:(BOOL)syncWait;
 - (void)recordSlmForBytesPerLane:(uint32_t)slmBytesPerLane crsBytesPerWarp:(uint32_t)crsBytesPerWarp;
 - (void)encodeKernelSyncResource:(id)rawResource

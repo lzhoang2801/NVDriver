@@ -220,7 +220,7 @@ static bool emitFullscreenBlitPass(NVMTLDevice *dev,
     if (depth) {
         rp.depth_stencil.has_depth = true;
         rp.depth_stencil.has_stencil = false;
-        rp.depth_stencil.is_compressed = dstTex.isCompressedVram ? true : false;
+        rp.depth_stencil.is_compressed = [cmdBuf trackCompressedAttachment:dstTex];
         rp.depth_stencil.layout = layout;
         rp.depth_stencil.gpu_va = dstTex.textureGpuVa;
         rp.depth_stencil.mip_level = dstLevel;
@@ -231,7 +231,7 @@ static bool emitFullscreenBlitPass(NVMTLDevice *dev,
     } else {
         rp.color_count = 1u;
         rp.color[0].enabled = true;
-        rp.color[0].is_compressed = dstTex.isCompressedVram ? true : false;
+        rp.color[0].is_compressed = [cmdBuf trackCompressedAttachment:dstTex];
         rp.color[0].layout = layout;
         rp.color[0].mtl_pixel_format = static_cast<uint64_t>(dstTex.pixelFormat);
         rp.color[0].gpu_va = dstTex.textureGpuVa;
@@ -401,6 +401,10 @@ static bool finishRenderPass(NVMTLDevice *dev, NVMTLCommandBuffer *cmdBuf, const
     NVMTLRenderPassDesc resolves {};
     if (!pass.planStores(dev.hwInfo, resolves))
         return false;
+    if (pass.zcullCandidate)
+        [cmdBuf finishZcullWithStore:pass.depth.store == MTLStoreActionStore &&
+                                     !pass.depth.resolve.texture &&
+                                     !resolves.depth_stencil.has_depth];
     for (const auto &sample : pass.samples) {
         for (NSUInteger index : sample.end) {
             if (index < sample.buffer.sampleCount &&
@@ -1145,6 +1149,43 @@ struct NVMTLDispatchPlan {
     }
 }
 
+- (void)invalidateZcull {
+    if (_pass && _pass->zcullCandidate) {
+        [_cmdBuf finishZcullWithStore:NO];
+        _pass->zcullCandidate = false;
+    }
+}
+
+- (void)prepareDrawZcull {
+    if (!_pass || !_pass->zcullCandidate)
+        return;
+    const auto *pipe = _emittedHwPipe;
+    if (!pipe || pipe->fragment_shader.writes_depth) {
+        [self invalidateZcull];
+        return;
+    }
+    if (!pipe->rasterization_enabled || !_depthStencil)
+        return;
+    const auto ds = _depthStencil.hwState;
+    if (!ds.depth_test_enable) {
+        if (ds.depth_write_enable && !_hw3d.ds_write_disabled)
+            [self invalidateZcull];
+        return;
+    }
+    switch (ds.depth_compare) {
+    case NVMTL_CMP_LESS:
+    case NVMTL_CMP_LESS_EQUAL:
+        [_cmdBuf selectZcullDirection:NO];
+        break;
+    case NVMTL_CMP_GREATER:
+    case NVMTL_CMP_GREATER_EQUAL:
+        [_cmdBuf selectZcullDirection:YES];
+        break;
+    default:
+        [self invalidateZcull];
+    }
+}
+
 - (bool)flushDrawStateWithBaseVertex:(int32_t)baseVertex baseInstance:(uint32_t)baseInstance {
     if (!compatibleFunctionTables(_vsTableOwners, _pipeline) || !compatibleFunctionTables(_fsTableOwners, _pipeline))
         return false;
@@ -1467,7 +1508,10 @@ struct NVMTLDispatchPlan {
             return false;
         _fsCbufDirty = false;
     }
-    return !pb->overflowed;
+    if (pb->overflowed)
+        return false;
+    [self prepareDrawZcull];
+    return true;
 }
 
 - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)pipelineState {
@@ -2022,6 +2066,7 @@ struct NVMTLDispatchPlan {
         [self markEncodingError];
         return;
     }
+    [self prepareDrawZcull];
     if (!nvmtl_emit_draw_primitives(_nvDevice.hwInfo,
                                     [self activePushBuf],
                                     toHwPrimitiveType(primitiveType),
@@ -2079,6 +2124,7 @@ struct NVMTLDispatchPlan {
         [self markEncodingError];
         return;
     }
+    [self prepareDrawZcull];
     if (!nvmtl_emit_draw_indexed(_nvDevice.hwInfo,
                                  [self activePushBuf],
                                  toHwPrimitiveType(primitiveType),
@@ -2467,7 +2513,6 @@ struct NVMTLDispatchPlan {
         [self markEncodingError];
         return;
     }
-    auto *begin = pb->cur;
     for (size_t i = 0; i < count; ++i) {
         MTLSize run = groups;
         MTLSize physical = threadsPerObjectThreadgroup;
@@ -2488,7 +2533,6 @@ struct NVMTLDispatchPlan {
                                   static_cast<uint32_t>(run.width),
                                   static_cast<uint32_t>(run.height),
                                   static_cast<uint32_t>(run.depth))) {
-            pb->cur = begin;
             [self markEncodingError];
             return;
         }
@@ -2509,6 +2553,7 @@ struct NVMTLDispatchPlan {
         [self markEncodingError];
         return;
     }
+    [self invalidateZcull];
     // MME writes the first stage root. Neither its preceding nor its next draw may reuse that slab.
     const bool object = _pipeline.hasObjectShader;
     auto &dirty = object ? _objCbufDirty : _meshCbufDirty;
@@ -2528,6 +2573,7 @@ struct NVMTLDispatchPlan {
 }
 
 - (bool)prepareIndirectDraw {
+    [self invalidateZcull];
     // The macro writes base vertex and instance into the selected VS root.
     _vsCbufDirty = true;
     const bool ready = [self flushDrawStateWithBaseVertex:0 baseInstance:0u];
@@ -2957,6 +3003,7 @@ struct NVMTLDispatchPlan {
     indirectBufferOffset:(NSUInteger)indirectBufferOffset {
     if (!indirectRangeBuffer && directLength == 0u)
         return;
+    [self invalidateZcull];
     if (![indirectCommandBuffer isKindOfClass:[NVMTLIndirectCommandBuffer class]]) {
         [self markEncodingError];
         return;

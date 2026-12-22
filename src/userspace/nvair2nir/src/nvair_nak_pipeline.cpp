@@ -191,13 +191,13 @@ ResultHolder *alloc_error_result(NVAirStatus status, uint8_t sm, const std::stri
     return h;
 }
 
-void fill_pub_from_cache(ResultHolder *h, const nvair::CacheRecord &rec, const uint8_t key[32]) {
+void fill_pub_from_cache(ResultHolder *h, nvair::CacheRecord &rec, const uint8_t key[32]) {
     nvair::apply_cache_record(rec, h->pub);
     std::memcpy(h->pub.cache_key, key, 32);
     h->pub.cache_hit = true;
-    h->code = rec.code;
-    h->rodata = rec.rodata;
-    h->asm_str = rec.asm_str;
+    h->code = std::move(rec.code);
+    h->rodata = std::move(rec.rodata);
+    h->asm_str = std::move(rec.asm_str);
     h->pub.code = h->code.empty() ? nullptr : h->code.data();
     h->pub.code_size = static_cast<uint32_t>(h->code.size());
     h->pub.rodata = h->rodata.empty() ? nullptr : h->rodata.data();
@@ -1003,16 +1003,21 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
         return NVAIR_ERR_UNSUPPORTED_IR;
     }
 
-    const bool want_cache = opts && opts->cache_dir && opts->cache_dir[0] && !opts->skip_cache && !opts->dump_nir;
+    // NIR text is not part of a cache record. Both tiers require the same validated specialization.
+    const bool want_cache = !opts->skip_cache && !opts->dump_nir;
     if (want_cache) {
         nvair::CacheRecord rec;
-        if (nvair::cache_load_record(opts->cache_dir, cache_key, rec) &&
+        const bool resident = compiler->cache.load(cache_key, rec);
+        if ((resident || nvair::cache_load_record(opts->cache_dir, cache_key, rec)) &&
+            (!opts->dump_asm || !rec.asm_str.empty()) &&
             rec.sm == compiler->dev.sm &&
             nvair_cached_stage_matches(chosen.stage, &group, rec.stage, &rec.reflection, rec.local_size) &&
             (chosen.stage != NVAIR_STAGE_OBJECT ||
              nvair_object_storage_matches(
                  &chosen.object_storage, &rec.reflection, rec.task_payload_smem_size, rec.smem_size)) &&
             (rec.matrix_usage == NVAIR_MATRIX_NONE || matrix_k)) {
+            if (!resident)
+                compiler->cache.store(cache_key, CacheRecord(rec));
             auto *h = new ResultHolder();
             fill_pub_from_cache(h, rec, cache_key);
             *out_result = &h->pub;
@@ -1547,10 +1552,11 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
         return NVAIR_ERR_UNSUPPORTED_IR;
     }
 
-    if (opts && opts->cache_dir && opts->cache_dir[0] && !opts->skip_cache) {
+    if (want_cache && (!opts->dump_asm || h->pub.asm_str)) {
         nvair::CacheRecord rec;
         nvair::populate_cache_record(h->pub, rec);
         nvair::cache_store_record(opts->cache_dir, cache_key, rec);
+        compiler->cache.store(cache_key, std::move(rec));
     }
 
     *out_result = &h->pub;

@@ -10,6 +10,7 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IORangeAllocator.h>
+#include <nvidia/hwref/turing/tu102/dev_mmu.h>
 #ifdef DEBUG
 #include <pexpert/pexpert.h>
 #endif
@@ -1942,6 +1943,7 @@ bool NVResource::initialize(IOAccelNewResourceArgs *args, unsigned long long arg
         if (vendor[0] == kNVResArgsMagic) {
             constexpr uint32_t userFlags = kNVResFlagBar1CpuVisible |
                                            kNVResFlagCompressed |
+                                           kNVResFlagBlockLinear |
                                            kNVResFlagLinearShadow |
                                            kNVResFlagDepthZ16 |
                                            kNVResFlagDepthZ24S8 |
@@ -3452,6 +3454,31 @@ void NVResource::sharedRelease(IOAccelShared2 *shared) {
     super::sharedRelease(shared);
 }
 
+static bool isCompressedKind(uint32_t kind) {
+    switch (kind) {
+    case NV_MMU_PTE_KIND_GENERIC_MEMORY_COMPRESSIBLE:
+    case NV_MMU_PTE_KIND_GENERIC_MEMORY_COMPRESSIBLE_DISABLE_PLC:
+    case NV_MMU_PTE_KIND_Z16_COMPRESSIBLE_DISABLE_PLC:
+    case NV_MMU_PTE_KIND_S8Z24_COMPRESSIBLE_DISABLE_PLC:
+    case NV_MMU_PTE_KIND_ZF32_X24S8_COMPRESSIBLE_DISABLE_PLC:
+    case NV_MMU_PTE_KIND_S8_COMPRESSIBLE_DISABLE_PLC:
+    case NV_MMU_PTE_KIND_Z24S8_COMPRESSIBLE_DISABLE_PLC:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool NVResource::matchesPreparedKind(NVRMVASpaceHandle *vas, uint32_t expectedKind) const {
+    if (!vas || !isCompressedKind(expectedKind) || !accelResPrepCount(this) || _fallenBackToSysMem)
+        return false;
+    auto *memory = OSDynamicCast(NVVidMemory, accelResMemory(this));
+    if (!memory)
+        return false;
+    NVScopedLock guard(memory->_mapLock);
+    return memory->verifiedKindLocked(vas) == expectedKind;
+}
+
 bool NVResource::getResourceInfo(IOAccelGetResourceInfoReturnData *out, unsigned int *outSize) {
     const uint8_t resType = accelResType(this);
     if (resType == 0x04U) {
@@ -3479,23 +3506,22 @@ bool NVResource::getResourceInfo(IOAccelGetResourceInfoReturnData *out, unsigned
         info.flags |= kNVResInfoFlagBar1Mapped;
     }
 
+    NVMappingSnapshot snapshot;
+    if ((_nvResFlags & kNVResFlagCompressed) && !snapshot.acquire(_migrationActive))
+        return false;
     auto *vidMem = OSDynamicCast(NVVidMemory, accelResMemory(this));
-    if (!vidMem && _savedVidMem) {
+    if (!vidMem && !(_nvResFlags & kNVResFlagCompressed))
         vidMem = _savedVidMem;
-    }
-    if (vidMem != nullptr) {
+    if (vidMem) {
+        NVScopedLock guard(vidMem->_mapLock);
         info.flags |= kNVResInfoFlagVram;
-        if (vidMem->getRmMemory() != nullptr) {
-            info.sizeBytes = vidMem->getLogicalSizeBytes();
-            info.pteKind = vidMem->getPteKind();
-            if (vidMem->isCompressed()) {
+        info.sizeBytes = vidMem->getRmMemory() ? vidMem->getLogicalSizeBytes() : vidMem->getLength();
+        const uint32_t kind = vidMem->verifiedKindLocked(nullptr);
+        if (kind != NV_MMU_PTE_KIND_INVALID && !_fallenBackToSysMem) {
+            info.pteKind = kind;
+            info.flags |= kNVResInfoFlagPteVerified;
+            if (isCompressedKind(kind))
                 info.flags |= kNVResInfoFlagCompressed;
-            }
-        } else {
-            info.sizeBytes = vidMem->getLength();
-            if ((_nvResFlags & kNVResFlagCompressed) != 0) {
-                info.flags |= kNVResInfoFlagCompressed;
-            }
         }
     }
     if (_linearShadowInfo != nullptr) {
@@ -3832,6 +3858,31 @@ void NVVidMemory::finishBindingOpLocked() {
     }
 }
 
+bool NVVidMemory::readResetGeneration(uint32_t &generation) const {
+    const auto *base = static_cast<const uint8_t *>(_accel->getStampCpuPtr());
+    if (!base || NVAccelerator::kNVGlobalResetGenOff + sizeof(generation) > _accel->getStampMemSize())
+        return false;
+    generation = __atomic_load_n(reinterpret_cast<const uint32_t *>(base + NVAccelerator::kNVGlobalResetGenOff),
+                                 __ATOMIC_ACQUIRE);
+    return true;
+}
+
+uint32_t NVVidMemory::verifiedKindLocked(NVRMVASpaceHandle *vas) const {
+    // A resource-wide answer is only unambiguous for one live, exclusive task mapping.
+    if (!_rmMem || _retiring || _unwiring || _purgeable || _bindingFault || _bindingOps || _bindingCount != 1)
+        return NV_MMU_PTE_KIND_INVALID;
+    const Binding &binding = _bindings[0];
+    uint32_t generation;
+    if (!binding.map ||
+        !binding.vas ||
+        (vas && (binding.vas != vas || !binding.map->getPrepareCount())) ||
+        binding.kind == NV_MMU_PTE_KIND_INVALID ||
+        !readResetGeneration(generation) ||
+        generation != binding.resetGeneration)
+        return NV_MMU_PTE_KIND_INVALID;
+    return binding.kind;
+}
+
 bool NVVidMemory::bindTask(NVMemoryMap *map, NVRMVASpaceHandle *vas, uint64_t gpuVa, uint64_t length) {
     lockMaps();
     if (!map ||
@@ -3850,11 +3901,28 @@ bool NVVidMemory::bindTask(NVMemoryMap *map, NVRMVASpaceHandle *vas, uint64_t gp
     ++_bindingOps;
     auto *rm = _rmMem;
     const uint64_t offset = _rmSubOffset;
+    constexpr uint32_t excluded = kNVResFlagBar1CpuVisible | kNVResFlagLinearShadow | kNVResFlagScanout;
+    const uint32_t purgeGeneration = _purgeGeneration;
+    const bool candidate = vas &&
+                           !_purgeable &&
+                           (_nvResFlags & kNVResFlagCompressed) &&
+                           !(_nvResFlags & excluded) &&
+                           !isSubAllocated() &&
+                           !offset &&
+                           length == getLength();
     unlockMaps();
 
     auto *adapter = _accel->getRmAdapter();
+    uint32_t generation = 0;
+    const bool verify = candidate && readResetGeneration(generation);
     uint64_t actual = 0;
     const IOReturn result = nvrm_kpi_map_gpu_va(adapter, vas, rm, gpuVa, offset, length, 0, &actual);
+    uint32_t kind = NV_MMU_PTE_KIND_INVALID;
+    if (verify &&
+        result == kIOReturnSuccess &&
+        actual == gpuVa &&
+        nvrm_kpi_query_mapping_kind(adapter, vas, gpuVa, length, &kind) != kIOReturnSuccess)
+        kind = NV_MMU_PTE_KIND_INVALID;
     lockMaps();
     bool accepted = false;
     if (result == kIOReturnSuccess && actual) {
@@ -3872,7 +3940,9 @@ bool NVVidMemory::bindTask(NVMemoryMap *map, NVRMVASpaceHandle *vas, uint64_t gp
         }
         if (actual) {
             nvrm_kpi_vaspace_retain(vas);
-            _bindings[_bindingCount++] = Binding {accepted ? map : nullptr, vas, actual};
+            if (!accepted || purgeGeneration != _purgeGeneration)
+                kind = NV_MMU_PTE_KIND_INVALID;
+            _bindings[_bindingCount++] = Binding {accepted ? map : nullptr, vas, actual, kind, generation};
             if (accepted) {
                 map->_mappedGpuVa = actual;
                 __atomic_store_n(&map->_boundVidObj, this, __ATOMIC_RELEASE);
@@ -3905,7 +3975,7 @@ bool NVVidMemory::unbindTask(NVMemoryMap *map) {
         lockMaps();
         if (!ok) {
             // Keep the failed translation and its address space until physical retirement retries it.
-            _bindings[_bindingCount++] = Binding {nullptr, binding.vas, binding.gpuVa};
+            _bindings[_bindingCount++] = Binding {nullptr, binding.vas, binding.gpuVa, NV_MMU_PTE_KIND_INVALID, 0};
             _bindingFault = true;
         }
         finishBindingOpLocked();
@@ -3937,8 +4007,16 @@ IOReturn NVVidMemory::setPurgeable(unsigned int state, unsigned int *outPrev) {
     if (rc != kIOReturnSuccess) {
         return rc;
     }
-    // State 2 = NonVolatile: eagerly re-wire purged VRAM, evicting idle VRAM if needed.
-    if (state == 2U && _rmMem == nullptr) {
+    if ((_nvResFlags & kNVResFlagCompressed) && state != kIOMemoryPurgeableKeepCurrent) {
+        NVScopedLock guard(_mapLock);
+        _purgeable = state != kIOMemoryPurgeableNonVolatile;
+        if (_purgeable) {
+            ++_purgeGeneration;
+            for (uint32_t i = 0; i < _bindingCount; ++i)
+                _bindings[i].kind = NV_MMU_PTE_KIND_INVALID;
+        }
+    }
+    if (state == kIOMemoryPurgeableNonVolatile && _rmMem == nullptr) {
         (void)wire();
         if (_rmMem == nullptr && _accel != nullptr) {
             if (_accel->freeToPrepareMemory(this)) {

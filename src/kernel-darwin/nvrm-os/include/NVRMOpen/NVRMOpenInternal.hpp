@@ -802,6 +802,7 @@ struct NVRMOpenAdapter {
 
     // Kernel RMAPI client hierarchy owned by NVRMOpen.
     NvHandle rmClient;
+    NVRMChannelHandle *deferredChannels;
     NvHandle rmDevice;
     NvHandle rmSubDevice;
     NvHandle rmDisplayCommon;

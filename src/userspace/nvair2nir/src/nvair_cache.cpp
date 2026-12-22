@@ -445,6 +445,51 @@ static void unpack_disk_header(const DiskHeader &hdr, CacheRecord &out_rec) {
     }
 }
 
+bool ShaderCache::load(const uint8_t *key, CacheRecord &out) {
+    std::lock_guard lock(mutex);
+    for (auto it = entries.begin(); it != entries.end(); ++it) {
+        if (std::memcmp(it->key, key, sizeof(it->key)))
+            continue;
+        // Each caller owns its copy even if another thread immediately evicts the record.
+        out = it->record;
+        entries.splice(entries.begin(), entries, it);
+#ifdef DEBUG
+        if (count_hits)
+            ++memory_hits;
+#endif
+        return true;
+    }
+    return false;
+}
+
+void ShaderCache::store(const uint8_t *key, CacheRecord &&record) {
+    // Charge retained capacities, inline reflection, the string terminator and both list links.
+    const size_t charge = sizeof(Entry) +
+                          2 * sizeof(void *) +
+                          record.code.capacity() +
+                          record.rodata.capacity() +
+                          record.asm_str.capacity() +
+                          1;
+    if (charge > kByteBudget || record.code.empty())
+        return;
+    std::lock_guard lock(mutex);
+    for (auto it = entries.begin(); it != entries.end(); ++it) {
+        if (!std::memcmp(it->key, key, sizeof(it->key))) {
+            entries.splice(entries.begin(), entries, it);
+            return;
+        }
+    }
+    while (entries.size() >= kMaxEntries || bytes > kByteBudget - charge) {
+        bytes -= entries.back().bytes;
+        entries.pop_back();
+    }
+    auto &entry = entries.emplace_front();
+    std::memcpy(entry.key, key, sizeof(entry.key));
+    entry.record = std::move(record);
+    entry.bytes = charge;
+    bytes += charge;
+}
+
 void populate_cache_record(const NVAirShaderResult &res, CacheRecord &out_rec) {
     out_rec = CacheRecord {};
     out_rec.sm = res.sm;
@@ -582,13 +627,20 @@ void compute_compile_cache_key(uint8_t sm,
     }
     sha256_update(ctx, &sm, sizeof(sm));
     sha256_update(ctx, &chipset, sizeof(chipset));
+    sha256_update(ctx, &bitcode_size, sizeof(bitcode_size));
     if (bitcode && bitcode_size > 0) {
         sha256_update(ctx, bitcode, bitcode_size);
     }
+    if (entry)
+        sha256_update(ctx, &entry->stage, sizeof(entry->stage));
     if (opts) {
-        if (opts->entry_name) {
-            sha256_update(ctx, opts->entry_name, std::strlen(opts->entry_name) + 1);
-        }
+        auto hash_name = [&](const char *name) {
+            const char *value = name ? name : "";
+            sha256_update(ctx, value, std::strlen(value) + 1);
+        };
+        hash_name(opts->entry_name);
+        sha256_update(ctx, &opts->dump_nir, sizeof(opts->dump_nir));
+        sha256_update(ctx, &opts->skip_cache, sizeof(opts->skip_cache));
         sha256_update(ctx, opts->workgroup_size_override, sizeof(opts->workgroup_size_override));
         sha256_update(ctx, &opts->max_total_threads_per_threadgroup, sizeof(opts->max_total_threads_per_threadgroup));
         const uint8_t flags = (opts->force_sample_shading ? 1u : 0u) |
@@ -620,9 +672,7 @@ void compute_compile_cache_key(uint8_t sm,
         if (opts->linked_functions && opts->num_linked_functions > 0) {
             for (uint32_t i = 0; i < opts->num_linked_functions; ++i) {
                 const NVAirLinkedFunction &lf = opts->linked_functions[i];
-                if (lf.name) {
-                    sha256_update(ctx, lf.name, std::strlen(lf.name) + 1);
-                }
+                hash_name(lf.name);
                 const uint64_t bsz = static_cast<uint64_t>(lf.bitcode_size);
                 sha256_update(ctx, &bsz, sizeof(bsz));
                 if (lf.bitcode && lf.bitcode_size > 0) {

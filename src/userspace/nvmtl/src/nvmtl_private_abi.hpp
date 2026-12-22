@@ -61,6 +61,7 @@ typedef struct IOAccelNewResourceArgs {
 
 static_assert(sizeof(IOAccelNewResourceArgs) == 0x68, "IOAccelNewResourceArgs must be 0x68 bytes");
 
+static constexpr uint32_t kNVGpfifoOptionalZcull = 1u << 1;
 static constexpr uint32_t kNVResArgsMagic = 0x4E565231u;
 static constexpr uint32_t kNVResFlagBar1CpuVisible = (1u << 0);
 static constexpr uint32_t kNVResFlagCompressed = (1u << 1);
@@ -71,6 +72,7 @@ static constexpr uint32_t kNVResFlagDepthZ32F = (1u << 5);
 static constexpr uint32_t kNVResFlagDepthZ32FS8 = (1u << 6);
 static constexpr uint32_t kNVResFlagStencilS8 = (1u << 7);
 static constexpr uint32_t kNVResFlagStatusPage = (1u << 8);
+static constexpr uint32_t kNVResFlagBlockLinear = (1u << 10);
 
 static constexpr uint32_t kNVStatusPageMagic = 0x4E565350u;
 static constexpr uint32_t kNVStatusPageVersion = 1u;
@@ -138,6 +140,7 @@ static constexpr uint32_t kNVResInfoFlagCompressed = (1u << 1);
 static constexpr uint32_t kNVResInfoFlagVram = (1u << 2);
 static constexpr uint32_t kNVResInfoFlagBlockLinear = (1u << 3);
 static constexpr uint32_t kNVResInfoFlagStatusMapped = (1u << 4);
+static constexpr uint32_t kNVResInfoFlagPteVerified = (1u << 5);
 
 static constexpr uint32_t kNVDirtyVendorTexRectBase = 0x10000000u;
 

@@ -18,6 +18,7 @@ struct NVAirCompiler {
     struct nv_device_info dev;
     struct nak_compiler *nak;
     uint8_t matrix_k;
+    nvair::ShaderCache cache;
 };
 
 namespace nvair {

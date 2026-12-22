@@ -46,6 +46,8 @@ enum {
 #define NVMTL_KERNEL_CMD_GPFIFO_SUBMIT 0x00010000u
 #define NVMTL_KERNEL_CMD_STAMP_RELEASE 0x00010001u
 #define NVMTL_KERNEL_CMD_SYNC_RESOURCE 0x00010002u
+#define NVMTL_KERNEL_CMD_REQUIRE_PTE_KINDS 0x00010003u
+#define NVMTL_PTE_REQUIREMENTS_VERSION 1u
 #define NVMTL_GPFIFO_FLAG_SYNC (1u << 0)
 
 #define NVMTL_SYNC_OP_VID_TO_SYS 0u
@@ -206,6 +208,37 @@ typedef enum NVMTLBorderColor {
     NVMTL_BORDER_CUSTOM = 3,
 } NVMTLBorderColor;
 
+typedef struct NVMTLZcullInfo {
+    uint32_t widthAlignPixels;
+    uint32_t heightAlignPixels;
+    uint32_t pixelSquaresByAliquots;
+    uint32_t aliquotTotal;
+    uint32_t zcullRegionByteMultiplier;
+    uint32_t zcullRegionHeaderSize;
+    uint32_t zcullSubregionHeaderSize;
+    uint32_t subregionCount;
+    uint32_t subregionWidthAlignPixels;
+    uint32_t subregionHeightAlignPixels;
+} NVMTLZcullInfo;
+
+enum {
+    NVMTL_ZCULL_MAX_SUBREGIONS = 16,
+    NVMTL_ZCULL_MAX_DWORDS = 31 + NVMTL_ZCULL_MAX_SUBREGIONS + 6 + 4,
+    NVMTL_ZCULL_END_DWORDS = 4,
+};
+
+typedef struct NVMTLZcullLayout {
+    uint32_t width;
+    uint32_t height;
+    uint32_t normalized;
+    uint32_t aliquots;
+    uint32_t size;
+    uint32_t alignment;
+    uint32_t count;
+    uint32_t algorithm;
+    uint32_t subregions[NVMTL_ZCULL_MAX_SUBREGIONS];
+} NVMTLZcullLayout;
+
 typedef struct NVMTLDeviceInfo {
     uint8_t sm;
     uint8_t matrix_k;
@@ -221,6 +254,7 @@ typedef struct NVMTLDeviceInfo {
     uint64_t vram_bytes;
     char chip_name[64];
     uint64_t nv_dev_raw[40];
+    NVMTLZcullInfo zcull;
 } NVMTLDeviceInfo;
 
 #define NVMTL_PIXEL_FORMAT_ARGB8_UNORM 84u
@@ -273,6 +307,7 @@ typedef struct NVMTLTextureLayout {
     uint32_t mip_levels;
     uint32_t sample_count;
     bool is_linear;
+    uint8_t compressed_pte_kind;
     uint64_t size_bytes;
     uint64_t array_stride_bytes;
     uint32_t align_bytes;
@@ -737,6 +772,13 @@ bool nvmtl_emit_copy_barrier(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb);
 
 void nvmtl_pack_sample_positions(const NVMTLRenderPassDesc *rp, uint32_t words[4]);
 bool nvmtl_render_pass_is_valid(const NVMTLDeviceInfo *dev, const NVMTLRenderPassDesc *rp);
+bool nvmtl_preflight_zcull(const NVMTLDeviceInfo *dev, uint32_t width, uint32_t height, NVMTLZcullLayout *out);
+bool nvmtl_zcull_layout(const NVMTLDeviceInfo *dev, uint32_t width, uint32_t height, NVMTLZcullLayout *out);
+bool nvmtl_zcull_address_valid(const NVMTLZcullLayout *layout, uint64_t address);
+bool nvmtl_emit_zcull_begin(
+    NVMTLPushBuf *pb, const NVMTLZcullLayout *layout, uint64_t address, bool z32, bool reverse, bool load);
+bool nvmtl_emit_zcull_end(NVMTLPushBuf *pb, bool store);
+
 bool nvmtl_emit_render_pass_begin(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, const NVMTLRenderPassDesc *rp);
 
 bool nvmtl_emit_render_pipeline(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, const NVMTLRenderPipelineHW *pipe);

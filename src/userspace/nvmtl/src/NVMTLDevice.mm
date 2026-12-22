@@ -415,6 +415,14 @@ struct NVMTLShaderUpload {
     airDesc.disable_tensor_cores = !chipset || !readIORegBool(acceleratorPort, CFSTR("NVHasTensorCores"), NO);
     if (!nvmtl_device_info_from_desc(&airDesc, chip.c_str(), &_hwInfo))
         return nil;
+    if (CFTypeRef topology = copyIORegProperty(acceleratorPort, CFSTR("NVZcullInfo"))) {
+        if (CFGetTypeID(topology) == CFDataGetTypeID()) {
+            auto data = static_cast<CFDataRef>(topology);
+            if (CFDataGetLength(data) == sizeof(_hwInfo.zcull))
+                memcpy(&_hwInfo.zcull, CFDataGetBytePtr(data), sizeof(_hwInfo.zcull));
+        }
+        CFRelease(topology);
+    }
 
     const NVMTLDynamicABI *abi = nvmtl_get_abi();
     if (abi->ivarSegmentByteThreshold >= 0) {
@@ -678,7 +686,7 @@ struct NVMTLShaderUpload {
                                               noCopy:NO
                                          deallocator:nil];
     }
-    if (!buffer.contents || !buffer.gpuAddress) {
+    if (!buffer.contents || !buffer.gpuAddress || buffer.gpuAddress > UINT64_MAX - kDescPoolBytes) {
         return NO;
     }
     // Returning slots during command retirement must not allocate.
@@ -744,27 +752,28 @@ struct NVMTLShaderUpload {
 - (const char *)shaderCacheDir {
     return _cacheDir.empty() ? nullptr : _cacheDir.c_str();
 }
-- (uint64_t)ticPoolGpuVa {
-    [self ensureDescriptorPool];
-    return _descriptorGpu ? (_descriptorGpu + kTicPoolOffset) : 0u;
+- (BOOL)emitChannelInit:(NVMTLPushBuf *)pb computeOnly:(BOOL)computeOnly {
+    if (![self ensureDescriptorPool])
+        return NO;
+    const uint64_t tic = _descriptorGpu + kTicPoolOffset;
+    const uint64_t tsc = _descriptorGpu + kTscPoolOffset;
+    if (computeOnly)
+        return nvmtl_emit_compute_channel_init(&_hwInfo, pb, tic, kTicPoolCapacity, tsc, kTscPoolCapacity, 0, 0);
+    return nvmtl_emit_channel_init(&_hwInfo,
+                                   pb,
+                                   tic,
+                                   kTicPoolCapacity,
+                                   tsc,
+                                   kTscPoolCapacity,
+                                   _descriptorGpu + kZeroPageOffset,
+                                   _descriptorGpu + kDrawCb0Offset,
+                                   0,
+                                   0);
 }
-- (uint32_t)ticPoolCapacity {
-    return kTicPoolCapacity;
-}
-- (uint64_t)tscPoolGpuVa {
-    [self ensureDescriptorPool];
-    return _descriptorGpu ? (_descriptorGpu + kTscPoolOffset) : 0u;
-}
-- (uint32_t)tscPoolCapacity {
-    return kTscPoolCapacity;
-}
+
 - (uint64_t)zeroPageGpuVa {
     [self ensureDescriptorPool];
     return _descriptorGpu ? (_descriptorGpu + kZeroPageOffset) : 0u;
-}
-- (uint64_t)drawCb0GpuVa {
-    [self ensureDescriptorPool];
-    return _descriptorGpu ? (_descriptorGpu + kDrawCb0Offset) : 0u;
 }
 - (uint64_t)shaderSlabGeneration {
     return _shaderSlabGeneration.load(std::memory_order_acquire);
