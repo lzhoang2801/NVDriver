@@ -14,8 +14,10 @@
 
 #include <atomic>
 #include <mutex>
+#include <new>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 @class NVMTLDevice;
@@ -187,6 +189,21 @@ struct NVMTLGpuSlabAlloc {
     bool valid;
 };
 
+struct NVMTLRenderTemplateRecord {
+    uint64_t gpuVa;
+    uint32_t slmBytesPerLane;
+    uint32_t crsBytesPerWarp;
+};
+
+struct NVMTLRenderTemplateSnapshot {
+    std::vector<NVMTLRenderTemplateRecord> records;
+    NSArray<NVMTLBuffer *> *templates;
+    NSArray<NVMTLBuffer *> *shaders;
+
+    // Published templates live for the device lifetime, so the append count is the generation.
+    size_t generation() const { return records.size(); }
+};
+
 @interface NVMTLDevice : MTLIOAccelDevice
 
 @property(nonatomic, readonly) const NVMTLDeviceInfo *hwInfo;
@@ -248,8 +265,8 @@ struct NVMTLGpuSlabAlloc {
 - (NVMTLGpuSlabAlloc)allocPersistentGpuBytes:(size_t)size align:(size_t)align;
 - (uint64_t)publishComputeTemplate:(const NVAirIcbComputeTemplate *)data shader:(const NVAirShaderResult *)shader;
 - (void)trackComputeTemplates:(NVMTLCommandBuffer *)commandBuffer;
-- (void)publishRenderTemplateSlm:(uint32_t)slm crs:(uint32_t)crs;
-- (NSArray<NVMTLBuffer *> *)renderTemplateResourcesWithSlm:(uint32_t *)slm crs:(uint32_t *)crs NS_RETURNS_RETAINED;
+- (nullable NVMTLBuffer *)publishRenderTemplate:(NVMTLRenderTemplateRecord)record NS_RETURNS_RETAINED;
+- (NVMTLRenderTemplateSnapshot)renderTemplateSnapshot;
 
 - (nullable NVMTLBuffer *)acquireTransientSlabMinBytes:(size_t)minBytes NS_RETURNS_RETAINED;
 - (void)recycleTransientSlab:(nullable NVMTLBuffer *)slab;
@@ -579,11 +596,20 @@ static constexpr uint32_t kNVMTLFenceStageBlit = (1u << 3);
 @property(nonatomic, readonly) uint64_t semGpuVa;
 @property(nonatomic, readonly, nullable) NVMTLBuffer *semBackingBuffer;
 - (nullable instancetype)initWithDevice:(NVMTLDevice *)device;
-- (void)markUpdatedByStages:(uint32_t)stageMask;
-- (uint32_t)advanceSignalValueForStages:(uint32_t)stageMask;
+- (uint32_t)commitSignalForStages:(uint32_t)stageMask;
 - (uint32_t)currentSignalValue;
 - (uint32_t)lastUpdatedStages;
 @end
+
+struct NVMTLFenceOp {
+    NVMTLFence *fence;
+    uint32_t *payload;
+    uint32_t releaseStages; // Zero denotes an acquire. Releases always have a producer stage.
+
+    void publish() const noexcept {
+        *payload = releaseStages ? [fence commitSignalForStages:releaseStages] : fence.currentSignalValue;
+    }
+};
 
 @interface NVMTLCounter : NSObject
 @property(nonatomic, readonly, copy) NSString *name;
@@ -848,6 +874,7 @@ struct NVMTLMeshBindings {
 @property(nonatomic, readonly) uint32_t objectThreadgroupMask;
 @property(nonatomic, readonly) uint32_t maxSlmBytesPerLane;
 @property(nonatomic, readonly) uint32_t maxCrsBytesPerWarp;
+@property(nonatomic, readonly, nullable) NVMTLBuffer *icbTemplateBacking;
 @property(nonatomic, readonly) uint64_t icbTemplateGpuVa;
 @property(nonatomic, readonly, nullable) MTLRenderPipelineReflection *synthesizedReflection;
 @property(nonatomic, readonly) uint64_t reflectionUsageFlags;
@@ -976,6 +1003,17 @@ MTLRenderPipelineReflection *_Nullable NVMTLBuildRenderPipelineReflection(NVMTLD
 - (void)submitCommandBuffers:(const id<MTLCommandBuffer> _Nonnull *_Nonnull)commandBuffers count:(NSUInteger)count;
 @end
 
+template <class T> static bool appendCommandRecord(std::vector<T> &records, T value) {
+    if (records.size() == records.max_size())
+        return false;
+    try {
+        records.push_back(std::move(value));
+        return true;
+    } catch (const std::bad_alloc &) {
+        return false;
+    }
+}
+
 @interface NVMTLCommandBuffer : MTLIOAccelCommandBuffer
 @property(nonatomic, readonly) NVMTLDevice *nvDevice;
 @property(nonatomic, readonly) NVMTLCommandQueue *nvQueue;
@@ -983,6 +1021,7 @@ MTLRenderPipelineReflection *_Nullable NVMTLBuildRenderPipelineReflection(NVMTLD
 - (nullable instancetype)initWithQueue:(NVMTLCommandQueue *)queue
                     retainedReferences:(BOOL)retainedReferences
                   synchronousDebugMode:(BOOL)synchronousDebugMode;
+- (BOOL)canCreateEncoder;
 - (NVMTLPushBuf *)pushBuffer;
 - (NVMTLPushBuf *)ensurePushSpaceDwords:(size_t)needDwords;
 - (void)trackResource:(nullable id)resource;
@@ -992,6 +1031,7 @@ MTLRenderPipelineReflection *_Nullable NVMTLBuildRenderPipelineReflection(NVMTLD
 - (void)markNeedsSysmemWrite;
 - (void)markUsedNonCopyEngine;
 - (void)markUsedGraphicsEngine;
+- (void)recordRenderTemplateDemand:(NVAirIcbRenderPrepParams *)params;
 - (NVMTLComputeHazardState *)computeHazardState;
 - (void)resetComputeHazardState;
 - (void)addBlitBytes:(uint64_t)bytes;
@@ -1001,13 +1041,14 @@ MTLRenderPipelineReflection *_Nullable NVMTLBuildRenderPipelineReflection(NVMTLD
 - (void)adoptTransientSlabs:(NSArray<NVMTLBuffer *> *)slabs;
 - (void)deferFreeTicSlot:(uint32_t)slot;
 - (void)keepSampler:(nullable id<MTLSamplerState>)sampler;
+- (nullable NVMTLFenceOp *)recordFenceOperation:(const NVMTLFenceOp &)op;
 - (void)deferFreeTscSlot:(uint32_t)slot;
 - (void)markComputePipelineError;
 - (void)markPushBufferError;
+- (void)finishVendorEncoder:(id)encoder;
 - (void)flushPushBufferToGpfifoWithSync:(BOOL)sync;
 - (void)appendIndirectPushGpuVa:(uint64_t)gpuVa dwordCount:(uint32_t)dwords syncWait:(BOOL)syncWait;
 - (void)recordSlmForBytesPerLane:(uint32_t)slmBytesPerLane crsBytesPerWarp:(uint32_t)crsBytesPerWarp;
-- (BOOL)prepareForHardwareSubmissionLockedOnQueue:(NVMTLCommandQueue *)queue;
 - (void)encodeKernelSyncResource:(id)rawResource
                               op:(uint32_t)op
                            flags:(uint32_t)flags
@@ -1017,6 +1058,9 @@ MTLRenderPipelineReflection *_Nullable NVMTLBuildRenderPipelineReflection(NVMTLD
                           length:(uint64_t)length;
 - (NVMTLGpuSlabAlloc)allocTransientBytes:(size_t)size align:(size_t)align;
 
+- (BOOL)beginRenderEncodingWithDwords:(size_t)dwords;
+- (BOOL)beginComputeEncodingWithDispatchType:(MTLDispatchType)dispatchType dwords:(size_t)dwords;
+- (BOOL)beginBlitEncodingWithDwords:(size_t)dwords;
 - (nullable id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:
     (MTLRenderPassDescriptor *)renderPassDescriptor;
 - (nullable id<MTLParallelRenderCommandEncoder>)parallelRenderCommandEncoderWithDescriptor:
@@ -1050,8 +1094,7 @@ MTLRenderPipelineReflection *_Nullable NVMTLBuildRenderPipelineReflection(NVMTLD
 
 @interface NVMTLComputeCommandEncoder : MTLIOAccelComputeCommandEncoder
 - (nullable instancetype)initWithCommandBuffer:(NVMTLCommandBuffer *)commandBuffer
-                                  dispatchType:(MTLDispatchType)dispatchType;
-- (nullable instancetype)initWithCommandBuffer:(NVMTLCommandBuffer *)commandBuffer
+                                  dispatchType:(MTLDispatchType)dispatchType
                                     descriptor:(nullable MTLComputePassDescriptor *)descriptor;
 @end
 

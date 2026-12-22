@@ -8,7 +8,7 @@
 #ifndef NVAIR2NIR_NVAIR2NIR_H
 #define NVAIR2NIR_NVAIR2NIR_H
 
-#define NVAIR_CODEGEN_REVISION 82u
+#define NVAIR_CODEGEN_REVISION 83u
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -204,6 +204,7 @@ typedef struct NVAirIcbRenderPrepParams {
     uint64_t icb_va;
     uint64_t indirect_range_va;
     uint64_t default_pipe_va;
+    uint64_t admitted_templates_va;
     uint64_t default_vs_cbuf_va;
     uint64_t default_fs_cbuf_va;
     uint64_t out_push_va;
@@ -215,6 +216,7 @@ typedef struct NVAirIcbRenderPrepParams {
     uint32_t max_icb_cmds;
     uint32_t flags;
     uint32_t slot_push_dwords;
+    uint32_t admitted_template_count;
     uint32_t hw_nop;
     uint32_t hw_wfi;
     uint32_t hw_inv_cache;

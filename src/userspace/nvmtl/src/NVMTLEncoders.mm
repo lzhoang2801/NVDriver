@@ -46,6 +46,14 @@ static uint64_t resolveBufferGpuVa(id<MTLBuffer> buf, NSUInteger offset) {
 // Linked function IDs are pipeline-local even when table bindings outlive a pipeline switch.
 using NVMTLFunctionTableOwners = std::unordered_map<NSUInteger, id>;
 
+static bool recordTableOwner(NVMTLFunctionTableOwners &owners, NSUInteger index, id pipeline) {
+    try {
+        return owners.emplace(index, pipeline).second;
+    } catch (const std::bad_alloc &) {
+        return false;
+    }
+}
+
 static bool compatibleFunctionTables(const NVMTLFunctionTableOwners &owners, id pipeline) {
     for (const auto &entry : owners)
         if (entry.second != pipeline)
@@ -314,93 +322,94 @@ struct DetachedResource {
     uint32_t access;
 };
 
-static void trackFenceUse(NVMTLCommandBuffer *cmdBuf,
-                          NVMTLFence *fence,
-                          uint32_t access,
-                          std::vector<DetachedResource> *detached = nullptr) {
+static bool emitFencePacket(NVMTLCommandBuffer *cmdBuf,
+                            const NVMTLDeviceInfo *hw,
+                            NVMTLPushBuf *pb,
+                            id<MTLFence> fence,
+                            NVMTLFenceEngine engine,
+                            uint32_t releaseStages,
+                            uint32_t hwStages = 0u,
+                            std::vector<NVMTLFenceOp> *detached = nullptr) {
+    if (!fence || ![fence isKindOfClass:[NVMTLFence class]])
+        return true;
+    auto *nvFence = static_cast<NVMTLFence *>(fence);
+    const uint64_t semVa = nvFence.semGpuVa;
+    if (!hw || !pb || !pb->base || pb->overflowed || !semVa)
+        return false;
+
+    NVMTLFenceOp op {nvFence, nullptr, releaseStages};
+    NVMTLFenceOp *pending;
     if (detached) {
-        detached->push_back({fence, access});
-        return;
-    }
-    [cmdBuf trackResource:fence.semBackingBuffer access:access];
-    // The fence owns the semaphore slot independently of the backing buffer.
-    __block NVMTLFence *owner = fence;
-    [cmdBuf addCompletedHandler:^(id<MTLCommandBuffer>) {
-        owner = nil;
-    }];
-}
-
-static bool emitStageScopedFenceWait(NVMTLCommandBuffer *cmdBuf,
-                                     const NVMTLDeviceInfo *hw,
-                                     NVMTLPushBuf *pb,
-                                     id<MTLFence> fence,
-                                     NVMTLFenceEngine waitEngine,
-                                     uint32_t waitStageMask,
-                                     std::vector<DetachedResource> *detached = nullptr) {
-    uint32_t srcStages = 0u;
-    if (fence && [fence isKindOfClass:[NVMTLFence class]]) {
-        NVMTLFence *nvFence = static_cast<NVMTLFence *>(fence);
-        srcStages = [nvFence lastUpdatedStages];
-        const uint64_t semVa = nvFence.semGpuVa;
-        const uint32_t targetVal = [nvFence currentSignalValue];
-        if (semVa != 0u && targetVal > 0u) {
-            trackFenceUse(cmdBuf, nvFence, kNVMTLResAccessRead, detached);
-            nvmtl_emit_fence_acquire(hw, pb, waitEngine, semVa, targetVal);
-        }
-    }
-    const uint32_t renderMask = kNVMTLFenceStageRenderVertex | kNVMTLFenceStageRenderFragment;
-    if (srcStages == kNVMTLFenceStageBlit && waitStageMask == kNVMTLFenceStageBlit) {
-        nvmtl_emit_copy_barrier(hw, pb);
-        return false;
-    } else if (srcStages == kNVMTLFenceStageCompute && waitStageMask == kNVMTLFenceStageCompute) {
-        nvmtl_emit_compute_barrier(hw, pb);
-        return true;
-    } else if (srcStages == kNVMTLFenceStageBlit && waitStageMask == kNVMTLFenceStageCompute) {
-        nvmtl_emit_copy_barrier(hw, pb);
-        nvmtl_emit_compute_barrier_scoped(hw, pb, false, true, true, true);
-        return false;
-    } else if (srcStages == kNVMTLFenceStageCompute && waitStageMask == kNVMTLFenceStageBlit) {
-        nvmtl_emit_compute_barrier_scoped(hw, pb, true, true, false, false);
-        nvmtl_emit_copy_barrier(hw, pb);
-        return false;
-    } else if (srcStages != 0u && (srcStages & ~renderMask) == 0u && (waitStageMask & ~renderMask) == 0u) {
-        if (cmdBuf) {
-            [cmdBuf markUsedGraphicsEngine];
-        }
-        uint32_t hwAfter = ((srcStages & kNVMTLFenceStageRenderVertex) ? NVMTL_STAGE_BIT_VERTEX : 0u) |
-                           ((srcStages & kNVMTLFenceStageRenderFragment) ? NVMTL_STAGE_BIT_FRAGMENT : 0u);
-        uint32_t hwBefore = ((waitStageMask & kNVMTLFenceStageRenderVertex) ? NVMTL_STAGE_BIT_VERTEX : 0u) |
-                            ((waitStageMask & kNVMTLFenceStageRenderFragment) ? NVMTL_STAGE_BIT_FRAGMENT : 0u);
-        nvmtl_emit_render_stage_barrier(hw, pb, hwAfter, hwBefore);
-        return false;
-    } else if (waitEngine == NVMTL_FENCE_ENGINE_COMPUTE) {
-        nvmtl_emit_compute_barrier(hw, pb);
-        return true;
-    } else if (waitEngine == NVMTL_FENCE_ENGINE_COPY) {
-        nvmtl_emit_copy_barrier(hw, pb);
-        return false;
+        if (!appendCommandRecord(*detached, op))
+            return false;
+        pending = &detached->back();
     } else {
-        if (cmdBuf) {
-            [cmdBuf markUsedGraphicsEngine];
-        }
-        nvmtl_emit_barrier(hw, pb);
-        return true;
+        pending = [cmdBuf recordFenceOperation:op];
+        if (!pending)
+            return false;
     }
+    // Submission order determines both signal and wait values, even when the wait was encoded first.
+    return releaseStages ? nvmtl_emit_fence_release(hw, pb, engine, hwStages, semVa, 0u, &pending->payload)
+                         : nvmtl_emit_fence_acquire(hw, pb, engine, semVa, 0u, &pending->payload);
 }
 
-struct NVMTLEndSampleOp {
-    __unsafe_unretained NVMTLCounterSampleBuffer *sampleBuffer;
-    uint32_t sampleIndex;
+struct NVMTLEncoderSample {
+    NVMTLCounterSampleBuffer *buffer;
+    NSUInteger start;
+    NSUInteger end;
 };
+
+template <class Descriptor>
+static bool planEncoderSamples(NVMTLCommandBuffer *cmdBuf,
+                               Descriptor *descriptor,
+                               std::vector<NVMTLEncoderSample> &samples) {
+    if (![descriptor respondsToSelector:@selector(sampleBufferAttachments)])
+        return true;
+    auto *attachments = [descriptor sampleBufferAttachments];
+    for (NSUInteger i = 0; i < kNVMTLMaxSampleAttachments; ++i) {
+        auto *attachment = attachments[i];
+        if (![attachment.sampleBuffer isKindOfClass:[NVMTLCounterSampleBuffer class]])
+            continue;
+        auto *buffer = static_cast<NVMTLCounterSampleBuffer *>(attachment.sampleBuffer);
+        NVMTLEncoderSample sample {buffer, attachment.startOfEncoderSampleIndex, attachment.endOfEncoderSampleIndex};
+        if (!appendCommandRecord(samples, sample)) {
+            [cmdBuf markPushBufferError];
+            return false;
+        }
+    }
+    for (const auto &sample : samples)
+        [cmdBuf trackResource:sample.buffer];
+    return true;
+}
+
+static bool emitEncoderSamples(NVMTLCommandBuffer *cmdBuf,
+                               const std::vector<NVMTLEncoderSample> &samples,
+                               bool start,
+                               decltype(&nvmtl_emit_timestamp_compute) emit) {
+    for (const auto &sample : samples) {
+        const NSUInteger index = start ? sample.start : sample.end;
+        if (index < sample.buffer.sampleCount && !emit(cmdBuf.nvDevice.hwInfo,
+                                                       [cmdBuf ensurePushSpaceDwords:kNVMTLTimestampDwords],
+                                                       sample.buffer.backingGpuVa + index * kNVMTLCounterReportBytes,
+                                                       true))
+            return false;
+    }
+    return true;
+}
 
 static bool finishRenderPass(NVMTLDevice *dev, NVMTLCommandBuffer *cmdBuf, const NVMTLRenderPass &pass) {
     NVMTLRenderPassDesc resolves {};
     if (!pass.planStores(dev.hwInfo, resolves))
         return false;
-    for (const auto &sample : pass.endSamples) {
-        const uint64_t va = sample.buffer.backingGpuVa + sample.index * 16u;
-        if (!nvmtl_emit_timestamp_3d(dev.hwInfo, [cmdBuf ensurePushSpaceDwords:16u], va, true))
-            return false;
+    for (const auto &sample : pass.samples) {
+        for (NSUInteger index : sample.end) {
+            if (index < sample.buffer.sampleCount &&
+                !nvmtl_emit_timestamp_3d(dev.hwInfo,
+                                         [cmdBuf ensurePushSpaceDwords:kNVMTLTimestampDwords],
+                                         sample.buffer.backingGpuVa + index * kNVMTLCounterReportBytes,
+                                         true))
+                return false;
+        }
     }
     if (!resolves.color_count && !resolves.depth_stencil.has_depth)
         return true;
@@ -577,6 +586,7 @@ struct NVMTLDispatchPlan {
     BOOL _detachedMerged;
     BOOL _detOverflowError;
     std::vector<DetachedResource> _detachedResources;
+    std::vector<NVMTLFenceOp> _detachedFenceOps;
     NSMutableArray<NVMTLBuffer *> *_detachedSlabs;
     uint8_t *_detSlabCpu;
     uint64_t _detSlabGpu;
@@ -590,6 +600,7 @@ struct NVMTLDispatchPlan {
     std::vector<uint32_t> _detFreeTscs;
     uint32_t _detReqSlm;
     uint32_t _detReqCrs;
+    std::vector<NVAirIcbRenderPrepParams *> _detTemplateDemand;
 
     NVMTLRenderPipelineState *_pipeline;
     const NVMTLRenderPipelineHW *_emittedHwPipe;
@@ -805,7 +816,10 @@ struct NVMTLDispatchPlan {
     entry.gpu_va = _detPb.gpu_va + static_cast<uint64_t>(_detFlushedDwords) * sizeof(uint32_t);
     entry.dword_count = static_cast<uint32_t>(pendingDw);
     entry.flags = sync ? NVMTL_GPFIFO_FLAG_SYNC : 0u;
-    _detGpfifo.push_back(entry);
+    if (!appendCommandRecord(_detGpfifo, entry)) {
+        _detOverflowError = YES;
+        return;
+    }
     _detFlushedDwords = totalDw;
     if (_detPb.limit - _detPb.cur < kRenderPushDwords) {
         [self allocateDetachedPushSlab];
@@ -840,8 +854,12 @@ struct NVMTLDispatchPlan {
     if (align < 16u) {
         align = 16u;
     }
+    if ((align & (align - 1u)) || _detSlabCursor > SIZE_MAX - (align - 1u)) {
+        _detOverflowError = YES;
+        return out;
+    }
     size_t off = (_detSlabCursor + align - 1u) & ~(align - 1u);
-    if (!_detSlabCpu || _detSlabGpu == 0u || off + size > _detSlabCap) {
+    if (!_detSlabCpu || !_detSlabGpu || off > _detSlabCap || size > _detSlabCap - off) {
         NVMTLBuffer *slab = [_nvDevice acquireTransientSlabMinBytes:size];
         if (!slab) {
             _detOverflowError = YES;
@@ -851,6 +869,10 @@ struct NVMTLDispatchPlan {
         _detSlabCpu = static_cast<uint8_t *>([slab contents]);
         _detSlabGpu = [slab gpuAddress];
         _detSlabCap = [slab length];
+        if (!_detSlabCpu || !_detSlabGpu || _detSlabCap < size) {
+            _detOverflowError = YES;
+            return out;
+        }
         _detSlabCursor = 0u;
         off = 0u;
     }
@@ -870,7 +892,8 @@ struct NVMTLDispatchPlan {
         [_cmdBuf trackResource:resource access:access];
         return;
     }
-    _detachedResources.push_back({resource, access});
+    if (!appendCommandRecord(_detachedResources, DetachedResource {resource, access}))
+        _detOverflowError = YES;
 }
 
 - (void)trackRes:(nullable id)resource {
@@ -894,8 +917,9 @@ struct NVMTLDispatchPlan {
     }
     if (!_isDetached) {
         [_cmdBuf deferFreeTicSlot:slot];
-    } else {
-        _detFreeTics.push_back(slot);
+    } else if (!appendCommandRecord(_detFreeTics, slot)) {
+        [_nvDevice freeTicSlot:slot];
+        _detOverflowError = YES;
     }
 }
 
@@ -930,7 +954,10 @@ struct NVMTLDispatchPlan {
         entry.gpu_va = curVa;
         entry.dword_count = chunk;
         entry.flags = (first && syncWait) ? NVMTL_GPFIFO_FLAG_SYNC : 0u;
-        _detGpfifo.push_back(entry);
+        if (!appendCommandRecord(_detGpfifo, entry)) {
+            _detOverflowError = YES;
+            return;
+        }
         curVa += static_cast<uint64_t>(chunk) * sizeof(uint32_t);
         rem -= chunk;
         first = NO;
@@ -952,7 +979,7 @@ struct NVMTLDispatchPlan {
 
 - (nullable instancetype)initWithCommandBuffer:(NVMTLCommandBuffer *)commandBuffer
                                     descriptor:(MTLRenderPassDescriptor *)descriptor {
-    auto pass = NVMTLRenderPass::prepare(commandBuffer.nvDevice, descriptor);
+    auto pass = NVMTLRenderPass::prepare(commandBuffer, descriptor);
     if (!pass) {
         return nil;
     }
@@ -965,7 +992,7 @@ struct NVMTLDispatchPlan {
     _nvDevice = commandBuffer.nvDevice;
     _isDetached = NO;
 
-    if (!pass->begin(_cmdBuf, descriptor)) {
+    if (!pass->begin(_cmdBuf)) {
         [_cmdBuf markPushBufferError];
         [super endEncoding];
         return nil;
@@ -990,6 +1017,8 @@ struct NVMTLDispatchPlan {
     _detachedEnded = NO;
     _detachedMerged = NO;
     _detachedSlabs = [[NSMutableArray alloc] initWithCapacity:2];
+    if (!_detachedSlabs)
+        return nil;
     _detSlabCpu = nullptr;
     _detSlabGpu = 0u;
     _detSlabCap = 0u;
@@ -997,9 +1026,10 @@ struct NVMTLDispatchPlan {
     _detReqSlm = 0u;
     _detReqCrs = 0u;
     [self allocateDetachedPushSlab];
-
+    if (_detOverflowError)
+        return nil;
     [self initCommonStateWithPass:pass];
-    return self;
+    return _detOverflowError ? nil : self;
 }
 
 - (void)mergeIntoCommandBuffer:(NVMTLCommandBuffer *)commandBuffer pass:(NVMTLRenderPass &)pass {
@@ -1021,9 +1051,7 @@ struct NVMTLDispatchPlan {
         [commandBuffer recordSlmForBytesPerLane:_detReqSlm crsBytesPerWarp:_detReqCrs];
     }
     for (const auto &entry : _detachedResources) {
-        if ([entry.resource isKindOfClass:[NVMTLFence class]])
-            trackFenceUse(commandBuffer, static_cast<NVMTLFence *>(entry.resource), entry.access);
-        else if ([entry.resource isKindOfClass:[NVMTLSamplerState class]])
+        if ([entry.resource isKindOfClass:[NVMTLSamplerState class]])
             [commandBuffer keepSampler:entry.resource];
         else
             [commandBuffer trackResource:entry.resource access:entry.access];
@@ -1033,10 +1061,20 @@ struct NVMTLDispatchPlan {
         [commandBuffer adoptTransientSlabs:_detachedSlabs];
         [_detachedSlabs removeAllObjects];
     }
+    for (const auto &op : _detachedFenceOps) {
+        if (![commandBuffer recordFenceOperation:op]) {
+            [commandBuffer markPushBufferError];
+            break;
+        }
+    }
+    _detachedFenceOps.clear();
     for (uint32_t slot : _detFreeTics) {
         [commandBuffer deferFreeTicSlot:slot];
     }
     _detFreeTics.clear();
+    for (auto *params : _detTemplateDemand)
+        [commandBuffer recordRenderTemplateDemand:params];
+    _detTemplateDemand.clear();
     for (uint32_t slot : _detFreeTscs)
         [commandBuffer deferFreeTscSlot:slot];
     _detFreeTscs.clear();
@@ -1712,8 +1750,10 @@ struct NVMTLDispatchPlan {
         [self setVertexBuffer:static_cast<id<MTLBuffer>>(table.backingBuffer)
                        offset:table ? kNVMTLFunctionTableOffset : 0
                       atIndex:range.location + i];
-        if (table)
-            _vsTableOwners.emplace(range.location + i, table.pipeline);
+        if (table && !recordTableOwner(_vsTableOwners, range.location + i, table.pipeline)) {
+            [self markEncodingError];
+            return;
+        }
     }
 }
 
@@ -1758,7 +1798,7 @@ struct NVMTLDispatchPlan {
     if (!_isDetached)
         [_cmdBuf keepSampler:sampler];
     else if (sampler && (_detachedResources.empty() || _detachedResources.back().resource != sampler))
-        _detachedResources.push_back({sampler, 0u});
+        [self trackRes:sampler access:0u];
 }
 
 - (uint32_t)bindSampler:(nullable id<MTLSamplerState>)sampler {
@@ -1772,10 +1812,13 @@ struct NVMTLDispatchPlan {
     uint32_t handle = [_nvDevice resolveClampedSamplerHandle:sampler lodMinClamp:lo lodMaxClamp:hi transientSlot:&slot];
     if (sampler && !handle)
         [self markEncodingError];
-    if (slot && _isDetached)
-        _detFreeTscs.push_back(slot);
-    else if (slot)
+    if (slot && !_isDetached) {
         [_cmdBuf deferFreeTscSlot:slot];
+    } else if (slot && !appendCommandRecord(_detFreeTscs, slot)) {
+        [_nvDevice freeTscSlot:slot];
+        _detOverflowError = YES;
+        return 0u;
+    }
     return handle;
 }
 
@@ -1887,8 +1930,10 @@ struct NVMTLDispatchPlan {
         [self setFragmentBuffer:static_cast<id<MTLBuffer>>(table.backingBuffer)
                          offset:table ? kNVMTLFunctionTableOffset : 0
                         atIndex:range.location + i];
-        if (table)
-            _fsTableOwners.emplace(range.location + i, table.pipeline);
+        if (table && !recordTableOwner(_fsTableOwners, range.location + i, table.pipeline)) {
+            [self markEncodingError];
+            return;
+        }
     }
 }
 
@@ -2142,8 +2187,10 @@ struct NVMTLDispatchPlan {
         [self setObjectBuffer:static_cast<id<MTLBuffer>>(table.backingBuffer)
                        offset:table ? kNVMTLFunctionTableOffset : 0
                       atIndex:range.location + i];
-        if (table)
-            _objTableOwners.emplace(range.location + i, table.pipeline);
+        if (table && !recordTableOwner(_objTableOwners, range.location + i, table.pipeline)) {
+            [self markEncodingError];
+            return;
+        }
     }
 }
 
@@ -2287,8 +2334,10 @@ struct NVMTLDispatchPlan {
         [self setMeshBuffer:static_cast<id<MTLBuffer>>(table.backingBuffer)
                      offset:table ? kNVMTLFunctionTableOffset : 0
                     atIndex:range.location + i];
-        if (table)
-            _meshTableOwners.emplace(range.location + i, table.pipeline);
+        if (table && !recordTableOwner(_meshTableOwners, range.location + i, table.pipeline)) {
+            [self markEncodingError];
+            return;
+        }
     }
 }
 
@@ -2661,10 +2710,13 @@ struct NVMTLDispatchPlan {
     (void)storeActionOptions;
 }
 
-- (NVMTLRenderPass::ResolveChanges &)resolveChanges {
-    if (!_resolveChanges)
-        _resolveChanges = std::make_unique<NVMTLRenderPass::ResolveChanges>();
-    return *_resolveChanges;
+- (NVMTLRenderPass::ResolveChanges *)resolveChanges {
+    if (!_resolveChanges) {
+        _resolveChanges.reset(new (std::nothrow) NVMTLRenderPass::ResolveChanges {});
+        if (!_resolveChanges)
+            [self markEncodingError];
+    }
+    return _resolveChanges.get();
 }
 
 - (void)setColorResolveTexture:(nullable id<MTLTexture>)texture
@@ -2673,8 +2725,10 @@ struct NVMTLDispatchPlan {
                          level:(NSUInteger)level
                        yInvert:(BOOL)yInvert
                        atIndex:(NSUInteger)index {
-    if (index < NVMTL_MAX_COLOR_TARGETS)
-        [self resolveChanges].color[index] =
+    if (index >= NVMTL_MAX_COLOR_TARGETS)
+        return;
+    if (auto *changes = [self resolveChanges])
+        changes->color[index] =
             NVMTLRenderPass::ResolveTarget {texture, level, slice, depthPlane, yInvert != NO, texture == nil};
 }
 
@@ -2691,8 +2745,9 @@ struct NVMTLDispatchPlan {
                     depthPlane:(NSUInteger)depthPlane
                          level:(NSUInteger)level
                        yInvert:(BOOL)yInvert {
-    [self resolveChanges].depth =
-        NVMTLRenderPass::ResolveTarget {texture, level, slice, depthPlane, yInvert != NO, texture == nil};
+    if (auto *changes = [self resolveChanges])
+        changes->depth =
+            NVMTLRenderPass::ResolveTarget {texture, level, slice, depthPlane, yInvert != NO, texture == nil};
 }
 
 - (void)setDepthResolveTexture:(nullable id<MTLTexture>)texture
@@ -2707,8 +2762,9 @@ struct NVMTLDispatchPlan {
                       depthPlane:(NSUInteger)depthPlane
                            level:(NSUInteger)level
                          yInvert:(BOOL)yInvert {
-    [self resolveChanges].stencil =
-        NVMTLRenderPass::ResolveTarget {texture, level, slice, depthPlane, yInvert != NO, texture == nil};
+    if (auto *changes = [self resolveChanges])
+        changes->stencil =
+            NVMTLRenderPass::ResolveTarget {texture, level, slice, depthPlane, yInvert != NO, texture == nil};
 }
 
 - (void)setStencilResolveTexture:(nullable id<MTLTexture>)texture
@@ -2955,16 +3011,13 @@ struct NVMTLDispatchPlan {
     if (indirectRangeBuffer)
         [self trackRes:indirectRangeBuffer access:kNVMTLResAccessRead];
     [self trackRes:prepSlice.backingBuffer access:kNVMTLResAccessRead];
-    uint32_t templateSlm = 0, templateCrs = 0;
-    NSArray<NVMTLBuffer *> *resources = [_nvDevice renderTemplateResourcesWithSlm:&templateSlm crs:&templateCrs];
-    if (!resources) {
-        [self markEncodingError];
-        return;
+    if (inheritPipe) {
+        if (!icbPipe.icbTemplateBacking) {
+            [self markEncodingError];
+            return;
+        }
+        [self trackRes:icbPipe.icbTemplateBacking access:kNVMTLResAccessRead];
     }
-    for (NVMTLBuffer *buffer in resources)
-        [self trackRes:buffer access:kNVMTLResAccessRead];
-    if (!inheritPipe)
-        [self requireSlm:templateSlm crs:templateCrs];
 
     NVMTLPushBuf *pb = [self pushBufEnsureDwords:kRenderPushDwords];
     if (!pb || !pb->base || pb->overflowed) {
@@ -3086,6 +3139,10 @@ struct NVMTLDispatchPlan {
     params.icb_va = icb.backingGpuVa;
     params.indirect_range_va = rangeVa;
     params.default_pipe_va = requiredPipeline;
+    if (inheritPipe) {
+        params.admitted_templates_va = paramsSlab.gpuVa + offsetof(NVAirIcbRenderPrepParams, default_pipe_va);
+        params.admitted_template_count = 1;
+    }
     params.default_vs_cbuf_va = defVsSlab.gpuVa;
     params.default_fs_cbuf_va = defFsSlab.gpuVa;
     params.out_push_va = outPushSlab.gpuVa;
@@ -3102,6 +3159,15 @@ struct NVMTLDispatchPlan {
     params.slot_push_dwords = slotPushDwords;
     nvmtl_icb_fill_render_hw_words(_nvDevice.hwInfo, &params);
     memcpy(paramsSlab.cpuPtr, &params, sizeof(params));
+    if (!inheritPipe) {
+        auto *demand = static_cast<NVAirIcbRenderPrepParams *>(paramsSlab.cpuPtr);
+        if (!_isDetached) {
+            [_cmdBuf recordRenderTemplateDemand:demand];
+        } else if (!appendCommandRecord(_detTemplateDemand, demand)) {
+            _detOverflowError = YES;
+            return;
+        }
+    }
 
     NVMTLRootCbuf prepCb {};
     nvmtl_icb_render_draw_state(prepCb.base_draw);
@@ -3260,28 +3326,37 @@ struct NVMTLDispatchPlan {
 }
 
 - (void)updateFence:(id<MTLFence>)fence afterStages:(MTLRenderStages)stages {
+    if (_detachedEnded || _detOverflowError)
+        return;
     NVMTLPushBuf *pb = [self pushBufEnsureDwords:32u];
     const uint32_t hwStages = toHwRenderStageMask(stages);
-    if (fence && [fence isKindOfClass:[NVMTLFence class]]) {
-        NVMTLFence *nvFence = static_cast<NVMTLFence *>(fence);
-        const uint32_t sigVal = [nvFence advanceSignalValueForStages:toFenceRenderStages(stages)];
-        if (nvFence.semGpuVa != 0u) {
-            trackFenceUse(_cmdBuf, nvFence, kNVMTLResAccessWrite, _isDetached ? &_detachedResources : nullptr);
-            nvmtl_emit_fence_release(
-                _nvDevice.hwInfo, pb, NVMTL_FENCE_ENGINE_GRAPHICS, hwStages, nvFence.semGpuVa, sigVal);
-        }
-    }
-    nvmtl_emit_render_stage_barrier(_nvDevice.hwInfo, pb, hwStages, NVMTL_STAGE_BIT_VERTEX | NVMTL_STAGE_BIT_FRAGMENT);
+    if (!emitFencePacket(_cmdBuf,
+                         _nvDevice.hwInfo,
+                         pb,
+                         fence,
+                         NVMTL_FENCE_ENGINE_GRAPHICS,
+                         toFenceRenderStages(stages),
+                         hwStages,
+                         _isDetached ? &_detachedFenceOps : nullptr) ||
+        !nvmtl_emit_render_stage_barrier(
+            _nvDevice.hwInfo, pb, hwStages, NVMTL_STAGE_BIT_VERTEX | NVMTL_STAGE_BIT_FRAGMENT))
+        [self markEncodingError];
 }
 
 - (void)waitForFence:(id<MTLFence>)fence beforeStages:(MTLRenderStages)stages {
-    emitStageScopedFenceWait(_cmdBuf,
-                             _nvDevice.hwInfo,
-                             [self pushBufEnsureDwords:32u],
-                             fence,
-                             NVMTL_FENCE_ENGINE_GRAPHICS,
-                             toFenceRenderStages(stages),
-                             _isDetached ? &_detachedResources : nullptr);
+    if (_detachedEnded || _detOverflowError)
+        return;
+    NVMTLPushBuf *pb = [self pushBufEnsureDwords:32u];
+    if (!emitFencePacket(_cmdBuf,
+                         _nvDevice.hwInfo,
+                         pb,
+                         fence,
+                         NVMTL_FENCE_ENGINE_GRAPHICS,
+                         0u,
+                         0u,
+                         _isDetached ? &_detachedFenceOps : nullptr) ||
+        !nvmtl_emit_barrier(_nvDevice.hwInfo, pb))
+        [self markEncodingError];
 }
 
 - (void)endEncoding {
@@ -3293,6 +3368,8 @@ struct NVMTLDispatchPlan {
     if (_isDetached) {
         if (!_detachedEnded) {
             [self flushDetachedPushWithSync:NO];
+            __builtin_ia32_sfence();
+            std::atomic_thread_fence(std::memory_order_release);
             _detachedEnded = YES;
         }
         _pipeline = nil;
@@ -3305,6 +3382,7 @@ struct NVMTLDispatchPlan {
     }
     if (_pass && !finishRenderPass(_nvDevice, _cmdBuf, *_pass))
         [_cmdBuf markPushBufferError];
+    [_cmdBuf finishVendorEncoder:self];
     [super endEncoding];
     _pass.reset();
     _pipeline = nil;
@@ -3328,7 +3406,7 @@ struct NVMTLDispatchPlan {
 
 - (nullable instancetype)initWithCommandBuffer:(NVMTLCommandBuffer *)commandBuffer
                           renderPassDescriptor:(MTLRenderPassDescriptor *)descriptor {
-    auto pass = NVMTLRenderPass::prepare(commandBuffer.nvDevice, descriptor);
+    auto pass = NVMTLRenderPass::prepare(commandBuffer, descriptor);
     if (!pass) {
         return nil;
     }
@@ -3340,23 +3418,22 @@ struct NVMTLDispatchPlan {
     _cmdBuf = commandBuffer;
     _nvDevice = commandBuffer.nvDevice;
     _subEncoders = [[NSMutableArray alloc] initWithCapacity:4];
-    if (!pass->begin(_cmdBuf, descriptor)) {
+    if (!pass->begin(_cmdBuf)) {
         [_cmdBuf markPushBufferError];
         [super endEncoding];
         return nil;
     }
     _pass = std::move(pass);
-    // Flush render pass setup so sub-encoder GPFIFO chunks follow it in order.
-    [_cmdBuf flushPushBufferToGpfifoWithSync:NO];
     return self;
 }
 
 - (nullable id<MTLRenderCommandEncoder>)renderCommandEncoder {
     std::lock_guard<std::mutex> guard(_lock);
-    if (!_pass)
+    if (!_pass || ![_cmdBuf canCreateEncoder])
         return nil;
     NVMTLRenderCommandEncoder *sub = [[NVMTLRenderCommandEncoder alloc] initDetachedWithDevice:_nvDevice pass:*_pass];
     if (!sub) {
+        [_cmdBuf markPushBufferError];
         return nil;
     }
     [_subEncoders addObject:sub];
@@ -3414,6 +3491,7 @@ struct NVMTLDispatchPlan {
     subs = nil;
     if (!finishRenderPass(_nvDevice, _cmdBuf, *pass))
         [_cmdBuf markPushBufferError];
+    [_cmdBuf finishVendorEncoder:self];
     [super endEncoding];
     _cmdBuf = nil;
 }
@@ -3551,8 +3629,7 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
     bool _nullBufferBindsEnabled;
     uint32_t _tgOffsetMask;
     bool _invalidBindings;
-    NSMutableArray *_sampleBufRefs;
-    std::vector<NVMTLEndSampleOp> _endSampleOps;
+    std::vector<NVMTLEncoderSample> _samples;
 }
 
 - (MTLDispatchType)dispatchType {
@@ -3564,10 +3641,14 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
 }
 
 - (nullable instancetype)initWithCommandBuffer:(NVMTLCommandBuffer *)commandBuffer
-                                  dispatchType:(MTLDispatchType)dispatchType {
+                                  dispatchType:(MTLDispatchType)dispatchType
+                                    descriptor:(nullable MTLComputePassDescriptor *)descriptor {
     if (!commandBuffer) {
         return nil;
     }
+    std::vector<NVMTLEncoderSample> samples;
+    if (!planEncoderSamples(commandBuffer, descriptor, samples))
+        return nil;
     self = [super initWithCommandBuffer:commandBuffer];
     if (!self) {
         return nil;
@@ -3587,39 +3668,13 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
     memset(_csBufBaseVa, 0, sizeof(_csBufBaseVa));
     memset(_csBufLen, 0, sizeof(_csBufLen));
     memset(_tgMemLengths, 0, sizeof(_tgMemLengths));
-    return self;
-}
-
-- (nullable instancetype)initWithCommandBuffer:(NVMTLCommandBuffer *)commandBuffer
-                                    descriptor:(nullable MTLComputePassDescriptor *)descriptor {
-    MTLDispatchType dt = descriptor ? descriptor.dispatchType : MTLDispatchTypeSerial;
-    self = [self initWithCommandBuffer:commandBuffer dispatchType:dt];
-    if (!self) {
+    _samples = std::move(samples);
+    if (![commandBuffer beginComputeEncodingWithDispatchType:dispatchType
+                                                      dwords:_samples.size() * kNVMTLTimestampDwords] ||
+        !emitEncoderSamples(_cmdBuf, _samples, true, nvmtl_emit_timestamp_compute)) {
+        [_cmdBuf markPushBufferError];
+        [super endEncoding];
         return nil;
-    }
-    if (descriptor && [descriptor respondsToSelector:@selector(sampleBufferAttachments)]) {
-        MTLComputePassSampleBufferAttachmentDescriptorArray *sba = descriptor.sampleBufferAttachments;
-        for (NSUInteger i = 0u; i < 4u; ++i) {
-            MTLComputePassSampleBufferAttachmentDescriptor *sa = sba[i];
-            if (!sa || !sa.sampleBuffer || ![sa.sampleBuffer isKindOfClass:[NVMTLCounterSampleBuffer class]]) {
-                continue;
-            }
-            NVMTLCounterSampleBuffer *csb = static_cast<NVMTLCounterSampleBuffer *>(sa.sampleBuffer);
-            [_cmdBuf trackResource:csb];
-            if (!_sampleBufRefs) {
-                _sampleBufRefs = [[NSMutableArray alloc] initWithCapacity:4];
-            }
-            [_sampleBufRefs addObject:csb];
-            if (sa.startOfEncoderSampleIndex != MTLCounterDontSample &&
-                sa.startOfEncoderSampleIndex < csb.sampleCount) {
-                uint64_t va = csb.backingGpuVa + static_cast<uint64_t>(sa.startOfEncoderSampleIndex) * 16ull;
-                nvmtl_emit_timestamp_compute(_nvDevice.hwInfo, [_cmdBuf ensurePushSpaceDwords:16u], va, true);
-            }
-            if (sa.endOfEncoderSampleIndex != MTLCounterDontSample && sa.endOfEncoderSampleIndex < csb.sampleCount) {
-                NVMTLEndSampleOp op {csb, static_cast<uint32_t>(sa.endOfEncoderSampleIndex)};
-                _endSampleOps.push_back(op);
-            }
-        }
     }
     return self;
 }
@@ -3694,8 +3749,10 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
         [self setBuffer:static_cast<id<MTLBuffer>>(table.backingBuffer)
                  offset:table ? kNVMTLFunctionTableOffset : 0
                 atIndex:range.location + i];
-        if (table)
-            _csTableOwners.emplace(range.location + i, table.pipeline);
+        if (table && !recordTableOwner(_csTableOwners, range.location + i, table.pipeline)) {
+            [_cmdBuf markComputePipelineError];
+            return;
+        }
     }
 }
 
@@ -4661,27 +4718,23 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
 
 - (void)updateFence:(id<MTLFence>)fence {
     NVMTLPushBuf *pb = [_cmdBuf ensurePushSpaceDwords:32u];
-    if (fence && [fence isKindOfClass:[NVMTLFence class]]) {
-        NVMTLFence *nvFence = static_cast<NVMTLFence *>(fence);
-        const uint32_t sigVal = [nvFence advanceSignalValueForStages:kNVMTLFenceStageCompute];
-        if (nvFence.semGpuVa != 0u) {
-            trackFenceUse(_cmdBuf, nvFence, kNVMTLResAccessWrite);
-            nvmtl_emit_fence_release(_nvDevice.hwInfo, pb, NVMTL_FENCE_ENGINE_COMPUTE, 0u, nvFence.semGpuVa, sigVal);
-        }
+    if (!emitFencePacket(_cmdBuf, _nvDevice.hwInfo, pb, fence, NVMTL_FENCE_ENGINE_COMPUTE, kNVMTLFenceStageCompute) ||
+        !nvmtl_emit_compute_barrier(_nvDevice.hwInfo, pb)) {
+        [_cmdBuf markPushBufferError];
+        return;
     }
-    nvmtl_emit_compute_barrier(_nvDevice.hwInfo, pb);
     [self resetHazardTracking];
 }
 
 - (void)waitForFence:(id<MTLFence>)fence {
-    if (emitStageScopedFenceWait(_cmdBuf,
-                                 _nvDevice.hwInfo,
-                                 [_cmdBuf ensurePushSpaceDwords:32u],
-                                 fence,
-                                 NVMTL_FENCE_ENGINE_COMPUTE,
-                                 kNVMTLFenceStageCompute)) {
-        [self resetHazardTracking];
+    NVMTLPushBuf *pb = [_cmdBuf ensurePushSpaceDwords:32u];
+    if (!emitFencePacket(_cmdBuf, _nvDevice.hwInfo, pb, fence, NVMTL_FENCE_ENGINE_COMPUTE, 0u) ||
+        !nvmtl_emit_copy_barrier(_nvDevice.hwInfo, pb) ||
+        !nvmtl_emit_compute_barrier(_nvDevice.hwInfo, pb)) {
+        [_cmdBuf markPushBufferError];
+        return;
     }
+    [self resetHazardTracking];
 }
 
 - (void)enableNullBufferBinds:(BOOL)enable {
@@ -4692,11 +4745,8 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
 }
 
 - (void)endEncoding {
-    for (const NVMTLEndSampleOp &op : _endSampleOps) {
-        uint64_t va = op.sampleBuffer.backingGpuVa + static_cast<uint64_t>(op.sampleIndex) * 16ull;
-        nvmtl_emit_timestamp_compute(_nvDevice.hwInfo, [_cmdBuf ensurePushSpaceDwords:16u], va, true);
-    }
-    _endSampleOps.clear();
+    if (!emitEncoderSamples(_cmdBuf, _samples, false, nvmtl_emit_timestamp_compute))
+        [_cmdBuf markPushBufferError];
     _csTableOwners.clear();
     for (uint32_t mask = _boundBufMask; mask != 0u; mask &= mask - 1u) {
         _csBufObjs[__builtin_ctz(mask)] = nil;
@@ -4713,10 +4763,10 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
     _explicitWriteTexRanges.clear();
     _hasExplicitRanges = false;
     _explicitUnknownWrite = false;
+    [_cmdBuf finishVendorEncoder:self];
     [super endEncoding];
     _pipeline = nil;
-    [_sampleBufRefs removeAllObjects];
-    _sampleBufRefs = nil;
+    _samples.clear();
     _cmdBuf = nil;
 }
 
@@ -4734,8 +4784,7 @@ enum class NVMTLBlitLastEngine : uint8_t {
     NVMTLDevice *_nvDevice;
     NVMTLBlitLastEngine _lastEngine;
     __weak NVMTLBuffer *_stencilScratch;
-    NSMutableArray *_sampleBufRefs;
-    std::vector<NVMTLEndSampleOp> _endSampleOps;
+    std::vector<NVMTLEncoderSample> _samples;
 }
 
 - (nullable instancetype)initWithCommandBuffer:(NVMTLCommandBuffer *)commandBuffer {
@@ -4747,6 +4796,9 @@ enum class NVMTLBlitLastEngine : uint8_t {
     if (!commandBuffer) {
         return nil;
     }
+    std::vector<NVMTLEncoderSample> samples;
+    if (!planEncoderSamples(commandBuffer, descriptor, samples))
+        return nil;
     self = [super initWithCommandBuffer:commandBuffer];
     if (!self) {
         return nil;
@@ -4754,29 +4806,12 @@ enum class NVMTLBlitLastEngine : uint8_t {
     _cmdBuf = commandBuffer;
     _nvDevice = commandBuffer.nvDevice;
     _lastEngine = NVMTLBlitLastEngine::None;
-    if (descriptor && [descriptor respondsToSelector:@selector(sampleBufferAttachments)]) {
-        MTLBlitPassSampleBufferAttachmentDescriptorArray *sba = descriptor.sampleBufferAttachments;
-        for (NSUInteger i = 0u; i < 4u; ++i) {
-            MTLBlitPassSampleBufferAttachmentDescriptor *sa = sba[i];
-            if (!sa || !sa.sampleBuffer || ![sa.sampleBuffer isKindOfClass:[NVMTLCounterSampleBuffer class]]) {
-                continue;
-            }
-            NVMTLCounterSampleBuffer *csb = static_cast<NVMTLCounterSampleBuffer *>(sa.sampleBuffer);
-            [_cmdBuf trackResource:csb];
-            if (!_sampleBufRefs) {
-                _sampleBufRefs = [[NSMutableArray alloc] initWithCapacity:4];
-            }
-            [_sampleBufRefs addObject:csb];
-            if (sa.startOfEncoderSampleIndex != MTLCounterDontSample &&
-                sa.startOfEncoderSampleIndex < csb.sampleCount) {
-                uint64_t va = csb.backingGpuVa + static_cast<uint64_t>(sa.startOfEncoderSampleIndex) * 16ull;
-                nvmtl_emit_timestamp_copy(_nvDevice.hwInfo, [_cmdBuf ensurePushSpaceDwords:16u], va, true);
-            }
-            if (sa.endOfEncoderSampleIndex != MTLCounterDontSample && sa.endOfEncoderSampleIndex < csb.sampleCount) {
-                NVMTLEndSampleOp op {csb, static_cast<uint32_t>(sa.endOfEncoderSampleIndex)};
-                _endSampleOps.push_back(op);
-            }
-        }
+    _samples = std::move(samples);
+    if (![commandBuffer beginBlitEncodingWithDwords:_samples.size() * kNVMTLTimestampDwords] ||
+        !emitEncoderSamples(_cmdBuf, _samples, true, nvmtl_emit_timestamp_copy)) {
+        [_cmdBuf markPushBufferError];
+        [super endEncoding];
+        return nil;
     }
     return self;
 }
@@ -5736,13 +5771,9 @@ static bool initBlitTexture(NVMTLCopySurface &surface,
     const NVMTLFenceEngine eng = (_lastEngine == NVMTLBlitLastEngine::Compute)    ? NVMTL_FENCE_ENGINE_COMPUTE
                                  : (_lastEngine == NVMTLBlitLastEngine::Graphics) ? NVMTL_FENCE_ENGINE_GRAPHICS
                                                                                   : NVMTL_FENCE_ENGINE_COPY;
-    if (fence && [fence isKindOfClass:[NVMTLFence class]]) {
-        NVMTLFence *nvFence = static_cast<NVMTLFence *>(fence);
-        const uint32_t sigVal = [nvFence advanceSignalValueForStages:kNVMTLFenceStageBlit];
-        if (nvFence.semGpuVa != 0u) {
-            trackFenceUse(_cmdBuf, nvFence, kNVMTLResAccessWrite);
-            nvmtl_emit_fence_release(_nvDevice.hwInfo, pb, eng, 0u, nvFence.semGpuVa, sigVal);
-        }
+    if (!emitFencePacket(_cmdBuf, _nvDevice.hwInfo, pb, fence, eng, kNVMTLFenceStageBlit)) {
+        [_cmdBuf markPushBufferError];
+        return;
     }
     if (_lastEngine == NVMTLBlitLastEngine::Compute) {
         nvmtl_emit_compute_barrier(_nvDevice.hwInfo, pb);
@@ -5754,19 +5785,15 @@ static bool initBlitTexture(NVMTLCopySurface &surface,
 }
 
 - (void)waitForFence:(id<MTLFence>)fence {
-    uint32_t srcStages = 0u;
-    if (fence && [fence isKindOfClass:[NVMTLFence class]]) {
-        srcStages = [static_cast<NVMTLFence *>(fence) lastUpdatedStages];
-    }
-    if (srcStages != kNVMTLFenceStageBlit) {
+    // The producer is unknown until admission. Dedicated copy channels cannot issue shader methods.
+    const bool copyOnly = _cmdBuf.nvQueue.isAsyncCopyQueue;
+    if (!copyOnly)
         [_cmdBuf markUsedNonCopyEngine];
-    }
-    emitStageScopedFenceWait(_cmdBuf,
-                             _nvDevice.hwInfo,
-                             [_cmdBuf ensurePushSpaceDwords:32u],
-                             fence,
-                             NVMTL_FENCE_ENGINE_COPY,
-                             kNVMTLFenceStageBlit);
+    NVMTLPushBuf *pb = [_cmdBuf ensurePushSpaceDwords:32u];
+    if (!emitFencePacket(_cmdBuf, _nvDevice.hwInfo, pb, fence, NVMTL_FENCE_ENGINE_COPY, 0u) ||
+        (!copyOnly && !nvmtl_emit_compute_barrier_scoped(_nvDevice.hwInfo, pb, true, true, false, false)) ||
+        !nvmtl_emit_copy_barrier(_nvDevice.hwInfo, pb))
+        [_cmdBuf markPushBufferError];
 }
 
 - (void)endEncoding {
@@ -5775,14 +5802,11 @@ static bool initBlitTexture(NVMTLCopySurface &surface,
     } else if (_lastEngine == NVMTLBlitLastEngine::Graphics) {
         nvmtl_emit_barrier(_nvDevice.hwInfo, [_cmdBuf ensurePushSpaceDwords:16u]);
     }
-    for (const NVMTLEndSampleOp &op : _endSampleOps) {
-        uint64_t va = op.sampleBuffer.backingGpuVa + static_cast<uint64_t>(op.sampleIndex) * 16ull;
-        nvmtl_emit_timestamp_copy(_nvDevice.hwInfo, [_cmdBuf ensurePushSpaceDwords:16u], va, true);
-    }
-    _endSampleOps.clear();
+    if (!emitEncoderSamples(_cmdBuf, _samples, false, nvmtl_emit_timestamp_copy))
+        [_cmdBuf markPushBufferError];
+    [_cmdBuf finishVendorEncoder:self];
     [super endEncoding];
-    [_sampleBufRefs removeAllObjects];
-    _sampleBufRefs = nil;
+    _samples.clear();
     _cmdBuf = nil;
 }
 

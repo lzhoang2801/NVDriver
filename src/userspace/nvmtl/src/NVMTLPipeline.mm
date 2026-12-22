@@ -1835,6 +1835,7 @@ struct NVMTLRenderFunctionStage {
         }
     }
 
+    bool requiresTemplate = disableHwCbufs;
     NVMTLGpuSlabAlloc tmpl = [device allocPersistentGpuBytes:NV_ICB_RENDER_TMPL_BYTES align:kNVMTLSlabAlignment];
     static_assert(sizeof(NVAirIcbRenderTemplate) <= NV_ICB_RENDER_TMPL_BYTES);
     if (tmpl.valid && tmpl.cpuPtr && tmpl.gpuVa && tmpl.size >= sizeof(NVAirIcbRenderTemplate)) {
@@ -1858,11 +1859,16 @@ struct NVMTLRenderFunctionStage {
             nvmtlSampleMasks(t->sample_masks,
                              _hwPipeline.fragment_shader.uses_sample_shading && _hwPipeline.sample_count > 1u);
             t->count = static_cast<uint32_t>(nvmtl_push_dwords(&tmpPb));
-            [device publishRenderTemplateSlm:_maxSlmBytesPerLane crs:_maxCrsBytesPerWarp];
-            _icbTemplateGpuVa = tmpl.gpuVa;
+            __builtin_ia32_sfence();
+            std::atomic_thread_fence(std::memory_order_release);
+            NVMTLRenderTemplateRecord record {tmpl.gpuVa, _maxSlmBytesPerLane, _maxCrsBytesPerWarp};
+            requiresTemplate = true;
+            _icbTemplateBacking = [device publishRenderTemplate:record];
+            if (_icbTemplateBacking)
+                _icbTemplateGpuVa = tmpl.gpuVa;
         }
     }
-    if (disableHwCbufs && !_icbTemplateGpuVa) {
+    if (requiresTemplate && !_icbTemplateGpuVa) {
         if (error)
             *error =
                 [NSError errorWithDomain:@"NVMTLDriver"

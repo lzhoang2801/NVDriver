@@ -108,7 +108,9 @@ static NVMTLLoadAction toHwLoadAction(MTLLoadAction action) {
     }
 }
 
-std::unique_ptr<NVMTLRenderPass> NVMTLRenderPass::prepare(NVMTLDevice *dev, MTLRenderPassDescriptor *descriptor) {
+std::unique_ptr<NVMTLRenderPass> NVMTLRenderPass::prepare(NVMTLCommandBuffer *cmdBuf,
+                                                          MTLRenderPassDescriptor *descriptor) {
+    NVMTLDevice *dev = cmdBuf.nvDevice;
     // Bound attachmentless passes by the same limits as NIL texture creation.
     if (!dev ||
         !descriptor ||
@@ -117,7 +119,11 @@ std::unique_ptr<NVMTLRenderPass> NVMTLRenderPass::prepare(NVMTLDevice *dev, MTLR
         descriptor.renderTargetArrayLength > NVMTL_MAX_ARRAY_LAYERS) {
         return nullptr;
     }
-    auto pass = std::make_unique<NVMTLRenderPass>();
+    std::unique_ptr<NVMTLRenderPass> pass {new (std::nothrow) NVMTLRenderPass {}};
+    if (!pass) {
+        [cmdBuf markPushBufferError];
+        return nullptr;
+    }
     auto &rp = pass->hw;
     rp.layer_count = static_cast<uint32_t>(std::max<NSUInteger>(1u, descriptor.renderTargetArrayLength));
     auto attach = [&](MTLRenderPassAttachmentDescriptor *att, Attachment &slot, NVMTLSubresource &src) {
@@ -187,13 +193,13 @@ std::unique_ptr<NVMTLRenderPass> NVMTLRenderPass::prepare(NVMTLDevice *dev, MTLR
         rp.render_width = static_cast<uint32_t>(descriptor.renderTargetWidth);
     if (descriptor.renderTargetHeight)
         rp.render_height = static_cast<uint32_t>(descriptor.renderTargetHeight);
-    const NSUInteger samples =
+    const NSUInteger sampleCount =
         rp.sample_count ? rp.sample_count : std::max<NSUInteger>(1u, descriptor.defaultRasterSampleCount);
-    if (!rp.render_width || !rp.render_height || ![dev supportsSampleCount:samples])
+    if (!rp.render_width || !rp.render_height || ![dev supportsSampleCount:sampleCount])
         return nullptr;
-    rp.sample_count = static_cast<uint32_t>(samples);
+    rp.sample_count = static_cast<uint32_t>(sampleCount);
     const NSUInteger count = [descriptor getSamplePositions:nullptr count:0u];
-    if (count == samples && count <= 8u) {
+    if (count == sampleCount && count <= 8u) {
         MTLSamplePosition positions[8] {};
         if ([descriptor getSamplePositions:positions count:count] == count) {
             rp.has_custom_sample_positions = true;
@@ -212,10 +218,30 @@ std::unique_ptr<NVMTLRenderPass> NVMTLRenderPass::prepare(NVMTLDevice *dev, MTLR
     pass->visibilityBuffer = descriptor.visibilityResultBuffer;
     pass->openGLMode = readFlag(descriptor, sel_registerName("openGLModeEnabled"));
     pass->pointCoordYFlip = readFlag(descriptor, sel_registerName("pointCoordYFlipEnabled"));
+    MTLRenderPassSampleBufferAttachmentDescriptorArray *buffers = descriptor.sampleBufferAttachments;
+    for (NSUInteger i = 0; i < kNVMTLMaxSampleAttachments; ++i) {
+        auto *att = buffers[i];
+        if (![att.sampleBuffer isKindOfClass:[NVMTLCounterSampleBuffer class]])
+            continue;
+        SampleAttachment sample {static_cast<NVMTLCounterSampleBuffer *>(att.sampleBuffer),
+                                 {att.startOfVertexSampleIndex, att.startOfFragmentSampleIndex},
+                                 {att.endOfVertexSampleIndex, att.endOfFragmentSampleIndex}};
+        if (!appendCommandRecord(pass->samples, sample)) {
+            [cmdBuf markPushBufferError];
+            return nullptr;
+        }
+    }
     return pass;
 }
 
-bool NVMTLRenderPass::begin(NVMTLCommandBuffer *cmdBuf, MTLRenderPassDescriptor *descriptor) {
+bool NVMTLRenderPass::begin(NVMTLCommandBuffer *cmdBuf) {
+    static constexpr size_t kPassDwords = 312u;
+    static constexpr size_t kColorTargetDwords = 24u;
+    static constexpr size_t kDepthStencilAspects = 2u;
+    static constexpr size_t kClearDwords = 6u;
+    const size_t clearDw = hw.layer_count * (hw.color_count + kDepthStencilAspects) * kClearDwords;
+    const size_t needDw = kPassDwords + hw.color_count * kColorTargetDwords + clearDw;
+    const size_t timestampDw = samples.size() * SampleAttachment::kStageCount * kNVMTLTimestampDwords;
     auto trackAttachment = [&](NVMTLTexture *texture, NVMTLLoadAction load) {
         if (texture)
             [cmdBuf trackResource:texture
@@ -228,28 +254,22 @@ bool NVMTLRenderPass::begin(NVMTLCommandBuffer *cmdBuf, MTLRenderPassDescriptor 
     if (visibilityBuffer)
         [cmdBuf trackResource:visibilityBuffer access:kNVMTLResAccessWrite];
 
-    const size_t needDw =
-        312u + hw.color_count * 24u + static_cast<size_t>(hw.layer_count) * (hw.color_count + 2u) * 6u;
+    for (const auto &sample : samples)
+        [cmdBuf trackResource:sample.buffer access:kNVMTLResAccessWrite];
+    if (![cmdBuf beginRenderEncodingWithDwords:needDw + timestampDw])
+        return false;
     const NVMTLDeviceInfo *dev = cmdBuf.nvDevice.hwInfo;
     if (!nvmtl_emit_render_pass_begin(dev, [cmdBuf ensurePushSpaceDwords:needDw], &hw))
         return false;
 
-    MTLRenderPassSampleBufferAttachmentDescriptorArray *buffers = descriptor.sampleBufferAttachments;
-    for (NSUInteger i = 0; i < 4u; ++i) {
-        MTLRenderPassSampleBufferAttachmentDescriptor *att = buffers[i];
-        if (![att.sampleBuffer isKindOfClass:[NVMTLCounterSampleBuffer class]])
-            continue;
-        auto *buffer = static_cast<NVMTLCounterSampleBuffer *>(att.sampleBuffer);
-        [cmdBuf trackResource:buffer access:kNVMTLResAccessWrite];
-        for (NSUInteger index : {att.startOfVertexSampleIndex, att.startOfFragmentSampleIndex}) {
-            if (index < buffer.sampleCount &&
-                !nvmtl_emit_timestamp_3d(
-                    dev, [cmdBuf ensurePushSpaceDwords:16u], buffer.backingGpuVa + index * 16u, true))
+    for (const auto &sample : samples) {
+        for (NSUInteger index : sample.start) {
+            if (index < sample.buffer.sampleCount &&
+                !nvmtl_emit_timestamp_3d(dev,
+                                         [cmdBuf ensurePushSpaceDwords:kNVMTLTimestampDwords],
+                                         sample.buffer.backingGpuVa + index * kNVMTLCounterReportBytes,
+                                         true))
                 return false;
-        }
-        for (NSUInteger index : {att.endOfVertexSampleIndex, att.endOfFragmentSampleIndex}) {
-            if (index < buffer.sampleCount)
-                endSamples.push_back(EndSample {buffer, index});
         }
     }
     return true;

@@ -281,8 +281,7 @@ struct NVMTLComputeUpload {
     uint64_t _descriptorGpu;
 
     std::mutex _poolLock;
-    uint32_t _renderSlmBytesPerLane;
-    uint32_t _renderCrsBytesPerWarp;
+    std::vector<NVMTLRenderTemplateRecord> _renderTemplates;
     uint32_t _icbSlmBytesPerLane;
     uint32_t _icbCrsBytesPerWarp;
     std::vector<uint32_t> _freeTicSlots;
@@ -668,6 +667,13 @@ struct NVMTLComputeUpload {
     if (!buffer.contents || !buffer.gpuAddress) {
         return NO;
     }
+    // Returning slots during command retirement must not allocate.
+    try {
+        _freeTicSlots.reserve(kTicPoolCapacity);
+        _freeTscSlots.reserve(kTscPoolCapacity);
+    } catch (const std::bad_alloc &) {
+        return NO;
+    }
     _descriptorBuffer = buffer;
     _descriptorCpu = static_cast<uint8_t *>(buffer.contents);
     _descriptorGpu = buffer.gpuAddress;
@@ -1045,6 +1051,11 @@ static NVMTLBorderColor mapAirInlineBorderColor(uint8_t bc) {
     }
     std::lock_guard<std::mutex> lock(_poolLock);
     if (!_fenceSemBuffer) {
+        try {
+            _freeFenceSemSlots.reserve(kFenceSemCapacity);
+        } catch (const std::bad_alloc &) {
+            return NO;
+        }
         NVMTLBuffer *buf = [[NVMTLBuffer alloc] initWithDevice:self
                                                         length:kFenceSemPoolBytes
                                                        options:MTLResourceStorageModeShared
@@ -1600,24 +1611,31 @@ static bool copySurfaceRows(IOSurfaceRef surface,
     }
 }
 
-- (void)publishRenderTemplateSlm:(uint32_t)slm crs:(uint32_t)crs {
+- (NVMTLBuffer *)publishRenderTemplate:(NVMTLRenderTemplateRecord)record {
     std::lock_guard<std::mutex> lock(_poolLock);
-    _renderSlmBytesPerLane = MAX(_renderSlmBytesPerLane, slm);
-    _renderCrsBytesPerWarp = MAX(_renderCrsBytesPerWarp, crs);
+    for (NVMTLBuffer *buffer in _persistentSlabs) {
+        const uint64_t base = buffer.gpuAddress;
+        const NSUInteger size = buffer.length;
+        if (base &&
+            record.gpuVa >= base &&
+            size >= NV_ICB_RENDER_TMPL_BYTES &&
+            record.gpuVa - base <= size - NV_ICB_RENDER_TMPL_BYTES) {
+            if (_renderTemplates.size() == _renderTemplates.max_size())
+                return nil;
+            try {
+                _renderTemplates.push_back(record);
+            } catch (const std::bad_alloc &) {
+                return nil;
+            }
+            return buffer;
+        }
+    }
+    return nil;
 }
 
-- (NSArray<NVMTLBuffer *> *)renderTemplateResourcesWithSlm:(uint32_t *)slm crs:(uint32_t *)crs {
-    // A GPU-selected or copied ID can name any previously published render template.
+- (NVMTLRenderTemplateSnapshot)renderTemplateSnapshot {
     std::lock_guard<std::mutex> lock(_poolLock);
-    *slm = _renderSlmBytesPerLane;
-    *crs = _renderCrsBytesPerWarp;
-    NSMutableArray<NVMTLBuffer *> *resources =
-        [[NSMutableArray alloc] initWithCapacity:_persistentSlabs.count + _shaderSlabs.count];
-    if (_persistentSlabs)
-        [resources addObjectsFromArray:_persistentSlabs];
-    if (_shaderSlabs)
-        [resources addObjectsFromArray:_shaderSlabs];
-    return resources;
+    return {_renderTemplates, [_persistentSlabs copy], [_shaderSlabs copy]};
 }
 
 - (nullable NVMTLBuffer *)acquireTransientSlabMinBytes:(size_t)minBytes NS_RETURNS_RETAINED {

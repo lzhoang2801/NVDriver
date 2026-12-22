@@ -38,6 +38,7 @@
 #include "clcb97.h"
 #include "clcbc0.h"
 #include "clcd97.h"
+#include "clce97.h"
 #include "clcdc0.h"
 #include "drf.h"
 #include "nv_device_info.h"
@@ -61,6 +62,7 @@
 #include "nv_push_clcb97.h"
 #include "nv_push_clcbc0.h"
 #include "nv_push_clcd97.h"
+#include "nv_push_clce97.h"
 #include "nv_push_clcdc0.h"
 #include "nil.h"
 #include "util/format/u_format.h"
@@ -220,6 +222,30 @@ static const uint32_t kMmeDrawMeshIndirect[57] = {
     0x00000003u, 0x18c00000u, 0x318c0300u,
 };
 
+static bool graphics_slm_size_fits(uint32_t cls, uint64_t size) {
+    const uint64_t upper = size >> 32;
+    if (cls >= BLACKWELL_B)
+        return upper <= DRF_MASK(NVCE97_SET_SHADER_LOCAL_MEMORY_C_SIZE_UPPER);
+    if (cls >= BLACKWELL_A)
+        return upper <= DRF_MASK(NVCD97_SET_SHADER_LOCAL_MEMORY_C_SIZE_UPPER);
+    return upper <= DRF_MASK(NV9097_SET_SHADER_LOCAL_MEMORY_C_SIZE_UPPER);
+}
+
+static void emit_graphics_slm(struct nv_push *p, uint32_t cls, uint64_t va, uint64_t size, uint32_t per_warp) {
+    P_MTHD(p, NV9097, SET_SHADER_LOCAL_MEMORY_A);
+    P_NV9097_SET_SHADER_LOCAL_MEMORY_A(p, (uint32_t)(va >> 32));
+    P_NV9097_SET_SHADER_LOCAL_MEMORY_B(p, (uint32_t)va);
+    if (cls >= BLACKWELL_B) {
+        P_NVCE97_SET_SHADER_LOCAL_MEMORY_C(p, (uint32_t)(size >> 32));
+    } else if (cls >= BLACKWELL_A) {
+        P_NVCD97_SET_SHADER_LOCAL_MEMORY_C(p, (uint32_t)(size >> 32));
+    } else {
+        P_NV9097_SET_SHADER_LOCAL_MEMORY_C(p, (uint32_t)(size >> 32));
+    }
+    P_NV9097_SET_SHADER_LOCAL_MEMORY_D(p, (uint32_t)size);
+    P_NV9097_SET_SHADER_LOCAL_MEMORY_E(p, per_warp);
+}
+
 bool nvmtl_emit_channel_init(const NVMTLDeviceInfo *dev,
                              NVMTLPushBuf *pb,
                              uint64_t tic_pool_va,
@@ -230,7 +256,11 @@ bool nvmtl_emit_channel_init(const NVMTLDeviceInfo *dev,
                              uint64_t draw_cb0_va,
                              uint64_t slm_gpu_va,
                              uint64_t slm_size_bytes) {
-    if (!dev || !pb || tic_count == 0u || tsc_count == 0u) {
+    if (!dev ||
+        !pb ||
+        tic_count == 0u ||
+        tsc_count == 0u ||
+        (slm_gpu_va && !graphics_slm_size_fits(dev->cls_eng3d, slm_size_bytes))) {
         return false;
     }
 
@@ -292,12 +322,7 @@ bool nvmtl_emit_channel_init(const NVMTLDeviceInfo *dev,
         P_NVC3C0_SET_SHADER_LOCAL_MEMORY_NON_THROTTLED_B(&p, (uint32_t)init_per_tpc);
         P_NVC3C0_SET_SHADER_LOCAL_MEMORY_NON_THROTTLED_C(&p, UINT8_MAX);
 
-        P_MTHD(&p, NV9097, SET_SHADER_LOCAL_MEMORY_A);
-        P_NV9097_SET_SHADER_LOCAL_MEMORY_A(&p, (uint32_t)(slm_gpu_va >> 32));
-        P_NV9097_SET_SHADER_LOCAL_MEMORY_B(&p, (uint32_t)slm_gpu_va);
-        P_NV9097_SET_SHADER_LOCAL_MEMORY_C(&p, (uint32_t)(slm_size_bytes >> 32));
-        P_NV9097_SET_SHADER_LOCAL_MEMORY_D(&p, (uint32_t)slm_size_bytes);
-        P_NV9097_SET_SHADER_LOCAL_MEMORY_E(&p, (uint32_t)init_per_warp);
+        emit_graphics_slm(&p, dev->cls_eng3d, slm_gpu_va, slm_size_bytes, (uint32_t)init_per_warp);
     }
 
     P_MTHD(&p, NVC3C0, SET_TEX_HEADER_POOL_A);
@@ -678,6 +703,9 @@ bool nvmtl_emit_slm_state(const NVMTLDeviceInfo *dev,
         slm_gpu_va == 0u ||
         slm_size_bytes == 0u ||
         slm_per_tpc == 0u ||
+        (slm_gpu_va >> 32) > DRF_MASK(NV9097_SET_SHADER_LOCAL_MEMORY_A_ADDRESS_UPPER) ||
+        !graphics_slm_size_fits(dev->cls_eng3d, slm_size_bytes) ||
+        (slm_per_tpc >> 32) > DRF_MASK(NVC3C0_SET_SHADER_LOCAL_MEMORY_NON_THROTTLED_A_SIZE_UPPER) ||
         slm_per_warp > DRF_MASK(NV9097_SET_SHADER_LOCAL_MEMORY_E_DEFAULT_SIZE_PER_WARP)) {
         return false;
     }
@@ -706,12 +734,7 @@ bool nvmtl_emit_slm_state(const NVMTLDeviceInfo *dev,
     P_NVC3C0_SET_SHADER_LOCAL_MEMORY_NON_THROTTLED_B(&p, (uint32_t)slm_per_tpc);
     P_NVC3C0_SET_SHADER_LOCAL_MEMORY_NON_THROTTLED_C(&p, UINT8_MAX);
 
-    P_MTHD(&p, NV9097, SET_SHADER_LOCAL_MEMORY_A);
-    P_NV9097_SET_SHADER_LOCAL_MEMORY_A(&p, (uint32_t)(slm_gpu_va >> 32));
-    P_NV9097_SET_SHADER_LOCAL_MEMORY_B(&p, (uint32_t)slm_gpu_va);
-    P_NV9097_SET_SHADER_LOCAL_MEMORY_C(&p, (uint32_t)(slm_size_bytes >> 32));
-    P_NV9097_SET_SHADER_LOCAL_MEMORY_D(&p, (uint32_t)slm_size_bytes);
-    P_NV9097_SET_SHADER_LOCAL_MEMORY_E(&p, slm_per_warp);
+    emit_graphics_slm(&p, dev->cls_eng3d, slm_gpu_va, slm_size_bytes, slm_per_warp);
 
     push_end(pb, &p);
     return true;
@@ -719,7 +742,15 @@ bool nvmtl_emit_slm_state(const NVMTLDeviceInfo *dev,
 
 bool nvmtl_emit_slm_state_compute(
     const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, uint64_t slm_gpu_va, uint64_t slm_size_bytes, uint64_t slm_per_tpc) {
-    if (!dev || !pb || slm_gpu_va == 0u || slm_size_bytes == 0u || slm_per_tpc == 0u) {
+    if (!dev ||
+        !pb ||
+        slm_gpu_va == 0u ||
+        slm_size_bytes == 0u ||
+        slm_per_tpc == 0u ||
+        (slm_gpu_va >> 32) > (dev->cls_compute >= BLACKWELL_COMPUTE_A
+                                  ? DRF_MASK(NVCDC0_SET_SHADER_LOCAL_MEMORY_A_ADDRESS_UPPER)
+                                  : DRF_MASK(NVC3C0_SET_SHADER_LOCAL_MEMORY_A_ADDRESS_UPPER)) ||
+        (slm_per_tpc >> 32) > DRF_MASK(NVC3C0_SET_SHADER_LOCAL_MEMORY_NON_THROTTLED_A_SIZE_UPPER)) {
         return false;
     }
 
@@ -3718,11 +3749,15 @@ bool nvmtl_emit_fence_release(const NVMTLDeviceInfo *dev,
                               NVMTLFenceEngine engine,
                               uint32_t stage_mask,
                               uint64_t sem_va,
-                              uint32_t value) {
+                              uint32_t value,
+                              uint32_t **out_payload) {
+    if (out_payload)
+        *out_payload = NULL;
     if (!dev || !pb || sem_va == 0u) {
         return false;
     }
 
+    uint32_t *payload;
     struct nv_push p;
     if (!push_begin(pb, 14u, &p)) {
         return false;
@@ -3737,6 +3772,7 @@ bool nvmtl_emit_fence_release(const NVMTLDeviceInfo *dev,
         P_MTHD(&p, NV9097, SET_REPORT_SEMAPHORE_A);
         P_NV9097_SET_REPORT_SEMAPHORE_A(&p, (uint32_t)(sem_va >> 32));
         P_NV9097_SET_REPORT_SEMAPHORE_B(&p, (uint32_t)sem_va);
+        payload = p.end;
         P_NV9097_SET_REPORT_SEMAPHORE_C(&p, value);
         P_NV9097_SET_REPORT_SEMAPHORE_D(&p,
                                         {
@@ -3757,6 +3793,7 @@ bool nvmtl_emit_fence_release(const NVMTLDeviceInfo *dev,
         P_MTHD(&p, NV90C0, SET_REPORT_SEMAPHORE_A);
         P_NV90C0_SET_REPORT_SEMAPHORE_A(&p, (uint32_t)(sem_va >> 32));
         P_NV90C0_SET_REPORT_SEMAPHORE_B(&p, (uint32_t)sem_va);
+        payload = p.end;
         P_NV90C0_SET_REPORT_SEMAPHORE_C(&p, value);
         P_NV90C0_SET_REPORT_SEMAPHORE_D(&p,
                                         {
@@ -3767,6 +3804,7 @@ bool nvmtl_emit_fence_release(const NVMTLDeviceInfo *dev,
         P_MTHD(&p, NV90B5, SET_SEMAPHORE_A);
         P_NV90B5_SET_SEMAPHORE_A(&p, (uint32_t)(sem_va >> 32));
         P_NV90B5_SET_SEMAPHORE_B(&p, (uint32_t)sem_va);
+        payload = p.end;
         P_NV90B5_SET_SEMAPHORE_PAYLOAD(&p, value);
         P_IMMD(&p,
                NV90B5,
@@ -3779,15 +3817,24 @@ bool nvmtl_emit_fence_release(const NVMTLDeviceInfo *dev,
     }
 
     push_end(pb, &p);
+    if (out_payload)
+        *out_payload = payload;
     return true;
 }
 
-bool nvmtl_emit_fence_acquire(
-    const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, NVMTLFenceEngine engine, uint64_t sem_va, uint32_t value) {
+bool nvmtl_emit_fence_acquire(const NVMTLDeviceInfo *dev,
+                              NVMTLPushBuf *pb,
+                              NVMTLFenceEngine engine,
+                              uint64_t sem_va,
+                              uint32_t value,
+                              uint32_t **out_payload) {
+    if (out_payload)
+        *out_payload = NULL;
     if (!dev || !pb || sem_va == 0u) {
         return false;
     }
 
+    uint32_t *payload;
     struct nv_push p;
     if (!push_begin(pb, 12u, &p)) {
         return false;
@@ -3803,6 +3850,7 @@ bool nvmtl_emit_fence_acquire(
         __push_mthd(&p, subc, NVC86F_SEM_ADDR_LO);
         P_NVC86F_SEM_ADDR_LO(&p, (uint32_t)((sem_va & UINT32_MAX) >> 2));
         P_NVC86F_SEM_ADDR_HI(&p, (uint32_t)(sem_va >> 32));
+        payload = p.end;
         P_NVC86F_SEM_PAYLOAD_LO(&p, value);
         P_NVC86F_SEM_PAYLOAD_HI(&p, 0u);
         P_NVC86F_SEM_EXECUTE(&p,
@@ -3815,6 +3863,7 @@ bool nvmtl_emit_fence_acquire(
         __push_mthd_size(&p, subc, NV906F_SEMAPHOREA, 4u);
         *p.end++ = (uint32_t)(sem_va >> 32);
         *p.end++ = (uint32_t)(sem_va & ~(uint32_t)(sizeof(uint32_t) - 1u));
+        payload = p.end;
         *p.end++ = value;
         uint32_t sem_d = 0u;
         V_NV906F_SEMAPHORED(sem_d,
@@ -3827,6 +3876,8 @@ bool nvmtl_emit_fence_acquire(
     }
 
     push_end(pb, &p);
+    if (out_payload)
+        *out_payload = payload;
     return true;
 }
 

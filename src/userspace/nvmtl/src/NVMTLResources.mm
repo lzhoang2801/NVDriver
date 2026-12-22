@@ -2802,11 +2802,15 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
 
 @end
 
+struct NVMTLFenceState {
+    uint32_t value;
+    uint32_t stages;
+};
+
 @implementation NVMTLFence {
     NVMTLDevice *_nvDevice;
     NSString *_label;
-    std::atomic<uint32_t> _stageMask;
-    std::atomic<uint32_t> _signalValue;
+    std::atomic<NVMTLFenceState> _committed;
     uint32_t _semSlot;
     uint64_t _semGpuVa;
     NVMTLBuffer *_semBackingBuf;
@@ -2822,14 +2826,15 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
         return nil;
     }
     _nvDevice = device;
-    _stageMask.store(0u, std::memory_order_relaxed);
-    _signalValue.store(0u, std::memory_order_relaxed);
+    _committed.store(NVMTLFenceState {}, std::memory_order_relaxed);
     _semSlot = 0u;
     _semGpuVa = 0u;
     _semBackingBuf = nil;
     NVMTLBuffer *backingBuf = nil;
     _hasSemSlot = [device allocFenceSemSlot:&_semSlot gpuVa:&_semGpuVa backingBuffer:&backingBuf];
     _semBackingBuf = backingBuf;
+    if (!_hasSemSlot || !_semGpuVa || !_semBackingBuf)
+        return nil;
     return self;
 }
 
@@ -2856,25 +2861,21 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
     return _semBackingBuf;
 }
 
-- (void)markUpdatedByStages:(uint32_t)stageMask {
-    _stageMask.store(stageMask, std::memory_order_release);
-}
-
-- (uint32_t)advanceSignalValueForStages:(uint32_t)stageMask {
-    _stageMask.store(stageMask, std::memory_order_release);
-    uint32_t v = _signalValue.fetch_add(1u, std::memory_order_acq_rel) + 1u;
-    if (v == 0u) {
-        v = _signalValue.fetch_add(1u, std::memory_order_acq_rel) + 1u;
-    }
-    return v;
+- (uint32_t)commitSignalForStages:(uint32_t)stageMask {
+    auto prior = _committed.load(std::memory_order_relaxed);
+    NVMTLFenceState next {};
+    do {
+        next = NVMTLFenceState {prior.value == UINT32_MAX ? 1u : prior.value + 1u, stageMask};
+    } while (!_committed.compare_exchange_weak(prior, next, std::memory_order_release, std::memory_order_relaxed));
+    return next.value;
 }
 
 - (uint32_t)currentSignalValue {
-    return _signalValue.load(std::memory_order_acquire);
+    return _committed.load(std::memory_order_acquire).value;
 }
 
 - (uint32_t)lastUpdatedStages {
-    return _stageMask.load(std::memory_order_acquire);
+    return _committed.load(std::memory_order_acquire).stages;
 }
 
 @end

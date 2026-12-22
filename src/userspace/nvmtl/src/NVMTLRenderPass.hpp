@@ -11,6 +11,10 @@
 #import "nvmtl_internal.hpp"
 #include <memory>
 
+static constexpr NSUInteger kNVMTLMaxSampleAttachments = 4u;
+static constexpr size_t kNVMTLCounterReportBytes = 4u * sizeof(uint32_t);
+static constexpr size_t kNVMTLTimestampDwords = 12u;
+
 struct NVMTLRenderPass {
     struct ResolveTarget {
         id<MTLTexture> texture;
@@ -35,9 +39,11 @@ struct NVMTLRenderPass {
         void apply(NVMTLRenderPass &pass) const;
     };
 
-    struct EndSample {
+    struct SampleAttachment {
+        static constexpr size_t kStageCount = 2u;
         NVMTLCounterSampleBuffer *buffer;
-        NSUInteger index;
+        NSUInteger start[kStageCount];
+        NSUInteger end[kStageCount];
     };
 
     NVMTLRenderPassDesc hw {};
@@ -48,10 +54,10 @@ struct NVMTLRenderPass {
     id<MTLBuffer> visibilityBuffer {};
     bool openGLMode {};
     bool pointCoordYFlip {};
-    std::vector<EndSample> endSamples;
+    std::vector<SampleAttachment> samples;
 
-    static std::unique_ptr<NVMTLRenderPass> prepare(NVMTLDevice *dev, MTLRenderPassDescriptor *descriptor);
-    bool begin(NVMTLCommandBuffer *cmdBuf, MTLRenderPassDescriptor *descriptor);
+    static std::unique_ptr<NVMTLRenderPass> prepare(NVMTLCommandBuffer *cmdBuf, MTLRenderPassDescriptor *descriptor);
+    bool begin(NVMTLCommandBuffer *cmdBuf);
     bool planStores(const NVMTLDeviceInfo *dev, NVMTLRenderPassDesc &resolves) const;
 };
 

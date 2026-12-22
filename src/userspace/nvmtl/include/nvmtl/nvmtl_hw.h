@@ -863,10 +863,15 @@ bool nvmtl_emit_fence_release(const NVMTLDeviceInfo *dev,
                               NVMTLFenceEngine engine,
                               uint32_t stage_mask,
                               uint64_t sem_va,
-                              uint32_t value);
+                              uint32_t value,
+                              uint32_t **out_payload);
 
-bool nvmtl_emit_fence_acquire(
-    const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, NVMTLFenceEngine engine, uint64_t sem_va, uint32_t value);
+bool nvmtl_emit_fence_acquire(const NVMTLDeviceInfo *dev,
+                              NVMTLPushBuf *pb,
+                              NVMTLFenceEngine engine,
+                              uint64_t sem_va,
+                              uint32_t value,
+                              uint32_t **out_payload);
 
 bool nvmtl_emit_occlusion_begin(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb);
 

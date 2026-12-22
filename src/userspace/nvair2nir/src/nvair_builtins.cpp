@@ -651,6 +651,37 @@ NVAirStatus nvair_compile_builtin_shader(NVAirCompiler *compiler,
         nir_def *tid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
         nir_def *max_range = p32(offsetof(NVAirIcbRenderPrepParams, max_range));
 
+        auto admittedTemplate = [&](nir_def *candidate) {
+            nir_def *table = p64(offsetof(NVAirIcbRenderPrepParams, admitted_templates_va));
+            nir_def *entries = p32(offsetof(NVAirIcbRenderPrepParams, admitted_template_count));
+            auto *match = nir_local_variable_create(b.impl, glsl_uint64_t_type(), "admitted_template");
+            auto *lo = nir_local_variable_create(b.impl, glsl_uint_type(), "lower");
+            auto *hi = nir_local_variable_create(b.impl, glsl_uint_type(), "upper");
+            nir_store_var(&b, match, nir_imm_int64(&b, 0), 1);
+            nir_store_var(&b, lo, nir_imm_int(&b, 0), 1);
+            nir_store_var(&b, hi, entries, 1);
+            nir_push_if(&b, nir_iand(&b, nir_ine_imm(&b, table, 0), nir_ine_imm(&b, candidate, 0)));
+            nir_push_loop(&b);
+            nir_def *left = nir_load_var(&b, lo);
+            nir_def *right = nir_load_var(&b, hi);
+            nir_push_if(&b, nir_uge(&b, left, right));
+            nir_jump(&b, nir_jump_break);
+            nir_pop_if(&b, nullptr);
+            nir_def *mid = nir_iadd(&b, left, nir_ushr_imm(&b, nir_isub(&b, right, left), 1));
+            nir_def *offset = nir_imul_imm(&b, nir_u2u64(&b, mid), sizeof(uint64_t));
+            nir_def *value = load_glob(1, 64, nir_iadd(&b, table, offset), alignof(uint64_t));
+            nir_push_if(&b, nir_ieq(&b, candidate, value));
+            nir_store_var(&b, match, value, 1);
+            nir_jump(&b, nir_jump_break);
+            nir_pop_if(&b, nullptr);
+            nir_def *below = nir_ult(&b, value, candidate);
+            nir_store_var(&b, lo, nir_bcsel(&b, below, nir_iadd_imm(&b, mid, 1), left), 1);
+            nir_store_var(&b, hi, nir_bcsel(&b, below, right, mid), 1);
+            nir_pop_loop(&b, nullptr);
+            nir_pop_if(&b, nullptr);
+            return nir_load_var(&b, match);
+        };
+
         nir_push_if(&b, nir_ult(&b, tid, max_range));
         {
             nir_def *icb_va = p64(offsetof(NVAirIcbRenderPrepParams, icb_va));
@@ -740,7 +771,8 @@ NVAirStatus nvair_compile_builtin_shader(NVAirCompiler *compiler,
                                                  nir_ine_imm(&b, nir_iand_imm(&b, sflags, NV_ICB_FLAG_HAS_PIPELINE), 0),
                                                  nir_ine_imm(&b, pipe_id, 0));
                     nir_def *do_switch_pipe = nir_iand(&b, nir_inot(&b, inherit_pipe), has_pipe);
-                    nir_def *active_pipe = icb_pipeline(&b, inherit_pipe, has_pipe, pipe_id, def_pipe_va);
+                    nir_def *active_pipe =
+                        admittedTemplate(icb_pipeline(&b, inherit_pipe, has_pipe, pipe_id, def_pipe_va));
 
                     nir_variable *count = nir_local_variable_create(b.impl, glsl_uint_type(), "template_count");
                     nir_store_var(&b, count, nir_imm_int(&b, 0), 1);
@@ -922,7 +954,7 @@ NVAirStatus nvair_compile_builtin_shader(NVAirCompiler *compiler,
                                     load_glob(1,
                                               32,
                                               nir_iadd(&b,
-                                                       nir_iadd_imm(&b, pipe_id, NV_ICB_RENDER_TMPL_DWORDS_OFF),
+                                                       nir_iadd_imm(&b, active_pipe, NV_ICB_RENDER_TMPL_DWORDS_OFF),
                                                        nir_ishl_imm(&b, nir_u2u64(&b, i), 2)),
                                               4);
                                 emit_dw(dw);

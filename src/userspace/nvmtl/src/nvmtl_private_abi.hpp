@@ -184,8 +184,6 @@ static_assert(offsetof(NVIOAccelResourceInfo, resourceID) == 0x10,
 typedef void (*NVMTLStorageBeginSegFn)(MTLIOAccelCommandBufferStorage *, void *);
 typedef void (*NVMTLStorageEndSegFn)(MTLIOAccelCommandBufferStorage *);
 typedef void (*NVMTLStorageGrowKCmdFn)(MTLIOAccelCommandBufferStorage *, uint32_t);
-typedef void (*NVMTLStorageGetSegListFn)(MTLIOAccelCommandBufferStorage *, void **, void **, void **);
-typedef void (*NVMTLStorageGrowSegListFn)(MTLIOAccelCommandBufferStorage *);
 typedef int32_t (*NVIOAccelResListAddFn)(void *, const NVIOAccelResourceInfo *, uint32_t);
 typedef uint64_t (*NVIOAccelResGpuVaFn)(IOAccelResourceRef);
 typedef void *(*NVIOAccelResDataBytesFn)(IOAccelResourceRef);
@@ -201,8 +199,7 @@ struct NVMTLDynamicABI {
     NVMTLStorageBeginSegFn beginSegment;
     NVMTLStorageEndSegFn endSegment;
     NVMTLStorageGrowKCmdFn growKernelCommandBuffer;
-    NVMTLStorageGetSegListFn getSegmentListPointers;
-    NVMTLStorageGrowSegListFn growSegmentList;
+
     NVIOAccelResListAddFn resourceListAddResource;
     NVIOAccelResListAddFn resourceListAddResourceNoThreshold;
     NVIOAccelResGpuVaFn resourceGetGpuVa;
@@ -314,10 +311,6 @@ static inline const NVMTLDynamicABI *nvmtl_get_abi(void) {
             reinterpret_cast<NVMTLStorageEndSegFn>(dlsym(symScope, "MTLIOAccelCommandBufferStorageEndSegment"));
         gAbi.growKernelCommandBuffer = reinterpret_cast<NVMTLStorageGrowKCmdFn>(
             dlsym(symScope, "MTLIOAccelCommandBufferStorageGrowKernelCommandBuffer"));
-        gAbi.getSegmentListPointers = reinterpret_cast<NVMTLStorageGetSegListFn>(
-            dlsym(symScope, "MTLIOAccelCommandBufferStorageGetSegmentListPointers"));
-        gAbi.growSegmentList = reinterpret_cast<NVMTLStorageGrowSegListFn>(
-            dlsym(symScope, "MTLIOAccelCommandBufferStorageGrowSegmentList"));
 
         void *ioaScope = ioa ? ioa : symScope;
         gAbi.resourceListAddResource =
@@ -414,19 +407,55 @@ static inline const NVMTLDynamicABI *nvmtl_get_abi(void) {
                   maxCommandBufferCount:(NSUInteger)maxCommandBufferCount;
 - (nullable instancetype)initWithDevice:(MTLIOAccelDevice *)device
                              descriptor:(MTLCommandQueueDescriptor *)descriptor API_AVAILABLE(macos(15.0));
+- (void)commandBufferDidComplete:(id)buffer
+                       startTime:(unsigned long long)startTime
+                  completionTime:(unsigned long long)completionTime
+                           error:(nullable NSError *)error;
 - (void)submitCommandBuffers:(const id<MTLCommandBuffer> _Nonnull *_Nonnull)commandBuffers count:(NSUInteger)count;
 @property(readonly) id device;
 @property(nullable, copy) NSString *label;
 @end
 
+enum class NVMTLSegmentProvider : uint8_t { None, ObjectiveC, Storage };
+
+static inline NVMTLSegmentProvider nvmtl_segment_provider(bool begin, bool end, const NVMTLDynamicABI &abi) {
+    if (begin && end)
+        return NVMTLSegmentProvider::ObjectiveC;
+    return abi.beginSegment && abi.endSegment ? NVMTLSegmentProvider::Storage : NVMTLSegmentProvider::None;
+}
+
 @interface MTLIOAccelCommandBuffer : NSObject
 - (nullable instancetype)initWithQueue:(MTLIOAccelCommandQueue *)queue
                     retainedReferences:(BOOL)retainedReferences
                   synchronousDebugMode:(BOOL)synchronousDebugMode;
+- (BOOL)synchronousDebugMode;
+- (MTLCommandBufferStatus)status;
+- (nullable NSError *)error;
 - (void)commit;
 - (void)commitAndReset;
+- (void)enqueue;
+- (BOOL)commitAndWaitUntilSubmitted;
+- (void)commitAndHold;
+- (void)commitWithDeadline:(uint64_t)deadline;
+- (BOOL)commitAndWaitUntilSubmittedWithDeadline:(uint64_t)deadline;
+- (void)addSynchronizationNotification:(BOOL (^)(id, const void *))notification;
+- (void)addPurgedResource:(id)resource;
+- (void)addPurgedHeap:(id)heap;
+- (void)setProtectionOptions:(NSUInteger)options;
+- (void)_debugBytes:(const char *)bytes length:(NSUInteger)length output_type:(unsigned int)type;
+- (void)encodeSubmitSleepMS:(unsigned int)milliseconds;
+- (void)setSegmentListLockedPeerIndex:(unsigned int)index;
+- (void)_encodePurgedResources;
+- (void)kernelCommandCollectTimeStamp;
+- (nullable id<MTLBlitCommandEncoder>)progressTrackingBlitCommandEncoder;
+- (nullable id<MTLComputeCommandEncoder>)progressTrackingComputeCommandEncoder;
+- (nullable id<MTLRenderCommandEncoder>)progressTrackingRenderCommandEncoder;
 - (void)commitEncoder;
+- (BOOL)isProfilingEnabled;
 - (void)presentDrawable:(id<MTLDrawable>)drawable;
+- (void)presentDrawable:(id<MTLDrawable>)drawable atTime:(CFTimeInterval)time;
+- (void)presentDrawable:(id<MTLDrawable>)drawable afterMinimumDuration:(CFTimeInterval)duration;
+- (void)presentDrawable:(id<MTLDrawable>)drawable options:(nullable id)options;
 - (void)encodeSignalEvent:(id<MTLEvent>)event value:(uint64_t)value;
 - (void)encodeWaitForEvent:(id<MTLEvent>)event value:(uint64_t)value;
 - (void)encodeWaitForEvent:(id<MTLEvent>)event value:(uint64_t)value timeout:(unsigned int)timeout;
@@ -435,6 +464,9 @@ static inline const NVMTLDynamicABI *nvmtl_get_abi(void) {
 - (void)waitUntilCompleted;
 - (void)addScheduledHandler:(MTLCommandBufferHandler)block;
 - (void)addCompletedHandler:(MTLCommandBufferHandler)block;
+- (void)didScheduleWithStartTime:(unsigned long long)startTime
+                         endTime:(unsigned long long)endTime
+                           error:(nullable NSError *)error;
 - (void)didCompleteWithStartTime:(unsigned long long)startTime
                          endTime:(unsigned long long)endTime
                            error:(nullable NSError *)error;
@@ -448,10 +480,7 @@ static inline const NVMTLDynamicABI *nvmtl_get_abi(void) {
 - (void)setCurrentKernelCommandBufferPointer:(void *)current;
 - (nullable void *)_reserveKernelCommandBufferSpace:(NSUInteger)size;
 - (void)growKernelCommandBuffer:(NSUInteger)size;
-- (void)getSegmentListPointerStart:(void *_Nullable *_Nullable)start
-                           current:(void *_Nullable *_Nullable)current
-                               end:(void *_Nullable *_Nullable)end;
-- (void)growSegmentList;
+- (nullable const void *)getSegmentListHeader;
 - (void)beginSegment:(void *)kernelCommandPtr;
 - (void)endCurrentSegment;
 - (nullable void *)akResourceList;
