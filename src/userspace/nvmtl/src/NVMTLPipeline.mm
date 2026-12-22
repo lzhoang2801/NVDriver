@@ -1561,11 +1561,8 @@ struct NVMTLRenderFunctionStage {
     BOOL hasFsRefl = NO;
     std::vector<NVAirStageIO> vsOutputs;
     if (descriptor.vertexFunction) {
-        if ([descriptor respondsToSelector:@selector(vertexLinkedFunctions)])
-            _vertexLinkedFunctions = [descriptor.vertexLinkedFunctions copy];
-        NSArray<id<MTLDynamicLibrary>> *vPreloaded = [descriptor respondsToSelector:@selector(vertexPreloadedLibraries)]
-                                                         ? descriptor.vertexPreloadedLibraries
-                                                         : nil;
+        _vertexLinkedFunctions = [descriptor.vertexLinkedFunctions copy];
+        NSArray<id<MTLDynamicLibrary>> *vPreloaded = descriptor.vertexPreloadedLibraries;
         NVAirShaderResult *vs = compileFunctionToAir(device,
                                                      descriptor.vertexFunction,
                                                      _vertexLinkedFunctions,
@@ -1630,12 +1627,8 @@ struct NVMTLRenderFunctionStage {
     }
 
     if (descriptor.fragmentFunction) {
-        if ([descriptor respondsToSelector:@selector(fragmentLinkedFunctions)])
-            _fragmentLinkedFunctions = [descriptor.fragmentLinkedFunctions copy];
-        NSArray<id<MTLDynamicLibrary>> *fPreloaded =
-            [descriptor respondsToSelector:@selector(fragmentPreloadedLibraries)]
-                ? descriptor.fragmentPreloadedLibraries
-                : nil;
+        _fragmentLinkedFunctions = [descriptor.fragmentLinkedFunctions copy];
+        NSArray<id<MTLDynamicLibrary>> *fPreloaded = descriptor.fragmentPreloadedLibraries;
         NVAirShaderResult *fs = compileFunctionToAirEx(device,
                                                        descriptor.fragmentFunction,
                                                        _fragmentLinkedFunctions,
@@ -1948,8 +1941,7 @@ struct NVMTLRenderFunctionStage {
 
     _archivePolicy = options & MTLPipelineOptionFailOnBinaryArchiveMiss;
     if (@available(macOS 15.0, *)) {
-        if ([descriptor respondsToSelector:@selector(binaryArchives)])
-            _meshArchives = [descriptor.binaryArchives copy];
+        _meshArchives = [descriptor.binaryArchives copy];
     }
     const BOOL disableHwCbufs = meshIndirectCommands(descriptor);
     _meshDisableHwCbufs = disableHwCbufs;
@@ -3061,11 +3053,8 @@ struct NVMTLComputeVariant {
         return NO;
     std::vector<NVAirStageIO> vsOutputs;
     if (descriptor.vertexFunction) {
-        MTLLinkedFunctions *vLinked =
-            [descriptor respondsToSelector:@selector(vertexLinkedFunctions)] ? descriptor.vertexLinkedFunctions : nil;
-        NSArray<id<MTLDynamicLibrary>> *vPreloaded = [descriptor respondsToSelector:@selector(vertexPreloadedLibraries)]
-                                                         ? descriptor.vertexPreloadedLibraries
-                                                         : nil;
+        MTLLinkedFunctions *vLinked = descriptor.vertexLinkedFunctions;
+        NSArray<id<MTLDynamicLibrary>> *vPreloaded = descriptor.vertexPreloadedLibraries;
         uint8_t key[kNVMTLCacheKeyBytes] {};
         NVAirShaderResult *vs = compileFunctionToAir(static_cast<NVMTLDevice *>(self.device),
                                                      descriptor.vertexFunction,
@@ -3093,14 +3082,8 @@ struct NVMTLComputeVariant {
         }
     }
     if (descriptor.fragmentFunction) {
-        MTLLinkedFunctions *fLinked = nil;
-        if ([descriptor respondsToSelector:@selector(fragmentLinkedFunctions)]) {
-            fLinked = descriptor.fragmentLinkedFunctions;
-        }
-        NSArray<id<MTLDynamicLibrary>> *fPreloaded =
-            [descriptor respondsToSelector:@selector(fragmentPreloadedLibraries)]
-                ? descriptor.fragmentPreloadedLibraries
-                : nil;
+        MTLLinkedFunctions *fLinked = descriptor.fragmentLinkedFunctions;
+        NSArray<id<MTLDynamicLibrary>> *fPreloaded = descriptor.fragmentPreloadedLibraries;
         uint8_t key[kNVMTLCacheKeyBytes] {};
         NVAirShaderResult *fs = compileFunctionToAirEx(static_cast<NVMTLDevice *>(self.device),
                                                        descriptor.fragmentFunction,

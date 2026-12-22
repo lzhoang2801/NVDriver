@@ -777,19 +777,25 @@ NVAirStatus nvair_compile_builtin_shader(NVAirCompiler *compiler,
                     nir_variable *count = nir_local_variable_create(b.impl, glsl_uint_type(), "template_count");
                     nir_store_var(&b, count, nir_imm_int(&b, 0), 1);
                     nir_push_if(&b, nir_ine_imm(&b, active_pipe, 0));
-                    auto fieldMatches = [&](size_t slot, size_t pass) {
-                        nir_def *word = load_glob(1, 32, nir_iadd_imm(&b, active_pipe, slot), sizeof(uint32_t));
-                        return nir_ieq(&b, word, p32(pass));
+                    auto fieldMatches = [&](nir_def *requested, nir_def *attachment) {
+                        return nir_ior(&b, nir_ieq_imm(&b, requested, 0), nir_ieq(&b, requested, attachment));
                     };
-                    nir_def *matches = fieldMatches(offsetof(NVAirIcbRenderTemplate, sample_count),
-                                                    offsetof(NVAirIcbRenderPrepParams, sample_count));
+                    auto templateWord = [&](size_t offset) {
+                        return load_glob(1, 32, nir_iadd_imm(&b, active_pipe, offset), sizeof(uint32_t));
+                    };
+                    nir_def *matches = nir_ieq(&b,
+                                               templateWord(offsetof(NVAirIcbRenderTemplate, sample_count)),
+                                               p32(offsetof(NVAirIcbRenderPrepParams, sample_count)));
                     static_assert(sizeof(NVAirRenderTargetFormats) == (NVAIR_MAX_COLOR_TARGETS + 2) * sizeof(uint16_t));
                     static_assert(sizeof(NVAirRenderTargetFormats) % sizeof(uint32_t) == 0);
                     for (size_t off = 0; off < sizeof(NVAirRenderTargetFormats); off += sizeof(uint32_t)) {
-                        matches = nir_iand(&b,
-                                           matches,
-                                           fieldMatches(offsetof(NVAirIcbRenderTemplate, formats) + off,
-                                                        offsetof(NVAirIcbRenderPrepParams, formats) + off));
+                        nir_def *formats = templateWord(offsetof(NVAirIcbRenderTemplate, formats) + off);
+                        nir_def *pass = p32(offsetof(NVAirIcbRenderPrepParams, formats) + off);
+                        nir_def *lo =
+                            fieldMatches(nir_unpack_32_2x16_split_x(&b, formats), nir_unpack_32_2x16_split_x(&b, pass));
+                        nir_def *hi =
+                            fieldMatches(nir_unpack_32_2x16_split_y(&b, formats), nir_unpack_32_2x16_split_y(&b, pass));
+                        matches = nir_iand(&b, matches, nir_iand(&b, lo, hi));
                     }
                     // A rejected template leaves the prefilled NOP slot untouched.
                     nir_def *words = load_glob(1, 32, active_pipe, sizeof(uint32_t));
@@ -835,14 +841,9 @@ NVAirStatus nvair_compile_builtin_shader(NVAirCompiler *compiler,
                         }
                         nir_pop_loop(&b, nullptr);
 
-                        auto templateWord = [&](size_t field, nir_def *offset) {
-                            return load_glob(1, 32, nir_iadd(&b, nir_iadd_imm(&b, active_pipe, field), offset), 4);
-                        };
                         auto copyField = [&](nir_def *dst, size_t dstOff, size_t srcOff, unsigned n) {
                             for (unsigned k = 0; k < n; k += 4)
-                                store_glob(templateWord(srcOff + k, nir_imm_int64(&b, 0)),
-                                           nir_iadd_imm(&b, dst, dstOff + k),
-                                           4);
+                                store_glob(templateWord(srcOff + k), nir_iadd_imm(&b, dst, dstOff + k), 4);
                         };
                         copyField(dst_fs_cb,
                                   NV_ROOT_CBUF_SAMPLE_MASKS_OFFSET,

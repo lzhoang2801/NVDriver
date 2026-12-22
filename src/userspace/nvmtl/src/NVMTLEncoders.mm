@@ -34,13 +34,8 @@ static NVMTLPrimitiveType toHwPrimitiveType(MTLPrimitiveType p) {
 }
 
 static uint64_t resolveBufferGpuVa(id<MTLBuffer> buf, NSUInteger offset) {
-    if (!buf) {
-        return 0u;
-    }
-    if ([buf respondsToSelector:@selector(gpuAddress)]) {
-        return [buf gpuAddress] + static_cast<uint64_t>(offset);
-    }
-    return 0u;
+    const uint64_t base = buf.gpuAddress;
+    return base && offset <= UINT64_MAX - base ? base + offset : 0;
 }
 
 // Linked function IDs are pipeline-local even when table bindings outlive a pipeline switch.
@@ -363,8 +358,6 @@ template <class Descriptor>
 static bool planEncoderSamples(NVMTLCommandBuffer *cmdBuf,
                                Descriptor *descriptor,
                                std::vector<NVMTLEncoderSample> &samples) {
-    if (![descriptor respondsToSelector:@selector(sampleBufferAttachments)])
-        return true;
     auto *attachments = [descriptor sampleBufferAttachments];
     for (NSUInteger i = 0; i < kNVMTLMaxSampleAttachments; ++i) {
         auto *attachment = attachments[i];
@@ -687,9 +680,16 @@ struct NVMTLDispatchPlan {
 }
 
 - (bool)matchesRenderPass:(const NVMTLRenderPipelineHW *)pipeline {
-    return pipeline &&
-           pipeline->sample_count == _sampleCount &&
-           !memcmp(&pipeline->formats, &_formats, sizeof(_formats));
+    if (!pipeline || pipeline->sample_count != _sampleCount)
+        return false;
+    const auto &requested = pipeline->formats;
+    auto matches = [](uint16_t format, uint16_t attachment) {
+        return format == MTLPixelFormatInvalid || format == attachment;
+    };
+    for (unsigned i = 0; i < NVMTL_MAX_COLOR_TARGETS; ++i)
+        if (!matches(requested.color[i], _formats.color[i]))
+            return false;
+    return matches(requested.depth, _formats.depth) && matches(requested.stencil, _formats.stencil);
 }
 
 - (void)initCommonStateWithPass:(const NVMTLRenderPass &)pass {
@@ -5269,7 +5269,7 @@ static bool initBlitTexture(NVMTLCopySurface &surface,
     if (size.width > UINT32_MAX ||
         size.height > UINT32_MAX ||
         size.depth > UINT32_MAX ||
-        !nvmtl_copy_texture_requirements(&src, &dst, width, height, layers, &req)) {
+        !nvmtl_copy_texture_requirements(_nvDevice.hwInfo, &src, &dst, width, height, layers, &req)) {
         [_cmdBuf markPushBufferError];
         return;
     }
@@ -5280,7 +5280,7 @@ static bool initBlitTexture(NVMTLCopySurface &surface,
         id<MTLBuffer> buffer = src.is_buffer ? source : destination;
         const NVMTLTextureLayout *layout = src.is_buffer ? dst.layout : src.layout;
         NVMTLFormatInfo format {};
-        if (!nvmtl_format_lookup(layout->mtl_pixel_format, &format)) {
+        if (!nvmtl_format_lookup_for_device(_nvDevice.hwInfo, layout->mtl_pixel_format, &format)) {
             [_cmdBuf markPushBufferError];
             return;
         }

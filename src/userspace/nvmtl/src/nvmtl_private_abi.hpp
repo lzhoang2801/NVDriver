@@ -188,9 +188,6 @@ typedef void (*NVMTLStorageBeginSegFn)(MTLIOAccelCommandBufferStorage *, void *)
 typedef void (*NVMTLStorageEndSegFn)(MTLIOAccelCommandBufferStorage *);
 typedef void (*NVMTLStorageGrowKCmdFn)(MTLIOAccelCommandBufferStorage *, uint32_t);
 typedef int32_t (*NVIOAccelResListAddFn)(void *, const NVIOAccelResourceInfo *, uint32_t);
-typedef uint64_t (*NVIOAccelResGpuVaFn)(IOAccelResourceRef);
-typedef void *(*NVIOAccelResDataBytesFn)(IOAccelResourceRef);
-typedef uint64_t (*NVIOAccelResDataSizeFn)(IOAccelResourceRef);
 typedef void (*NVIOAccelSharedSetupDirtyRingFn)(IOAccelSharedRef);
 typedef void (*NVIOAccelSharedFlushDirtyRingFn)(IOAccelSharedRef, uint32_t);
 typedef uint32_t (*NVIOAccelResDirtyBufFn)(IOAccelResourceRef, uint64_t, uint64_t);
@@ -205,9 +202,6 @@ struct NVMTLDynamicABI {
 
     NVIOAccelResListAddFn resourceListAddResource;
     NVIOAccelResListAddFn resourceListAddResourceNoThreshold;
-    NVIOAccelResGpuVaFn resourceGetGpuVa;
-    NVIOAccelResDataBytesFn resourceGetDataBytes;
-    NVIOAccelResDataSizeFn resourceGetDataSize;
     NVIOAccelSharedSetupDirtyRingFn sharedSetupDirtyRing;
     NVIOAccelSharedFlushDirtyRingFn sharedFlushDirtyRing;
     NVIOAccelResDirtyBufFn resourceDirtyBufferRange;
@@ -320,12 +314,6 @@ static inline const NVMTLDynamicABI *nvmtl_get_abi(void) {
             reinterpret_cast<NVIOAccelResListAddFn>(dlsym(ioaScope, "IOAccelResourceListAddResource"));
         gAbi.resourceListAddResourceNoThreshold =
             reinterpret_cast<NVIOAccelResListAddFn>(dlsym(ioaScope, "IOAccelResourceListAddResourceNoThreshold"));
-        gAbi.resourceGetGpuVa =
-            reinterpret_cast<NVIOAccelResGpuVaFn>(dlsym(ioaScope, "IOAccelResourceGetGPUVirtualAddress"));
-        gAbi.resourceGetDataBytes =
-            reinterpret_cast<NVIOAccelResDataBytesFn>(dlsym(ioaScope, "IOAccelResourceGetDataBytes"));
-        gAbi.resourceGetDataSize =
-            reinterpret_cast<NVIOAccelResDataSizeFn>(dlsym(ioaScope, "IOAccelResourceGetDataSize"));
         gAbi.sharedSetupDirtyRing =
             reinterpret_cast<NVIOAccelSharedSetupDirtyRingFn>(dlsym(ioaScope, "IOAccelSharedSetupDirtyRing"));
         gAbi.sharedFlushDirtyRing =

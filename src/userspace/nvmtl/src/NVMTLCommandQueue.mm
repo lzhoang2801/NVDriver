@@ -82,7 +82,7 @@ struct NVMTLSlmAllocation {
 
 struct NVMTLChannelState {
     bool initialized;
-    uint64_t confirmedSequence;
+    uint64_t submittedSequence;
     uint64_t resetGen;
     uint64_t shaderGen;
     uint64_t ticGen;
@@ -92,6 +92,7 @@ struct NVMTLChannelState {
 struct NVMTLSubmissionState {
     uint64_t sequence;
     bool usedGraphics;
+    bool updatesChannel;
     NVMTLChannelState graphics;
     NVMTLChannelState compute;
 };
@@ -421,6 +422,9 @@ static bool supportsRejectionCallbacks() {
         return NO;
     }
 
+    candidate.updatesChannel |= needIcache || needTic || needTsc;
+    if (needInit)
+        state.submittedSequence = 0;
     state.initialized = true;
     state.resetGen = devResetGen;
     state.shaderGen = devShaderGen;
@@ -432,30 +436,34 @@ static bool supportsRejectionCallbacks() {
     return YES;
 }
 
-- (void)completeSubmission:(const NVMTLSubmissionState &)candidate success:(BOOL)success {
-    std::lock_guard<std::mutex> lock(_queueLock);
+- (void)promoteSubmissionLocked:(const NVMTLSubmissionState &)candidate {
     if (candidate.sequence <= _invalidatedSequence)
         return;
-    if (!success) {
-        // A late error invalidates both engines through its submission, preserving newer confirmations.
-        _invalidatedSequence = candidate.sequence;
-        for (auto *channel : {&_channelState.graphics, &_channelState.compute}) {
-            if (channel->confirmedSequence <= _invalidatedSequence)
-                *channel = NVMTLChannelState {};
-        }
-        _channelState.usedGraphics = _channelState.graphics.initialized;
-        return;
-    }
-
     const auto &channel = candidate.usedGraphics ? candidate.graphics : candidate.compute;
-    auto &confirmed = candidate.usedGraphics ? _channelState.graphics : _channelState.compute;
+    auto &submitted = candidate.usedGraphics ? _channelState.graphics : _channelState.compute;
     if (!channel.initialized ||
-        candidate.sequence <= confirmed.confirmedSequence ||
+        candidate.sequence <= submitted.submittedSequence ||
         channel.resetGen != _nvDevice.liveChannelResetGeneration)
         return;
-    confirmed = channel;
-    confirmed.confirmedSequence = candidate.sequence;
+    submitted = channel;
+    submitted.submittedSequence = candidate.sequence;
     _channelState.usedGraphics |= candidate.usedGraphics;
+}
+
+- (void)completeSubmission:(const NVMTLSubmissionState &)candidate success:(BOOL)success {
+    std::lock_guard<std::mutex> lock(_queueLock);
+    if (success) {
+        [self promoteSubmissionLocked:candidate];
+        return;
+    }
+    if (candidate.sequence <= _invalidatedSequence)
+        return;
+    _invalidatedSequence = candidate.sequence;
+    for (auto *channel : {&_channelState.graphics, &_channelState.compute}) {
+        if (channel->submittedSequence <= _invalidatedSequence)
+            *channel = NVMTLChannelState {};
+    }
+    _channelState.usedGraphics = _channelState.graphics.initialized;
 }
 
 - (void)forwardPreparedCommandBuffers:(const id<MTLCommandBuffer> _Nonnull *_Nonnull)buffers count:(NSUInteger)count {
@@ -729,7 +737,7 @@ struct NVMTLCommandGeneration {
     NVMTLGpuSlabAlloc pushSlab;
     std::vector<NVMTLPendingPacket> packets;
     std::vector<NVMTLFenceOp> fenceOps;
-    uint64_t fenceResetGen;
+    bool requiresPteAdmission;
     std::map<NVMTLFence *, NVMTLFenceState> signals;
     NVMTLPushBuf pb;
     size_t flushedDwords;
@@ -834,14 +842,24 @@ struct NVMTLCommandGeneration {
 }
 
 - (BOOL)patchFenceOperations {
-    // In-buffer waits see private releases. Queue and resource stamps order work across command buffers.
     for (const auto &op : _generation->fenceOps) {
         auto &signal = _generation->signals.find(op.fence)->second;
         if (op.releaseStages)
             signal = NVMTLFenceState {[op.fence reserveSignal], op.releaseStages};
         *op.payload = signal.value ? signal.value : op.fence.currentSignalValue;
     }
+    for (const auto &[fence, signal] : _generation->signals) {
+        if (signal.value)
+            [fence publishSignal:signal];
+    }
     return !_generation->fenceOps.empty();
+}
+
+- (void)retireFenceSignals {
+    for (const auto &[fence, signal] : _generation->signals) {
+        if (signal.value)
+            [fence retireSignal:signal.value];
+    }
 }
 
 - (void)deferFreeTscSlot:(uint32_t)slot {
@@ -1017,8 +1035,10 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
     if (error && _generation && _generation->phase == NVMTLGenerationPhase::Submitted) {
         {
             std::lock_guard<std::mutex> lock(_releaseLock);
-            if (!_generation->resourcesReleased)
+            if (!_generation->resourcesReleased) {
                 _generation->failure = error;
+                [self retireFenceSignals];
+            }
         }
         [_nvQueue completeSubmission:_generation->submission success:NO];
     }
@@ -1049,15 +1069,9 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
                             userInfo:@{NSLocalizedDescriptionKey : @"No valid compute pipeline variant for dispatch"}];
     }
     if (phase == NVMTLGenerationPhase::Submitted) {
-        if (!effError &&
-            !_generation->signals.empty() &&
-            _generation->fenceResetGen == _nvDevice.liveChannelResetGeneration) {
-            for (const auto &[fence, signal] : _generation->signals) {
-                if (signal.value)
-                    [fence publishSignal:signal];
-            }
-        }
-        [_nvQueue completeSubmission:_generation->submission success:!effError];
+        [self retireFenceSignals];
+        if (effError || _generation->requiresPteAdmission)
+            [_nvQueue completeSubmission:_generation->submission success:!effError];
     }
     _generation->signals.clear();
     if (reset)
@@ -1271,22 +1285,10 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
     // All uses in this segment share the same pinned root at admission.
     if (it != requirements.end() && it->resourceId == resourceId)
         return it->kind == layout->compressed_pte_kind;
-    const auto *abi = nvmtl_get_abi();
-    IOAccelResourceRef ref = nvmtl_resolve_resource_ref(root);
-    NVResourceInfoReturn info {};
-    constexpr uint32_t required = kNVResInfoFlagVram | kNVResInfoFlagCompressed | kNVResInfoFlagPteVerified;
-    if (!ref ||
-        !abi ||
-        !abi->resourceGetInfo ||
-        !abi->resourceGetInfo(ref, &info, sizeof(info)) ||
-        info.magic != kNVResInfoMagic ||
-        (info.flags & required) != required ||
-        (info.flags & (kNVResInfoFlagBar1Mapped | kNVResInfoFlagStatusMapped)) ||
-        info.sizeBytes < layout->size_bytes ||
-        info.pteKind != layout->compressed_pte_kind)
+    if (![root verifyCompressedKind:layout->compressed_pte_kind])
         return NO;
     try {
-        requirements.insert(it, NVMTLPteRequirement {resourceId, info.pteKind});
+        requirements.insert(it, NVMTLPteRequirement {resourceId, layout->compressed_pte_kind});
     } catch (const std::bad_alloc &) {
         return NO;
     } catch (const std::length_error &) {
@@ -1675,8 +1677,7 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
 }
 
 - (BOOL)hasKernelReservation {
-    return [MTLIOAccelCommandBuffer instancesRespondToSelector:@selector(_reserveKernelCommandBufferSpace:)] &&
-           [self respondsToSelector:@selector(_reserveKernelCommandBufferSpace:)];
+    return [MTLIOAccelCommandBuffer instancesRespondToSelector:@selector(_reserveKernelCommandBufferSpace:)];
 }
 
 - (void *)_reserveKernelCommandBufferSpace:(NSUInteger)size {
@@ -1891,7 +1892,13 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
         return NO;
     _generation->submission.sequence = candidate.sequence;
     // Synchronous reset already prepared its own cold prologue.
-    return std::atomic_load(&_generation->resetCompletion) || [self prepareSubmission:candidate];
+    if (!std::atomic_load(&_generation->resetCompletion) && ![self prepareSubmission:candidate])
+        return NO;
+    // A failed PTE prepass can discard initialization or new cache invalidations before the doorbell.
+    _generation->requiresPteAdmission &= _generation->submission.updatesChannel;
+    if (!_generation->requiresPteAdmission)
+        [queue promoteSubmissionLocked:_generation->submission];
+    return YES;
 }
 
 - (BOOL)prepareSubmission:(NVMTLSubmissionState &)candidate {
@@ -1944,11 +1951,10 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
             uint8_t *destination;
             NVMTLGpfifoWireEntry value;
         };
-        // Copy-only releases have no channel prologue to capture the reset generation.
-        if (!_generation->fenceOps.empty())
-            _generation->fenceResetGen = _nvDevice.liveChannelResetGeneration;
         std::vector<PreparedEntry> entries;
         for (const auto &packet : _generation->packets) {
+            if (packet.type == NVMTL_KERNEL_CMD_REQUIRE_PTE_KINDS)
+                _generation->requiresPteAdmission = true;
             if (packet.type != NVMTL_KERNEL_CMD_GPFIFO_SUBMIT) {
                 continue;
             }
@@ -1986,6 +1992,9 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
         }
         static constexpr uint64_t kInlineSmallBlitMaxBytes = 1ULL << 20;
         const auto &channel = candidate.usedGraphics ? candidate.graphics : candidate.compute;
+        const auto &prepared = _generation->submission;
+        if ((prepared.usedGraphics ? prepared.graphics : prepared.compute).submittedSequence)
+            submitFlags |= NVMTL_SUBMIT_FLAG_REUSE_CHANNEL;
         const BOOL inlineSmallBlit = !queue.isAsyncCopyQueue &&
                                      !_generation->usedNonCopyEngine &&
                                      _generation->hasEncodedWork &&
@@ -2062,8 +2071,7 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
         _generation->pbOverflowError = YES;
         return nil;
     }
-    if ([self respondsToSelector:@selector(setCurrentCommandEncoder:)])
-        [self setCurrentCommandEncoder:encoder];
+    [self setCurrentCommandEncoder:encoder];
     _generation->liveEncoder = encoder;
     return encoder;
 }
@@ -2117,13 +2125,9 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
             z = NVMTLZcullState {};
             return;
         }
-        const size_t length = (size_t(z.layout.size) + sizeof(uint32_t) - 1) & ~(sizeof(uint32_t) - 1);
-        z.metadata = static_cast<NVMTLBuffer *>([_nvDevice newBufferWithLength:length
-                                                                       options:MTLResourceStorageModePrivate]);
+        z.metadata = [z.root zcullMetadataForLayout:z.layout];
         z.metadataAddress = z.metadata.gpuAddress;
-        if (!z.metadata.isVramBacked ||
-            z.metadata.length < length ||
-            !nvmtl_zcull_address_valid(&z.layout, z.metadataAddress)) {
+        if (!z.metadata) {
             z = NVMTLZcullState {};
             return;
         }
@@ -2133,13 +2137,6 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
             [_generation->retainedObjects addObject:z.metadata];
         }
         [self trackResource:z.metadata access:kNVMTLResAccessReadWrite];
-        // LOAD can fault on garbage. The CE zero needs at most four 1 GiB grids and a partial row.
-        constexpr size_t fillDwords = 8 + 5 * 10 + 8;
-        auto *pb = [self ensurePushSpaceDwords:fillDwords];
-        if (!nvmtl_emit_fill_buffer(dev, pb, z.metadataAddress, length, 0) || !nvmtl_emit_copy_barrier(dev, pb)) {
-            [self markPushBufferError];
-            return;
-        }
     }
     [self flushPushBufferWithFlags:0];
     const bool z32 =
@@ -2669,7 +2666,7 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
         _generation->pbOverflowError = YES;
     }
     // Both native reset and its nested commit can append a profiling timestamp.
-    const bool profiling = [self respondsToSelector:@selector(isProfilingEnabled)] && [self isProfilingEnabled];
+    const bool profiling = [self isProfilingEnabled];
     if (profiling && ![self ensureKernelRoom:2 * sizeof(NVMTLTimestampCommand)])
         _generation->pbOverflowError = YES;
     // Freeze admission before entering Metal's success-only reset. Later IDs stay outside the GPU table.
@@ -2708,7 +2705,7 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
     if (![self prepareForCommitOnce] ||
         !_generation->phase.compare_exchange_strong(prepared, NVMTLGenerationPhase::Submitted))
         return;
-    const bool profiling = [self respondsToSelector:@selector(isProfilingEnabled)] && [self isProfilingEnabled];
+    const bool profiling = [self isProfilingEnabled];
     _generation->collectTimestamp = profiling;
     [super commit];
     _generation->collectTimestamp = false;

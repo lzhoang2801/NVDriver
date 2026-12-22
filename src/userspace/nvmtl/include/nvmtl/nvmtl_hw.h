@@ -18,6 +18,7 @@
 extern "C" {
 #endif
 
+#define NVMTL_MIN_SM 75u
 #define NVMTL_MAX_COLOR_TARGETS NVAIR_MAX_COLOR_TARGETS
 #define NVMTL_MAX_VIEWPORTS 16u
 #define NVMTL_MESH_SHARED_LINE_BYTES 128u
@@ -59,6 +60,7 @@ enum {
 #define NVMTL_SUBMIT_FLAG_SYSMEM_WRITE (1u << 2)
 #define NVMTL_SUBMIT_FLAG_ASYNC_COPY (1u << 3)
 #define NVMTL_SUBMIT_FLAG_COMPUTE_ONLY (1u << 4)
+#define NVMTL_SUBMIT_FLAG_REUSE_CHANNEL (1u << 5)
 
 #define NVMTL_STAGE_BIT_VERTEX (1u << 0)
 #define NVMTL_STAGE_BIT_FRAGMENT (1u << 1)
@@ -656,7 +658,6 @@ bool nvmtl_compute_slm_layout(const NVMTLDeviceInfo *dev,
                               uint64_t *out_bytes_per_tpc,
                               uint64_t *out_total_bytes);
 
-bool nvmtl_format_lookup(uint64_t mtl_pixel_format, NVMTLFormatInfo *out);
 bool nvmtl_format_lookup_for_device(const NVMTLDeviceInfo *dev, uint64_t mtl_pixel_format, NVMTLFormatInfo *out);
 
 bool nvmtl_texture_layout_init(const NVMTLDeviceInfo *dev, const NVMTLTextureDesc *desc, NVMTLTextureLayout *out);
@@ -880,7 +881,8 @@ bool nvmtl_emit_copy_buffer(
 bool nvmtl_emit_fill_buffer(
     const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, uint64_t dst_va, uint64_t size_bytes, uint8_t value);
 
-bool nvmtl_copy_texture_requirements(const NVMTLCopySurface *src,
+bool nvmtl_copy_texture_requirements(const NVMTLDeviceInfo *dev,
+                                     const NVMTLCopySurface *src,
                                      const NVMTLCopySurface *dst,
                                      uint32_t width,
                                      uint32_t height,

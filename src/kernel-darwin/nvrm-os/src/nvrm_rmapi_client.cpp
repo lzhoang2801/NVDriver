@@ -856,6 +856,22 @@ static void queryZcullInfo(NVRMOpenAdapter *adapter) {
     memcpy(&adapter->info.zcull, &info, sizeof(info));
 }
 
+// Noncontiguous VRAM can cross regions where RM silently substitutes an uncompressed PTE kind.
+static bool uniformCompressionSupport(const NV2080_CTRL_CMD_FB_GET_FB_REGION_INFO_PARAMS &regions) {
+    if (regions.numFBRegions > NV2080_CTRL_CMD_FB_GET_FB_REGION_INFO_MAX_ENTRIES)
+        return false;
+    bool usable = false;
+    for (uint32_t i = 0; i < regions.numFBRegions; ++i) {
+        const auto &region = regions.fbRegion[i];
+        if (region.bProtected)
+            continue;
+        if (!region.supportCompressed)
+            return false;
+        usable = true;
+    }
+    return usable;
+}
+
 static __attribute__((noinline)) void rmClientProbeDeviceCaps(NVRMOpenAdapter *adapter) {
     const NvHandle hClient = adapter->rmClient;
     const NvHandle hDevice = adapter->rmDevice;
@@ -1098,7 +1114,14 @@ static __attribute__((noinline)) void rmClientProbeDeviceCaps(NVRMOpenAdapter *a
     if (rmControl(hClient, hDevice, NV0080_CTRL_CMD_FB_GET_COMPBIT_STORE_INFO, &cbcInfo, sizeof(cbcInfo)) == NV_OK &&
         cbcInfo.Size > 0 &&
         cbcInfo.MaxCompbitLine > 0) {
-        adapter->info.compressionSupported = 1U;
+        using Regions = NV2080_CTRL_CMD_FB_GET_FB_REGION_INFO_PARAMS;
+        auto *regions = static_cast<Regions *>(IOMallocZero(sizeof(Regions)));
+        if (regions) {
+            if (rmControl(hClient, hSubDevice, NV2080_CTRL_CMD_FB_GET_FB_REGION_INFO, regions, sizeof(*regions)) ==
+                NV_OK)
+                adapter->info.compressionSupported = uniformCompressionSupport(*regions);
+            IOFree(regions, sizeof(*regions));
+        }
     }
 
     // Query live GPU product name from GSP-RM across Turing through Blackwell.
@@ -4501,11 +4524,13 @@ extern "C" NVRM_EXPORT IOReturn nvrm_kpi_query_mapping_kind(
     if (!query)
         return kIOReturnNoMemory;
 
-    // RM may downgrade individual leaves. Only publish a kind after the last intersecting page.
-    const uint64_t end = gpuVa + length;
-    uint64_t cursor = gpuVa;
+    // One descriptor supplies the kind. Region eligibility was checked at device probe.
+    const uint64_t last = gpuVa + length - 1;
+    uint64_t firstPage = 0;
     uint32_t kind = 0;
-    while (cursor < end) {
+    bool verified = false;
+    const uint64_t boundaries[] {gpuVa, last};
+    for (const uint64_t cursor : boundaries) {
         memset(query, 0, sizeof(*query));
         query->gpuAddr = cursor;
         query->subDeviceId = adapter->rmSubDeviceInstance;
@@ -4533,12 +4558,17 @@ extern "C" NVRM_EXPORT IOReturn nvrm_kpi_query_mapping_kind(
             page != NV_VASPACE_BIG_PAGE_SIZE_128K &&
             page != NVRMOpenRegistry::kHugePageSizeBytes)
             break;
+        if (((gpuVa | length) & (page - 1)) || (firstPage && page != firstPage))
+            break;
         kind = leaf->kind;
-        const uint64_t remaining = page - (cursor & (page - 1));
-        cursor += remaining < end - cursor ? remaining : end - cursor;
+        if (firstPage || length == page) {
+            verified = true;
+            break;
+        }
+        firstPage = page;
     }
     IOFree(query, sizeof(*query));
-    if (cursor != end)
+    if (!verified)
         return kIOReturnIOError;
     *outKind = kind;
     return kIOReturnSuccess;

@@ -286,7 +286,6 @@ struct NVMTLRenderTemplateSnapshot {
 - (nullable id)newIndirectArgumentBufferLayoutWithStructType:(MTLStructType *)structType;
 - (nullable id<MTLArgumentEncoder>)newArgumentEncoderWithLayout:(id)layout;
 - (nullable id<MTLArgumentEncoder>)newIndirectArgumentEncoderWithLayout:(id)layout;
-- (nullable id<MTLArgumentEncoder>)newArgumentEncoderWithArguments:(NSArray<MTLArgumentDescriptor *> *)arguments;
 
 - (nullable id<MTLBuffer>)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options;
 - (nullable id<MTLBuffer>)newBufferWithBytes:(const void *)pointer
@@ -475,6 +474,8 @@ struct NVMTLLinearShadowLayout {
 @property(nonatomic, readonly) BOOL isVramBacked;
 @property(nonatomic, readonly) BOOL isDualBackedManaged;
 @property(nonatomic, readonly) BOOL compressionCandidate;
+- (BOOL)verifyCompressedKind:(uint32_t)kind;
+- (nullable NVMTLBuffer *)zcullMetadataForLayout:(const NVMTLZcullLayout &)layout;
 @property(nonatomic, readonly, nullable) NVMTLHeap *parentHeap;
 @property(nonatomic, readonly) NSUInteger heapOffset;
 @property(nonatomic, readonly) NVMTLTexture *rootTexture;
@@ -610,6 +611,7 @@ struct NVMTLFenceState {
 - (nullable instancetype)initWithDevice:(NVMTLDevice *)device;
 - (uint32_t)reserveSignal;
 - (void)publishSignal:(NVMTLFenceState)signal;
+- (void)retireSignal:(uint32_t)value;
 - (uint32_t)currentSignalValue;
 - (uint32_t)lastUpdatedStages;
 @end
@@ -657,7 +659,6 @@ struct NVMTLFenceOp {
 @property(nonatomic, readonly) NSUInteger alignment;
 @property(nonatomic, readonly, nullable) NVMTLIndirectArgumentBufferLayout *layout;
 
-- (nullable instancetype)initWithDevice:(NVMTLDevice *)device arguments:(NSArray<MTLArgumentDescriptor *> *)arguments;
 - (nullable instancetype)initWithDevice:(NVMTLDevice *)device layout:(NVMTLIndirectArgumentBufferLayout *)layout;
 - (nullable instancetype)initWithLayout:(NVMTLIndirectArgumentBufferLayout *)layout device:(NVMTLDevice *)device;
 - (void)setArgumentBuffer:(nullable id<MTLBuffer>)argumentBuffer offset:(NSUInteger)offset;

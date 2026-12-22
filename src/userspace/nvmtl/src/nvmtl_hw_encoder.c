@@ -3052,13 +3052,16 @@ static bool valid_copy_surface(const NVMTLCopySurface *s, uint32_t width, uint32
            copy_axis_fits(s->y, height, ext.height, util_format_get_blockheight(format));
 }
 
-bool nvmtl_copy_texture_requirements(const NVMTLCopySurface *src,
+bool nvmtl_copy_texture_requirements(const NVMTLDeviceInfo *dev,
+                                     const NVMTLCopySurface *src,
                                      const NVMTLCopySurface *dst,
                                      uint32_t width,
                                      uint32_t height,
                                      uint32_t layers,
                                      NVMTLCopyRequirements *out) {
-    if (!out ||
+    if (!dev ||
+        dev->sm < NVMTL_MIN_SM ||
+        !out ||
         !width ||
         !height ||
         !layers ||
@@ -3077,7 +3080,7 @@ bool nvmtl_copy_texture_requirements(const NVMTLCopySurface *src,
         const NVMTLCopySurface *other = tex == src ? dst : src;
         NVMTLFormatInfo info;
         if (aspect ||
-            !nvmtl_format_lookup(tex->layout->mtl_pixel_format, &info) ||
+            !nvmtl_format_lookup_for_device(dev, tex->layout->mtl_pixel_format, &info) ||
             !info.block_bytes ||
             info.is_compressed ||
             info.is_depth ||
@@ -3363,7 +3366,7 @@ bool nvmtl_emit_copy_texture(const NVMTLDeviceInfo *dev,
     NVMTLCopyRequirements req;
     if (!dev ||
         !depth_or_layers ||
-        !nvmtl_copy_texture_requirements(src, dst, width_px, height_px, depth_or_layers, &req))
+        !nvmtl_copy_texture_requirements(dev, src, dst, width_px, height_px, depth_or_layers, &req))
         return false;
     struct nv_push reserve;
     if (!push_begin(pb, req.dwords, &reserve))

@@ -9,7 +9,6 @@
 
 #include <string.h>
 
-#include "clc597.h"
 #include "nil.h"
 #include "util/format/u_format.h"
 
@@ -256,7 +255,7 @@ static enum pipe_format mtl_to_pipe_format(uint64_t fmt) {
 }
 
 bool nvmtl_format_lookup_for_device(const NVMTLDeviceInfo *dev, uint64_t mtl_pixel_format, NVMTLFormatInfo *out) {
-    if (!out) {
+    if (!out || !dev || dev->sm < NVMTL_MIN_SM) {
         return false;
     }
     memset(out, 0, sizeof(*out));
@@ -271,17 +270,7 @@ bool nvmtl_format_lookup_for_device(const NVMTLDeviceInfo *dev, uint64_t mtl_pix
         return false;
     }
 
-    struct nv_device_info fallback_dev;
-    const struct nv_device_info *nvdev = NULL;
-    if (dev && dev->sm >= 75u) {
-        nvdev = (const struct nv_device_info *)(const void *)dev->nv_dev_raw;
-    } else {
-        memset(&fallback_dev, 0, sizeof(fallback_dev));
-        fallback_dev.sm = 75u;
-        fallback_dev.cls_eng3d = TURING_A;
-        nvdev = &fallback_dev;
-    }
-
+    const struct nv_device_info *nvdev = (const struct nv_device_info *)(const void *)dev->nv_dev_raw;
     if (pf == PIPE_FORMAT_R8G8_SRGB && !nil_format_supports_texturing(nvdev, pf)) {
         return false;
     }
@@ -308,8 +297,4 @@ bool nvmtl_format_lookup_for_device(const NVMTLDeviceInfo *dev, uint64_t mtl_pix
     }
 
     return true;
-}
-
-bool nvmtl_format_lookup(uint64_t mtl_pixel_format, NVMTLFormatInfo *out) {
-    return nvmtl_format_lookup_for_device(NULL, mtl_pixel_format, out);
 }

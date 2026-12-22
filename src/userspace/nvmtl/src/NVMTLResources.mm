@@ -297,6 +297,10 @@ static bool supportsTextureFormat(NVMTLDevice *device, MTLPixelFormat format) {
     return device && nvmtl_format_lookup_for_device(device.hwInfo, format, &info);
 }
 
+static uint64_t addressAtOffset(uint64_t base, NSUInteger offset) {
+    return base && offset <= UINT64_MAX - base ? base + offset : 0;
+}
+
 @implementation NVMTLBuffer {
     __weak NVMTLDevice *_nvDevice;
     NVMTLHeap *_parentHeap;
@@ -337,7 +341,7 @@ static bool supportsTextureFormat(NVMTLDevice *device, MTLPixelFormat format) {
 
 - (uint64_t)gpuAddress {
     if (_parentHeap) {
-        return [_parentHeap gpuAddress] + static_cast<uint64_t>(_heapOffset);
+        return addressAtOffset([_parentHeap gpuAddress], _heapOffset);
     }
     return [super gpuAddress];
 }
@@ -777,6 +781,10 @@ static bool validLinearRegion(const NVMTLTextureLayout &layout,
     BOOL _isVramBacked;
     BOOL _isDualBackedManaged;
     BOOL _compressionCandidate;
+    std::mutex _metadataLock;
+    uint64_t _verifiedResetGeneration;
+    uint32_t _verifiedKind;
+    NVMTLBuffer *_zcullMetadata;
     MTLPixelFormat _ticPixelFormat;
     MTLTextureType _ticTextureType;
     uint32_t _ticBaseLevel;
@@ -784,6 +792,49 @@ static bool validLinearRegion(const NVMTLTextureLayout &layout,
     uint32_t _ticBaseSlice;
     uint32_t _ticSliceCount;
     MTLTextureSwizzleChannels _ticSwizzle;
+}
+
+- (BOOL)verifyCompressedKind:(uint32_t)kind {
+    std::lock_guard<std::mutex> lock(_metadataLock);
+    NVMTLDevice *device = _nvDevice;
+    if (!device || !kind)
+        return NO;
+    const uint64_t generation = device.liveChannelResetGeneration;
+    if (_verifiedKind == kind && _verifiedResetGeneration == generation)
+        return YES;
+    const auto *abi = nvmtl_get_abi();
+    IOAccelResourceRef ref = nvmtl_resolve_resource_ref(self);
+    NVResourceInfoReturn info {};
+    constexpr uint32_t required = kNVResInfoFlagVram | kNVResInfoFlagCompressed | kNVResInfoFlagPteVerified;
+    if (!ref ||
+        !abi ||
+        !abi->resourceGetInfo ||
+        !abi->resourceGetInfo(ref, &info, sizeof(info)) ||
+        info.magic != kNVResInfoMagic ||
+        (info.flags & required) != required ||
+        (info.flags & (kNVResInfoFlagBar1Mapped | kNVResInfoFlagStatusMapped)) ||
+        info.sizeBytes < _layout.size_bytes ||
+        info.pteKind != kind ||
+        generation != device.liveChannelResetGeneration)
+        return NO;
+    _verifiedKind = kind;
+    _verifiedResetGeneration = generation;
+    return YES;
+}
+
+- (nullable NVMTLBuffer *)zcullMetadataForLayout:(const NVMTLZcullLayout &)layout {
+    std::lock_guard<std::mutex> lock(_metadataLock);
+    if (!_zcullMetadata) {
+        // CLEAR ignores backing contents. Only a STORE in this segment can enable LOAD.
+        auto *buffer = static_cast<NVMTLBuffer *>([_nvDevice newBufferWithLength:layout.size
+                                                                         options:MTLResourceStorageModePrivate]);
+        if (!buffer.isVramBacked ||
+            buffer.length < layout.size ||
+            !nvmtl_zcull_address_valid(&layout, buffer.gpuAddress))
+            return nil;
+        _zcullMetadata = buffer;
+    }
+    return _zcullMetadata;
 }
 
 - (const NVMTLTextureLayout *)hwLayout {
@@ -825,7 +876,7 @@ static bool validLinearRegion(const NVMTLTextureLayout &layout,
         return [_parentTex textureGpuVa];
     }
     if (_parentHeap) {
-        return [_parentHeap gpuAddress] + static_cast<uint64_t>(_heapOffset);
+        return addressAtOffset([_parentHeap gpuAddress], _heapOffset);
     }
     return _baseGpuVa;
 }
@@ -1400,20 +1451,11 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
         }
     }
 
-    const NVMTLDynamicABI *abi = nvmtl_get_abi();
-    IOAccelResourceRef resRef = nvmtl_resolve_resource_ref(self);
+    if (!_baseGpuVa)
+        return nil;
     _compressionCandidate = reqCompressed;
-    if (!isPrivate) {
-        if ([self respondsToSelector:@selector(virtualAddress)]) {
-            _cpuBase = [self virtualAddress];
-        }
-        if (!_cpuBase && resRef && abi->resourceGetDataBytes) {
-            _cpuBase = abi->resourceGetDataBytes(resRef);
-        }
-    }
-    if (_baseGpuVa == 0u && resRef && abi->resourceGetGpuVa) {
-        _baseGpuVa = abi->resourceGetGpuVa(resRef);
-    }
+    if (!isPrivate)
+        _cpuBase = [self virtualAddress];
 
     if (![self registerTicWithDevice:device
                          pixelFormat:descriptor.pixelFormat
@@ -1468,13 +1510,15 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
     _heapOffset = offset;
     _isVramBacked = isVramBacked;
     _isDualBackedManaged = heap.isDualBackedManaged;
-    _baseGpuVa = [heap gpuAddress] + static_cast<uint64_t>(offset);
+    _baseGpuVa = addressAtOffset([heap gpuAddress], offset);
+    if (!_baseGpuVa)
+        return nil;
 
     if (descriptor.storageMode != MTLStorageModePrivate) {
         void *heapCpu = heap.backingCpuBase;
         if (heapCpu) {
             _cpuBase = static_cast<uint8_t *>(heapCpu) + offset;
-        } else if ([self respondsToSelector:@selector(virtualAddress)]) {
+        } else {
             _cpuBase = [self virtualAddress];
         }
     }
@@ -1606,9 +1650,8 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
         _usesLockedSurfaceAccess = supportsLockedSurfaceAccess(iosurface, plane, descriptor);
         _isVramBacked = YES;
     }
-    if (_baseGpuVa == 0u && resRef && abi && abi->resourceGetGpuVa) {
-        _baseGpuVa = abi->resourceGetGpuVa(resRef);
-    }
+    if (!_baseGpuVa)
+        return nil;
 
     if (![self registerTicWithDevice:device
                          pixelFormat:descriptor.pixelFormat
@@ -1744,16 +1787,8 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
     _isVramBacked = YES;
     _isDualBackedManaged = YES;
     _baseGpuVa = [super gpuAddress];
-    if (!_baseGpuVa) {
-        const NVMTLDynamicABI *abi = nvmtl_get_abi();
-        IOAccelResourceRef resource = nvmtl_resolve_resource_ref(self);
-        if (resource && abi->resourceGetGpuVa) {
-            _baseGpuVa = abi->resourceGetGpuVa(resource);
-        }
-        if (!_baseGpuVa) {
-            return nil;
-        }
-    }
+    if (!_baseGpuVa)
+        return nil;
     _cpuBase = contents + offset;
     (void)[device ensureDirtyRingReady];
     if (![self registerTicWithDevice:device
@@ -1850,7 +1885,9 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
     _backingBuffer = buffer;
     _backingBufferOffset = offset;
     _isVramBacked = buffer.isVramBacked;
-    _baseGpuVa = [buffer gpuAddress] + offset;
+    _baseGpuVa = addressAtOffset([buffer gpuAddress], offset);
+    if (!_baseGpuVa)
+        return nil;
     void *bufPtr = [buffer contents];
     _cpuBase = bufPtr ? (static_cast<uint8_t *>(bufPtr) + offset) : nullptr;
 
@@ -1924,7 +1961,12 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
     if (_parentTex) {
         return [_parentTex setPurgeableState:state];
     }
-    return _backingBuffer.isBar1Vram ? MTLPurgeableStateNonVolatile : [super setPurgeableState:state];
+    if (_backingBuffer.isBar1Vram)
+        return MTLPurgeableStateNonVolatile;
+    std::lock_guard<std::mutex> lock(_metadataLock);
+    if (state != MTLPurgeableStateKeepCurrent)
+        _verifiedKind = 0;
+    return [super setPurgeableState:state];
 }
 
 - (void)replaceRegion:(MTLRegion)region
@@ -2617,17 +2659,8 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
         _backingResource =
             *reinterpret_cast<__unsafe_unretained MTLIOAccelResource *const *>(raw + abi->ivarHeapResource);
     }
-    if (!isPrivate && _backingResource) {
-        if ([_backingResource respondsToSelector:@selector(virtualAddress)]) {
-            _backingCpuBase = [_backingResource virtualAddress];
-        }
-        if (!_backingCpuBase) {
-            IOAccelResourceRef ref = nvmtl_resolve_resource_ref(_backingResource);
-            if (ref && abi->resourceGetDataBytes) {
-                _backingCpuBase = abi->resourceGetDataBytes(ref);
-            }
-        }
-    }
+    if (!isPrivate && _backingResource)
+        _backingCpuBase = [_backingResource virtualAddress];
     return self;
 }
 
@@ -2893,6 +2926,7 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
     NVMTLDevice *_nvDevice;
     NSString *_label;
     std::atomic<uint32_t> _issued;
+    std::atomic<uint32_t> _retired;
     std::atomic<NVMTLFenceState> _committed;
     uint32_t _semSlot;
     uint64_t _semGpuVa;
@@ -2910,6 +2944,7 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
     }
     _nvDevice = device;
     _issued.store(0, std::memory_order_relaxed);
+    _retired.store(0, std::memory_order_relaxed);
     _committed.store(NVMTLFenceState {}, std::memory_order_relaxed);
     _semSlot = 0u;
     _semGpuVa = 0u;
@@ -2917,7 +2952,7 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
     NVMTLBuffer *backingBuf = nil;
     _hasSemSlot = [device allocFenceSemSlot:&_semSlot gpuVa:&_semGpuVa backingBuffer:&backingBuf];
     _semBackingBuf = backingBuf;
-    if (!_hasSemSlot || !_semGpuVa || !_semBackingBuf)
+    if (!_hasSemSlot || !_semGpuVa || !_semBackingBuf.contents)
         return nil;
     return self;
 }
@@ -2955,16 +2990,27 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
 }
 
 - (void)publishSignal:(NVMTLFenceState)signal {
-    // A timeout can retire the queue stamp without executing the semaphore release.
-    const auto *slots = static_cast<const uint32_t *>(_semBackingBuf.contents);
-    const uint32_t value = slots ? __atomic_load_n(&slots[_semSlot], __ATOMIC_ACQUIRE) : 0u;
-    if (!value || static_cast<int32_t>(value - signal.value) < 0)
-        return;
-
-    // An earlier submission can complete after a later release has already been published.
     auto prior = _committed.load(std::memory_order_relaxed);
     while (!prior.value || static_cast<int32_t>(signal.value - prior.value) > 0) {
         if (_committed.compare_exchange_weak(prior, signal, std::memory_order_release, std::memory_order_relaxed))
+            break;
+    }
+}
+
+- (void)retireSignal:(uint32_t)value {
+    // A rejected release must satisfy forwarded waits. An older GPU store may race that repair,
+    // so each retirement restores the retired floor without releasing newer in-flight work.
+    auto floor = _retired.load(std::memory_order_acquire);
+    while (!floor || static_cast<int32_t>(value - floor) > 0) {
+        if (_retired.compare_exchange_weak(floor, value, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            floor = value;
+            break;
+        }
+    }
+    auto *slot = static_cast<uint32_t *>(_semBackingBuf.contents) + _semSlot;
+    uint32_t current = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+    while (!current || static_cast<int32_t>(floor - current) > 0) {
+        if (__atomic_compare_exchange_n(slot, &current, floor, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
             break;
     }
 }
@@ -3835,10 +3881,11 @@ static MTLDataType airSlotKindToMtlDataType(NVAirArgSlotKind kind) {
 
 @end
 
-@protocol NVMTLResourceHandleSPI <NSObject>
-@optional
-- (MTLResourceID)gpuResourceID;
-@end
+static uint64_t bufferAddress(id<MTLBuffer> buffer, NSUInteger offset, id<MTLDevice> device) {
+    if (![buffer isKindOfClass:[NVMTLBuffer class]] || buffer.device != device || offset >= buffer.length)
+        return 0;
+    return addressAtOffset(buffer.gpuAddress, offset);
+}
 
 @implementation NVMTLArgumentEncoder {
     NVMTLDevice *_nvDevice;
@@ -3883,51 +3930,10 @@ static MTLDataType airSlotKindToMtlDataType(NVAirArgSlotKind kind) {
     return self;
 }
 
-- (nullable instancetype)initWithDevice:(NVMTLDevice *)device arguments:(NSArray<MTLArgumentDescriptor *> *)arguments {
-    if (!device) {
-        return nil;
-    }
-    self = [super initWithLayout:nil device:static_cast<id<MTLDevice>>(device)];
-    if (!self) {
-        return nil;
-    }
-    _nvDevice = device;
-    _alignment = 8u;
-
-    NSArray<MTLArgumentDescriptor *> *sorted =
-        [arguments sortedArrayUsingComparator:^NSComparisonResult(MTLArgumentDescriptor *a, MTLArgumentDescriptor *b) {
-            if (a.index < b.index)
-                return NSOrderedAscending;
-            if (a.index > b.index)
-                return NSOrderedDescending;
-            return NSOrderedSame;
-        }];
-
-    NSUInteger cursor = 0u;
-    for (MTLArgumentDescriptor *desc in sorted) {
-        NSUInteger elemSz = 8u;
-        NSUInteger elemAl = 8u;
-        mtlDataTypeSizeAndAlign(desc.dataType, &elemSz, &elemAl);
-        if (desc.constantBlockAlignment > elemAl) {
-            elemAl = desc.constantBlockAlignment;
-        }
-        if (elemAl > _alignment) {
-            _alignment = elemAl;
-        }
-        NSUInteger count = desc.arrayLength ? desc.arrayLength : 1u;
-        NSUInteger stride = (elemSz + elemAl - 1u) & ~(elemAl - 1u);
-        for (NSUInteger k = 0u; k < count; ++k) {
-            cursor = (cursor + elemAl - 1u) & ~(elemAl - 1u);
-            _slots[desc.index + k] = NVMTLArgSlot {cursor, elemSz, desc.dataType};
-            cursor += stride;
-        }
-    }
-    _encodedLength = cursor ? ((cursor + _alignment - 1u) & ~(_alignment - 1u)) : _alignment;
-    return self;
-}
-
 - (void)setArgumentBuffer:(nullable id<MTLBuffer>)argumentBuffer offset:(NSUInteger)offset {
-    _argBuffer = argumentBuffer;
+    _argBuffer = [argumentBuffer isKindOfClass:[NVMTLBuffer class]] && argumentBuffer.device == self.device
+                     ? argumentBuffer
+                     : nil;
     _argOffset = offset;
 }
 
@@ -3972,18 +3978,8 @@ static MTLDataType airSlotKindToMtlDataType(NVAirArgSlotKind kind) {
     memcpy(dst, &val, sizeof(val));
 }
 
-- (void)writeResourceIdOfObject:(nullable id)obj atIndex:(NSUInteger)index {
-    uint64_t handle = 0ull;
-    if (obj && [obj respondsToSelector:@selector(gpuResourceID)]) {
-        handle = [static_cast<id<NVMTLResourceHandleSPI>>(obj) gpuResourceID]._impl;
-    }
-    [self writeU64:handle atIndex:index];
-}
-
 - (void)setBuffer:(nullable id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
-    uint64_t va = (buffer && [buffer respondsToSelector:@selector(gpuAddress)])
-                      ? ([buffer gpuAddress] + static_cast<uint64_t>(offset))
-                      : 0ull;
+    const uint64_t va = bufferAddress(buffer, offset, self.device);
     [self writeU64:va atIndex:index];
 }
 
@@ -4000,10 +3996,8 @@ static MTLDataType airSlotKindToMtlDataType(NVAirArgSlotKind kind) {
 
 - (void)setTexture:(nullable id<MTLTexture>)texture atIndex:(NSUInteger)index {
     uint64_t handle = 0ull;
-    if (texture && [texture isKindOfClass:[NVMTLTexture class]]) {
+    if ([texture isKindOfClass:[NVMTLTexture class]] && texture.device == self.device) {
         handle = static_cast<uint64_t>(static_cast<NVMTLTexture *>(texture).shaderTextureHandle);
-    } else if (texture && [texture respondsToSelector:@selector(gpuResourceID)]) {
-        handle = [texture gpuResourceID]._impl;
     }
     [self writeU64:handle atIndex:index];
 }
@@ -4019,10 +4013,8 @@ static MTLDataType airSlotKindToMtlDataType(NVAirArgSlotKind kind) {
 
 - (void)setSamplerState:(nullable id<MTLSamplerState>)sampler atIndex:(NSUInteger)index {
     uint64_t handle = 0ull;
-    if (sampler && [sampler isKindOfClass:[NVMTLSamplerState class]]) {
+    if ([sampler isKindOfClass:[NVMTLSamplerState class]] && sampler.device == self.device) {
         handle = static_cast<uint64_t>(nvmtlSamplerHandle(static_cast<NVMTLSamplerState *>(sampler).tscSlot));
-    } else if (sampler && [sampler respondsToSelector:@selector(gpuResourceID)]) {
-        handle = [sampler gpuResourceID]._impl;
     }
     [self writeU64:handle atIndex:index];
 }
@@ -4037,7 +4029,8 @@ static MTLDataType airSlotKindToMtlDataType(NVAirArgSlotKind kind) {
 }
 
 - (void)setRenderPipelineState:(nullable id<MTLRenderPipelineState>)pipeline atIndex:(NSUInteger)index {
-    [self writeResourceIdOfObject:pipeline atIndex:index];
+    const bool valid = [pipeline isKindOfClass:[NVMTLRenderPipelineState class]] && pipeline.device == self.device;
+    [self writeU64:valid ? pipeline.gpuResourceID._impl : 0 atIndex:index];
 }
 
 - (void)setRenderPipelineStates:(const id<MTLRenderPipelineState> _Nullable *_Nonnull)pipelines
@@ -4051,7 +4044,8 @@ static MTLDataType airSlotKindToMtlDataType(NVAirArgSlotKind kind) {
 }
 
 - (void)setComputePipelineState:(nullable id<MTLComputePipelineState>)pipeline atIndex:(NSUInteger)index {
-    [self writeResourceIdOfObject:pipeline atIndex:index];
+    const bool valid = [pipeline isKindOfClass:[NVMTLComputePipelineState class]] && pipeline.device == self.device;
+    [self writeU64:valid ? pipeline.gpuResourceID._impl : 0 atIndex:index];
 }
 
 - (void)setComputePipelineStates:(const id<MTLComputePipelineState> _Nullable *_Nonnull)pipelines
@@ -4066,7 +4060,9 @@ static MTLDataType airSlotKindToMtlDataType(NVAirArgSlotKind kind) {
 
 - (void)setIndirectCommandBuffer:(nullable id<MTLIndirectCommandBuffer>)indirectCommandBuffer
                          atIndex:(NSUInteger)index {
-    [self writeResourceIdOfObject:indirectCommandBuffer atIndex:index];
+    const bool valid = [indirectCommandBuffer isKindOfClass:[NVMTLIndirectCommandBuffer class]] &&
+                       indirectCommandBuffer.device == self.device;
+    [self writeU64:valid ? indirectCommandBuffer.gpuResourceID._impl : 0 atIndex:index];
 }
 
 - (void)setIndirectCommandBuffers:(const id<MTLIndirectCommandBuffer> _Nullable *_Nonnull)buffers
@@ -4097,7 +4093,7 @@ static MTLDataType airSlotKindToMtlDataType(NVAirArgSlotKind kind) {
             return;
     }
     for (NSUInteger i = 0; i < range.length; ++i)
-        [self writeResourceIdOfObject:visibleFunctionTables[i] atIndex:range.location + i];
+        [self writeU64:visibleFunctionTables[i].gpuResourceID._impl atIndex:range.location + i];
 }
 
 - (void)setVisibleFunctionTable:(nullable id<MTLVisibleFunctionTable>)visibleFunctionTable
@@ -4112,7 +4108,8 @@ static MTLDataType airSlotKindToMtlDataType(NVAirArgSlotKind kind) {
 
 - (void)setIntersectionFunctionTable:(nullable id<MTLIntersectionFunctionTable>)intersectionFunctionTable
                              atIndex:(NSUInteger)index {
-    [self writeResourceIdOfObject:intersectionFunctionTable atIndex:index];
+    (void)intersectionFunctionTable;
+    [self writeU64:0 atIndex:index];
 }
 
 - (void)setIntersectionFunctionTables:
@@ -4138,7 +4135,8 @@ static MTLDataType airSlotKindToMtlDataType(NVAirArgSlotKind kind) {
 }
 
 - (void)setDepthStencilState:(nullable id<MTLDepthStencilState>)depthStencilState atIndex:(NSUInteger)index {
-    [self writeResourceIdOfObject:depthStencilState atIndex:index];
+    (void)depthStencilState;
+    [self writeU64:0 atIndex:index];
 }
 
 - (void)setDepthStencilStates:(const id<MTLDepthStencilState> _Nullable *_Nonnull)depthStencilStates
@@ -4153,7 +4151,8 @@ static MTLDataType airSlotKindToMtlDataType(NVAirArgSlotKind kind) {
 
 - (void)setAccelerationStructure:(nullable id<MTLAccelerationStructure>)accelerationStructure
                          atIndex:(NSUInteger)index {
-    [self writeResourceIdOfObject:accelerationStructure atIndex:index];
+    (void)accelerationStructure;
+    [self writeU64:0 atIndex:index];
 }
 
 - (nullable void *)constantDataAtIndex:(NSUInteger)index {
@@ -4208,14 +4207,6 @@ static inline uint64_t icbReadU64(const uint8_t *slot, uint32_t off) {
     return val;
 }
 
-static uint64_t resolveIcbBufferVa(id<MTLBuffer> _Nullable buffer, NSUInteger offset) {
-    if (!buffer || ![buffer respondsToSelector:@selector(gpuAddress)]) {
-        return 0ull;
-    }
-    uint64_t base = [buffer gpuAddress];
-    return base ? (base + static_cast<uint64_t>(offset)) : 0ull;
-}
-
 @implementation NVMTLIndirectComputeCommand {
     NVMTLBuffer *_backing;
     NSUInteger _index;
@@ -4242,9 +4233,10 @@ static uint64_t resolveIcbBufferVa(id<MTLBuffer> _Nullable buffer, NSUInteger of
     if (!slot) {
         return;
     }
-    uint64_t pid = [pipelineState isKindOfClass:[NVMTLComputePipelineState class]]
-                       ? static_cast<NVMTLComputePipelineState *>(pipelineState).icbTemplateGpuVa
-                       : 0ull;
+    uint64_t pid =
+        [pipelineState isKindOfClass:[NVMTLComputePipelineState class]] && pipelineState.device == _backing.device
+            ? static_cast<NVMTLComputePipelineState *>(pipelineState).icbTemplateGpuVa
+            : 0ull;
     icbWriteU64(slot, NV_ICB_OFF_PIPELINE_ID, pid);
     icbWriteU32(slot, NV_ICB_OFF_FLAGS, icbReadU32(slot, NV_ICB_OFF_FLAGS) | NV_ICB_FLAG_HAS_PIPELINE);
 }
@@ -4261,7 +4253,8 @@ static uint64_t resolveIcbBufferVa(id<MTLBuffer> _Nullable buffer, NSUInteger of
     if (!slot || index >= NV_ROOT_CBUF_MAX_BUFFERS) {
         return;
     }
-    icbWriteU64(slot, NV_ICB_OFF_BUFS_A + static_cast<uint32_t>(index) * 8u, resolveIcbBufferVa(buffer, offset));
+    icbWriteU64(
+        slot, NV_ICB_OFF_BUFS_A + static_cast<uint32_t>(index) * 8u, bufferAddress(buffer, offset, _backing.device));
     icbWriteU32(slot, NV_ICB_OFF_BUF_MASK_A, icbReadU32(slot, NV_ICB_OFF_BUF_MASK_A) | (1u << index));
     uint32_t s32 = (stride != kNVMTLAttributeStrideStatic && stride <= UINT32_MAX) ? static_cast<uint32_t>(stride) : 0u;
     icbWriteU32(slot, NV_ICB_OFF_VTX_STRIDES + static_cast<uint32_t>(index) * 4u, s32);
@@ -4441,14 +4434,12 @@ static uint64_t resolveIcbBufferVa(id<MTLBuffer> _Nullable buffer, NSUInteger of
         return;
     }
     uint64_t pid = 0ull;
-    if (pipelineState && [pipelineState isKindOfClass:[NVMTLRenderPipelineState class]]) {
+    if ([pipelineState isKindOfClass:[NVMTLRenderPipelineState class]] && pipelineState.device == _backing.device) {
         NVMTLRenderPipelineState *pso = static_cast<NVMTLRenderPipelineState *>(pipelineState);
         pid = pso.icbTemplateGpuVa;
         if (_icb) {
             [_icb recordRequiredSlmBytesPerLane:pso.maxSlmBytesPerLane crsBytesPerWarp:pso.maxCrsBytesPerWarp];
         }
-    } else if (pipelineState && [pipelineState respondsToSelector:@selector(gpuResourceID)]) {
-        pid = [static_cast<id<NVMTLResourceHandleSPI>>(pipelineState) gpuResourceID]._impl;
     }
     icbWriteU64(slot, NV_ICB_OFF_PIPELINE_ID, pid);
     icbWriteU32(slot, NV_ICB_OFF_FLAGS, icbReadU32(slot, NV_ICB_OFF_FLAGS) | NV_ICB_FLAG_HAS_PIPELINE);
@@ -4466,7 +4457,8 @@ static uint64_t resolveIcbBufferVa(id<MTLBuffer> _Nullable buffer, NSUInteger of
     if (!slot || index >= NV_ROOT_CBUF_MAX_BUFFERS) {
         return;
     }
-    icbWriteU64(slot, NV_ICB_OFF_BUFS_A + static_cast<uint32_t>(index) * 8u, resolveIcbBufferVa(buffer, offset));
+    icbWriteU64(
+        slot, NV_ICB_OFF_BUFS_A + static_cast<uint32_t>(index) * 8u, bufferAddress(buffer, offset, _backing.device));
     icbWriteU32(slot, NV_ICB_OFF_BUF_MASK_A, icbReadU32(slot, NV_ICB_OFF_BUF_MASK_A) | (1u << index));
     uint32_t s32 = (stride != kNVMTLAttributeStrideStatic && stride <= UINT32_MAX) ? static_cast<uint32_t>(stride) : 0u;
     icbWriteU32(slot, NV_ICB_OFF_VTX_STRIDES + static_cast<uint32_t>(index) * 4u, s32);
@@ -4477,7 +4469,8 @@ static uint64_t resolveIcbBufferVa(id<MTLBuffer> _Nullable buffer, NSUInteger of
     if (!slot || index >= NV_ROOT_CBUF_MAX_BUFFERS) {
         return;
     }
-    icbWriteU64(slot, NV_ICB_OFF_BUFS_B + static_cast<uint32_t>(index) * 8u, resolveIcbBufferVa(buffer, offset));
+    icbWriteU64(
+        slot, NV_ICB_OFF_BUFS_B + static_cast<uint32_t>(index) * 8u, bufferAddress(buffer, offset, _backing.device));
     icbWriteU32(slot, NV_ICB_OFF_BUF_MASK_B, icbReadU32(slot, NV_ICB_OFF_BUF_MASK_B) | (1u << index));
 }
 
@@ -4545,10 +4538,8 @@ static uint64_t resolveIcbBufferVa(id<MTLBuffer> _Nullable buffer, NSUInteger of
     if (!slot) {
         return;
     }
-    uint64_t idxVa = resolveIcbBufferVa(indexBuffer, indexBufferOffset);
-    uint64_t idxSz = (indexBuffer && indexBuffer.length > indexBufferOffset)
-                         ? static_cast<uint64_t>(indexBuffer.length - indexBufferOffset)
-                         : 0ull;
+    uint64_t idxVa = bufferAddress(indexBuffer, indexBufferOffset, _backing.device);
+    uint64_t idxSz = idxVa ? indexBuffer.length - indexBufferOffset : 0;
     icbWriteU32(slot, NV_ICB_OFF_P0, static_cast<uint32_t>(primitiveType));
     icbWriteU32(slot, NV_ICB_OFF_P1, (indexType == MTLIndexTypeUInt16) ? 0u : 1u);
     icbWriteU32(slot, NV_ICB_OFF_P2, static_cast<uint32_t>(indexCount));
@@ -4896,14 +4887,9 @@ static uint64_t resolveIcbBufferVa(id<MTLBuffer> _Nullable buffer, NSUInteger of
         id<MTLBuffer> buffer = buffers[i];
         if (!buffer)
             continue;
-        if (![buffer isKindOfClass:[NVMTLBuffer class]] ||
-            buffer.device != static_cast<id<MTLDevice>>(_nvDevice) ||
-            offsets[i] >= buffer.length)
+        values[i] = bufferAddress(buffer, offsets[i], static_cast<id<MTLDevice>>(_nvDevice));
+        if (!values[i])
             return;
-        const uint64_t base = buffer.gpuAddress;
-        if (!base || base > UINT64_MAX - offsets[i])
-            return;
-        values[i] = base + offsets[i];
     }
     memcpy(_slots + range.location, values, range.length * sizeof(uint64_t));
 }

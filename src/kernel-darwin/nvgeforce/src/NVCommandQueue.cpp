@@ -2670,6 +2670,14 @@ void NVCommandQueue::processSegmentKernelCommands(IOAccelSegmentResourceList *re
     _segNeedSysmemWrite = hasExplicitFlags ? ((aggFlags & kNVSubmitFlagNeedSysmemWrite) != 0) : true;
     const bool wantAsyncCopy = hasExplicitFlags && hasGpfifo && allAsyncCopy && !hasKernelSyncCmd;
     const bool wantComputeOnly = hasExplicitFlags && hasGpfifo && allComputeOnly && !wantAsyncCopy;
+    // A pipelined prologue cannot initialize a channel that its predecessor failed to acquire.
+    if (aggFlags & kNVSubmitFlagReuseChannel) {
+        NVChannel *prior = wantComputeOnly && _computeChannel ? _computeChannel : _channel;
+        if (!prior || prior->needsSubchBind()) {
+            failSubmission(kIOReturnNotReady);
+            return;
+        }
+    }
     NVChannel *activeCh =
         wantAsyncCopy ? ensureCopyChannel() : (wantComputeOnly ? ensureComputeChannel() : ensureGrChannel());
 
