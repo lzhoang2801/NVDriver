@@ -273,6 +273,7 @@ static bool emitFullscreenBlitPass(NVMTLDevice *dev,
         return false;
     }
     NVMTLRootCbuf fsCb {};
+    fsCb.sample_count = rp.sample_count;
     fsCb.textures[0] = srcTicSlot;
     fsCb.samplers[0] = srcSampHandle;
     fsCb.base_draw[0] = draw0;
@@ -746,6 +747,7 @@ struct NVMTLDispatchPlan {
     memset(&_fsCbuf, 0, sizeof(_fsCbuf));
     memset(&_objCbuf, 0, sizeof(_objCbuf));
     memset(&_meshCbuf, 0, sizeof(_meshCbuf));
+    _fsCbuf.sample_count = std::max(1u, _sampleCount);
     nvmtl_pack_sample_positions(&pass.hw, _fsCbuf.sample_locs);
     const uint64_t zeroVa = _nvDevice.zeroPageGpuVa;
     initRootCbufNullBuffers(_vsCbuf, zeroVa);

@@ -388,7 +388,8 @@ typedef struct NVMTLRootCbuf {
     uint32_t sample_masks[NV_ROOT_CBUF_SAMPLE_MASK_WORDS];
     uint64_t printf_buf;
     uint64_t rodata_va;
-    uint8_t pad3[0x10];
+    uint32_t sample_count;
+    uint8_t pad3[NV_ROOT_CBUF_INLINE_SAMPLERS_OFFSET - NV_ROOT_CBUF_SAMPLE_COUNT_OFFSET - sizeof(uint32_t)];
     uint32_t inline_samplers[NV_ROOT_CBUF_MAX_INLINE_SAMPLERS];
 } NVMTLRootCbuf;
 

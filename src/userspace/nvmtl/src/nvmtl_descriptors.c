@@ -61,6 +61,8 @@ _Static_assert(offsetof(NVMTLRootCbuf, printf_buf) == NV_ROOT_CBUF_PRINTF_BUF_OF
                "root cbuf printf_buf offset mismatch");
 _Static_assert(offsetof(NVMTLRootCbuf, rodata_va) == NV_ROOT_CBUF_RODATA_VA_OFFSET,
                "root cbuf rodata_va offset mismatch");
+_Static_assert(offsetof(NVMTLRootCbuf, sample_count) == NV_ROOT_CBUF_SAMPLE_COUNT_OFFSET,
+               "root cbuf sample_count offset mismatch");
 _Static_assert(offsetof(NVMTLRootCbuf, inline_samplers) == NV_ROOT_CBUF_INLINE_SAMPLERS_OFFSET,
                "root cbuf inline_samplers offset mismatch");
 _Static_assert(sizeof(NVMTLRootCbuf) == NV_ROOT_CBUF_TOTAL_SIZE, "root cbuf total size mismatch");

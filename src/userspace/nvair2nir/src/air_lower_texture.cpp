@@ -310,10 +310,11 @@ static bool decode_texture_operands(const AirModule &mod,
             (tc.is_array && !take(in.layer, nir_type_uint32)) ||
             (is_shadow && !take(in.compare, nir_type_float32)))
             return false;
-        if (tc.is_grad && (!take(in.dx, nir_type_float32, axes) ||
-                           !take(in.dy, nir_type_float32, axes) ||
-                           !take(in.minimum, nir_type_float32)))
-            return false;
+        if (tc.is_grad) {
+            if (!take(in.dx, nir_type_float32, axes) || !take(in.dy, nir_type_float32, axes))
+                return false;
+            take(in.minimum, nir_type_float32);
+        }
         // Compact GL-AIR four-offset gathers omit the offset flag, depth mode and access control together.
         const bool has_controls = !multi_offset || take(control, nir_type_bool1);
         if (tc.is_depth && has_depth_mode != has_controls)
@@ -361,7 +362,9 @@ static bool decode_texture_operands(const AirModule &mod,
             if (flag->kind != ValueKind::ConstInt && flag->kind != ValueKind::ConstNull)
                 return false;
             const bool explicit_level = flag->kind == ValueKind::ConstInt && flag->int_val;
-            if (!take(explicit_level ? in.level : in.bias, nir_type_float32) || !take(in.minimum, nir_type_float32))
+            // Older AIR places the access control immediately after an explicit level.
+            if (!take(explicit_level ? in.level : in.bias, nir_type_float32) ||
+                (!take(in.minimum, nir_type_float32) && !explicit_level))
                 return false;
         }
         if (has_controls && !take(control, nir_type_uint32))

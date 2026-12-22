@@ -1312,10 +1312,12 @@ void NV_API_CALL nv_init_gpu_numa_info(nv_state_t *nv) { (void)nv; }
 
 static NvU32 gNvRegEnableGpuFirmware = 1;
 static NvU32 gNvRegEnableMsi = 1;
+static NvU32 gNvRegLogOnRc = NV_TRUE;
 
 nv_parm_t nv_parms[] {
     {const_cast<char *>("EnableGpuFirmware"), &gNvRegEnableGpuFirmware},
     {const_cast<char *>("EnableMSI"), &gNvRegEnableMsi},
+    {const_cast<char *>(NV_REG_RM_LOGON_RC), &gNvRegLogOnRc},
     {nullptr, nullptr},
 };
 

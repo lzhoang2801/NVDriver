@@ -845,6 +845,10 @@ NVAirStatus nvair_compile_builtin_shader(NVAirCompiler *compiler,
                             for (unsigned k = 0; k < n; k += 4)
                                 store_glob(templateWord(srcOff + k), nir_iadd_imm(&b, dst, dstOff + k), 4);
                         };
+                        nir_def *samples = templateWord(offsetof(NVAirIcbRenderTemplate, sample_count));
+                        store_glob(nir_umax(&b, samples, nir_imm_int(&b, 1)),
+                                   nir_iadd_imm(&b, dst_fs_cb, NV_ROOT_CBUF_SAMPLE_COUNT_OFFSET),
+                                   sizeof(uint32_t));
                         copyField(dst_fs_cb,
                                   NV_ROOT_CBUF_SAMPLE_MASKS_OFFSET,
                                   offsetof(NVAirIcbRenderTemplate, sample_masks),

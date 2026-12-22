@@ -1130,6 +1130,32 @@ bool AirToNirConverter::lower_graphics_call(const AirInst &inst, const std::stri
         bind_val(inst.result_val, coerce_bits(&b, helper, scalar_bit_size(mod, inst.type_id), false));
         return true;
     }
+    if (cname.starts_with("air.get_num_samples.")) {
+        const bool narrow = cname == "air.get_num_samples.i16" || cname == "air.get_num_samples.u16";
+        const bool wide = cname == "air.get_num_samples.i32" || cname == "air.get_num_samples.u32";
+        const unsigned bits = narrow ? 16 : 32;
+        // The framebuffer query carries a reserved i32 zero, unlike the texture-handle query.
+        const auto *control = inst.operands.size() == 2 ? get_value(mod, &fn, inst.operands[1]) : nullptr;
+        auto integer = [&](uint32_t type, unsigned width) {
+            return type < mod.types.size() &&
+                   mod.types[type].kind == TypeKind::Integer &&
+                   mod.types[type].bit_width == width;
+        };
+        if (ep.stage != NVAIR_STAGE_FRAGMENT ||
+            (!narrow && !wide) ||
+            !integer(inst.type_id, bits) ||
+            !control ||
+            !integer(control->type_id, 32) ||
+            (control->kind != ValueKind::ConstNull && (control->kind != ValueKind::ConstInt || control->int_val))) {
+            err = "Invalid framebuffer sample count query: " + cname;
+            fatal_status = NVAIR_ERR_UNSUPPORTED_IR;
+            return true;
+        }
+        nir_def *samples =
+            emit_ldc(&b, 1, 32, NV_ROOT_CBUF_INDEX, nir_imm_int(&b, NV_ROOT_CBUF_SAMPLE_COUNT_OFFSET), 4);
+        bind_val(inst.result_val, coerce_bits(&b, samples, bits, false));
+        return true;
+    }
     if (cname.find("air.get_sample_position") == 0) {
         nir_def *sp = nullptr;
         if (ep.stage != NVAIR_STAGE_FRAGMENT) {

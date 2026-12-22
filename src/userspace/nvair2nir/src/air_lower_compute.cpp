@@ -9,9 +9,12 @@
 
 #include "nouveau/compiler/nak_private.h"
 
+#include <bit>
+
 namespace nvair {
 
 static constexpr uint32_t kMaxInlineDepth = 16;
+static constexpr uint32_t kQuadSize = 4;
 
 void AirToNirConverter::emit_inline_return(const AirInst &inst) {
     if (inst.operands.empty()) {
@@ -1335,6 +1338,49 @@ static unsigned barrier_modes(uint64_t flags, bool opencl) {
     return modes;
 }
 
+static bool valid_shuffle_fill(
+    const AirModule &mod, const AirFunction &fn, const AirInst &inst, std::string_view operation, bool quad) {
+    if (inst.type_id >= mod.types.size() || inst.operands.size() != 5)
+        return false;
+    const auto &ty = mod.types[inst.type_id];
+    const bool vector = ty.kind == TypeKind::Vector;
+    const auto elem = vector ? ty.elem_type : inst.type_id;
+    if (elem >= mod.types.size() || (vector &&
+                                     ty.num_elems != 2 &&
+                                     ty.num_elems != 3 &&
+                                     ty.num_elems != 4 &&
+                                     ty.num_elems != 8 &&
+                                     ty.num_elems != 16))
+        return false;
+    const auto &scalar = mod.types[elem];
+    const bool integer = scalar.kind == TypeKind::Integer;
+    const auto bits = scalar_bit_size(mod, elem);
+    if (integer ? scalar.bit_width != bits || (bits != 8 && bits != 16 && bits != 32)
+                : scalar.kind != TypeKind::Half && scalar.kind != TypeKind::Float)
+        return false;
+    const auto suffix =
+        (vector ? "v" + std::to_string(ty.num_elems) : "") + (integer ? "i" : "f") + std::to_string(bits);
+    if (!operation.starts_with("up.") && !operation.starts_with("down."))
+        return false;
+    const auto type = operation.substr(operation.find('.'));
+    if (integer ? type != ".s." + suffix && type != ".u." + suffix : type != "." + suffix)
+        return false;
+    for (size_t i = 1; i < inst.operands.size(); ++i) {
+        const auto *v = get_value(mod, &fn, inst.operands[i]);
+        if (!v || v->type_id >= mod.types.size())
+            return false;
+        const auto &t = mod.types[v->type_id];
+        if (i <= 2 ? v->type_id != inst.type_id : t.kind != TypeKind::Integer || t.bit_width != 16)
+            return false;
+        if (i == 4 && (v->kind == ValueKind::ConstNull || v->kind == ValueKind::ConstInt)) {
+            const auto width = v->int_val;
+            if (width < 2 || width > (quad ? kQuadSize : NVAIR_WARP_SIZE) || !std::has_single_bit(width))
+                return false;
+        }
+    }
+    return true;
+}
+
 void AirToNirConverter::lower_call(const AirInst &inst) {
     if (inst.operands.empty()) {
         fatal_status = NVAIR_ERR_UNSUPPORTED_IR;
@@ -1745,46 +1791,62 @@ void AirToNirConverter::lower_call(const AirInst &inst) {
         return;
     }
 
-    // Quad-group intrinsics (4-lane aligned subgroups within each 32-lane warp).
+    constexpr std::string_view quad_fill = "air.quad_shuffle_and_fill_";
+    constexpr std::string_view simd_fill = "air.simd_shuffle_and_fill_";
+    if (cname.starts_with(quad_fill) || cname.starts_with(simd_fill)) {
+        const bool quad = cname.starts_with(quad_fill);
+        const auto op = std::string_view(cname).substr(quad ? quad_fill.size() : simd_fill.size());
+        if (!valid_shuffle_fill(mod, fn, inst, op, quad)) {
+            fatal_status = NVAIR_ERR_UNSUPPORTED_IR;
+            err = "Invalid shuffle-and-fill intrinsic: " + cname;
+            return;
+        }
+        nir_def *delta = nir_u2u32(&b, arg(2));
+        nir_def *width = nir_u2u32(&b, arg(3));
+        nir_def *lane = nir_load_subgroup_invocation(&b);
+        if (quad)
+            lane = nir_iand_imm(&b, lane, kQuadSize - 1);
+        // Metal partitions each group into power-of-two vectors. Only wrapped lanes read the fill input.
+        nir_def *mask = nir_iadd_imm(&b, width, -1);
+        nir_def *pos = nir_iand(&b, lane, mask);
+        nir_def *shifted = op.starts_with("down.") ? nir_iadd(&b, pos, delta) : nir_isub(&b, pos, delta);
+        nir_def *source = nir_iadd(&b, nir_isub(&b, lane, pos), nir_iand(&b, shifted, mask));
+        auto shuffle = quad ? nir_intrinsic_quad_broadcast : nir_intrinsic_shuffle;
+        nir_def *data = emit_shuffle(&b, shuffle, arg(0), source);
+        nir_def *fill = emit_shuffle(&b, shuffle, arg(1), source);
+        bind_val(inst.result_val, nir_bcsel(&b, nir_ult(&b, shifted, width), data, fill));
+        return;
+    }
+
     if (cname.find("air.quad_") == 0 && inst.operands.size() >= 3) {
         nir_def *val = arg(0);
         nir_def *p = coerce_bits(&b, arg(1), 32, false);
         if (cname.find("air.quad_broadcast") == 0 ||
             (cname.find("air.quad_shuffle.") == 0 || cname == "air.quad_shuffle")) {
-            bind_val(inst.result_val, emit_shuffle(&b, nir_intrinsic_quad_broadcast, val, nir_iand_imm(&b, p, 3)));
+            bind_val(inst.result_val,
+                     emit_shuffle(&b, nir_intrinsic_quad_broadcast, val, nir_iand_imm(&b, p, kQuadSize - 1)));
             return;
         }
         if (cname.find("air.quad_shuffle_xor") == 0) {
-            bind_val(inst.result_val, emit_shuffle(&b, nir_intrinsic_shuffle_xor, val, nir_iand_imm(&b, p, 3)));
+            bind_val(inst.result_val,
+                     emit_shuffle(&b, nir_intrinsic_shuffle_xor, val, nir_iand_imm(&b, p, kQuadSize - 1)));
             return;
         }
-        if (cname.find("air.quad_shuffle_rotate_down") == 0) {
-            nir_def *qidx = nir_iand_imm(&b, nir_load_subgroup_invocation(&b), 3);
-            nir_def *dst_q = nir_iand_imm(&b, nir_iadd(&b, qidx, p), 3);
-            bind_val(inst.result_val, emit_shuffle(&b, nir_intrinsic_quad_broadcast, val, dst_q));
-            return;
-        }
-        if (cname.find("air.quad_shuffle_rotate_up") == 0) {
-            nir_def *qidx = nir_iand_imm(&b, nir_load_subgroup_invocation(&b), 3);
-            nir_def *dst_q = nir_iand_imm(&b, nir_isub(&b, qidx, p), 3);
-            bind_val(inst.result_val, emit_shuffle(&b, nir_intrinsic_quad_broadcast, val, dst_q));
-            return;
-        }
-        if (cname.find("air.quad_shuffle_down") == 0) {
-            nir_def *qidx = nir_iand_imm(&b, nir_load_subgroup_invocation(&b), 3);
-            nir_def *dst_q = nir_umin(&b, nir_iadd(&b, qidx, p), nir_imm_int(&b, 3));
-            bind_val(inst.result_val, emit_shuffle(&b, nir_intrinsic_quad_broadcast, val, dst_q));
-            return;
-        }
-        if (cname.find("air.quad_shuffle_up") == 0) {
-            nir_def *qidx = nir_iand_imm(&b, nir_load_subgroup_invocation(&b), 3);
-            nir_def *dst_q = nir_bcsel(&b, nir_uge(&b, qidx, p), nir_isub(&b, qidx, p), nir_imm_int(&b, 0));
-            bind_val(inst.result_val, emit_shuffle(&b, nir_intrinsic_quad_broadcast, val, dst_q));
+        const bool down =
+            cname.starts_with("air.quad_shuffle_down") || cname.starts_with("air.quad_shuffle_rotate_down");
+        const bool up = cname.starts_with("air.quad_shuffle_up") || cname.starts_with("air.quad_shuffle_rotate_up");
+        if (down || up) {
+            nir_def *lane = nir_iand_imm(&b, nir_load_subgroup_invocation(&b), kQuadSize - 1);
+            nir_def *shifted = down ? nir_iadd(&b, lane, p) : nir_isub(&b, lane, p);
+            // Non-rotating shifts preserve each out-of-range lane's own data.
+            nir_def *source = cname.starts_with("air.quad_shuffle_rotate_")
+                                  ? nir_iand_imm(&b, shifted, kQuadSize - 1)
+                                  : nir_bcsel(&b, nir_ult_imm(&b, shifted, kQuadSize), shifted, lane);
+            bind_val(inst.result_val, emit_shuffle(&b, nir_intrinsic_quad_broadcast, val, source));
             return;
         }
     }
 
-    // Simdgroup / Subgroup intrinsics
     if (cname.find("air.simd_") == 0) {
         const bool is_f = is_float_type(mod, inst.type_id);
         const bool is_s = cname.find(".s.") != std::string::npos;
@@ -1814,27 +1876,6 @@ void AirToNirConverter::lower_call(const AirInst &inst) {
             bind_val(inst.result_val, coerce_bits(&b, nir_elect(&b, 1), scalar_bit_size(mod, inst.type_id), false));
             return;
         }
-        if ((cname.find("air.simd_shuffle_and_fill_down") == 0 || cname.find("air.simd_shuffle_and_fill_up") == 0) &&
-            inst.operands.size() >= 4) {
-            const bool is_down = cname.find("_down") != std::string::npos;
-            nir_def *data = arg(0);
-            nir_def *fill = arg(1);
-            nir_def *delta = coerce_bits(&b, arg(2), 32, false);
-            nir_def *modulo = (inst.operands.size() >= 5) ? coerce_bits(&b, arg(3), 32, false) : nir_imm_int(&b, 32);
-            nir_def *lane = nir_load_subgroup_invocation(&b);
-            nir_def *pos = nir_umod(&b, lane, modulo);
-            nir_def *base = nir_isub(&b, lane, pos);
-            nir_def *use_fill = is_down ? nir_uge(&b, nir_iadd(&b, pos, delta), modulo) : nir_ult(&b, pos, delta);
-            nir_def *in_mod =
-                is_down
-                    ? nir_bcsel(&b, use_fill, nir_isub(&b, nir_iadd(&b, pos, delta), modulo), nir_iadd(&b, pos, delta))
-                    : nir_bcsel(&b, use_fill, nir_isub(&b, nir_iadd(&b, pos, modulo), delta), nir_isub(&b, pos, delta));
-            nir_def *src_lane = nir_iadd(&b, base, in_mod);
-            nir_def *d_shfl = emit_shuffle(&b, nir_intrinsic_shuffle, data, src_lane);
-            nir_def *f_shfl = emit_shuffle(&b, nir_intrinsic_shuffle, fill, src_lane);
-            bind_val(inst.result_val, nir_bcsel(&b, use_fill, f_shfl, d_shfl));
-            return;
-        }
         if (cname.find("air.simd_shuffle_rotate_down") == 0) {
             nir_def *lane = nir_load_subgroup_invocation(&b);
             nir_def *dst_l = nir_iand_imm(&b, nir_iadd(&b, lane, coerce_bits(&b, arg(1), 32, false)), 31);
@@ -1859,7 +1900,7 @@ void AirToNirConverter::lower_call(const AirInst &inst) {
             bind_val(inst.result_val, emit_shuffle(&b, nir_intrinsic_shuffle_down, arg(0), arg(1)));
             return;
         }
-        if (cname.find("air.simd_shuffle") == 0) {
+        if (cname.starts_with("air.simd_shuffle.") || cname == "air.simd_shuffle") {
             bind_val(inst.result_val, emit_shuffle(&b, nir_intrinsic_shuffle, arg(0), arg(1)));
             return;
         }
