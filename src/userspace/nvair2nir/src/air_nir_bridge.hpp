@@ -31,7 +31,7 @@ struct ResultHolder {
 };
 
 struct LinkedAirUnit {
-    std::string name;
+    uint32_t function_index = kInvalidId;
     uint64_t function_id = 0;
     AirModule mod;
     NVAirCompileOptions opts {};
@@ -74,6 +74,13 @@ NVAirStatus nvair_validate_qmd_for_nak(const struct nv_device_info *dev,
                                        std::string &out_err);
 
 NVAirStatus nvair_validate_sph_for_nak(const struct nv_device_info *dev, const nir_shader *nir, std::string &out_err);
+
+NVAirStatus compile_checked(NVAirCompiler *compiler,
+                            nir_shader *nir,
+                            const NVAirCompileOptions *options,
+                            struct nak_shader_bin *&bin,
+                            std::string &err,
+                            bool *requires_matrix = nullptr);
 
 bool nvair_opt_compact_scratch(nir_shader *nir, ScratchLayoutInfo *layout);
 bool nvair_opt_promote_scratch(nir_shader *nir, ScratchLayoutInfo *layout, bool allow_partial = true);

@@ -25,6 +25,8 @@ void AirToNirConverter::emit_phi_edge_copies(uint32_t from_bb, uint32_t to_bb) {
         if (inst.op != InstOp::Phi) {
             break;
         }
+        if (stage_in_vars.count(inst.result_val))
+            continue;
         for (size_t k = 0; k < inst.phi_bbs.size() && k < inst.operands.size(); ++k) {
             if (inst.phi_bbs[k] == from_bb) {
                 PendingCopy pc;
@@ -48,7 +50,14 @@ void AirToNirConverter::emit_phi_edge_copies(uint32_t from_bb, uint32_t to_bb) {
                     store_var_typed(&b, ait->second[fi], c.src_agg.fields[fi]);
                 }
                 if (!c.src_agg.meta.empty()) {
-                    cross_agg_meta[c.phi_val] = c.src_agg.meta;
+                    auto &meta = cross_agg_meta[c.phi_val];
+                    meta = c.src_agg.meta;
+                    // A single incoming edge cannot prove the binding of an opaque phi field.
+                    if (auto inputs = stage_aggregate_fields.find(c.phi_val); inputs != stage_aggregate_fields.end()) {
+                        for (size_t i = 0; i < meta.size() && i < kMaxAggLeaves; ++i)
+                            if (inputs->second[i])
+                                meta[i].stage_in = StageInRef {};
+                    }
                 }
             }
         } else {

@@ -84,36 +84,12 @@ static AirTexBindingTypeInfo parse_air_tex_binding_type(const AirModule &mod, ui
     return info;
 }
 
-static TypeKind parse_air_io_components(const AirModule &mod,
-                                        uint32_t ty_id,
-                                        const std::string &type_name,
-                                        bool is_interp_ptr,
-                                        unsigned &out_comps,
-                                        const glsl_type *&out_glsl) {
-    if (!is_interp_ptr) {
-        out_comps = value_num_components(mod, ty_id);
-        out_glsl = air_type_to_glsl(mod, ty_id);
-        return TypeKind::Void;
-    }
+struct StageIOType {
+    TypeKind scalar;
+    const glsl_type *type;
+};
 
-    if (ty_id < mod.types.size()) {
-        const AirType &pt = mod.types[ty_id];
-        if (pt.kind == TypeKind::Pointer && pt.elem_type < mod.types.size()) {
-            const AirType &et = mod.types[pt.elem_type];
-            if (et.kind == TypeKind::Vector ||
-                et.kind == TypeKind::Half ||
-                et.kind == TypeKind::BFloat ||
-                et.kind == TypeKind::Float ||
-                et.kind == TypeKind::Double ||
-                et.kind == TypeKind::Integer) {
-                out_comps = value_num_components(mod, pt.elem_type);
-                out_glsl = air_type_to_glsl(mod, pt.elem_type);
-                return et.kind == TypeKind::Vector && et.elem_type < mod.types.size() ? mod.types[et.elem_type].kind
-                                                                                      : et.kind;
-            }
-        }
-    }
-
+static StageIOType named_stage_io_type(const std::string &type_name) {
     std::string spec = type_name;
     const size_t lt = spec.find('<');
     if (lt != std::string::npos) {
@@ -123,66 +99,64 @@ static TypeKind parse_air_io_components(const AirModule &mod,
         spec = spec.substr(lt + 1, end != std::string::npos ? end - (lt + 1) : std::string::npos);
     }
 
-    TypeKind scalar = TypeKind::Void;
-    auto scalar_kind = [](std::string_view name) {
-        if (name == "float" || name == "f32")
-            return TypeKind::Float;
-        if (name == "half" || name == "f16")
-            return TypeKind::Half;
-        return TypeKind::Void;
+    struct Element {
+        const char *metal;
+        const char *air;
+        TypeKind kind;
+        glsl_base_type storage;
     };
-    auto has_vec_width = [&](unsigned n) -> bool {
-        const char d = static_cast<char>('0' + n);
-        static const char *const kPrefixes[] {
-            "float",
-            "half",
-            "bfloat",
-            "int",
-            "uint",
-            "short",
-            "ushort",
-            "char",
-            "uchar",
-            "vec",
-        };
-        for (const char *pfx : kPrefixes) {
-            std::string tok(pfx);
-            tok.push_back(d);
-            if (has_ident_token(spec, tok.c_str())) {
-                scalar = scalar_kind(pfx);
-                return true;
-            }
-        }
-        static const char *const kAirSuffixes[] {"f32", "f16", "bf16", "i32", "u32", "i16", "u16", "i8", "u8"};
-        for (const char *sfx : kAirSuffixes) {
-            std::string tok("v");
-            tok.push_back(d);
-            tok.append(sfx);
-            if (has_ident_token(spec, tok.c_str())) {
-                scalar = scalar_kind(sfx);
-                return true;
-            }
-        }
-        return false;
+    static constexpr Element elements[] {
+        {"char", "i8", TypeKind::Integer, GLSL_TYPE_INT8},
+        {"uchar", "u8", TypeKind::Integer, GLSL_TYPE_UINT8},
+        {"short", "i16", TypeKind::Integer, GLSL_TYPE_INT16},
+        {"ushort", "u16", TypeKind::Integer, GLSL_TYPE_UINT16},
+        {"int", "i32", TypeKind::Integer, GLSL_TYPE_INT},
+        {"uint", "u32", TypeKind::Integer, GLSL_TYPE_UINT},
+        {"float", "f32", TypeKind::Float, GLSL_TYPE_FLOAT},
+        {"half", "f16", TypeKind::Half, GLSL_TYPE_FLOAT16},
     };
-
-    if (has_vec_width(4u)) {
-        out_comps = 4u;
-        out_glsl = glsl_vec4_type();
-    } else if (has_vec_width(3u)) {
-        out_comps = 3u;
-        out_glsl = glsl_vec_type(3);
-    } else if (has_vec_width(2u)) {
-        out_comps = 2u;
-        out_glsl = glsl_vec2_type();
-    } else if (!spec.empty()) {
-        out_comps = 1u;
-        out_glsl = glsl_float_type();
-    } else {
-        out_comps = 4u;
-        out_glsl = glsl_vec4_type();
+    const unsigned max_components = glsl_get_components(glsl_vec4_type());
+    for (const auto &element : elements) {
+        for (unsigned width = 1; width <= max_components; ++width) {
+            const auto suffix = width == 1 ? std::string {} : std::to_string(width);
+            const auto metal = element.metal + suffix;
+            const auto air = width == 1 ? std::string(element.air) : "v" + suffix + element.air;
+            if (!has_ident_token(spec, metal.c_str()) && !has_ident_token(spec, air.c_str()))
+                continue;
+            return {element.kind, glsl_vector_type(element.storage, width)};
+        }
     }
-    return out_comps == 1 ? scalar_kind(spec) : scalar;
+    return {TypeKind::Void, spec.empty() ? glsl_vec4_type() : glsl_float_type()};
+}
+
+static StageIOType stage_input_type(const AirModule &mod, uint32_t ty, bool indirect, const AirArgDesc *arg) {
+    if (indirect)
+        ty = ty < mod.types.size() && mod.types[ty].kind == TypeKind::Pointer ? mod.types[ty].elem_type : kInvalidId;
+    if (ty < mod.types.size()) {
+        const auto &t = mod.types[ty];
+        const auto scalar =
+            t.kind == TypeKind::Vector && t.elem_type < mod.types.size() ? mod.types[t.elem_type].kind : t.kind;
+        if (!indirect || scalar == TypeKind::Integer || is_float_type(mod, ty))
+            return {scalar, air_type_to_glsl(mod, ty)};
+    }
+    return named_stage_io_type(arg ? arg->type_name : std::string {});
+}
+
+// Each varying component occupies one word. AIR integer operations interpret its low bits at the logical width.
+static const glsl_type *stage_io_storage(const glsl_type *logical, const AirOutDesc *output = nullptr) {
+    if (glsl_get_bit_size(logical) >= glsl_get_bit_size(glsl_uint_type()))
+        return logical;
+    const unsigned components = glsl_get_vector_elements(logical);
+    if (glsl_type_is_float_16(logical))
+        return glsl_vec_type(components);
+    if (output) {
+        const auto declared = named_stage_io_type(output->type_name);
+        if (declared.scalar == TypeKind::Integer &&
+            glsl_get_bit_size(declared.type) == glsl_get_bit_size(logical) &&
+            nir_alu_type_get_base_type(nir_get_nir_type_for_glsl_type(declared.type)) == nir_type_int)
+            return glsl_vector_type(GLSL_TYPE_INT, components);
+    }
+    return glsl_vector_type(GLSL_TYPE_UINT, components);
 }
 
 void AirToNirConverter::populate_entry_args() {
@@ -214,24 +188,6 @@ void AirToNirConverter::populate_entry_args() {
         std::snprintf(dispatch.name, sizeof(dispatch.name), "dispatch");
     }
 
-    auto reserve_binding = [&](bool required) -> NVAirBinding * {
-        if (refl.num_bindings < NVAIR_MAX_BINDINGS)
-            return &refl.bindings[refl.num_bindings++];
-        if (!required)
-            return nullptr;
-        // Preserve storage and table bindings when texture or sampler reflection is truncated.
-        for (uint32_t j = refl.num_bindings; j > 0; --j) {
-            auto &binding = refl.bindings[j - 1];
-            if (binding.kind == NVAIR_BINDING_TEXTURE || binding.kind == NVAIR_BINDING_SAMPLER) {
-                binding = NVAirBinding {};
-                return &binding;
-            }
-        }
-        err = "Too many required AIR bindings";
-        fatal_status = NVAIR_ERR_UNSUPPORTED_IR;
-        return nullptr;
-    };
-
     std::unordered_map<uint32_t, uint32_t> entry_aspaces;
     for (uint32_t i = 0; i < fn.arg_vals.size(); ++i) {
         const AirArgDesc *ad = by_arg.count(i) ? by_arg[i] : nullptr;
@@ -252,28 +208,50 @@ void AirToNirConverter::populate_entry_args() {
 
         const AirArgDesc *ad = by_arg.count(i) ? by_arg[i] : nullptr;
         const ArgSemantic sem = graphics_arg_semantic(mod, ty_id, ad);
-        uint32_t loc = ad ? ad->location_index : i;
-        if (ad && ad->location_global_val != kInvalidId) {
-            auto git = const_global_bytes.find(ad->location_global_val);
-            if (git != const_global_bytes.end() && !git->second.empty()) {
-                uint32_t eval_loc = 0;
-                std::memcpy(&eval_loc, git->second.data(), std::min<size_t>(sizeof(eval_loc), git->second.size()));
-                loc = eval_loc;
-            }
+        const uint32_t loc = ad ? ad->location_index : i;
+        const uint32_t count = ad ? ad->array_size : 1;
+        if (ad && ad->disabled && sem != ArgSemantic::Framebuffer) {
+            bind_val(vid, unavailable_input(comps, bits));
+            continue;
         }
-
+        uint32_t limit = 0;
+        switch (sem) {
+        case ArgSemantic::Buffer:
+        case ArgSemantic::VisibleFunctionTable:
+        case ArgSemantic::IndirectBuffer:
+            limit = NV_ROOT_CBUF_MAX_BUFFERS;
+            break;
+        case ArgSemantic::Texture:
+            limit = NV_ROOT_CBUF_MAX_TEXTURES;
+            break;
+        case ArgSemantic::Sampler:
+            limit = NV_ROOT_CBUF_MAX_SAMPLERS;
+            break;
+        case ArgSemantic::Threadgroup:
+            limit = NV_ROOT_CBUF_MAX_TG_BUFFERS;
+            break;
+        default:
+            break;
+        }
+        if (limit && (loc >= limit || !count || count > limit - loc)) {
+            fatal_status = NVAIR_ERR_UNSUPPORTED_IR;
+            err = "AIR binding or array exceeds the stage slot range";
+            return;
+        }
+        const bool binding = limit || sem == ArgSemantic::ObjectPayload;
+        if ((binding && refl.num_bindings >= NVAIR_MAX_BINDINGS) ||
+            (sem == ArgSemantic::StageInput && refl.num_stage_ios >= NVAIR_MAX_STAGE_IOS)) {
+            fatal_status = NVAIR_ERR_UNSUPPORTED_IR;
+            err = "AIR reflection capacity exceeded";
+            return;
+        }
         nir_def *arg_def = nullptr;
         switch (sem) {
         case ArgSemantic::Buffer:
         case ArgSemantic::VisibleFunctionTable:
         case ArgSemantic::IndirectBuffer: {
             const bool table = sem == ArgSemantic::VisibleFunctionTable;
-            if (table && (loc >= NV_ROOT_CBUF_MAX_BUFFERS || ad->array_size > NV_ROOT_CBUF_MAX_BUFFERS - loc)) {
-                err = "Invalid visible function table binding";
-                fatal_status = NVAIR_ERR_UNSUPPORTED_IR;
-                return;
-            }
-            const uint32_t slot = std::min<uint32_t>(loc, NV_ROOT_CBUF_MAX_BUFFERS - 1);
+            const uint32_t slot = loc;
             if (hw_cbuf_ptrs.count(vid)) {
                 arg_def = nir_imm_int(&b, 0);
             } else {
@@ -302,8 +280,8 @@ void AirToNirConverter::populate_entry_args() {
             if (is_ro_seed) {
                 readonly_ptrs.insert(vid);
             }
-            if (auto *binding = reserve_binding(table)) {
-                auto &rb = *binding;
+            {
+                auto &rb = refl.bindings[refl.num_bindings++];
                 rb.kind = table                                ? NVAIR_BINDING_VISIBLE_FUNCTION_TABLE
                           : sem == ArgSemantic::IndirectBuffer ? NVAIR_BINDING_INDIRECT_BUFFER
                                                                : NVAIR_BINDING_BUFFER;
@@ -323,11 +301,11 @@ void AirToNirConverter::populate_entry_args() {
             break;
         }
         case ArgSemantic::Texture: {
-            const uint32_t slot = std::min<uint32_t>(loc, NV_ROOT_CBUF_MAX_TEXTURES - 1);
+            const uint32_t slot = loc;
             const uint32_t off = NV_ROOT_CBUF_TEXTURES_OFFSET + slot * 4u;
             arg_def = emit_ldc(&b, 1, 32, NV_ROOT_CBUF_INDEX, nir_imm_int(&b, static_cast<int>(off)), 4);
             handle_tex_slot[vid] = slot;
-            if (refl.num_bindings < NVAIR_MAX_BINDINGS) {
+            {
                 NVAirBinding &rb = refl.bindings[refl.num_bindings++];
                 rb.kind = NVAIR_BINDING_TEXTURE;
                 rb.access = ad ? ad->access : NVAIR_ACCESS_SAMPLE;
@@ -349,20 +327,11 @@ void AirToNirConverter::populate_entry_args() {
             break;
         }
         case ArgSemantic::Sampler: {
-            if (loc >= NV_ROOT_CBUF_MAX_SAMPLERS) {
-                err = "sampler binding slot " +
-                      std::to_string(loc) +
-                      " exceeds hardware limit (" +
-                      std::to_string(NV_ROOT_CBUF_MAX_SAMPLERS) +
-                      ")";
-                fatal_status = NVAIR_ERR_UNSUPPORTED_IR;
-                return;
-            }
             const uint32_t slot = loc;
             const uint32_t off = NV_ROOT_CBUF_SAMPLERS_OFFSET + slot * 4u;
             arg_def = emit_ldc(&b, 1, 32, NV_ROOT_CBUF_INDEX, nir_imm_int(&b, static_cast<int>(off)), 4);
             handle_samp_slot[vid] = slot;
-            if (refl.num_bindings < NVAIR_MAX_BINDINGS) {
+            {
                 NVAirBinding &rb = refl.bindings[refl.num_bindings++];
                 rb.kind = NVAIR_BINDING_SAMPLER;
                 rb.access = NVAIR_ACCESS_READ;
@@ -377,8 +346,7 @@ void AirToNirConverter::populate_entry_args() {
             break;
         }
         case ArgSemantic::Threadgroup: {
-            const uint32_t slot =
-                ep.stage == NVAIR_STAGE_OBJECT ? loc : std::min<uint32_t>(loc, NV_ROOT_CBUF_MAX_TG_BUFFERS - 1);
+            const uint32_t slot = loc;
             const uint32_t off = NV_ROOT_CBUF_TG_OFFSETS_OFFSET + slot * 4u;
             arg_def = emit_ldc(&b, 1, 32, NV_ROOT_CBUF_INDEX, nir_imm_int(&b, static_cast<int>(off)), 4);
             ptr_addrspace[vid] = kAddrSpaceThreadgroup;
@@ -389,8 +357,8 @@ void AirToNirConverter::populate_entry_args() {
                     nir->info.shared_size = min_tg;
                 }
             }
-            if (auto *binding = reserve_binding(ep.stage == NVAIR_STAGE_OBJECT)) {
-                auto &rb = *binding;
+            {
+                auto &rb = refl.bindings[refl.num_bindings++];
                 rb.kind = NVAIR_BINDING_THREADGROUP;
                 rb.access = NVAIR_ACCESS_READ_WRITE;
                 rb.slot = slot;
@@ -411,7 +379,8 @@ void AirToNirConverter::populate_entry_args() {
             ptr_addrspace[vid] = kAddrSpaceObjectPayload;
             const uint32_t psz = payload_arg_bytes(ad);
             nir->info.task_payload_size = std::max(nir->info.task_payload_size, psz);
-            if (auto *rb = reserve_binding(true)) {
+            {
+                auto *rb = &refl.bindings[refl.num_bindings++];
                 rb->kind = NVAIR_BINDING_OBJECT_PAYLOAD;
                 rb->access = ep.stage == NVAIR_STAGE_OBJECT ? NVAIR_ACCESS_READ_WRITE : NVAIR_ACCESS_READ;
                 rb->array_size = 1;
@@ -532,12 +501,33 @@ void AirToNirConverter::populate_entry_args() {
             }
             break;
         }
+        case ArgSemantic::Framebuffer: {
+            if (ep.stage != NVAIR_STAGE_FRAGMENT ||
+                (!ad->disabled && loc >= NVAIR_MAX_COLOR_TARGETS) ||
+                comps > 4 ||
+                (bits != 16 && bits != 32)) {
+                fatal_status = NVAIR_ERR_UNSUPPORTED_IR;
+                err = "Invalid framebuffer input";
+                return;
+            }
+            // Leave a real output read until specialization and dead control flow removal have run.
+            nir_io_semantics io {};
+            io.location = FRAG_RESULT_DATA0 + (ad->disabled ? 0u : loc);
+            io.num_slots = 1;
+            io.fb_fetch_output = true;
+            _nir_load_output_indices idx {};
+            idx.io_semantics = io;
+            const bool fp = is_float_type(mod, ty_id);
+            idx.dest_type = fp ? nir_type_float32 : nir_type_uint32;
+            auto *read = _nir_build_load_output(&b, comps, 32, nir_imm_int(&b, 0), idx);
+            arg_def = fp ? convert_float_width(read, bits) : coerce_bits(&b, read, bits, false);
+            break;
+        }
         case ArgSemantic::BarycentricCoord: {
             if (ep.stage != NVAIR_STAGE_FRAGMENT ||
                 comps != 3u ||
                 (bits != 16u && bits != 32u) ||
                 !is_float_type(mod, ty_id) ||
-                ad->interp_loc != InterpLoc::Center ||
                 ad->interp == NVAIR_INTERP_FLAT) {
                 err = "invalid fragment barycentric coordinates";
                 fatal_status = NVAIR_ERR_UNSUPPORTED_IR;
@@ -545,9 +535,20 @@ void AirToNirConverter::populate_entry_args() {
                 break;
             }
             const auto mode = ad->interp == NVAIR_INTERP_NOPERSPECTIVE ? INTERP_MODE_NOPERSPECTIVE : INTERP_MODE_SMOOTH;
-            arg_def = nir_load_barycentric_coord_pixel(&b, 32, mode);
+            switch (ad->interp_loc) {
+            case InterpLoc::Sample:
+                nir->info.fs.uses_sample_shading = true;
+                arg_def = nir_load_barycentric_coord_sample(&b, 32, mode);
+                break;
+            case InterpLoc::Centroid:
+                arg_def = nir_load_barycentric_coord_centroid(&b, 32, mode);
+                break;
+            case InterpLoc::Center:
+                arg_def = nir_load_barycentric_coord_pixel(&b, 32, mode);
+                break;
+            }
             if (bits == 16u) {
-                arg_def = nir_f2f16(&b, arg_def);
+                arg_def = convert_float_width(arg_def, bits);
             }
             break;
         }
@@ -555,7 +556,7 @@ void AirToNirConverter::populate_entry_args() {
             if (ep.stage == NVAIR_STAGE_FRAGMENT) {
                 nir_def *pc = nir_load_point_coord(&b);
                 if (bits == 16u) {
-                    pc = nir_f2f16(&b, pc);
+                    pc = convert_float_width(pc, bits);
                 }
                 arg_def = resize_vec(&b, pc, comps);
             } else {
@@ -578,8 +579,15 @@ void AirToNirConverter::populate_entry_args() {
             break;
         }
         case ArgSemantic::StageInput: {
+            const auto kind = ty_id < mod.types.size() ? mod.types[ty_id].kind : TypeKind::Void;
+            const bool is_interp_ptr =
+                ep.stage == NVAIR_STAGE_FRAGMENT &&
+                (kind == TypeKind::Pointer || kind == TypeKind::OpaquePointer || (ad && ad->is_interp_func));
             if (ad && ad->unused) {
-                arg_def = make_zero_def(&b, mod, ty_id);
+                if (is_interp_ptr)
+                    stage_in_vars.try_emplace(vid);
+                else
+                    arg_def = make_zero_def(&b, mod, ty_id);
             } else {
                 uint32_t uloc = ad ? ad->user_loc : 0;
                 bool is_per_prim = false;
@@ -604,33 +612,25 @@ void AirToNirConverter::populate_entry_args() {
                         }
                     }
                 }
-                bool is_interp_ptr = (ad && ad->is_interp_func);
-                if (!is_interp_ptr && ep.stage == NVAIR_STAGE_FRAGMENT && ty_id < mod.types.size()) {
-                    const AirType &pt = mod.types[ty_id];
-                    if (pt.kind == TypeKind::Pointer || pt.kind == TypeKind::OpaquePointer) {
-                        is_interp_ptr = true;
-                    }
-                }
-                const glsl_type *gt = nullptr;
-                unsigned io_comps = comps;
-                const auto scalar = parse_air_io_components(
-                    mod, ty_id, ad ? ad->type_name : std::string {}, is_interp_ptr, io_comps, gt);
+                const auto [scalar, logical] = stage_input_type(mod, ty_id, is_interp_ptr, ad);
+                const unsigned integer_bits = scalar == TypeKind::Integer ? glsl_get_bit_size(logical) : 0u;
+                const glsl_type *gt = stage_io_storage(logical);
                 nir_variable *v =
                     nir_variable_create(nir, nir_var_shader_in, gt, ad && !ad->name.empty() ? ad->name.c_str() : "in");
+                if (uloc >= MAX_VARYING) {
+                    err = "Stage input exceeds varying limit";
+                    fatal_status = NVAIR_ERR_UNSUPPORTED_IR;
+                    return;
+                }
                 if (ep.stage == NVAIR_STAGE_VERTEX) {
                     v->data.location = VERT_ATTRIB_GENERIC0 + uloc;
                 } else {
-                    if (uloc >= MAX_VARYING) {
-                        err = "Fragment input exceeds varying limit";
-                        fatal_status = NVAIR_ERR_UNSUPPORTED_IR;
-                        return;
-                    }
                     v->data.location = VARYING_SLOT_VAR0 + uloc;
                     if (is_per_prim) {
                         v->data.per_primitive = true;
                         v->data.interpolation = INTERP_MODE_FLAT;
                         nir->info.per_primitive_inputs |= BITFIELD64_BIT(v->data.location);
-                    } else if (ad && ad->interp == NVAIR_INTERP_FLAT) {
+                    } else if (integer_bits || (ad && ad->interp == NVAIR_INTERP_FLAT)) {
                         v->data.interpolation = INTERP_MODE_FLAT;
                     } else if (ad && ad->interp == NVAIR_INTERP_NOPERSPECTIVE) {
                         v->data.interpolation = INTERP_MODE_NOPERSPECTIVE;
@@ -648,15 +648,22 @@ void AirToNirConverter::populate_entry_args() {
                             nir->info.fs.uses_sample_shading = true;
                         }
                     }
-                    stage_in_vars[vid] = StageInRef {v, 0u, ad, scalar};
+                    if (is_interp_ptr)
+                        stage_in_vars[vid] = StageInRef {v, 0u, ad, scalar, integer_bits};
                 }
-                arg_def = is_interp_ptr ? nir_imm_int(&b, 0) : nir_load_var(&b, v);
-                if (refl.num_stage_ios < NVAIR_MAX_STAGE_IOS) {
+                if (!is_interp_ptr) {
+                    arg_def = nir_load_var(&b, v);
+                    if (arg_def->bit_size != bits)
+                        arg_def = is_float_type(mod, ty_id) ? convert_float_width(arg_def, bits)
+                                                            : coerce_bits(&b, arg_def, bits, false);
+                }
+                {
                     NVAirStageIO &io = refl.stage_ios[refl.num_stage_ios++];
                     io.semantic_slot = static_cast<uint32_t>(v->data.location);
                     io.user_location = uloc;
-                    io.components = io_comps;
-                    io.interp = is_per_prim ? NVAIR_INTERP_FLAT : (ad ? ad->interp : NVAIR_INTERP_SMOOTH);
+                    io.components = glsl_get_vector_elements(gt);
+                    io.interp = v->data.interpolation == INTERP_MODE_FLAT ? NVAIR_INTERP_FLAT
+                                                                          : (ad ? ad->interp : NVAIR_INTERP_SMOOTH);
                     io.is_output = false;
                     io.is_per_primitive = is_per_prim;
                     if (ad) {
@@ -672,6 +679,8 @@ void AirToNirConverter::populate_entry_args() {
             break;
         }
 
+        if (stage_in_vars.count(vid))
+            continue;
         if (multi_block) {
             // Match cross_var shape to the lowered argument def (e.g., 32-bit TIC/TSC handles
             // even when LLVM opaque pointers report addrspace(1) 64-bit pointer types).
@@ -685,28 +694,23 @@ void AirToNirConverter::populate_entry_args() {
     }
 
     if (ep.stage == NVAIR_STAGE_MESH) {
-        for (const auto &od : ep.mesh_vertex_outs) {
-            if (od.semantic == OutSemantic::UserOutput && refl.num_stage_ios < NVAIR_MAX_STAGE_IOS) {
+        for (bool primitive : {false, true}) {
+            for (const auto &od : primitive ? ep.mesh_prim_outs : ep.mesh_vertex_outs) {
+                if (od.semantic != OutSemantic::UserOutput)
+                    continue;
+                if (refl.num_stage_ios >= NVAIR_MAX_STAGE_IOS || od.user_loc >= MAX_VARYING) {
+                    err = "Mesh output exceeds stage limits";
+                    fatal_status = NVAIR_ERR_UNSUPPORTED_IR;
+                    return;
+                }
+                const auto [scalar, type] = named_stage_io_type(od.type_name);
                 NVAirStageIO &io = refl.stage_ios[refl.num_stage_ios++];
                 io.semantic_slot = static_cast<uint32_t>(VARYING_SLOT_VAR0 + od.user_loc);
                 io.user_location = od.user_loc;
-                io.components = 4;
-                io.interp = NVAIR_INTERP_SMOOTH;
+                io.components = glsl_get_vector_elements(scalar == TypeKind::Void ? glsl_vec4_type() : type);
+                io.interp = primitive || scalar == TypeKind::Integer ? NVAIR_INTERP_FLAT : NVAIR_INTERP_SMOOTH;
                 io.is_output = true;
-                io.is_per_primitive = false;
-                std::snprintf(io.name, sizeof(io.name), "%s", od.name.c_str());
-                std::snprintf(io.attr_name, sizeof(io.attr_name), "%s", od.attr_name.c_str());
-            }
-        }
-        for (const auto &od : ep.mesh_prim_outs) {
-            if (od.semantic == OutSemantic::UserOutput && refl.num_stage_ios < NVAIR_MAX_STAGE_IOS) {
-                NVAirStageIO &io = refl.stage_ios[refl.num_stage_ios++];
-                io.semantic_slot = static_cast<uint32_t>(VARYING_SLOT_VAR0 + od.user_loc);
-                io.user_location = od.user_loc;
-                io.components = 4;
-                io.interp = NVAIR_INTERP_FLAT;
-                io.is_output = true;
-                io.is_per_primitive = true;
+                io.is_per_primitive = primitive;
                 std::snprintf(io.name, sizeof(io.name), "%s", od.name.c_str());
                 std::snprintf(io.attr_name, sizeof(io.attr_name), "%s", od.attr_name.c_str());
             }
@@ -714,12 +718,14 @@ void AirToNirConverter::populate_entry_args() {
     }
 }
 
-nir_variable *AirToNirConverter::get_or_create_output_var(uint32_t out_idx, uint32_t val_ty) {
-    auto it = out_vars.find(out_idx);
+nir_variable *AirToNirConverter::get_or_create_output_var(uint32_t out_idx, uint32_t val_ty, uint32_t element) {
+    auto it = out_vars.find({out_idx, element});
     if (it != out_vars.end()) {
         return it->second;
     }
     const AirOutDesc *od = (out_idx < ep.outputs.size()) ? &ep.outputs[out_idx] : nullptr;
+    if (od && od->disabled)
+        return nullptr;
     OutSemantic sem = od ? od->semantic : OutSemantic::Unknown;
     if (sem == OutSemantic::Unknown) {
         if (ep.stage == NVAIR_STAGE_VERTEX) {
@@ -729,7 +735,7 @@ nir_variable *AirToNirConverter::get_or_create_output_var(uint32_t out_idx, uint
         }
     }
 
-    const glsl_type *gt = air_type_to_glsl(mod, val_ty);
+    const glsl_type *gt = stage_io_storage(air_type_to_glsl(mod, val_ty), od);
     int location = VARYING_SLOT_VAR0;
     const char *name = (od && !od->name.empty()) ? od->name.c_str() : "out";
 
@@ -754,9 +760,17 @@ nir_variable *AirToNirConverter::get_or_create_output_var(uint32_t out_idx, uint
         location = VARYING_SLOT_VIEWPORT;
         name = "viewport";
         break;
-    case OutSemantic::RenderTarget:
-        location = FRAG_RESULT_DATA0 + static_cast<int>(od ? od->index : out_idx);
+    case OutSemantic::RenderTarget: {
+        constexpr unsigned targets = NVAIR_MAX_COLOR_TARGETS;
+        const auto base = od ? od->index : out_idx;
+        if (base >= targets || element >= targets - base || (od && od->blend_index > 1u)) {
+            err = "Invalid render target or blend index";
+            fatal_status = NVAIR_ERR_UNSUPPORTED_IR;
+            return nullptr;
+        }
+        location = FRAG_RESULT_DATA0 + static_cast<int>(base + element);
         break;
+    }
     case OutSemantic::Depth:
         gt = glsl_float_type();
         location = FRAG_RESULT_DEPTH;
@@ -797,32 +811,45 @@ nir_variable *AirToNirConverter::get_or_create_output_var(uint32_t out_idx, uint
         break;
     }
     case OutSemantic::UserOutput:
-    default:
-        location = VARYING_SLOT_VAR0 + static_cast<int>(od ? od->user_loc : out_idx);
+    default: {
+        const auto base = od ? od->user_loc : out_idx;
+        if (base >= MAX_VARYING || element >= MAX_VARYING - base) {
+            err = "Invalid output varying location";
+            fatal_status = NVAIR_ERR_UNSUPPORTED_IR;
+            return nullptr;
+        }
+        location = VARYING_SLOT_VAR0 + static_cast<int>(base + element);
         break;
+    }
     }
 
     nir_variable *v = nir_variable_create(nir, nir_var_shader_out, gt, name);
     v->data.location = location;
+    if (sem == OutSemantic::UserOutput && glsl_type_is_integer(gt))
+        v->data.interpolation = INTERP_MODE_FLAT;
     if (sem == OutSemantic::RenderTarget && od && od->blend_index < 2u) {
         v->data.index = od->blend_index;
     }
-    out_vars[out_idx] = v;
-
-    if (refl.num_stage_ios < NVAIR_MAX_STAGE_IOS) {
-        NVAirStageIO &io = refl.stage_ios[refl.num_stage_ios++];
-        io.semantic_slot = static_cast<uint32_t>(location);
-        io.user_location = od ? od->user_loc : out_idx;
-        io.components = glsl_get_vector_elements(gt);
-        io.interp = NVAIR_INTERP_SMOOTH;
-        io.is_output = true;
-        io.is_per_primitive = false;
-        std::snprintf(io.name, sizeof(io.name), "%s", name);
-        if (od) {
-            std::snprintf(io.attr_name, sizeof(io.attr_name), "%s", od->attr_name.c_str());
-        }
-    }
+    out_vars[{out_idx, element}] = v;
+    const auto user = sem == OutSemantic::UserOutput ? location - VARYING_SLOT_VAR0 : (od ? od->user_loc : out_idx);
+    reflect_output(v, user, od ? od->attr_name.c_str() : "");
     return v;
+}
+
+void AirToNirConverter::reflect_output(const nir_variable *v, uint32_t user, const char *attribute) {
+    if (refl.num_stage_ios >= NVAIR_MAX_STAGE_IOS) {
+        err = "Too many stage inputs and outputs";
+        fatal_status = NVAIR_ERR_UNSUPPORTED_IR;
+        return;
+    }
+    NVAirStageIO &io = refl.stage_ios[refl.num_stage_ios++];
+    io.semantic_slot = v->data.location;
+    io.user_location = user;
+    io.components = glsl_get_vector_elements(v->type);
+    io.interp = v->data.interpolation == INTERP_MODE_FLAT ? NVAIR_INTERP_FLAT : NVAIR_INTERP_SMOOTH;
+    io.is_output = true;
+    std::snprintf(io.name, sizeof(io.name), "%s", v->name ? v->name : "");
+    std::snprintf(io.attr_name, sizeof(io.attr_name), "%s", attribute);
 }
 
 void AirToNirConverter::emit_return_outputs(const AirInst &inst) {
@@ -836,13 +863,15 @@ void AirToNirConverter::emit_return_outputs(const AirInst &inst) {
     const AirValue *v = get_value(mod, &fn, rv);
     const uint32_t rty = v ? v->type_id : inst.type_id;
     auto store_typed_out = [&](nir_variable *ov, nir_def *val) {
+        if (!ov)
+            return;
         nir_def *d = resize_vec(&b, val, glsl_get_vector_elements(ov->type));
         const unsigned dst_bits = glsl_get_bit_size(ov->type);
         if (d->bit_size != dst_bits) {
             if (glsl_type_is_float(ov->type)) {
-                d = nir_f2fN(&b, d, dst_bits);
+                d = convert_float_width(d, dst_bits);
             } else {
-                d = coerce_bits(&b, d, dst_bits, false);
+                d = coerce_bits(&b, d, dst_bits, glsl_get_base_type(ov->type) == GLSL_TYPE_INT);
             }
         }
         nir_store_var(&b, ov, d, (1u << d->num_components) - 1u);
@@ -850,7 +879,7 @@ void AirToNirConverter::emit_return_outputs(const AirInst &inst) {
 
     auto to_f32_scalar = [&](nir_def *val) -> nir_def * {
         nir_def *s = resize_vec(&b, val, 1u);
-        return (s->bit_size == 32u) ? s : nir_f2f32(&b, s);
+        return convert_float_width(s, nir_alu_type_get_type_size(nir_type_float32));
     };
 
     if (is_aggregate_type(mod, rty)) {
@@ -864,9 +893,8 @@ void AirToNirConverter::emit_return_outputs(const AirInst &inst) {
             uint32_t total_cull = 0u;
             std::vector<uint32_t> field_leaf_counts(rt.fields.size(), 1u);
             for (size_t fi = 0; fi < rt.fields.size(); ++fi) {
-                std::vector<uint32_t> sub_tys;
-                flatten_agg_leaves(mod, rt.fields[fi], sub_tys);
-                const uint32_t nleaves = static_cast<uint32_t>(std::max<size_t>(1u, sub_tys.size()));
+                const uint32_t nleaves =
+                    static_cast<uint32_t>(std::max<size_t>(1u, agg_leaf_count(mod, rt.fields[fi])));
                 field_leaf_counts[fi] = nleaves;
                 const AirOutDesc &od = ep.outputs[fi];
                 if (od.semantic == OutSemantic::ClipDistance || od.semantic == OutSemantic::CullDistance) {
@@ -894,6 +922,10 @@ void AirToNirConverter::emit_return_outputs(const AirInst &inst) {
             for (uint32_t fi = 0u; fi < rt.fields.size(); ++fi) {
                 const uint32_t nleaves = field_leaf_counts[fi];
                 const AirOutDesc &od = ep.outputs[fi];
+                if (od.disabled) {
+                    leaf_idx += nleaves;
+                    continue;
+                }
                 if (od.semantic == OutSemantic::ClipDistance || od.semantic == OutSemantic::CullDistance) {
                     uint32_t &dst_cursor = (od.semantic == OutSemantic::ClipDistance) ? clip_cursor : cull_cursor;
                     const uint32_t dst_limit =
@@ -914,42 +946,10 @@ void AirToNirConverter::emit_return_outputs(const AirInst &inst) {
                     }
                     continue;
                 }
-                if (nleaves == 1u && leaf_idx < av.fields.size() && leaf_idx < leaf_tys.size()) {
-                    nir_variable *ov = get_or_create_output_var(fi, leaf_tys[leaf_idx]);
+                for (uint32_t k = 0; k < nleaves && leaf_idx < av.fields.size() && leaf_idx < leaf_tys.size();
+                     ++k, ++leaf_idx) {
+                    auto *ov = get_or_create_output_var(fi, leaf_tys[leaf_idx], k);
                     store_typed_out(ov, av.fields[leaf_idx]);
-                    ++leaf_idx;
-                } else {
-                    const bool is_fs_rt =
-                        (ep.stage == NVAIR_STAGE_FRAGMENT &&
-                         (od.semantic == OutSemantic::RenderTarget || od.semantic == OutSemantic::Unknown));
-                    for (uint32_t k = 0u; k < nleaves && leaf_idx < av.fields.size() && leaf_idx < leaf_tys.size();
-                         ++k, ++leaf_idx) {
-                        if (is_fs_rt && (od.index + k) >= 8u) {
-                            continue;
-                        }
-                        constexpr uint32_t kFieldBase = 1u << 16;
-                        const uint32_t key = kFieldBase + (fi << 8) + k;
-                        nir_variable *ov = nullptr;
-                        auto it = out_vars.find(key);
-                        if (it != out_vars.end()) {
-                            ov = it->second;
-                        } else {
-                            ov = nir_variable_create(nir,
-                                                     nir_var_shader_out,
-                                                     air_type_to_glsl(mod, leaf_tys[leaf_idx]),
-                                                     !od.name.empty() ? od.name.c_str() : (is_fs_rt ? "color" : "out"));
-                            if (is_fs_rt) {
-                                ov->data.location = FRAG_RESULT_DATA0 + static_cast<int>(od.index + k);
-                                if (od.blend_index < 2u) {
-                                    ov->data.index = od.blend_index;
-                                }
-                            } else {
-                                ov->data.location = VARYING_SLOT_VAR0 + static_cast<int>(od.user_loc + k);
-                            }
-                            out_vars[key] = ov;
-                        }
-                        store_typed_out(ov, av.fields[leaf_idx]);
-                    }
                 }
             }
 
@@ -962,8 +962,7 @@ void AirToNirConverter::emit_return_outputs(const AirInst &inst) {
                     if (base >= total_planes) {
                         break;
                     }
-                    constexpr uint32_t kVectorBase = 2u << 16;
-                    const uint32_t key = kVectorBase + vec_idx;
+                    const std::pair key {kInvalidId, vec_idx};
                     nir_variable *cv = nullptr;
                     auto it = out_vars.find(key);
                     if (it != out_vars.end()) {
@@ -973,6 +972,7 @@ void AirToNirConverter::emit_return_outputs(const AirInst &inst) {
                             nir, nir_var_shader_out, glsl_vec4_type(), vec_idx == 0u ? "clip_cull_0" : "clip_cull_1");
                         cv->data.location = (vec_idx == 0u) ? VARYING_SLOT_CLIP_DIST0 : VARYING_SLOT_CLIP_DIST1;
                         out_vars[key] = cv;
+                        reflect_output(cv, 0, "");
                     }
                     nir_def *ch[4] {};
                     uint32_t wmask = 0u;
@@ -1053,19 +1053,15 @@ nir_intrinsic_op AirToNirConverter::interpolation_op(const AirInst &inst,
         if (!ptr || ptr->type_id >= mod.types.size() || mod.types[ptr->type_id].addrspace != kAddrSpaceDevice)
             return nir_num_intrinsics;
     }
-    const bool vector = result.kind == TypeKind::Vector;
-    const uint64_t count = vector ? result.num_elems : 1u;
+    const unsigned count = ref.checked_components(mod, inst.type_id);
     static constexpr std::string_view fp16[] {".f16", ".v2f16", ".v3f16", ".v4f16"};
     static constexpr std::string_view fp32[] {".f32", ".v2f32", ".v3f32", ".v4f32"};
-    if ((vector && (count < 2 || result.elem_type >= mod.types.size())) ||
+    if (!count ||
         count > std::size(fp32) ||
-        count + ref.comp_offset > glsl_get_components(ref.var->type))
+        (result.kind == TypeKind::Vector && count < 2) ||
+        (ref.scalar != TypeKind::Half && ref.scalar != TypeKind::Float))
         return nir_num_intrinsics;
-    const auto scalar = vector ? mod.types[result.elem_type].kind : result.kind;
-    if ((scalar != TypeKind::Half && scalar != TypeKind::Float) ||
-        (ref.scalar != TypeKind::Void && scalar != ref.scalar))
-        return nir_num_intrinsics;
-    const auto suffix = scalar == TypeKind::Half ? fp16[count - 1] : fp32[count - 1];
+    const auto suffix = ref.scalar == TypeKind::Half ? fp16[count - 1] : fp32[count - 1];
     if (!name.ends_with(suffix))
         return nir_num_intrinsics;
     name.remove_suffix(suffix.size());
@@ -1147,14 +1143,19 @@ bool AirToNirConverter::lower_graphics_call(const AirInst &inst, const std::stri
             sp = nir_load_sample_pos(&b);
         }
         const unsigned dst_bits = scalar_bit_size(mod, inst.type_id);
-        if (dst_bits != 32u) {
-            sp = nir_f2fN(&b, sp, dst_bits);
-        }
+        sp = convert_float_width(sp, dst_bits);
         bind_val(inst.result_val, resize_vec(&b, sp, value_num_components(mod, inst.type_id)));
         return true;
     }
     if (cname.starts_with("air.interpolate_")) {
-        const auto it = inst.operands.size() >= 2 ? stage_in_vars.find(inst.operands[1]) : stage_in_vars.end();
+        uint32_t input = inst.operands.size() >= 2 ? inst.operands[1] : kInvalidId;
+        const auto def = def_inst_map.find(input);
+        if (!stage_in_vars.count(input) &&
+            def != def_inst_map.end() &&
+            def->second->op == InstOp::Load &&
+            !def->second->operands.empty())
+            input = def->second->operands.front();
+        const auto it = stage_in_vars.find(input);
         const auto op = ep.stage == NVAIR_STAGE_FRAGMENT && it != stage_in_vars.end()
                             ? interpolation_op(inst, cname, it->second)
                             : nir_num_intrinsics;
@@ -1192,22 +1193,19 @@ bool AirToNirConverter::lower_graphics_call(const AirInst &inst, const std::stri
         nir_def_init(&ld->instr, &ld->def, dst_comps, 32);
         nir_builder_instr_insert(&b, &ld->instr);
         nir->info.inputs_read |= BITFIELD64_BIT(iv->data.location);
-        nir_def *res = &ld->def;
-        if (dst_bits != 32u) {
-            res = nir_f2fN(&b, res, dst_bits);
-        }
-        bind_val(inst.result_val, res);
+        bind_val(inst.result_val, convert_float_width(&ld->def, dst_bits));
         return true;
     }
 
     auto emit_mesh_store =
         [&](bool is_per_prim, int slot, uint32_t component, nir_def *vtx_or_prim, nir_def *val, nir_alu_type src_type) {
             nir_def *sv = val;
-            if (sv->bit_size == 1) {
-                sv = nir_b2i32(&b, sv);
-            } else if (sv->bit_size == 64) {
-                sv = nir_bitcast_vector(&b, sv, 32);
-            }
+            const unsigned bits = nir_alu_type_get_type_size(src_type);
+            if (sv->bit_size < bits)
+                sv = src_type == nir_type_float32 ? convert_float_width(sv, bits)
+                                                  : coerce_bits(&b, sv, bits, src_type == nir_type_int32);
+            else if (sv->bit_size > bits)
+                sv = nir_bitcast_vector(&b, sv, bits);
             const nir_intrinsic_op op =
                 is_per_prim ? nir_intrinsic_store_per_primitive_output : nir_intrinsic_store_per_vertex_output;
             nir_intrinsic_instr *st = nir_intrinsic_instr_create(nir, op);
@@ -1276,50 +1274,32 @@ bool AirToNirConverter::lower_graphics_call(const AirInst &inst, const std::stri
         }
         return true;
     }
-    if (cname.find("air.set_vertex_data_mesh") == 0 && inst.operands.size() >= 5) {
+    const bool primitive_data = cname.starts_with("air.set_primitive_data_mesh");
+    if ((primitive_data || cname.starts_with("air.set_vertex_data_mesh")) && inst.operands.size() >= 5) {
         const AirValue *av_idx = get_value(mod, &fn, inst.operands[2]);
         const uint32_t aidx =
             (av_idx && av_idx->kind == ValueKind::ConstInt) ? static_cast<uint32_t>(av_idx->int_val) : 0u;
-        uint32_t uloc = aidx;
-        for (const auto &od : ep.mesh_vertex_outs) {
+        const AirOutDesc *output = nullptr;
+        for (const auto &od : primitive_data ? ep.mesh_prim_outs : ep.mesh_vertex_outs) {
             if (od.semantic == OutSemantic::UserOutput && od.index == aidx) {
-                uloc = od.user_loc;
+                output = &od;
                 break;
             }
         }
-        const AirValue *val_v = get_value(mod, &fn, inst.operands[4]);
-        const bool is_f = (val_v && is_float_type(mod, val_v->type_id)) ||
-                          cname.find("f32") != std::string::npos ||
-                          cname.find("f16") != std::string::npos;
-        emit_mesh_store(false,
-                        VARYING_SLOT_VAR0 + static_cast<int>(uloc),
-                        0,
-                        arg(2),
-                        arg(3),
-                        is_f ? nir_type_float32 : nir_type_uint32);
-        return true;
-    }
-    if (cname.find("air.set_primitive_data_mesh") == 0 && inst.operands.size() >= 5) {
-        const AirValue *av_idx = get_value(mod, &fn, inst.operands[2]);
-        const uint32_t aidx =
-            (av_idx && av_idx->kind == ValueKind::ConstInt) ? static_cast<uint32_t>(av_idx->int_val) : 0u;
-        uint32_t uloc = aidx;
-        for (const auto &od : ep.mesh_prim_outs) {
-            if (od.semantic == OutSemantic::UserOutput && od.index == aidx) {
-                uloc = od.user_loc;
-                break;
-            }
+        const AirValue *val = get_value(mod, &fn, inst.operands[4]);
+        if (!val || val->type_id >= mod.types.size()) {
+            err = "missing mesh output type";
+            fatal_status = NVAIR_ERR_UNSUPPORTED_IR;
+            return true;
         }
-        const AirValue *val_v = get_value(mod, &fn, inst.operands[4]);
-        const bool is_f = (val_v && is_float_type(mod, val_v->type_id)) ||
-                          cname.find("f32") != std::string::npos ||
-                          cname.find("f16") != std::string::npos;
-        emit_mesh_store(true,
-                        VARYING_SLOT_VAR0 + static_cast<int>(uloc),
+        const auto *storage = stage_io_storage(air_type_to_glsl(mod, val->type_id), output);
+        const auto type = glsl_type_is_64bit(storage) ? nir_type_uint32 : nir_get_nir_type_for_glsl_type(storage);
+        emit_mesh_store(primitive_data,
+                        VARYING_SLOT_VAR0 + static_cast<int>(output ? output->user_loc : aidx),
                         0,
                         arg(2),
                         arg(3),
-                        is_f ? nir_type_float32 : nir_type_uint32);
+                        type);
         return true;
     }
     if (cname.find("air.set_render_target_array_index_mesh") == 0 && inst.operands.size() >= 4) {

@@ -6,6 +6,8 @@
 //
 
 #include "nvair_internal.hpp"
+#include "../../nv_device_profile.h"
+#include "compiler/shader_enums.h"
 
 #include <algorithm>
 #include <atomic>
@@ -33,7 +35,6 @@
 
 namespace nvair {
 
-static constexpr uint32_t kMaxSectionBytes = 64u * 1024u * 1024u;
 static constexpr uint32_t kCacheMagic = 0x4E565343u;
 static constexpr uint32_t kLegacyCacheFormatVersion = 37u;
 static constexpr uint32_t kPreMatrixCacheVersion = 42u;
@@ -241,6 +242,128 @@ struct DiskHeader {
     NVAirReflection reflection;
 };
 
+static bool valid_stage_io(NVAirStage stage, const NVAirStageIO &io) {
+    const auto slot = io.semantic_slot;
+    if (io.user_location >= MAX_VARYING)
+        return false;
+    if (!io.is_output) {
+        if (stage == NVAIR_STAGE_VERTEX)
+            return slot == VERT_ATTRIB_GENERIC0 + io.user_location;
+        return stage == NVAIR_STAGE_FRAGMENT && slot == VARYING_SLOT_VAR0 + io.user_location;
+    }
+    if (stage == NVAIR_STAGE_FRAGMENT)
+        return slot == FRAG_RESULT_DEPTH ||
+               slot == FRAG_RESULT_SAMPLE_MASK ||
+               (slot >= FRAG_RESULT_DATA0 && slot < FRAG_RESULT_DATA0 + NVAIR_MAX_COLOR_TARGETS);
+    if (stage == NVAIR_STAGE_VERTEX && (slot == VARYING_SLOT_POS ||
+                                        slot == VARYING_SLOT_PSIZ ||
+                                        slot == VARYING_SLOT_LAYER ||
+                                        slot == VARYING_SLOT_VIEWPORT ||
+                                        slot == VARYING_SLOT_CLIP_DIST0 ||
+                                        slot == VARYING_SLOT_CLIP_DIST1))
+        return true;
+    return (stage == NVAIR_STAGE_VERTEX || stage == NVAIR_STAGE_MESH) && slot == VARYING_SLOT_VAR0 + io.user_location;
+}
+
+static bool valid_cache_header(const DiskHeader &hdr, bool disk, size_t bytes, const uint8_t *key) {
+    const bool version = disk ? hdr.version == kDiskCacheVersion
+                              : hdr.version == kCacheFormatVersion ||
+                                    hdr.version == kMatrixCacheVersion ||
+                                    hdr.version == kPreMatrixCacheVersion ||
+                                    hdr.version == kLegacyCacheFormatVersion;
+    constexpr size_t instructionBytes = sizeof(uint32_t[4]);
+    const auto *profile = nv_gpu_profile(hdr.sm);
+    const auto &r = hdr.reflection;
+    if (!version ||
+        hdr.magic != kCacheMagic ||
+        (key && std::memcmp(hdr.key, key, sizeof(hdr.key))) ||
+        !profile ||
+        hdr.stage > NVAIR_STAGE_OBJECT ||
+        r.stage != hdr.stage ||
+        !hdr.code_size ||
+        hdr.code_size % instructionBytes ||
+        hdr.code_size / instructionBytes != hdr.num_instrs ||
+        hdr.code_size > kMaxSectionBytes ||
+        hdr.rodata_size > kMaxSectionBytes ||
+        hdr.asm_size > kMaxSectionBytes ||
+        bytes != sizeof(hdr) + hdr.code_size + hdr.rodata_size + hdr.asm_size ||
+        (hdr.version >= kMatrixCacheVersion && hdr.matrix_usage > NVAIR_MATRIX_UNKNOWN) ||
+        (hdr.version >= kCacheFormatVersion &&
+         (r.max_threads_per_threadgroup > NVAIR_MAX_WORKGROUP_THREADS || hdr.prefer_unsplit_single_warp > 1)) ||
+        r.num_stage_ios > NVAIR_MAX_STAGE_IOS ||
+        r.num_bindings > NVAIR_MAX_BINDINGS ||
+        r.num_hw_cbufs > NV_MAX_HW_CBUFS ||
+        r.num_inline_samplers > NV_ROOT_CBUF_MAX_INLINE_SAMPLERS ||
+        !std::memchr(r.entry_name, 0, sizeof(r.entry_name)))
+        return false;
+    const auto &local = hdr.local_size;
+    const bool compute = hdr.stage == NVAIR_STAGE_COMPUTE;
+    const bool mesh = hdr.stage == NVAIR_STAGE_MESH || hdr.stage == NVAIR_STAGE_OBJECT;
+    const uint32_t sharedLimit = std::min<uint32_t>(UINT16_MAX, profile->limits.shared_kib * 1024u);
+    if (hdr.slm_size > nv_max_slm_per_lane(profile->classes.compute) ||
+        hdr.smem_size > ((compute || mesh) ? sharedLimit : 0u) ||
+        hdr.smem_scratch_per_thread % sizeof(uint32_t) ||
+        hdr.smem_scratch_per_thread > (compute ? hdr.smem_size / NVAIR_WARP_SIZE : 0u) ||
+        hdr.task_payload_smem_size % NVAIR_PAYLOAD_ALIGNMENT ||
+        hdr.task_payload_smem_size > (hdr.stage == NVAIR_STAGE_OBJECT ? hdr.smem_size : 0u))
+        return false;
+    if ((compute || mesh) && !nvair_workgroup_threads(local[0], local[1], local[2]))
+        return false;
+    if (mesh && (local[0] > NVAIR_WARP_SIZE || local[1] != 1 || local[2] != 1))
+        return false;
+    const auto &wg = r.workgroup_size;
+    if (r.has_fixed_workgroup_size &&
+        (!nvair_workgroup_threads(wg[0], wg[1], wg[2]) ||
+         (hdr.version >= kCacheFormatVersion && !nvair_workgroup_fits(&r, wg[0], wg[1], wg[2]))))
+        return false;
+    for (uint32_t i = 0; i < r.num_bindings; ++i) {
+        const auto &b = r.bindings[i];
+        uint32_t limit;
+        switch (b.kind) {
+        case NVAIR_BINDING_BUFFER:
+        case NVAIR_BINDING_INDIRECT_BUFFER:
+        case NVAIR_BINDING_VISIBLE_FUNCTION_TABLE:
+            limit = NV_ROOT_CBUF_MAX_BUFFERS;
+            break;
+        case NVAIR_BINDING_THREADGROUP:
+            limit = NV_ROOT_CBUF_MAX_TG_BUFFERS;
+            break;
+        case NVAIR_BINDING_TEXTURE:
+            limit = NV_ROOT_CBUF_MAX_TEXTURES;
+            break;
+        case NVAIR_BINDING_SAMPLER:
+            limit = NV_ROOT_CBUF_MAX_SAMPLERS;
+            break;
+        case NVAIR_BINDING_OBJECT_PAYLOAD:
+            limit = 1;
+            break;
+        default:
+            return false;
+        }
+        if (b.slot >= limit ||
+            !b.array_size ||
+            b.array_size > limit - b.slot ||
+            b.access < NVAIR_ACCESS_READ ||
+            b.access > NVAIR_ACCESS_SAMPLE ||
+            !std::memchr(b.name, 0, sizeof(b.name)))
+            return false;
+    }
+    for (uint32_t i = 0; i < r.num_stage_ios; ++i) {
+        const auto &io = r.stage_ios[i];
+        if (!valid_stage_io(r.stage, io) ||
+            !io.components ||
+            io.components > 4 ||
+            io.interp > NVAIR_INTERP_FLAT ||
+            !std::memchr(io.name, 0, sizeof(io.name)) ||
+            !std::memchr(io.attr_name, 0, sizeof(io.attr_name)))
+            return false;
+    }
+    for (uint32_t i = 0; i < r.num_hw_cbufs; ++i)
+        if (r.hw_cbuf_slots[i] >= NV_ROOT_CBUF_MAX_BUFFERS || r.hw_cbuf_max_bytes[i] > NV_HW_CBUF_MAX_BYTES)
+            return false;
+    return true;
+}
+
 static void pack_disk_header(const uint8_t key[32], const CacheRecord &rec, DiskHeader &hdr) {
     std::memset(&hdr, 0, sizeof(hdr));
     hdr.magic = kCacheMagic;
@@ -402,6 +525,38 @@ void apply_cache_record(const CacheRecord &rec, NVAirShaderResult &out_res) {
     out_res.reflection = rec.reflection;
 }
 
+bool valid_function_constants(const NVAirFunctionConstant *constants, uint32_t count) {
+    if (!constants && count)
+        return false;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (!constants[i].byte_size || constants[i].byte_size > sizeof(constants[i].data))
+            return false;
+    }
+    return true;
+}
+
+NVAirStatus select_library_function(
+    const uint8_t *&data, size_t &size, const char *name, NVAirStage &stage, std::string &err) {
+    if (!data || size < 4)
+        return NVAIR_ERR_INVALID_ARG;
+    if (std::memcmp(data, "MTLB", 4))
+        return NVAIR_OK;
+    std::vector<MetallibSlice> slices;
+    auto status = parse_metallib_container(data, size, slices, err);
+    if (status != NVAIR_OK)
+        return status;
+    for (const auto &slice : slices) {
+        if (name && *name && std::strcmp(slice.entry.name, name))
+            continue;
+        data = slice.bitcode_ptr;
+        size = slice.bitcode_size;
+        stage = slice.entry.stage;
+        return NVAIR_OK;
+    }
+    err = "Metallib function not found";
+    return NVAIR_ERR_ENTRY_NOT_FOUND;
+}
+
 void compute_compile_cache_key(uint8_t sm,
                                uint16_t chipset,
                                const uint8_t *bitcode,
@@ -451,7 +606,7 @@ void compute_compile_cache_key(uint8_t sm,
             }
             for (uint32_t fi = 0u; fi < count; ++fi) {
                 const NVAirFunctionConstant &fc = fcs[fi];
-                const uint32_t sz = std::min<uint32_t>(fc.byte_size, sizeof(fc.data));
+                const uint32_t sz = fc.byte_size;
                 sha256_update(ctx, &fc.index, sizeof(fc.index));
                 sha256_update(ctx, &sz, sizeof(sz));
                 if (sz > 0u) {
@@ -523,21 +678,9 @@ bool cache_load_record(const char *cache_dir, const uint8_t key[32], CacheRecord
     if (!in.read(reinterpret_cast<char *>(&hdr), sizeof(hdr))) {
         return false;
     }
-    if (hdr.magic != kCacheMagic || hdr.version != kDiskCacheVersion) {
+    in.seekg(0, std::ios::end);
+    if (!in || !valid_cache_header(hdr, true, in.tellg(), key) || !in.seekg(sizeof(hdr)))
         return false;
-    }
-    if (std::memcmp(hdr.key, key, 32) != 0) {
-        return false;
-    }
-    if ((hdr.version >= kMatrixCacheVersion && hdr.matrix_usage > NVAIR_MATRIX_UNKNOWN) ||
-        (hdr.version >= kCacheFormatVersion &&
-         hdr.reflection.max_threads_per_threadgroup > NVAIR_MAX_WORKGROUP_THREADS) ||
-        hdr.code_size == 0 ||
-        hdr.code_size > kMaxSectionBytes ||
-        hdr.rodata_size > kMaxSectionBytes ||
-        hdr.asm_size > kMaxSectionBytes) {
-        return false;
-    }
 
     unpack_disk_header(hdr, out_rec);
 
@@ -579,6 +722,8 @@ bool cache_store_record(const char *cache_dir, const uint8_t key[32], const Cach
     pack_disk_header(key, rec, hdr);
     // Disk entries and archive keys share the codegen revision. Archive blobs use a separate format version.
     hdr.version = kDiskCacheVersion;
+    if (!valid_cache_header(hdr, true, sizeof(hdr) + rec.code.size() + rec.rodata.size() + rec.asm_str.size(), key))
+        return false;
 
     {
         std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
@@ -613,18 +758,14 @@ bool cache_store_record(const char *cache_dir, const uint8_t key[32], const Cach
 }
 
 bool cache_serialize_record(const uint8_t key[32], const CacheRecord &rec, std::vector<uint8_t> &out_blob) {
-    if (!key ||
-        rec.code.empty() ||
-        rec.code.size() > kMaxSectionBytes ||
-        rec.rodata.size() > kMaxSectionBytes ||
-        rec.asm_str.size() > kMaxSectionBytes) {
+    if (!key)
         return false;
-    }
-
     DiskHeader hdr {};
     pack_disk_header(key, rec, hdr);
-
-    out_blob.resize(sizeof(hdr) + rec.code.size() + rec.rodata.size() + rec.asm_str.size());
+    const size_t size = sizeof(hdr) + rec.code.size() + rec.rodata.size() + rec.asm_str.size();
+    if (!valid_cache_header(hdr, false, size, key))
+        return false;
+    out_blob.resize(size);
     uint8_t *dst = out_blob.data();
     std::memcpy(dst, &hdr, sizeof(hdr));
     dst += sizeof(hdr);
@@ -648,31 +789,8 @@ bool cache_deserialize_record(
     const auto *src = static_cast<const uint8_t *>(data);
     DiskHeader hdr {};
     std::memcpy(&hdr, src, sizeof(hdr));
-    if (hdr.magic != kCacheMagic || (hdr.version != kCacheFormatVersion &&
-                                     hdr.version != kMatrixCacheVersion &&
-                                     hdr.version != kPreMatrixCacheVersion &&
-                                     hdr.version != kLegacyCacheFormatVersion)) {
+    if (!valid_cache_header(hdr, false, size, expected_key))
         return false;
-    }
-    if (expected_key && std::memcmp(hdr.key, expected_key, 32) != 0) {
-        return false;
-    }
-    if ((hdr.version >= kMatrixCacheVersion && hdr.matrix_usage > NVAIR_MATRIX_UNKNOWN) ||
-        (hdr.version >= kCacheFormatVersion &&
-         hdr.reflection.max_threads_per_threadgroup > NVAIR_MAX_WORKGROUP_THREADS) ||
-        hdr.code_size == 0 ||
-        hdr.code_size > kMaxSectionBytes ||
-        hdr.rodata_size > kMaxSectionBytes ||
-        hdr.asm_size > kMaxSectionBytes) {
-        return false;
-    }
-    const size_t need = sizeof(hdr) +
-                        static_cast<size_t>(hdr.code_size) +
-                        static_cast<size_t>(hdr.rodata_size) +
-                        static_cast<size_t>(hdr.asm_size);
-    if (size < need) {
-        return false;
-    }
 
     if (out_key) {
         std::memcpy(out_key, hdr.key, 32);
@@ -707,36 +825,13 @@ extern "C" void nvair_sha256(const void *data, size_t size, uint8_t out_hash[32]
     nvair::sha256_final(ctx, out_hash);
 }
 
-extern "C" uint64_t nvair_visible_function_id(const char *name,
-                                              const void *bitcode,
-                                              size_t bitcode_size,
-                                              const NVAirFunctionConstant *fconsts,
-                                              uint32_t num_fconsts) {
+uint64_t nvair::hash_visible_function(
+    const char *name, const uint8_t *bc, size_t bc_sz, const NVAirFunctionConstant *fconsts, uint32_t num_fconsts) {
     nvair::Sha256Ctx ctx;
     nvair::sha256_init(ctx);
     const char *n = name ? name : "";
     nvair::sha256_update(ctx, n, std::strlen(n) + 1);
 
-    // Hash the bitcode slice so identically named functions specialized by the frontend stay distinct.
-    const auto *bc = static_cast<const uint8_t *>(bitcode);
-    size_t bc_sz = bitcode_size;
-    std::vector<nvair::MetallibSlice> slices;
-    if (bc && bc_sz >= 4 && std::memcmp(bc, "MTLB", 4) == 0) {
-        std::string err;
-        if (nvair::parse_metallib_container(bc, bc_sz, slices, err) == NVAIR_OK && !slices.empty()) {
-            const nvair::MetallibSlice *picked = &slices[0];
-            if (n[0] != '\0') {
-                for (const auto &sl : slices) {
-                    if (std::strcmp(sl.entry.name, n) == 0) {
-                        picked = &sl;
-                        break;
-                    }
-                }
-            }
-            bc = picked->bitcode_ptr;
-            bc_sz = picked->bitcode_size;
-        }
-    }
     const uint64_t bc_len64 = static_cast<uint64_t>(bc_sz);
     nvair::sha256_update(ctx, &bc_len64, sizeof(bc_len64));
     if (bc && bc_sz > 0) {
@@ -752,7 +847,7 @@ extern "C" uint64_t nvair_visible_function_id(const char *name,
             order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return fconsts[a].index < fconsts[b].index; });
         for (uint32_t idx : order) {
             const NVAirFunctionConstant &fc = fconsts[idx];
-            const uint32_t sz = std::min<uint32_t>(fc.byte_size, sizeof(fc.data));
+            const uint32_t sz = fc.byte_size;
             nvair::sha256_update(ctx, &fc.index, sizeof(fc.index));
             nvair::sha256_update(ctx, &sz, sizeof(sz));
             if (sz > 0) {
@@ -774,11 +869,9 @@ extern "C" uint64_t nvair_visible_function_id(const char *name,
 extern "C" uint8_t nvair_blob_matrix_usage(const void *data, size_t size) {
     if (!data || size < sizeof(nvair::DiskHeader))
         return NVAIR_MATRIX_UNKNOWN;
-    const auto *bytes = static_cast<const uint8_t *>(data);
-    uint32_t magic, version;
-    std::memcpy(&magic, bytes + offsetof(nvair::DiskHeader, magic), sizeof(magic));
-    std::memcpy(&version, bytes + offsetof(nvair::DiskHeader, version), sizeof(version));
-    if (magic != nvair::kCacheMagic || (version != nvair::kCacheFormatVersion && version != nvair::kMatrixCacheVersion))
+    nvair::DiskHeader hdr {};
+    std::memcpy(&hdr, data, sizeof(hdr));
+    if (!nvair::valid_cache_header(hdr, false, size, nullptr) || hdr.version < nvair::kMatrixCacheVersion)
         return NVAIR_MATRIX_UNKNOWN;
-    return bytes[offsetof(nvair::DiskHeader, matrix_usage)];
+    return hdr.matrix_usage;
 }

@@ -12,8 +12,10 @@
 #include "clcb97.h"
 #include "clcb97tex.h"
 #include "drf.h"
+#include <algorithm>
 #include <cstring>
 
+extern "C" size_t IOSurfaceGetSizeOfPlane(IOSurfaceRef surface, size_t plane) __attribute__((weak_import));
 extern "C" Boolean IOSurfaceIsDisplayable(IOSurfaceRef surface) __attribute__((weak_import));
 extern "C" size_t IOSurfaceGetOffsetOfPlane(IOSurfaceRef surface, size_t plane) __attribute__((weak_import));
 
@@ -64,6 +66,58 @@ static NVMTLTextureDim toHwTexDim(MTLTextureType type) {
         return NVMTL_TEX_DIM_3D;
     default:
         return NVMTL_TEX_DIM_2D;
+    }
+}
+
+static bool textureRangeFits(NSRange range, NSUInteger limit) {
+    return range.length && range.location < limit && range.length <= limit - range.location;
+}
+
+static bool validTextureViewGeometry(const NVMTLTextureLayout &layout,
+                                     MTLTextureType type,
+                                     NSRange levels,
+                                     NSRange slices) {
+    if (!textureRangeFits(levels, layout.mip_levels) ||
+        layout.mip_levels > NVMTL_MAX_MIP_LEVELS ||
+        !layout.width ||
+        !layout.height ||
+        !layout.depth ||
+        !layout.sample_count)
+        return false;
+    const bool multisample = type == MTLTextureType2DMultisample || type == MTLTextureType2DMultisampleArray;
+    if (multisample != (layout.sample_count > 1) || (multisample && layout.mip_levels != 1))
+        return false;
+
+    // A sliced volume addresses the depth of one mip, independently of the array length.
+    if (layout.dim == NVMTL_TEX_DIM_3D && (type == MTLTextureType2D || type == MTLTextureType2DArray)) {
+        const uint32_t depth = std::max(1u, layout.depth >> levels.location);
+        return levels.length == 1 &&
+               !layout.levels[levels.location].z_log2 &&
+               (type == MTLTextureType2DArray || slices.length == 1) &&
+               textureRangeFits(slices, depth);
+    }
+    if (toHwTexDim(type) != layout.dim || !textureRangeFits(slices, layout.array_len))
+        return false;
+    switch (type) {
+    case MTLTextureTypeTextureBuffer:
+        return layout.is_linear && layout.mip_levels == 1 && layout.array_len == 1;
+    case MTLTextureType1D:
+    case MTLTextureType2D:
+    case MTLTextureType2DMultisample:
+        return slices.length == 1;
+    case MTLTextureType1DArray:
+    case MTLTextureType2DArray:
+    case MTLTextureType2DMultisampleArray:
+        return true;
+    case MTLTextureType3D:
+        return layout.array_len == 1;
+    case MTLTextureTypeCube:
+    case MTLTextureTypeCubeArray:
+        return !layout.is_linear &&
+               std::max(1u, layout.width >> levels.location) == std::max(1u, layout.height >> levels.location) &&
+               (type == MTLTextureTypeCube ? slices.length == NVMTL_CUBE_FACES : slices.length % NVMTL_CUBE_FACES == 0);
+    default:
+        return false;
     }
 }
 
@@ -516,8 +570,67 @@ static bool matchesSurfaceFormat(OSType fourCC, MTLPixelFormat format) {
     }
 }
 
-static bool supportsLockedSurfaceAccess(
-    IOSurfaceRef surface, NSUInteger plane, MTLTextureDescriptor *desc, size_t rowPitch, size_t elementBytes) {
+static bool validSurfacePlane(IOSurfaceRef surface, size_t plane, const NVMTLTextureDesc &td, size_t bpp) {
+    const bool planar = IOSurfaceGetPlaneCount(surface) != 0;
+    if ((planar && (!IOSurfaceGetOffsetOfPlane || !IOSurfaceGetSizeOfPlane)) ||
+        !bpp ||
+        IOSurfaceGetElementWidthOfPlane(surface, plane) != 1 ||
+        IOSurfaceGetElementHeightOfPlane(surface, plane) != 1 ||
+        IOSurfaceGetBytesPerElementOfPlane(surface, plane) != bpp)
+        return false;
+    const size_t width = IOSurfaceGetWidthOfPlane(surface, plane);
+    const size_t height = IOSurfaceGetHeightOfPlane(surface, plane);
+    const size_t pitch = td.explicit_row_stride_bytes;
+    const size_t alloc = IOSurfaceGetAllocSize(surface);
+    const size_t offset = planar ? IOSurfaceGetOffsetOfPlane(surface, plane) : 0;
+    const size_t size = planar ? IOSurfaceGetSizeOfPlane(surface, plane) : alloc;
+    return td.width <= width &&
+           td.height <= height &&
+           pitch &&
+           pitch == IOSurfaceGetBytesPerRowOfPlane(surface, plane) &&
+           width <= pitch / bpp &&
+           offset <= alloc &&
+           size <= alloc - offset &&
+           height <= size / pitch;
+}
+
+static bool resolveSurfaceLayout(const NVMTLDeviceInfo *dev,
+                                 NVMTLTextureDesc td,
+                                 size_t planeCount,
+                                 uint32_t bpp,
+                                 const NVResourceInfoReturn *info,
+                                 NVMTLTextureLayout &layout) {
+    // Multi-plane surfaces are excluded from the kernel's tiled device cache.
+    if (!info)
+        return planeCount > 1u;
+    if (info->magic != kNVResInfoMagic)
+        return false;
+    if (!(info->flags & kNVResInfoFlagBlockLinear))
+        return !(info->flags & (kNVResInfoFlagVram | kNVResInfoFlagCompressed));
+    if (planeCount > 1u ||
+        !(info->flags & kNVResInfoFlagVram) ||
+        !bpp ||
+        td.width != info->reserved[kNVSurfaceWidth] ||
+        td.height != info->reserved[kNVSurfaceHeight] ||
+        td.explicit_row_stride_bytes != info->reserved[kNVSurfaceLinearPitch])
+        return false;
+
+    td.linear = false;
+    td.explicit_row_stride_bytes = 0u;
+    if (!nvmtl_texture_layout_init(dev, &td, &layout) || layout.is_linear)
+        return false;
+    const auto &level = layout.levels[0];
+    NVSurfaceGeometry geometry {};
+    memcpy(&geometry, &info->reserved[kNVSurfaceGeometry], sizeof(geometry));
+    return info->reserved[kNVSurfaceTilePitch] == level.row_stride_bytes &&
+           geometry.yLog2 == level.y_log2 &&
+           geometry.zLog2 == level.z_log2 &&
+           geometry.gobKind == nvmtl_texture_level_bw_gob_kind(&layout, 0u) &&
+           geometry.bytesPerPixel == bpp &&
+           pageAlign4K(layout.size_bytes) <= info->sizeBytes;
+}
+
+static bool supportsLockedSurfaceAccess(IOSurfaceRef surface, NSUInteger plane, MTLTextureDescriptor *desc) {
     if (plane != 0 ||
         IOSurfaceGetPlaneCount(surface) != 0 ||
         !IOSurfaceIsDisplayable ||
@@ -533,15 +646,8 @@ static bool supportsLockedSurfaceAccess(
            desc.arrayLength == 1 &&
            desc.sampleCount == 1 &&
            desc.depth == 1 &&
-           elementBytes != 0 &&
-           IOSurfaceGetBytesPerElement(surface) == elementBytes &&
-           IOSurfaceGetElementWidth(surface) == 1 &&
-           IOSurfaceGetElementHeight(surface) == 1 &&
            desc.width == IOSurfaceGetWidth(surface) &&
-           desc.height == IOSurfaceGetHeight(surface) &&
-           rowPitch != 0 &&
-           desc.width <= rowPitch / elementBytes &&
-           desc.height <= IOSurfaceGetAllocSize(surface) / rowPitch;
+           desc.height == IOSurfaceGetHeight(surface);
 }
 
 static bool validLinearRegion(const NVMTLTextureLayout &layout,
@@ -853,7 +959,9 @@ static MTLTextureSwizzleChannels composeSwizzleChannels(MTLTextureSwizzleChannel
                    sliceCount:(uint32_t)sliceCount
                       swizzle:(MTLTextureSwizzleChannels)swizzle {
     NVMTLFormatInfo format {};
-    if (!nvmtl_format_lookup_for_device(device.hwInfo, fmt, &format) ||
+    if (!validTextureViewGeometry(
+            _layout, texType, NSMakeRange(baseLevel, numLevels), NSMakeRange(baseSlice, sliceCount)) ||
+        !nvmtl_format_lookup_for_device(device.hwInfo, fmt, &format) ||
         !nvmtl_texture_view_compatible(&_layout, &format))
         return false;
     _ticPixelFormat = fmt;
@@ -873,7 +981,7 @@ static MTLTextureSwizzleChannels composeSwizzleChannels(MTLTextureSwizzleChannel
     NVMTLTicDesc tic {};
     if (texType == MTLTextureTypeTextureBuffer || (_layout.is_linear && texType == MTLTextureType1D)) {
         if ([self packBufferTic:&tic device:device address:_baseGpuVa]) {
-            _ticSlot = [device allocTicSlotWithDescriptor:&tic];
+            _ticSlot = [device allocTicSlotWithDescriptor:&tic cubeFaces:nullptr];
         }
         return _ticSlot || !shaderAccess;
     }
@@ -897,7 +1005,16 @@ static MTLTextureSwizzleChannels composeSwizzleChannels(MTLTextureSwizzleChannel
     view.min_lod_clamp = 0.0f;
 
     if (nvmtl_texture_pack_tic(device.hwInfo, &_layout, &view, _baseGpuVa, &tic)) {
-        _ticSlot = [device allocTicSlotWithDescriptor:&tic];
+        const bool cube = view.view_type == NVMTL_VIEW_CUBE || view.view_type == NVMTL_VIEW_CUBE_ARRAY;
+        NVMTLTicDesc faces {};
+        if (cube) {
+            view.view_type = NVMTL_VIEW_2D_ARRAY;
+            if (!nvmtl_texture_pack_tic(device.hwInfo, &_layout, &view, _baseGpuVa, &faces))
+                return !shaderAccess;
+        }
+        _ticSlot = [device allocTicSlotWithDescriptor:&tic cubeFaces:cube ? &faces : nullptr];
+        if (cube && _ticSlot)
+            _storageTicSlot = _ticSlot + NV_TEXTURE_CUBE_FACE_TIC_OFFSET;
     }
     if (!_ticSlot)
         return !shaderAccess;
@@ -910,7 +1027,7 @@ static MTLTextureSwizzleChannels composeSwizzleChannels(MTLTextureSwizzleChannel
         // Unknown usage includes read-only formats that NIL cannot expose as storage.
         if (!nvmtl_texture_pack_tic(device.hwInfo, &_layout, &stView, _baseGpuVa, &stTic))
             return !writable;
-        _storageTicSlot = [device allocTicSlotWithDescriptor:&stTic];
+        _storageTicSlot = [device allocTicSlotWithDescriptor:&stTic cubeFaces:nullptr];
         return _storageTicSlot != 0u;
     }
     return true;
@@ -950,11 +1067,15 @@ static MTLTextureSwizzleChannels composeSwizzleChannels(MTLTextureSwizzleChannel
     if (nvmtl_texture_pack_tic(device.hwInfo, &_layout, &view, [self textureGpuVa], &tic)) {
         [device updateTicSlot:_ticSlot descriptor:&tic];
     }
-    if (_storageTicSlot != 0u && _layout.sample_count > 1u && _layout.dim == NVMTL_TEX_DIM_2D) {
+    if (_storageTicSlot != 0u) {
         NVMTLTextureViewDesc stView = view;
-        stView.storage_access = true;
-        stView.base_level = 0u;
-        stView.num_levels = 1u;
+        if (view.view_type == NVMTL_VIEW_CUBE || view.view_type == NVMTL_VIEW_CUBE_ARRAY) {
+            stView.view_type = NVMTL_VIEW_2D_ARRAY;
+        } else {
+            stView.storage_access = true;
+            stView.base_level = 0u;
+            stView.num_levels = 1u;
+        }
         NVMTLTicDesc stTic {};
         if (nvmtl_texture_pack_tic(device.hwInfo, &_layout, &stView, [self textureGpuVa], &stTic)) {
             [device updateTicSlot:_storageTicSlot descriptor:&stTic];
@@ -1046,8 +1167,9 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
     td.width = static_cast<uint32_t>(descriptor.width);
     td.height = static_cast<uint32_t>(descriptor.height ? descriptor.height : 1u);
     td.depth = static_cast<uint32_t>(descriptor.depth ? descriptor.depth : 1u);
-    uint32_t faces =
-        (descriptor.textureType == MTLTextureTypeCube || descriptor.textureType == MTLTextureTypeCubeArray) ? 6u : 1u;
+    uint32_t faces = (descriptor.textureType == MTLTextureTypeCube || descriptor.textureType == MTLTextureTypeCubeArray)
+                         ? NVMTL_CUBE_FACES
+                         : 1u;
     td.array_len = static_cast<uint32_t>((descriptor.arrayLength ? descriptor.arrayLength : 1u) * faces);
     td.mip_levels = static_cast<uint32_t>(descriptor.mipmapLevelCount ? descriptor.mipmapLevelCount : 1u);
     td.sample_count = static_cast<uint32_t>(descriptor.sampleCount ? descriptor.sampleCount : 1u);
@@ -1238,8 +1360,9 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
     td.width = static_cast<uint32_t>(descriptor.width);
     td.height = static_cast<uint32_t>(descriptor.height ? descriptor.height : 1u);
     td.depth = static_cast<uint32_t>(descriptor.depth ? descriptor.depth : 1u);
-    uint32_t faces =
-        (descriptor.textureType == MTLTextureTypeCube || descriptor.textureType == MTLTextureTypeCubeArray) ? 6u : 1u;
+    uint32_t faces = (descriptor.textureType == MTLTextureTypeCube || descriptor.textureType == MTLTextureTypeCubeArray)
+                         ? NVMTL_CUBE_FACES
+                         : 1u;
     td.array_len = static_cast<uint32_t>((descriptor.arrayLength ? descriptor.arrayLength : 1u) * faces);
     td.mip_levels = static_cast<uint32_t>(descriptor.mipmapLevelCount ? descriptor.mipmapLevelCount : 1u);
     td.sample_count = static_cast<uint32_t>(descriptor.sampleCount ? descriptor.sampleCount : 1u);
@@ -1284,23 +1407,24 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
     return self;
 }
 
-- (nullable instancetype)initWithDevice:(NVMTLDevice *)device
-                             descriptor:(MTLTextureDescriptor *)descriptor
-                              iosurface:(IOSurfaceRef)iosurface
-                                  plane:(NSUInteger)plane {
-    if (!device || !descriptor || !iosurface) {
-        return nil;
-    }
-    if (!validateTextureDescriptorForDevice(descriptor, device)) {
++ (nullable instancetype)newTextureWithDevice:(NVMTLDevice *)device
+                                   descriptor:(MTLTextureDescriptor *)descriptor
+                                    iosurface:(IOSurfaceRef)iosurface
+                                        plane:(NSUInteger)plane {
+    if (!iosurface || !validateTextureDescriptorForDevice(descriptor, device)) {
         return nil;
     }
 
     const size_t planes = IOSurfaceGetPlaneCount(iosurface);
-    if (planes ? plane >= planes : plane != 0u) {
+    if ((planes ? plane >= planes : plane != 0u) ||
+        plane > UINT32_MAX ||
+        !descriptor.width ||
+        descriptor.width > UINT16_MAX ||
+        !descriptor.height ||
+        descriptor.height > UINT16_MAX) {
         return nil;
     }
-    const size_t rowBytes =
-        planes ? IOSurfaceGetBytesPerRowOfPlane(iosurface, plane) : IOSurfaceGetBytesPerRow(iosurface);
+    const size_t rowBytes = IOSurfaceGetBytesPerRowOfPlane(iosurface, plane);
     if (!rowBytes || rowBytes > UINT32_MAX) {
         return nil;
     }
@@ -1309,7 +1433,7 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
     td.mtl_pixel_format = static_cast<uint64_t>(descriptor.pixelFormat);
     td.dim = NVMTL_TEX_DIM_2D;
     td.width = static_cast<uint32_t>(descriptor.width);
-    td.height = static_cast<uint32_t>(descriptor.height ? descriptor.height : 1u);
+    td.height = static_cast<uint32_t>(descriptor.height);
     td.depth = 1u;
     td.array_len = 1u;
     td.mip_levels = 1u;
@@ -1317,12 +1441,26 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
     td.linear = true;
     td.explicit_row_stride_bytes = static_cast<uint32_t>(rowBytes);
 
+    uint32_t bpp = 0;
+    NVMTLFormatInfo fi {};
+    if (nvmtl_format_lookup(static_cast<uint64_t>(descriptor.pixelFormat), &fi) &&
+        !fi.is_compressed &&
+        fi.block_width == 1u &&
+        fi.block_height == 1u) {
+        bpp = fi.block_bytes;
+    }
+
+    if (!validSurfacePlane(iosurface, plane, td, bpp))
+        return nil;
+
     NVMTLTextureLayout layout {};
     if (!nvmtl_texture_layout_init(device.hwInfo, &td, &layout)) {
         return nil;
     }
 
-    size_t surfAlloc = IOSurfaceGetAllocSize(iosurface);
+    const size_t surfAlloc = IOSurfaceGetAllocSize(iosurface);
+    if (surfAlloc > UINT64_MAX - kPageMask4K)
+        return nil;
     uint64_t minSize = (surfAlloc > layout.size_bytes) ? static_cast<uint64_t>(surfAlloc) : layout.size_bytes;
     uint64_t alignedSize = (minSize + kPageMask4K) & ~kPageMask4K;
     IOAccelNewResourceArgs args {};
@@ -1336,13 +1474,31 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
     args.data.virtual_size = alignedSize;
     args.data.resident_size = alignedSize;
 
+    // IOAccel teardown requires a superclass initializer even when the import fails.
+    return [[self alloc] initWithDevice:device
+                             descriptor:descriptor
+                              iosurface:iosurface
+                                   args:&args
+                            textureDesc:td
+                                 layout:layout
+                          bytesPerPixel:bpp];
+}
+
+- (nullable instancetype)initWithDevice:(NVMTLDevice *)device
+                             descriptor:(MTLTextureDescriptor *)descriptor
+                              iosurface:(IOSurfaceRef)iosurface
+                                   args:(IOAccelNewResourceArgs *)args
+                            textureDesc:(const NVMTLTextureDesc &)td
+                                 layout:(const NVMTLTextureLayout &)layout
+                          bytesPerPixel:(uint32_t)bpp {
+    const NSUInteger plane = args->data.surface_plane;
     self = [super initWithDevice:device
                       descriptor:descriptor
                        iosurface:iosurface
                            plane:plane
                            field:0u
-                            args:&args
-                        argsSize:sizeof(args)];
+                            args:args
+                        argsSize:sizeof(*args)];
     if (!self) {
         return nil;
     }
@@ -1353,53 +1509,19 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
     _surfaceRef = iosurface;
     _baseGpuVa = [super gpuAddress];
 
-    NVMTLFormatInfo fi {};
-    if (nvmtl_format_lookup(static_cast<uint64_t>(descriptor.pixelFormat), &fi) &&
-        !fi.is_compressed &&
-        fi.block_width == 1u &&
-        fi.block_height == 1u) {
-        _surfaceBpp = fi.block_bytes;
-    }
+    _surfaceBpp = bpp;
 
     const NVMTLDynamicABI *abi = nvmtl_get_abi();
     IOAccelResourceRef resRef = nvmtl_resolve_resource_ref(self);
-    if (resRef && abi && abi->resourceGetInfo) {
-        NVResourceInfoReturn info {};
-        if (abi->resourceGetInfo(resRef, &info, sizeof(info)) &&
-            info.magic == kNVResInfoMagic &&
-            (info.flags & kNVResInfoFlagVram) != 0u &&
-            (info.flags & kNVResInfoFlagBlockLinear) != 0u) {
-            const uint32_t infoTiledStride = info.reserved[0];
-            const uint8_t infoYLog2 = static_cast<uint8_t>(info.reserved[1] & UINT8_MAX);
-            const uint8_t infoZLog2 = static_cast<uint8_t>((info.reserved[1] >> 8) & UINT8_MAX);
-            const uint8_t infoBwGobKind = static_cast<uint8_t>((info.reserved[1] >> 16) & UINT8_MAX);
-            const uint32_t infoBpp = (info.reserved[1] >> 24) & UINT8_MAX;
-            const uint32_t infoW = info.reserved[2];
-            const uint32_t infoH = info.reserved[3];
-
-            NVMTLTextureDesc blTd = td;
-            blTd.linear = false;
-            blTd.explicit_row_stride_bytes = 0u;
-            NVMTLTextureLayout blLayout {};
-            if (_surfaceBpp == infoBpp &&
-                td.width == infoW &&
-                td.height == infoH &&
-                nvmtl_texture_layout_init(device.hwInfo, &blTd, &blLayout) &&
-                !blLayout.is_linear &&
-                blLayout.levels[0].y_log2 == infoYLog2 &&
-                blLayout.levels[0].z_log2 == infoZLog2 &&
-                blLayout.levels[0].row_stride_bytes == infoTiledStride &&
-                nvmtl_texture_level_bw_gob_kind(&blLayout, 0u) == infoBwGobKind &&
-                pageAlign4K(blLayout.size_bytes) <= info.sizeBytes) {
-                _layout = blLayout;
-                _usesLockedSurfaceAccess = rowBytes == info.reserved[4] &&
-                                           supportsLockedSurfaceAccess(iosurface, plane, descriptor, rowBytes, infoBpp);
-                _isVramBacked = YES;
-                _isCompressedVram = ((info.flags & kNVResInfoFlagCompressed) != 0u);
-            } else {
-                return nil;
-            }
-        }
+    NVResourceInfoReturn info {};
+    const bool identified = resRef && abi && abi->resourceGetInfo && abi->resourceGetInfo(resRef, &info, sizeof(info));
+    if (!resolveSurfaceLayout(
+            device.hwInfo, td, IOSurfaceGetPlaneCount(iosurface), bpp, identified ? &info : nullptr, _layout))
+        return nil;
+    if (!_layout.is_linear) {
+        _usesLockedSurfaceAccess = supportsLockedSurfaceAccess(iosurface, plane, descriptor);
+        _isVramBacked = YES;
+        _isCompressedVram = (info.flags & kNVResInfoFlagCompressed) != 0u;
     }
     if (_baseGpuVa == 0u && resRef && abi && abi->resourceGetGpuVa) {
         _baseGpuVa = abi->resourceGetGpuVa(resRef);
@@ -1667,11 +1789,6 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
                                         levels:(NSRange)levelRange
                                         slices:(NSRange)sliceRange
                                        swizzle:(MTLTextureSwizzleChannels)swizzle {
-    NVMTLDevice *device = static_cast<NVMTLDevice *>(parent.device);
-    if (!parent || !device) {
-        return nil;
-    }
-
     self = [super initWithTexture:parent
                       pixelFormat:pixelFormat
                       textureType:textureType
@@ -1681,6 +1798,7 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
         return nil;
     }
 
+    NVMTLDevice *device = static_cast<NVMTLDevice *>(parent.device);
     _nvDevice = device;
     _parentTex = parent;
     _layout = *parent.hwLayout;
@@ -1690,16 +1808,14 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
     _baseGpuVa = parent.textureGpuVa;
     _cpuBase = parent.mappedCpuBase;
 
-    const uint32_t absBaseLevel = parent.ticBaseLevel + static_cast<uint32_t>(levelRange.location);
-    const uint32_t absBaseSlice = parent.ticBaseSlice + static_cast<uint32_t>(sliceRange.location);
     const MTLTextureSwizzleChannels effSwizzle = composeSwizzleChannels(parent.ticSwizzle, swizzle);
 
     if (![self registerTicWithDevice:device
                          pixelFormat:pixelFormat
                          textureType:textureType
-                           baseLevel:absBaseLevel
+                           baseLevel:parent.ticBaseLevel + static_cast<uint32_t>(levelRange.location)
                            numLevels:static_cast<uint32_t>(levelRange.length)
-                           baseSlice:absBaseSlice
+                           baseSlice:parent.ticBaseSlice + static_cast<uint32_t>(sliceRange.location)
                           sliceCount:static_cast<uint32_t>(sliceRange.length)
                              swizzle:effSwizzle])
         return nil;
@@ -2105,6 +2221,22 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
                                                   levels:(NSRange)levelRange
                                                   slices:(NSRange)sliceRange
                                                  swizzle:(MTLTextureSwizzleChannels)swizzle {
+    // A rejected view must not release an uninitialized MTLIOAccelTexture.
+    if (!textureRangeFits(levelRange, _ticNumLevels))
+        return nil;
+    const auto parentType = _ticTextureType;
+    const bool sliced =
+        parentType == MTLTextureType3D && (textureType == MTLTextureType2D || textureType == MTLTextureType2DArray);
+    if ((!sliced && !textureRangeFits(sliceRange, _ticSliceCount)) ||
+        (textureType == MTLTextureType3D && parentType != MTLTextureType3D) ||
+        ((textureType == MTLTextureTypeTextureBuffer) != (parentType == MTLTextureTypeTextureBuffer)))
+        return nil;
+    const NSRange levels = NSMakeRange(_ticBaseLevel + levelRange.location, levelRange.length);
+    if (sliced && !textureRangeFits(sliceRange, _layout.depth))
+        return nil;
+    const NSRange slices = NSMakeRange(_ticBaseSlice + sliceRange.location, sliceRange.length);
+    if (!validTextureViewGeometry(_layout, textureType, levels, slices) || !self.device)
+        return nil;
     return static_cast<id<MTLTexture>>([[NVMTLTexture alloc] initWithParentTexture:self
                                                                        pixelFormat:pixelFormat
                                                                        textureType:textureType

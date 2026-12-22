@@ -141,13 +141,30 @@ static constexpr uint32_t kNVResInfoFlagStatusMapped = (1u << 4);
 
 static constexpr uint32_t kNVDirtyVendorTexRectBase = 0x10000000u;
 
+enum NVSurfaceInfoWord : unsigned {
+    kNVSurfaceTilePitch,
+    kNVSurfaceGeometry,
+    kNVSurfaceWidth,
+    kNVSurfaceHeight,
+    kNVSurfaceLinearPitch,
+    kNVSurfaceInfoWords
+};
+
+struct NVSurfaceGeometry {
+    uint8_t yLog2;
+    uint8_t zLog2;
+    uint8_t gobKind;
+    uint8_t bytesPerPixel;
+};
+static_assert(sizeof(NVSurfaceGeometry) == sizeof(uint32_t));
+
 typedef struct NVResourceInfoReturn {
     uint32_t magic;
     uint32_t flags;
     uint64_t bar1UserVa;
     uint64_t sizeBytes;
     uint32_t pteKind;
-    uint32_t reserved[5];
+    uint32_t reserved[kNVSurfaceInfoWords];
 } NVResourceInfoReturn;
 static_assert(sizeof(NVResourceInfoReturn) == 0x30, "NVResourceInfoReturn must be 0x30 bytes");
 

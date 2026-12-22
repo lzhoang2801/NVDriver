@@ -8,6 +8,8 @@
 #include "air_nir_bridge.hpp"
 
 #include <algorithm>
+#include <bit>
+#include <climits>
 #include <cstdint>
 #include <cstring>
 #include <string>
@@ -249,6 +251,15 @@ static bool validate_intrinsic_instr(const nir_intrinsic_instr *intrin,
         }
     }
 
+    if (nir_intrinsic_has_offset_shift_nv(intrin)) {
+        constexpr unsigned wordShift = std::countr_zero(sizeof(uint32_t));
+        constexpr unsigned vectorShift = std::countr_zero(sizeof(uint32_t) * 4);
+        const unsigned shift = nir_intrinsic_offset_shift_nv(intrin);
+        if (shift && (shift < wordShift || shift > vectorShift)) {
+            out_err = "NAK pre-flight: invalid shared memory offset shift";
+            return false;
+        }
+    }
     if (post_lower &&
         (nir->info.stage == MESA_SHADER_TASK || nir->info.stage == MESA_SHADER_MESH) &&
         (intrin->intrinsic == nir_intrinsic_store_shared || intrin->intrinsic == nir_intrinsic_store_task_payload)) {
@@ -274,6 +285,75 @@ static bool validate_intrinsic_instr(const nir_intrinsic_instr *intrin,
     }
 
     switch (intrin->intrinsic) {
+    case nir_intrinsic_load_global_nv:
+    case nir_intrinsic_store_global_nv:
+    case nir_intrinsic_load_shared_nv:
+    case nir_intrinsic_store_shared_nv:
+    case nir_intrinsic_load_scratch_nv:
+    case nir_intrinsic_store_scratch_nv: {
+        const bool global =
+            intrin->intrinsic == nir_intrinsic_load_global_nv || intrin->intrinsic == nir_intrinsic_store_global_nv;
+        const unsigned addrBits = nir_alu_type_get_type_size(global ? nir_type_uint64 : nir_type_uint32);
+        const auto *addr = &intrin->src[info.has_dest ? 0 : 1];
+        for (unsigned i = 0; i < 2; ++i) {
+            if (addr[i].ssa->num_components != 1 || addr[i].ssa->bit_size != addrBits) {
+                out_err = "NAK pre-flight: invalid lowered memory address";
+                return false;
+            }
+        }
+        if (intrin->intrinsic == nir_intrinsic_load_global_nv &&
+            (intrin->src[2].ssa->num_components != 1 || intrin->src[2].ssa->bit_size != 1)) {
+            out_err = "NAK pre-flight: expected scalar global load predicate";
+            return false;
+        }
+        const auto *value = info.has_dest ? &intrin->def : intrin->src[0].ssa;
+        const unsigned bytes = value->num_components * (value->bit_size / CHAR_BIT);
+        const unsigned mul = nir_intrinsic_align_mul(intrin);
+        const unsigned offset = nir_intrinsic_align_offset(intrin);
+        if (!std::has_single_bit(bytes) ||
+            bytes > sizeof(uint32_t) * 4u ||
+            !std::has_single_bit(mul) ||
+            offset >= mul ||
+            mul < bytes ||
+            offset % bytes ||
+            nir_intrinsic_base(intrin) % bytes) {
+            out_err = "NAK pre-flight: invalid lowered memory width or alignment";
+            return false;
+        }
+        return true;
+    }
+    case nir_intrinsic_ddx_coarse:
+    case nir_intrinsic_ddy_coarse:
+        out_err = "NAK pre-flight: coarse derivatives are unsupported";
+        return false;
+    case nir_intrinsic_ddx:
+    case nir_intrinsic_ddy:
+    case nir_intrinsic_ddx_fine:
+    case nir_intrinsic_ddy_fine:
+        if (intrin->def.bit_size != nir_alu_type_get_type_size(nir_type_float32) ||
+            intrin->src[0].ssa->bit_size != intrin->def.bit_size ||
+            intrin->src[0].ssa->num_components != intrin->def.num_components ||
+            (post_lower && intrin->def.num_components != 1)) {
+            out_err = "NAK pre-flight: invalid derivative width or shape";
+            return false;
+        }
+        return true;
+    case nir_intrinsic_barrier: {
+        const auto exec = nir_intrinsic_execution_scope(intrin);
+        const auto mem = nir_intrinsic_memory_scope(intrin);
+        if ((exec > SCOPE_SUBGROUP &&
+             (exec != SCOPE_WORKGROUP || !mesa_shader_stage_uses_workgroup(nir->info.stage))) ||
+            mem == SCOPE_SHADER_CALL ||
+            mem > SCOPE_DEVICE) {
+            out_err = "NAK pre-flight: unsupported barrier scope or stage";
+            return false;
+        }
+        if (mem == SCOPE_NONE && (nir_intrinsic_memory_modes(intrin) & nir_var_mem_shared)) {
+            out_err = "NAK pre-flight: shared memory barrier without memory scope";
+            return false;
+        }
+        return true;
+    }
     case nir_intrinsic_shared_atomic:
         return validate_atomic_intrinsic(intrin, nir, dev->sm, true, false, false, out_err);
     case nir_intrinsic_shared_atomic_nv:
@@ -461,6 +541,10 @@ static bool validate_tex_instr(const nir_tex_instr *tex, const nir_shader *nir, 
     if (!validate_def_shape(&tex->def, out_err)) {
         return false;
     }
+    if (tex->is_sparse) {
+        out_err = "NAK pre-flight: sparse textures are unsupported";
+        return false;
+    }
     if (!is_supported_texop(tex->op)) {
         out_err = "NAK pre-flight: unsupported NIR texture op";
         return false;
@@ -541,7 +625,7 @@ NVAirStatus nvair_validate_nir_for_nak(const nir_shader *nir,
         out_err = "NAK pre-flight: task payload size exceeds u16 limit";
         return NVAIR_ERR_UNSUPPORTED_IR;
     }
-    if (nir->scratch_size > (16u << 20)) {
+    if (nir->scratch_size > kLocalSizeMask - kSlmAlignMask) {
         out_err = "NAK pre-flight: scratch size exceeds safe bound";
         return NVAIR_ERR_UNSUPPORTED_IR;
     }
@@ -695,13 +779,35 @@ NVAirStatus nvair_validate_sph_for_nak(const struct nv_device_info *dev, const n
                 if (instr->type != nir_instr_type_intrinsic) {
                     continue;
                 }
-                const nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
-                switch (intrin->intrinsic) {
-                case nir_intrinsic_load_input:
-                case nir_intrinsic_load_interpolated_input:
-                case nir_intrinsic_load_per_vertex_input: {
-                    const nir_io_semantics sem = nir_intrinsic_io_semantics(intrin);
-                    const uint32_t comp = nir_intrinsic_component(intrin);
+                nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
+                const bool input = nir_is_input_load(intrin);
+                const bool load = input || nir_is_output_load(intrin);
+                if (!load &&
+                    intrin->intrinsic != nir_intrinsic_store_output &&
+                    intrin->intrinsic != nir_intrinsic_store_per_vertex_output &&
+                    intrin->intrinsic != nir_intrinsic_store_per_primitive_output &&
+                    intrin->intrinsic != nir_intrinsic_store_per_view_output)
+                    continue;
+
+                if (load && !input && nir_intrinsic_io_semantics(intrin).fb_fetch_output) {
+                    out_err = "NAK SPH pre-flight: framebuffer fetch is unsupported";
+                    return NVAIR_ERR_UNSUPPORTED_IR;
+                }
+                const nir_def *value = load ? &intrin->def : intrin->src[0].ssa;
+                if (!value || value->bit_size != nir_alu_type_get_type_size(nir_type_uint32)) {
+                    out_err = input ? "NAK SPH pre-flight: stage input must use 32-bit components"
+                                    : "NAK SPH pre-flight: stage output must use 32-bit components";
+                    return NVAIR_ERR_UNSUPPORTED_IR;
+                }
+                // Interpolation deltas return three coefficients for one input component.
+                const unsigned count =
+                    intrin->intrinsic == nir_intrinsic_load_fs_input_interp_deltas ? 1u : value->num_components;
+                if (nir_intrinsic_component(intrin) + count > glsl_get_vector_elements(glsl_vec4_type())) {
+                    out_err = "NAK SPH pre-flight: I/O component range exceeds vec4 slot";
+                    return NVAIR_ERR_UNSUPPORTED_IR;
+                }
+                const nir_io_semantics sem = nir_intrinsic_io_semantics(intrin);
+                if (input) {
                     if (nir->info.stage == MESA_SHADER_VERTEX) {
                         if (sem.location >= VERT_ATTRIB_GENERIC0 && (sem.location - VERT_ATTRIB_GENERIC0) >= 32u) {
                             out_err = "NAK SPH pre-flight: vertex generic input attribute out of 32-slot range";
@@ -711,17 +817,7 @@ NVAirStatus nvair_validate_sph_for_nak(const struct nv_device_info *dev, const n
                         out_err = "NAK SPH pre-flight: generic varying input out of 32-slot SPH range";
                         return NVAIR_ERR_UNSUPPORTED_IR;
                     }
-                    if (comp + intrin->def.num_components > 4u) {
-                        out_err = "NAK SPH pre-flight: input component range exceeds vec4 slot";
-                        return NVAIR_ERR_UNSUPPORTED_IR;
-                    }
-                    break;
-                }
-                case nir_intrinsic_store_output:
-                case nir_intrinsic_store_per_vertex_output:
-                case nir_intrinsic_store_per_primitive_output: {
-                    const nir_io_semantics sem = nir_intrinsic_io_semantics(intrin);
-                    const uint32_t comp = nir_intrinsic_component(intrin);
+                } else {
                     if (nir->info.stage == MESA_SHADER_FRAGMENT) {
                         if (sem.location == FRAG_RESULT_DEPTH || sem.location == FRAG_RESULT_SAMPLE_MASK) {
                             if (sem.dual_source_blend_index != 0u) {
@@ -735,21 +831,13 @@ NVAirStatus nvair_validate_sph_for_nak(const struct nv_device_info *dev, const n
                                 return NVAIR_ERR_UNSUPPORTED_IR;
                             }
                         } else {
-                            out_err = "NAK SPH pre-flight: fragment store_output target invalid for SPH";
+                            out_err = "NAK SPH pre-flight: invalid fragment output target";
                             return NVAIR_ERR_UNSUPPORTED_IR;
                         }
                     } else if (sem.location >= VARYING_SLOT_VAR0 && (sem.location - VARYING_SLOT_VAR0) >= 32u) {
                         out_err = "NAK SPH pre-flight: generic output attribute out of 32-slot SPH range";
                         return NVAIR_ERR_UNSUPPORTED_IR;
                     }
-                    if (comp + intrin->num_components > 4u) {
-                        out_err = "NAK SPH pre-flight: output component range exceeds vec4 slot";
-                        return NVAIR_ERR_UNSUPPORTED_IR;
-                    }
-                    break;
-                }
-                default:
-                    break;
                 }
             }
         }

@@ -17,6 +17,7 @@
 
 namespace nvair {
 
+static constexpr uint32_t kMaxSectionBytes = 64u * 1024u * 1024u;
 static constexpr uint32_t kInvalidId = UINT32_MAX;
 
 enum class TypeKind : uint8_t {
@@ -255,6 +256,7 @@ struct AirFunction {
 
 struct AirModule;
 
+bool is_float_type(const AirModule &mod, uint32_t ty_id);
 const AirValue *get_value(const AirModule &mod, const AirFunction *fn, uint32_t id);
 
 enum class MdKind : uint8_t {
@@ -301,12 +303,14 @@ struct AirModule {
     std::unordered_map<std::string, std::vector<uint32_t>> named_metadata;
     std::unordered_map<uint32_t, uint32_t> func_const_globals;
     std::unordered_map<uint32_t, std::string> func_const_names;
+    std::vector<uint32_t> required_constants;
     std::unordered_map<uint32_t, AirParamAttrGroup> param_attr_groups;
     std::vector<std::vector<uint32_t>> param_attr_lists;
 
     uint32_t find_function(const std::string &name) const;
     AirParamAttr get_param_attr(uint32_t param_attr_id, uint32_t param_index) const;
     uint64_t type_size_bytes(uint32_t ty_id) const;
+    uint64_t function_constant_size(uint32_t ty_id) const;
     uint64_t type_align_bytes(uint32_t ty_id) const;
     uint64_t struct_field_offset(uint32_t struct_ty, uint32_t field_idx) const;
 };
@@ -342,6 +346,7 @@ enum class ArgSemantic : uint8_t {
     PrimitiveId,
     PointCoord,
     BarycentricCoord,
+    Framebuffer,
     Layer,
     ViewportIndex,
     BufferSize,
@@ -380,6 +385,8 @@ enum class DepthQual : uint8_t {
 };
 
 struct AirArgDesc {
+    uint32_t predicate = kInvalidId;
+    bool disabled = false;
     uint32_t arg_index = 0;
     ArgSemantic semantic = ArgSemantic::Unknown;
     NVAirAccess access = NVAIR_ACCESS_READ;
@@ -408,6 +415,9 @@ struct AirArgDesc {
 };
 
 struct AirOutDesc {
+    uint32_t location_global_val = kInvalidId;
+    uint32_t predicate = kInvalidId;
+    bool disabled = false;
     uint32_t field_index = 0;
     OutSemantic semantic = OutSemantic::Unknown;
     uint32_t index = 0;
@@ -450,6 +460,12 @@ struct MetallibSlice {
     size_t bitcode_size = 0;
 };
 
+uint64_t hash_visible_function(
+    const char *name, const uint8_t *bc, size_t bc_sz, const NVAirFunctionConstant *fconsts, uint32_t num_fconsts);
+bool valid_function_constants(const NVAirFunctionConstant *constants, uint32_t count);
+NVAirStatus select_library_function(
+    const uint8_t *&data, size_t &size, const char *name, NVAirStage &stage, std::string &err);
+
 NVAirStatus parse_metallib_container(const uint8_t *data,
                                      size_t size,
                                      std::vector<MetallibSlice> &out_slices,
@@ -457,9 +473,7 @@ NVAirStatus parse_metallib_container(const uint8_t *data,
 
 NVAirStatus parse_llvm_bitcode(const uint8_t *data, size_t size, AirModule &out_mod, std::string &out_err);
 
-NVAirStatus decode_air_entry_points(const AirModule &mod,
-                                    std::vector<AirEntryPoint> &out_entries,
-                                    std::string &out_err);
+NVAirStatus decode_air_entry_points(AirModule &mod, std::vector<AirEntryPoint> &out_entries, std::string &out_err);
 
 NVAirStatus reflect_air_arg_buffer(const AirModule &mod,
                                    const char *entry_name,

@@ -220,7 +220,7 @@ struct NVMTLGpuSlabAlloc {
 - (void)notifyDirtyVendorCommandForResource:(MTLIOAccelResource *)resource
                                      opcode:(uint32_t)opcode
                                     payload:(uint64_t)payload;
-- (uint32_t)allocTicSlotWithDescriptor:(const NVMTLTicDesc *)tic;
+- (uint32_t)allocTicSlotWithDescriptor:(const NVMTLTicDesc *)tic cubeFaces:(const NVMTLTicDesc *_Nullable)faces;
 - (void)updateTicSlot:(uint32_t)slot descriptor:(const NVMTLTicDesc *)tic;
 - (void)freeTicSlot:(uint32_t)slot;
 - (uint32_t)allocTscSlotWithDescriptor:(const NVMTLTscDesc *)tsc;
@@ -459,10 +459,10 @@ struct NVMTLLinearShadowLayout {
 @property(nonatomic, readonly, nullable) NVMTLTexture *parentTexture;
 
 - (nullable instancetype)initWithDevice:(NVMTLDevice *)device descriptor:(MTLTextureDescriptor *)descriptor;
-- (nullable instancetype)initWithDevice:(NVMTLDevice *)device
-                             descriptor:(MTLTextureDescriptor *)descriptor
-                              iosurface:(IOSurfaceRef)iosurface
-                                  plane:(NSUInteger)plane;
++ (nullable instancetype)newTextureWithDevice:(NVMTLDevice *)device
+                                   descriptor:(MTLTextureDescriptor *)descriptor
+                                    iosurface:(IOSurfaceRef)iosurface
+                                        plane:(NSUInteger)plane;
 - (nullable instancetype)initTiledWithBuffer:(NVMTLBuffer *)buffer
                                   descriptor:(MTLTextureDescriptor *)descriptor
                                       offset:(NSUInteger)offset

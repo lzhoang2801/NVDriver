@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <limits>
 
 namespace nvair {
 
@@ -168,6 +169,7 @@ struct BitcodeParser {
     BitReader br;
     AirModule &mod;
     std::string &err;
+    NVAirStatus error_status = NVAIR_ERR_PARSE_BITCODE;
     std::string strtab;
     uint32_t module_version = 0;
     std::unordered_map<uint32_t, std::vector<AbbrevDef>> blockinfo_abbrevs;
@@ -576,12 +578,19 @@ struct BitcodeParser {
                 break;
             }
             case 12: { // VECTOR
+                if (ops.size() < 2 || ops.size() > 3 || !ops[0] || ops[1] > UINT32_MAX) {
+                    err = "invalid vector type record";
+                    return false;
+                }
+                if (ops.size() == 3 && ops[2]) {
+                    err = "Scalable vectors are unsupported in AIR";
+                    error_status = NVAIR_ERR_UNSUPPORTED_IR;
+                    return false;
+                }
                 AirType t;
                 t.kind = TypeKind::Vector;
-                if (ops.size() >= 2) {
-                    t.num_elems = ops[0];
-                    t.elem_type = static_cast<uint32_t>(ops[1]);
-                }
+                t.num_elems = ops[0];
+                t.elem_type = static_cast<uint32_t>(ops[1]);
                 mod.types.push_back(t);
                 break;
             }
@@ -1203,17 +1212,7 @@ struct BitcodeParser {
                     return false;
                 }
                 const uint32_t raw_op = static_cast<uint32_t>(ops[oi++]);
-                const bool is_fp =
-                    (ty < mod.types.size()) && (mod.types[ty].kind == TypeKind::Float ||
-                                                mod.types[ty].kind == TypeKind::Half ||
-                                                mod.types[ty].kind == TypeKind::Double ||
-                                                mod.types[ty].kind == TypeKind::BFloat ||
-                                                (mod.types[ty].kind == TypeKind::Vector &&
-                                                 mod.types[ty].elem_type < mod.types.size() &&
-                                                 (mod.types[mod.types[ty].elem_type].kind == TypeKind::Float ||
-                                                  mod.types[mod.types[ty].elem_type].kind == TypeKind::Half ||
-                                                  mod.types[mod.types[ty].elem_type].kind == TypeKind::Double)));
-
+                const bool is_fp = is_float_type(mod, ty);
                 BinOpKind bop = BinOpKind::Add;
                 switch (raw_op) {
                 case 0:
@@ -2237,8 +2236,12 @@ struct BitcodeParser {
                         ++oi; // linkage
                     }
                     if (oi < ops.size()) {
-                        const uint32_t a = static_cast<uint32_t>(ops[oi++]);
-                        gv.align = (a > 0 && a <= 31u) ? (1u << (a - 1u)) : 0u;
+                        const auto a = ops[oi++];
+                        if (a > std::numeric_limits<uint32_t>::digits) {
+                            err = "Global alignment out of range";
+                            return false;
+                        }
+                        gv.align = a ? 1u << (a - 1u) : 0u;
                     }
                 }
                 mod.values.push_back(std::move(gv));
@@ -2463,6 +2466,15 @@ uint64_t AirModule::type_align_bytes(uint32_t ty_id) const {
     }
 }
 
+uint64_t AirModule::function_constant_size(uint32_t ty_id) const {
+    // Metal supplies packed lanes even when the AIR global occupies a padded vector slot.
+    if (ty_id < types.size() && types[ty_id].kind == TypeKind::Vector) {
+        const auto &t = types[ty_id];
+        return t.num_elems * type_size_bytes(t.elem_type);
+    }
+    return type_size_bytes(ty_id);
+}
+
 uint64_t AirModule::type_size_bytes(uint32_t ty_id) const {
     if (ty_id >= types.size()) {
         return 0;
@@ -2568,7 +2580,7 @@ NVAirStatus parse_llvm_bitcode(const uint8_t *data, size_t size, AirModule &out_
         if (out_err.empty()) {
             out_err = "failed to parse LLVM bitcode stream";
         }
-        return NVAIR_ERR_PARSE_BITCODE;
+        return parser.error_status;
     }
     return NVAIR_OK;
 }

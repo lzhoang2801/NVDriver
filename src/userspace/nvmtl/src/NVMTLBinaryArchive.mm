@@ -180,9 +180,18 @@ static std::string keyToHexString(const uint8_t key[kNVMTLCacheKeyBytes]) {
         e.maxThreads = e.supportsNamedLookup ? maxThreads : 0u;
         e.name.assign(reinterpret_cast<const char *>(ptr), nameLen);
         ptr += nameLen;
+        NVAirShaderResult *decoded = nullptr;
+        if (nvair_result_deserialize(ptr, blobLen, e.key, hdr.sm, &decoded) != NVAIR_OK) {
+            if (error)
+                *error = [NSError errorWithDomain:MTLBinaryArchiveDomain
+                                             code:MTLBinaryArchiveErrorInvalidFile
+                                         userInfo:@{NSLocalizedDescriptionKey : @"Invalid binary archive shader"}];
+            return NO;
+        }
+        const auto usage = decoded->matrix_usage;
+        nvair_result_destroy(decoded);
         // Name-only lookup has no AIR key to distinguish matrix capabilities within one SM.
         if (!_nvDevice.hwInfo->matrix_k) {
-            const uint8_t usage = nvair_blob_matrix_usage(ptr, blobLen);
             if (usage == NVAIR_MATRIX_REQUIRED) {
                 ptr += blobLen;
                 continue;
@@ -197,6 +206,13 @@ static std::string keyToHexString(const uint8_t key[kNVMTLCacheKeyBytes]) {
         loaded.emplace(keyToHexString(e.key), std::move(e));
     }
 
+    if (ptr != end) {
+        if (error)
+            *error = [NSError errorWithDomain:MTLBinaryArchiveDomain
+                                         code:MTLBinaryArchiveErrorInvalidFile
+                                     userInfo:@{NSLocalizedDescriptionKey : @"Unexpected binary archive data"}];
+        return NO;
+    }
     std::lock_guard<std::mutex> lock(_lock);
     _entries = std::move(loaded);
     return YES;

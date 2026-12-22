@@ -40,7 +40,7 @@ uint32_t AirToNirConverter::get_ptr_max_align(uint32_t vid, int depth) const {
         }
         uint32_t base_vid = kInvalidId;
         uint64_t byte_off = 0;
-        if (decode_const_gep(*v, base_vid, byte_off)) {
+        if (decode_const_gep(mod, fn, *v, base_vid, byte_off)) {
             return align_for_byte_offset(get_ptr_max_align(base_vid, depth + 1), byte_off);
         }
     }
@@ -365,7 +365,7 @@ uint32_t AirToNirConverter::get_known_ptr_align(uint32_t vid, int depth) const {
         }
         uint32_t base_vid = kInvalidId;
         uint64_t byte_off = 0;
-        if (decode_const_gep(*v, base_vid, byte_off)) {
+        if (decode_const_gep(mod, fn, *v, base_vid, byte_off)) {
             const uint32_t base_al = get_known_ptr_align(base_vid, depth + 1);
             return base_al > 0u ? align_for_byte_offset(base_al, byte_off) : 0u;
         }
@@ -1457,19 +1457,11 @@ void AirToNirConverter::analyze_hw_cbuf_args(const std::unordered_map<uint32_t, 
         const AirValue *av = get_value(mod, &fn, vid);
         const uint32_t ty_id = av ? av->type_id : kInvalidId;
         const AirArgDesc *ad = by_arg.count(i) ? by_arg.at(i) : nullptr;
-        if (ad && ad->unused) {
+        if (ad && (ad->unused || ad->disabled)) {
             continue;
         }
         ArgSemantic sem = ad ? ad->semantic : ArgSemantic::Unknown;
         uint32_t loc = ad ? ad->location_index : i;
-        if (ad && ad->location_global_val != kInvalidId) {
-            auto git = const_global_bytes.find(ad->location_global_val);
-            if (git != const_global_bytes.end() && !git->second.empty()) {
-                uint32_t eval_loc = 0;
-                std::memcpy(&eval_loc, git->second.data(), std::min<size_t>(sizeof(eval_loc), git->second.size()));
-                loc = eval_loc;
-            }
-        }
         if (sem == ArgSemantic::Unknown && ty_id < mod.types.size()) {
             const AirType &t = mod.types[ty_id];
             if (t.kind == TypeKind::Pointer || t.kind == TypeKind::OpaquePointer) {
@@ -1497,11 +1489,10 @@ void AirToNirConverter::analyze_hw_cbuf_args(const std::unordered_map<uint32_t, 
         if (ad && ad->array_size > 1u) {
             continue;
         }
-        const uint32_t slot = std::min<uint32_t>(loc, NV_ROOT_CBUF_MAX_BUFFERS - 1);
-        if (!used_slots.insert(slot).second) {
+        if (loc >= NV_ROOT_CBUF_MAX_BUFFERS || !used_slots.insert(loc).second) {
             continue;
         }
-        cands.push_back({vid, slot, 0ULL, false});
+        cands.push_back({vid, loc, 0ULL, false});
     }
     if (cands.empty()) {
         return;
@@ -1862,23 +1853,27 @@ void AirToNirConverter::propagate_interpolant_spills() {
             if (inst.op == InstOp::Store && inst.operands.size() == 2) {
                 const uint32_t src = inst.operands[1];
                 const AirValue *val = get_value(mod, &fn, src);
-                if (!val || val->type_id != path.cur_air_ty) {
+                if (!val || val->type_id >= mod.types.size())
                     continue;
-                }
-                if (stage_in_vars.count(src)) {
-                    spills[ptr] = src;
-                } else if (auto reload = spills.find(src); reload != spills.end() && !alloca_paths.count(src)) {
+                // GEP reconstructs a typed pointer even when the spill slot is opaque.
+                const auto &stored = mod.types[val->type_id];
+                const bool inferred = kind == TypeKind::OpaquePointer &&
+                                      stored.kind == TypeKind::Pointer &&
+                                      stored.addrspace == mod.types[path.cur_air_ty].addrspace;
+                if (val->type_id != path.cur_air_ty && !inferred)
+                    continue;
+                if (auto reload = spills.find(src); reload != spills.end() && !alloca_paths.count(src))
                     spills[ptr] = reload->second;
-                }
+                else if (stage_in_vars.count(src))
+                    spills[ptr] = src;
             } else if (inst.op == InstOp::Load && inst.type_id == path.cur_air_ty) {
                 auto src = spills.find(ptr);
                 if (src != spills.end()) {
                     // A re-spill copies the loaded value even if its original slot is overwritten.
                     const uint32_t input = src->second;
                     spills[inst.result_val] = input;
-                    if (bindLoads) {
-                        stage_in_vars[inst.result_val] = stage_in_vars.at(input);
-                    }
+                    if (bindLoads)
+                        stage_reload_sources[inst.result_val] = input;
                 }
             }
         }
@@ -1924,6 +1919,21 @@ void AirToNirConverter::propagate_interpolant_spills() {
     }
 }
 
+unsigned StageInRef::checked_components(const AirModule &mod, uint32_t type_id) const {
+    if (!var || scalar == TypeKind::Void || type_id >= mod.types.size())
+        return 0;
+    const auto &type = mod.types[type_id];
+    const bool vector = type.kind == TypeKind::Vector;
+    const uint64_t count = vector ? type.num_elems : 1;
+    const unsigned width = glsl_get_components(var->type);
+    if (!count || comp_offset >= width || count > width - comp_offset || (vector && type.elem_type >= mod.types.size()))
+        return 0;
+    const auto &element = vector ? mod.types[type.elem_type] : type;
+    if (element.kind != scalar || (scalar == TypeKind::Integer && element.bit_width != integer_bits))
+        return 0;
+    return static_cast<unsigned>(count);
+}
+
 static bool advance_stage_input(StageInRef &ref, const AirValue *index, uint64_t lanes = UINT64_MAX) {
     if (!index || (index->kind != ValueKind::ConstInt && index->kind != ValueKind::ConstNull))
         return false;
@@ -1940,22 +1950,233 @@ static bool stage_input_gep(const AirModule &mod, const AirFunction &fn, const A
         return false;
     const auto &type = mod.types[inst.explicit_type_id];
     const AirValue *outer = get_value(mod, &fn, inst.operands[1]);
-    if (ref.scalar != TypeKind::Float && ref.scalar != TypeKind::Half)
+    const bool integer_lane = ref.integer_bits && ref.integer_bits <= glsl_get_bit_size(glsl_uint_type());
+    if ((ref.scalar != TypeKind::Float && ref.scalar != TypeKind::Half && !integer_lane) ||
+        !ref.checked_components(mod, inst.explicit_type_id))
         return false;
     if (type.kind != TypeKind::Vector)
-        return type.kind == ref.scalar && inst.operands.size() == 2 && advance_stage_input(ref, outer);
+        return inst.operands.size() == 2 && advance_stage_input(ref, outer);
 
     // The first index steps by whole vectors. Only a lane of the current vector is proven.
-    if (type.elem_type >= mod.types.size() ||
-        mod.types[type.elem_type].kind != ref.scalar ||
-        !outer ||
-        (outer->kind != ValueKind::ConstNull && (outer->kind != ValueKind::ConstInt || outer->int_val)) ||
-        !type.num_elems ||
-        type.num_elems > glsl_get_components(ref.var->type) - ref.comp_offset)
+    if (!outer || (outer->kind != ValueKind::ConstNull && (outer->kind != ValueKind::ConstInt || outer->int_val)))
         return false;
     if (inst.operands.size() == 2)
         return true;
     return inst.operands.size() == 3 && advance_stage_input(ref, get_value(mod, &fn, inst.operands[2]), type.num_elems);
+}
+
+StageInRef AirToNirConverter::stage_input_alias(const AirInst &inst) const {
+    const size_t first = inst.op == InstOp::Select ? 1u : 0u;
+    if (inst.operands.size() <= first)
+        return {};
+    uint32_t source = inst.operands[first];
+    if (inst.op == InstOp::Load) {
+        auto stored = stage_reload_sources.find(inst.result_val);
+        if (stored == stage_reload_sources.end())
+            return {};
+        source = stored->second;
+    }
+    auto it = stage_in_vars.find(source);
+    if (it == stage_in_vars.end() || !it->second.var)
+        return {};
+    StageInRef ref = it->second;
+    switch (inst.op) {
+    case InstOp::Gep:
+        return stage_input_gep(mod, fn, inst, ref) ? ref : StageInRef {};
+    case InstOp::Freeze:
+    case InstOp::Cast:
+    case InstOp::Load:
+        return ref;
+    case InstOp::Select:
+    case InstOp::Phi:
+        for (size_t i = first + 1; i < inst.operands.size(); ++i) {
+            auto other = stage_in_vars.find(inst.operands[i]);
+            if (other == stage_in_vars.end() || other->second != ref)
+                return {};
+        }
+        return ref;
+    default:
+        return {};
+    }
+}
+
+void AirToNirConverter::bind_stage_arguments(const AirInst &inst, AirToNirConverter &sub) const {
+    sub.is_inlined = true;
+    sub.inline_depth = inline_depth + 1u;
+    sub.linked_units = linked_units;
+    for (size_t k = 0; k < sub.fn.arg_vals.size() && k + 1 < inst.operands.size(); ++k) {
+        const uint32_t arg = inst.operands[k + 1];
+        const uint32_t param = sub.fn.arg_vals[k];
+        if (auto input = stage_in_vars.find(arg); input != stage_in_vars.end())
+            sub.stage_in_vars[param] = input->second;
+        if (auto agg = stage_aggregate_fields.find(arg); agg != stage_aggregate_fields.end())
+            sub.stage_aggregate_fields[param] = agg->second;
+    }
+}
+
+bool AirToNirConverter::stage_call_result(const AirInst &inst, StageFields &fields) const {
+    fields.reset();
+    if (inst.result_val == kInvalidId)
+        return true;
+    if (inst.type_id >= mod.types.size())
+        return false;
+    auto pointer = [&](uint32_t type) {
+        return type < mod.types.size() &&
+               (mod.types[type].kind == TypeKind::Pointer || mod.types[type].kind == TypeKind::OpaquePointer);
+    };
+    if (is_aggregate_type(mod, inst.type_id)) {
+        std::vector<uint32_t> leaves;
+        flatten_agg_leaves(mod, inst.type_id, leaves);
+        if (std::none_of(leaves.begin(), leaves.end(), pointer))
+            return true;
+    } else if (!pointer(inst.type_id)) {
+        return true;
+    }
+
+    // Trace actual return operands before lowering. A handle argument alone says nothing about the result.
+    const auto *callee = get_value(mod, &fn, inst.operands.front());
+    if (!callee || callee->kind != ValueKind::Function)
+        return false;
+    const auto target = resolve_module_call(callee->name);
+    if (!target.function)
+        return false;
+    AirToNirConverter sub(*target.module, ep, *target.function, target.options, nir, b.impl, refl, err);
+    bind_stage_arguments(inst, sub);
+    sub.find_escaped_allocas();
+    return sub.propagate_stage_inputs(&fields);
+}
+
+bool AirToNirConverter::propagate_stage_inputs(StageFields *returned) {
+    if (stage_in_vars.empty() && stage_aggregate_fields.empty())
+        return true;
+
+    // Reach every use, including back edges, before emitting any address arithmetic.
+    std::unordered_map<uint32_t, std::vector<const AirInst *>> users;
+    std::unordered_map<uint32_t, std::vector<uint32_t>> reloads;
+    for (const auto &inst : fn.insts) {
+        for (uint32_t op : inst.operands)
+            users[op].push_back(&inst);
+        if (inst.op == InstOp::Load && !inst.operands.empty()) {
+            auto slot = alloca_paths.find(inst.operands.front());
+            if (slot != alloca_paths.end())
+                reloads[slot->second.root_alloca].push_back(inst.result_val);
+        }
+    }
+
+    auto fields_of = [&](uint32_t id) {
+        if (auto agg = stage_aggregate_fields.find(id); agg != stage_aggregate_fields.end())
+            return agg->second;
+        return StageFields {stage_in_vars.count(id)};
+    };
+    std::vector<const AirInst *> pending;
+    std::unordered_set<const AirInst *> queued;
+    auto enqueue_users = [&](uint32_t id) {
+        for (const auto *user : users[id])
+            if (queued.insert(user).second)
+                pending.push_back(user);
+    };
+    for (const auto &input : stage_in_vars)
+        enqueue_users(input.first);
+    for (const auto &input : stage_aggregate_fields)
+        enqueue_users(input.first);
+    auto track = [&](uint32_t id, StageInRef ref) {
+        auto [it, fresh] = stage_in_vars.try_emplace(id, ref);
+        if (fresh || (!it->second.var && ref.var)) {
+            it->second = ref;
+            enqueue_users(id);
+        }
+    };
+    while (!pending.empty()) {
+        const AirInst &inst = *pending.back();
+        pending.pop_back();
+        queued.erase(&inst);
+        auto fields = fields_of(inst.operands.front());
+        switch (inst.op) {
+        case InstOp::Load:
+            // A varying load consumes the handle and produces ordinary numeric data.
+            continue;
+        case InstOp::Store: {
+            if (inst.operands.size() != 2 || fields.any() || inst.is_volatile || inst.atomic_ordering)
+                return false;
+            const auto slot = alloca_paths.find(inst.operands[0]);
+            if (slot == alloca_paths.end() ||
+                slot->second.root_alloca != inst.operands[0] ||
+                slot->second.is_counted_array ||
+                slot->second.cur_air_ty >= mod.types.size())
+                return false;
+            const auto kind = mod.types[slot->second.cur_air_ty].kind;
+            if (kind != TypeKind::Pointer && kind != TypeKind::OpaquePointer)
+                return false;
+            for (uint32_t load : reloads[slot->second.root_alloca])
+                track(load, {});
+            continue;
+        }
+        case InstOp::Ret:
+            if (!is_inlined)
+                return false;
+            if (returned)
+                *returned |= fields;
+            continue;
+        case InstOp::Call:
+            if (fields.any() || !stage_call_result(inst, fields))
+                return false;
+            break;
+        case InstOp::InsertVal:
+        case InstOp::ExtractVal: {
+            const bool insert = inst.op == InstOp::InsertVal;
+            const auto *base = get_value(mod, &fn, inst.operands.front());
+            if (!base || (insert && inst.operands.size() != 2))
+                return false;
+            size_t first, count;
+            uint32_t member;
+            agg_path_leaf_range(mod, base->type_id, inst.indices, first, count, member);
+            if (member >= mod.types.size() || !count || first >= kMaxAggLeaves || count > kMaxAggLeaves - first)
+                return false;
+            const auto range = (~StageFields {} >> (kMaxAggLeaves - count)) << first;
+            if (insert)
+                fields = (fields & ~range) | ((fields_of(inst.operands[1]) << first) & range);
+            else
+                fields = (fields & range) >> first;
+            break;
+        }
+        case InstOp::Cast:
+            if (static_cast<CastKind>(inst.subop) != CastKind::BitCast &&
+                static_cast<CastKind>(inst.subop) != CastKind::AddrSpaceCast)
+                return false;
+            break;
+        case InstOp::Gep:
+        case InstOp::Freeze:
+            break;
+        case InstOp::Select:
+        case InstOp::Phi:
+            for (size_t i = 1; i < inst.operands.size(); ++i)
+                fields |= fields_of(inst.operands[i]);
+            break;
+        default:
+            return false;
+        }
+        if (fields.none())
+            continue;
+        if (inst.result_val == kInvalidId || inst.type_id >= mod.types.size())
+            return false;
+        const auto &ty = mod.types[inst.type_id];
+        if (is_aggregate_type(mod, inst.type_id)) {
+            if (agg_leaf_count(mod, inst.type_id) >= kMaxAggLeaves)
+                return false;
+            auto &known = stage_aggregate_fields[inst.result_val];
+            if ((fields & ~known).any()) {
+                known |= fields;
+                enqueue_users(inst.result_val);
+            }
+        } else if (ty.kind == TypeKind::Pointer || ty.kind == TypeKind::OpaquePointer) {
+            track(inst.result_val, stage_input_alias(inst));
+        } else {
+            return false;
+        }
+    }
+    if (!returned)
+        propagate_interpolant_spills();
+    return true;
 }
 
 void AirToNirConverter::propagate_pointer_provenance() {
@@ -1982,7 +2203,6 @@ void AirToNirConverter::propagate_pointer_provenance() {
             }
         }
     }
-    propagate_interpolant_spills();
     // Greatest fixed point for read-only provenance so loop-carried pointer PHIs
     // (p = phi [ro_base, gep(p, stride)]) keep read-only provenance while any mixed
     // non-readonly branch is pruned in the subsequent refinement pass.
@@ -2229,91 +2449,6 @@ void AirToNirConverter::propagate_pointer_provenance() {
                     if (mait == ptr_max_align.end() || phi_ma < mait->second) {
                         ptr_max_align[inst.result_val] = phi_ma;
                         changed = true;
-                    }
-                }
-            }
-
-            // Unproven component paths must reach interpolation without a binding.
-            if (inst.result_val != kInvalidId && !stage_in_vars.count(inst.result_val)) {
-                auto try_propagate = [&](const StageInRef &ref) {
-                    if (ref.var) {
-                        stage_in_vars[inst.result_val] = ref;
-                        changed = true;
-                    }
-                };
-                if (inst.op == InstOp::Gep && !inst.operands.empty()) {
-                    auto sit = stage_in_vars.find(inst.operands[0]);
-                    if (sit != stage_in_vars.end() && sit->second.var) {
-                        StageInRef derived = sit->second;
-                        if (stage_input_gep(mod, fn, inst, derived))
-                            try_propagate(derived);
-                    }
-                } else if (inst.op == InstOp::Load && !inst.operands.empty()) {
-                    auto sit = stage_in_vars.find(inst.operands[0]);
-                    if (sit != stage_in_vars.end()) {
-                        try_propagate(sit->second);
-                    }
-                } else if (inst.op == InstOp::Cast && !inst.operands.empty()) {
-                    const auto ck = static_cast<CastKind>(inst.subop);
-                    if (ck == CastKind::BitCast || ck == CastKind::AddrSpaceCast) {
-                        auto sit = stage_in_vars.find(inst.operands[0]);
-                        if (sit != stage_in_vars.end()) {
-                            try_propagate(sit->second);
-                        }
-                    }
-                } else if (inst.op == InstOp::ExtractVal && !inst.operands.empty()) {
-                    auto sit = stage_in_vars.find(inst.operands[0]);
-                    if (sit != stage_in_vars.end()) {
-                        try_propagate(sit->second);
-                    }
-                } else if (inst.op == InstOp::ExtractElt && inst.operands.size() >= 2) {
-                    auto sit = stage_in_vars.find(inst.operands[0]);
-                    if (sit != stage_in_vars.end() && sit->second.var) {
-                        StageInRef derived = sit->second;
-                        if (advance_stage_input(derived, get_value(mod, &fn, inst.operands[1])))
-                            try_propagate(derived);
-                    }
-                } else if (inst.op == InstOp::Select && inst.operands.size() >= 3) {
-                    auto is_null_or_undef = [&](uint32_t vid) -> bool {
-                        const AirValue *ov = get_value(mod, &fn, vid);
-                        return ov && (ov->kind == ValueKind::ConstNull || ov->kind == ValueKind::ConstUndef);
-                    };
-                    auto s1 = stage_in_vars.find(inst.operands[1]);
-                    auto s2 = stage_in_vars.find(inst.operands[2]);
-                    const bool h1 = s1 != stage_in_vars.end() && s1->second.var;
-                    const bool h2 = s2 != stage_in_vars.end() && s2->second.var;
-                    if (h1 &&
-                        h2 &&
-                        s1->second.var == s2->second.var &&
-                        s1->second.comp_offset == s2->second.comp_offset) {
-                        try_propagate(s1->second);
-                    } else if (h1 && is_null_or_undef(inst.operands[2])) {
-                        try_propagate(s1->second);
-                    } else if (h2 && is_null_or_undef(inst.operands[1])) {
-                        try_propagate(s2->second);
-                    }
-                } else if (inst.op == InstOp::Phi && !inst.operands.empty()) {
-                    bool ok = true;
-                    StageInRef common {};
-                    for (uint32_t opv : inst.operands) {
-                        const AirValue *ov = get_value(mod, &fn, opv);
-                        if (ov && (ov->kind == ValueKind::ConstNull || ov->kind == ValueKind::ConstUndef)) {
-                            continue;
-                        }
-                        auto sit = stage_in_vars.find(opv);
-                        if (sit == stage_in_vars.end() || !sit->second.var) {
-                            ok = false;
-                            break;
-                        }
-                        if (!common.var) {
-                            common = sit->second;
-                        } else if (common.var != sit->second.var || common.comp_offset != sit->second.comp_offset) {
-                            ok = false;
-                            break;
-                        }
-                    }
-                    if (ok && common.var) {
-                        try_propagate(common);
                     }
                 }
             }

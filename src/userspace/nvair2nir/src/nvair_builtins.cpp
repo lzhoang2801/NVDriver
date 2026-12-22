@@ -468,8 +468,8 @@ NVAirStatus nvair_compile_builtin_shader(NVAirCompiler *compiler,
                         }
                         nir_pop_loop(&b, nullptr);
 
-                        // Apply kernel buffer overrides from slot.bufs_a[0..30].
                         nir_def *bmask = load_glob(1, 32, nir_iadd_imm(&b, slot_va, NV_ICB_OFF_BUF_MASK_A), 4);
+                        bmask = nir_bcsel(&b, inherit_bufs, nir_imm_int(&b, 0), bmask);
                         nir_variable *bi = nir_local_variable_create(b.impl, glsl_uint_type(), "bi");
                         nir_store_var(&b, bi, nir_imm_int(&b, 0), 1);
                         nir_push_loop(&b);
@@ -1187,29 +1187,12 @@ NVAirStatus nvair_compile_builtin_shader(NVAirCompiler *compiler,
     nak_lower_nir_before_linking(nir, compiler->nak);
     nir->info.io_lowered = true;
 
-    vst = nvair::nvair_validate_nir_for_nak(nir, &compiler->dev, true, verr, compiler->matrix_k);
-    if (vst == NVAIR_OK && nir->info.stage != MESA_SHADER_COMPUTE) {
-        vst = nvair::nvair_validate_sph_for_nak(&compiler->dev, nir, verr);
-    }
+    struct nak_shader_bin *bin = nullptr;
+    vst = nvair::compile_checked(compiler, nir, nullptr, bin, verr);
+    ralloc_free(nir);
     if (vst != NVAIR_OK) {
-        ralloc_free(nir);
         *out_result = &nvair::alloc_error_result(vst, compiler->dev.sm, verr)->pub;
         return vst;
-    }
-
-    struct nak_fs_key fs_key {};
-    struct nak_shader_bin *bin = nak_compile_shader(nir,
-                                                    false,
-                                                    compiler->nak,
-                                                    static_cast<nir_variable_mode>(0),
-                                                    (stage == MESA_SHADER_FRAGMENT) ? &fs_key : nullptr,
-                                                    false);
-    ralloc_free(nir);
-
-    if (!bin) {
-        *out_result =
-            &nvair::alloc_error_result(NVAIR_ERR_NAK_COMPILE, compiler->dev.sm, "builtin shader compile failed")->pub;
-        return NVAIR_ERR_NAK_COMPILE;
     }
 
     auto *h = new nvair::ResultHolder();

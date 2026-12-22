@@ -22,6 +22,7 @@
 #include "util/bitpack_helpers.h"
 #include "util/format/u_format.h"
 #include "util/format_srgb.h"
+#include "util/u_math.h"
 
 enum {
     NVMTL_LINEAR_ALIGNMENT = 32,
@@ -361,7 +362,10 @@ static bool nvmtl_validate_nil_view(const struct nv_device_info *dev,
     case NIL_VIEW_TYPE_CUBE:
     case NIL_VIEW_TYPE_CUBE_ARRAY:
         if (img->dim != NIL_IMAGE_DIM_2D ||
-            (view->array_len % 6u) != 0u ||
+            img->sample_layout != NIL_SAMPLE_LAYOUT_1X1 ||
+            u_minify(img->extent_px.width, view->base_level) != u_minify(img->extent_px.height, view->base_level) ||
+            (view->view_type == NIL_VIEW_TYPE_CUBE && view->array_len != NVMTL_CUBE_FACES) ||
+            (view->array_len % NVMTL_CUBE_FACES) != 0u ||
             view->base_array_layer >= img->extent_px.array_len ||
             view->array_len > img->extent_px.array_len - view->base_array_layer) {
             return false;
@@ -373,9 +377,7 @@ static bool nvmtl_validate_nil_view(const struct nv_device_info *dev,
         }
         break;
     case NIL_VIEW_TYPE_3D_SLICED: {
-        uint32_t lvl_depth = img->extent_px.depth >> view->base_level;
-        if (lvl_depth == 0u)
-            lvl_depth = 1u;
+        const uint32_t lvl_depth = u_minify(img->extent_px.depth, view->base_level);
         if (img->dim != NIL_IMAGE_DIM_3D ||
             view->num_levels != 1u ||
             img->levels[view->base_level].tiling.z_log2 != 0u ||
@@ -641,63 +643,23 @@ bool nvmtl_texture_pack_tic(const NVMTLDeviceInfo *dev,
         eff_vt = NVMTL_VIEW_3D_SLICED;
     }
 
-    uint32_t base_level = view->base_level < layout->mip_levels ? view->base_level : 0u;
-    uint32_t num_levels = view->num_levels ? view->num_levels : (layout->mip_levels - base_level);
-    if (base_level + num_levels > layout->mip_levels) {
-        num_levels = layout->mip_levels - base_level;
-    }
-    uint32_t base_layer = view->base_array_layer;
-    uint32_t array_len = view->array_len ? view->array_len : 1u;
-
-    if (eff_vt == NVMTL_VIEW_3D_SLICED) {
-        num_levels = 1u;
-        uint32_t lvl_depth = layout->depth >> base_level;
-        if (lvl_depth == 0u)
-            lvl_depth = 1u;
-        if (base_layer >= lvl_depth) {
-            return false;
-        }
-        if (base_layer + array_len > lvl_depth) {
-            array_len = lvl_depth - base_layer;
-        }
-    } else if (eff_vt == NVMTL_VIEW_3D) {
-        base_layer = 0u;
-        array_len = 1u;
-    } else {
-        if (base_layer >= layout->array_len) {
-            return false;
-        }
-        if (base_layer + array_len > layout->array_len) {
-            array_len = layout->array_len - base_layer;
-        }
-        if ((eff_vt == NVMTL_VIEW_CUBE || eff_vt == NVMTL_VIEW_CUBE_ARRAY) && (array_len % 6u) != 0u) {
-            return false;
-        }
-    }
-
-    bool storage_access = view->storage_access;
-    if (storage_access && layout->sample_count > 1u) {
-        if (layout->dim != NVMTL_TEX_DIM_2D) {
-            storage_access = false;
-        } else {
-            base_level = 0u;
-            num_levels = 1u;
-        }
-    }
-    if (layout->is_linear) {
-        if ((eff_vt != NVMTL_VIEW_2D && eff_vt != NVMTL_VIEW_2D_ARRAY) || base_level != 0u || num_levels != 1u) {
-            return false;
-        }
-    }
+    if ((uint32_t)view->view_type > NVMTL_VIEW_CUBE_ARRAY || view->base_level >= layout->mip_levels)
+        return false;
+    const uint32_t num_levels = view->num_levels ? view->num_levels : layout->mip_levels - view->base_level;
+    const uint32_t array_len = view->array_len ? view->array_len : 1u;
+    if ((view->view_type == NVMTL_VIEW_1D || view->view_type == NVMTL_VIEW_2D) && array_len != 1u)
+        return false;
+    if (layout->is_linear && eff_vt != NVMTL_VIEW_2D && eff_vt != NVMTL_VIEW_2D_ARRAY)
+        return false;
 
     struct nil_view nv;
     memset(&nv, 0, sizeof(nv));
     nv.view_type = to_nil_view_type(eff_vt);
-    nv.access = storage_access ? NIL_VIEW_ACCESS_STORAGE : NIL_VIEW_ACCESS_TEXTURE;
+    nv.access = view->storage_access ? NIL_VIEW_ACCESS_STORAGE : NIL_VIEW_ACCESS_TEXTURE;
     nv.format = nil_format(pf);
-    nv.base_level = base_level;
+    nv.base_level = view->base_level;
     nv.num_levels = num_levels;
-    nv.base_array_layer = base_layer;
+    nv.base_array_layer = view->base_array_layer;
     nv.array_len = array_len;
     nv.swizzle[0] = to_pipe_swizzle(view->swizzle[0], PIPE_SWIZZLE_X);
     nv.swizzle[1] = to_pipe_swizzle(view->swizzle[1], PIPE_SWIZZLE_Y);

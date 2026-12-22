@@ -8,7 +8,7 @@
 #ifndef NVAIR2NIR_NVAIR2NIR_H
 #define NVAIR2NIR_NVAIR2NIR_H
 
-#define NVAIR_CODEGEN_REVISION 71u
+#define NVAIR_CODEGEN_REVISION 82u
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -31,6 +31,8 @@ extern "C" {
 #endif
 
 #define NV_TEXTURE_HANDLE_SWAP_STORE_RB (1u << 31)
+#define NV_TEXTURE_CUBE_FACES 6u
+#define NV_TEXTURE_CUBE_FACE_TIC_OFFSET 1u
 #define NV_TEXTURE_HANDLE_TIC_BITS 20u
 #define NV_TEXTURE_HANDLE_TIC_MASK ((1u << NV_TEXTURE_HANDLE_TIC_BITS) - 1u)
 
@@ -69,6 +71,7 @@ extern "C" {
 #define NVAIR_MAX_WORKGROUP_THREADS 1024u
 #define NVAIR_MAX_WORKGROUP_DEPTH 64u
 #define NVAIR_MAX_PAYLOAD_BYTES (16u * 1024u)
+#define NVAIR_SHADER_ALIGNMENT 256u
 #define NVAIR_PAYLOAD_ALIGNMENT 128u
 #define NVAIR_ADDRESS_SPACE_DEVICE 1u
 #define NVAIR_ADDRESS_SPACE_CONSTANT 2u
@@ -548,6 +551,10 @@ NVAIR_API void nvair_compiler_destroy(NVAirCompiler *compiler);
 
 NVAIR_API NVAirStatus nvair_metallib_list(
     const void *data, size_t size, NVAirMetallibEntry *out_entries, uint32_t max_entries, uint32_t *out_total_count);
+
+// A value set can cover several entries. Names absent from this entry return UINT64_MAX.
+NVAIR_API NVAirStatus nvair_resolve_constant_indices(
+    const void *data, size_t size, const char *entry_name, const char *const *names, size_t count, uint64_t *indices);
 
 NVAIR_API NVAirStatus nvair_compile_metallib(NVAirCompiler *compiler,
                                              const void *data,

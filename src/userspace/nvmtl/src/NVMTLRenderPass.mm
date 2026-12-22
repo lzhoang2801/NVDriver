@@ -216,16 +216,17 @@ std::unique_ptr<NVMTLRenderPass> NVMTLRenderPass::prepare(NVMTLDevice *dev, MTLR
 }
 
 bool NVMTLRenderPass::begin(NVMTLCommandBuffer *cmdBuf, MTLRenderPassDescriptor *descriptor) {
-    for (uint32_t i = 0; i < hw.color_count; ++i) {
-        if (color[i].texture)
-            [cmdBuf trackResource:color[i].texture];
-    }
-    if (depth.texture)
-        [cmdBuf trackResource:depth.texture];
-    if (stencil.texture && stencil.texture != depth.texture)
-        [cmdBuf trackResource:stencil.texture];
+    auto trackAttachment = [&](NVMTLTexture *texture, NVMTLLoadAction load) {
+        if (texture)
+            [cmdBuf trackResource:texture
+                           access:load == NVMTL_LOAD_LOAD ? kNVMTLResAccessReadWrite : kNVMTLResAccessWrite];
+    };
+    for (uint32_t i = 0; i < hw.color_count; ++i)
+        trackAttachment(color[i].texture, hw.color[i].load_action);
+    trackAttachment(depth.texture, hw.depth_stencil.depth_load_action);
+    trackAttachment(stencil.texture, hw.depth_stencil.stencil_load_action);
     if (visibilityBuffer)
-        [cmdBuf trackResource:visibilityBuffer];
+        [cmdBuf trackResource:visibilityBuffer access:kNVMTLResAccessWrite];
 
     const size_t needDw =
         312u + hw.color_count * 24u + static_cast<size_t>(hw.layer_count) * (hw.color_count + 2u) * 6u;
@@ -239,7 +240,7 @@ bool NVMTLRenderPass::begin(NVMTLCommandBuffer *cmdBuf, MTLRenderPassDescriptor 
         if (![att.sampleBuffer isKindOfClass:[NVMTLCounterSampleBuffer class]])
             continue;
         auto *buffer = static_cast<NVMTLCounterSampleBuffer *>(att.sampleBuffer);
-        [cmdBuf trackResource:buffer];
+        [cmdBuf trackResource:buffer access:kNVMTLResAccessWrite];
         for (NSUInteger index : {att.startOfVertexSampleIndex, att.startOfFragmentSampleIndex}) {
             if (index < buffer.sampleCount &&
                 !nvmtl_emit_timestamp_3d(

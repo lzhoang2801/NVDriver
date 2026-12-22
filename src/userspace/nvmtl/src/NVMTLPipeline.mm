@@ -8,6 +8,7 @@
 #import "NVMTLReflection.hpp"
 #import <objc/message.h>
 
+#include <algorithm>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -228,75 +229,69 @@ static uint32_t functionConstantByteSize(MTLDataType dt) {
     case MTLDataTypeULong2:
         return 16u;
     default:
-        return 4u;
+        return 0;
     }
 }
 
-static std::vector<NVAirFunctionConstant> extractFunctionConstants(MTLFunctionConstantValues *constantValues,
-                                                                   id<MTLFunction> _Nullable fn) {
-    std::vector<NVAirFunctionConstant> out;
-    if (!constantValues) {
-        return out;
-    }
-    id<NVMTLFunctionConstantValuesSPI> fcv =
-        static_cast<id<NVMTLFunctionConstantValuesSPI>>(static_cast<id>(constantValues));
-
-    if ([constantValues respondsToSelector:@selector(newIndexedConstantArray)]) {
-        NSArray *indexed = [fcv newIndexedConstantArray];
-        for (id item in indexed) {
-            id<NVMTLConstantValueEntrySPI> entry = static_cast<id<NVMTLConstantValueEntrySPI>>(item);
-            if (![item respondsToSelector:@selector(index)] ||
-                ![item respondsToSelector:@selector(dataType)] ||
-                ![item respondsToSelector:@selector(data)]) {
-                continue;
-            }
-            const void *ptr = [entry data];
-            if (!ptr) {
-                continue;
-            }
-            uint32_t sz = functionConstantByteSize([entry dataType]);
-            if (sz > sizeof(NVAirFunctionConstant::data)) {
-                sz = sizeof(NVAirFunctionConstant::data);
-            }
-            NVAirFunctionConstant fc {};
-            fc.index = static_cast<uint32_t>([entry index]);
-            fc.byte_size = sz;
-            memcpy(fc.data, ptr, sz);
-            out.push_back(fc);
+static bool extractFunctionConstants(MTLFunctionConstantValues *values,
+                                     id<MTLFunction> fn,
+                                     NSData *payload,
+                                     const char *entryName,
+                                     std::vector<NVAirFunctionConstant> &out) {
+    if (!values)
+        return true;
+    auto append = [&](id<NVMTLConstantValueEntrySPI> entry, NSUInteger index) {
+        if (index > UINT32_MAX ||
+            ![entry respondsToSelector:@selector(dataType)] ||
+            ![entry respondsToSelector:@selector(data)])
+            return false;
+        const void *ptr = [entry data];
+        NVAirFunctionConstant fc {};
+        fc.index = static_cast<uint32_t>(index);
+        fc.byte_size = functionConstantByteSize([entry dataType]);
+        if (!ptr || !fc.byte_size || fc.byte_size > sizeof(fc.data))
+            return false;
+        memcpy(fc.data, ptr, fc.byte_size);
+        out.push_back(fc);
+        return true;
+    };
+    id<NVMTLFunctionConstantValuesSPI> spi = static_cast<id<NVMTLFunctionConstantValuesSPI>>(static_cast<id>(values));
+    if ([spi respondsToSelector:@selector(newIndexedConstantArray)]) {
+        for (id<NVMTLConstantValueEntrySPI> entry in [spi newIndexedConstantArray]) {
+            if (![entry respondsToSelector:@selector(index)] || !append(entry, [entry index]))
+                return false;
         }
     }
 
-    if (fn &&
-        [constantValues respondsToSelector:@selector(newNamedConstantArray)] &&
-        [fn respondsToSelector:@selector(functionConstantsDictionary)]) {
-        NSDictionary<NSString *, MTLFunctionConstant *> *dict = [fn functionConstantsDictionary];
-        NSArray *named = [fcv newNamedConstantArray];
-        for (id item in named) {
-            id<NVMTLConstantValueEntrySPI> entry = static_cast<id<NVMTLConstantValueEntrySPI>>(item);
-            if (![item respondsToSelector:@selector(name)] ||
-                ![item respondsToSelector:@selector(dataType)] ||
-                ![item respondsToSelector:@selector(data)]) {
+    NSArray *named = [spi respondsToSelector:@selector(newNamedConstantArray)] ? [spi newNamedConstantArray] : nil;
+    if (named.count) {
+        std::vector<const char *> names;
+        NSDictionary<NSString *, MTLFunctionConstant *> *dictionary =
+            [fn respondsToSelector:@selector(functionConstantsDictionary)] ? [fn functionConstantsDictionary] : nil;
+        for (id<NVMTLConstantValueEntrySPI> entry in named) {
+            if (![entry respondsToSelector:@selector(name)] || ![entry name])
+                return false;
+            if (!dictionary) {
+                names.push_back([entry name].UTF8String);
                 continue;
             }
-            NSString *cname = [entry name];
-            const void *ptr = [entry data];
-            MTLFunctionConstant *meta = cname ? dict[cname] : nil;
-            if (!meta || !ptr) {
-                continue;
+            MTLFunctionConstant *meta = dictionary[[entry name]];
+            if (meta && !append(entry, meta.index))
+                return false;
+        }
+        if (!names.empty()) {
+            std::vector<uint64_t> indices(names.size());
+            if (nvair_resolve_constant_indices(
+                    payload.bytes, payload.length, entryName, names.data(), names.size(), indices.data()) != NVAIR_OK)
+                return false;
+            for (size_t i = 0; i < indices.size(); ++i) {
+                if (indices[i] != UINT64_MAX && !append(named[i], indices[i]))
+                    return false;
             }
-            uint32_t sz = functionConstantByteSize([entry dataType]);
-            if (sz > sizeof(NVAirFunctionConstant::data)) {
-                sz = sizeof(NVAirFunctionConstant::data);
-            }
-            NVAirFunctionConstant fc {};
-            fc.index = static_cast<uint32_t>(meta.index);
-            fc.byte_size = sz;
-            memcpy(fc.data, ptr, sz);
-            out.push_back(fc);
         }
     }
-
-    return out;
+    std::sort(out.begin(), out.end(), [](const auto &a, const auto &b) { return a.index < b.index; });
+    return true;
 }
 
 static NSData *loadGLDBuiltinsBitcode(void) {
@@ -356,7 +351,9 @@ static void extractFunctionPayload(id<MTLFunction> fn,
         if ([fn respondsToSelector:@selector(functionConstantValues)]) {
             id fcvObj = [spi functionConstantValues];
             if ([fcvObj isKindOfClass:[MTLFunctionConstantValues class]]) {
-                outConsts = extractFunctionConstants(static_cast<MTLFunctionConstantValues *>(fcvObj), fn);
+                if (!extractFunctionConstants(
+                        static_cast<MTLFunctionConstantValues *>(fcvObj), fn, payload, entryName.UTF8String, outConsts))
+                    return;
             }
         }
     }
@@ -616,13 +613,10 @@ static bool prepareAirInput(NVMTLAirInput &input,
         NSData *gldBc = loadGLDBuiltinsBitcode();
         if (gldBc && gldBc.length >= 4u) {
             [linkedPayloads addObject:gldBc];
-            [linkedNames addObject:@"__gld_builtins"];
             linkedConsts.emplace_back();
             NVAirLinkedFunction entry {};
-            entry.name = linkedNames.lastObject.UTF8String;
             entry.bitcode = gldBc.bytes;
             entry.bitcode_size = gldBc.length;
-            entry.function_id = nvair_visible_function_id("__gld_builtins", gldBc.bytes, gldBc.length, nullptr, 0u);
             linkedEntries.push_back(entry);
         }
     }
@@ -1131,10 +1125,18 @@ static void copyReflectionHwCbufs(const NVAirReflection &refl, NVMTLStageHwCbufs
         return nil;
     }
 
-    std::vector<NVAirFunctionConstant> consts = extractFunctionConstants(constantValues, nil);
     const char *target = name.UTF8String;
     for (const NVAirMetallibEntry &e : _entries) {
         if (strcmp(e.name, target) == 0) {
+            std::vector<NVAirFunctionConstant> consts;
+            if (!extractFunctionConstants(constantValues, nil, _metallibData, e.name, consts)) {
+                if (error)
+                    *error =
+                        [NSError errorWithDomain:@"NVMTLDriver"
+                                            code:NVAIR_ERR_INVALID_ARG
+                                        userInfo:@{NSLocalizedDescriptionKey : @"Invalid Metal function constants"}];
+                return nil;
+            }
             return static_cast<id<MTLFunction>>([[NVMTLFunction alloc]
                    initWithDevice:_nvDevice
                              name:name

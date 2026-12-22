@@ -8,6 +8,7 @@
 #include "air_to_nir_internal.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -84,17 +85,98 @@ void release_glsl_types() {
     }
 }
 
+static bool validate_constants(const AirModule &mod, const NVAirCompileOptions *opts) {
+    for (const auto &[gid, index] : mod.func_const_globals) {
+        const auto *global = get_value(mod, nullptr, gid);
+        if (!global)
+            return false;
+        bool found = false;
+        for (uint32_t n = 0; opts && n < opts->num_function_constants; ++n) {
+            const auto &fc = opts->function_constants[n];
+            if (fc.index != index)
+                continue;
+            if (found || fc.byte_size != mod.function_constant_size(global->global_elem_type))
+                return false;
+            found = true;
+        }
+        if (!found && std::find(mod.required_constants.begin(), mod.required_constants.end(), gid) !=
+                          mod.required_constants.end())
+            return false;
+    }
+    return true;
+}
+
+static NVAirStatus decode_module(
+    const uint8_t *bc, size_t size, AirModule &mod, std::vector<AirEntryPoint> &entries, std::string &err) {
+    auto status = parse_llvm_bitcode(bc, size, mod, err);
+    return status == NVAIR_OK ? decode_air_entry_points(mod, entries, err) : status;
+}
+
+static NVAirStatus prepare_link(NVAirLinkedFunction &link, LinkedAirUnit &unit, std::string &err) {
+    if (!valid_function_constants(link.function_constants, link.num_function_constants))
+        return NVAIR_ERR_INVALID_ARG;
+    const auto *bc = static_cast<const uint8_t *>(link.bitcode);
+    NVAirStage stage = NVAIR_STAGE_UNKNOWN;
+    auto status = select_library_function(bc, link.bitcode_size, link.name, stage, err);
+    if (status != NVAIR_OK)
+        return status;
+    link.bitcode = bc;
+    std::vector<AirEntryPoint> entries;
+    status = decode_module(bc, link.bitcode_size, unit.mod, entries, err);
+    if (status != NVAIR_OK)
+        return status;
+    unit.opts.function_constants = link.function_constants;
+    unit.opts.num_function_constants = link.num_function_constants;
+    if (link.name && *link.name) {
+        unit.function_index = unit.mod.find_function(link.name);
+    } else if (link.function_id && entries.size() == 1) {
+        unit.function_index = entries.front().func_index;
+    }
+    if ((link.name && *link.name) || link.function_id) {
+        if (unit.function_index >= unit.mod.functions.size() ||
+            unit.mod.functions[unit.function_index].is_declaration ||
+            unit.mod.functions[unit.function_index].blocks.empty()) {
+            err = "Linked function definition not found";
+            return NVAIR_ERR_ENTRY_NOT_FOUND;
+        }
+        unit.function_id =
+            link.function_id
+                ? link.function_id
+                : hash_visible_function(
+                      link.name, bc, link.bitcode_size, link.function_constants, link.num_function_constants);
+    }
+    if (!validate_constants(unit.mod, &unit.opts)) {
+        err = "Missing or invalid linked function constant";
+        return NVAIR_ERR_UNSUPPORTED_IR;
+    }
+    return NVAIR_OK;
+}
+
 // A per-pipeline option may restrict the device, never enable an absent unit.
 // Apply the same effective option before both compilation and archive key generation.
-static const NVAirCompileOptions *effective_options(const NVAirCompiler *compiler,
-                                                    const NVAirCompileOptions *opts,
-                                                    NVAirCompileOptions &storage) {
-    if (compiler->matrix_k || (opts && opts->disable_tensor_cores))
-        return opts;
+static NVAirStatus effective_options(const NVAirCompiler *compiler,
+                                     const NVAirCompileOptions *opts,
+                                     NVAirCompileOptions &storage,
+                                     std::vector<NVAirLinkedFunction> &links,
+                                     std::vector<LinkedAirUnit> &units,
+                                     std::string &err) {
     if (opts)
         storage = *opts;
-    storage.disable_tensor_cores = true;
-    return &storage;
+    storage.disable_tensor_cores |= !compiler->matrix_k;
+    if (!valid_function_constants(storage.function_constants, storage.num_function_constants) ||
+        (storage.num_linked_functions && !storage.linked_functions) ||
+        (storage.num_prev_stage_outputs && !storage.prev_stage_outputs) ||
+        storage.num_prev_stage_outputs > NVAIR_MAX_STAGE_IOS)
+        return NVAIR_ERR_INVALID_ARG;
+    for (uint32_t i = 0; i < storage.num_linked_functions; ++i) {
+        auto link = storage.linked_functions[i];
+        auto status = prepare_link(link, units.emplace_back(), err);
+        if (status != NVAIR_OK)
+            return status;
+        links.push_back(link);
+    }
+    storage.linked_functions = links.data();
+    return NVAIR_OK;
 }
 
 ResultHolder *alloc_error_result(NVAirStatus status, uint8_t sm, const std::string &msg) {
@@ -558,6 +640,81 @@ static bool resolve_object_storage(const AirModule &mod, AirEntryPoint &entry, c
     return true;
 }
 
+static bool assign_vertex_locations(const AirModule &mod, AirEntryPoint &entry) {
+    const auto function = mod.functions[entry.func_index].func_type_id;
+    if (function >= mod.types.size() || mod.types[function].ret_type >= mod.types.size())
+        return false;
+    const auto &result = mod.types[mod.types[function].ret_type];
+    const bool grouped = result.kind == TypeKind::Struct && result.fields.size() == entry.outputs.size();
+    std::array<bool, MAX_VARYING> used {};
+    // Reserve explicit spans first so a later declaration cannot split an automatic array.
+    for (bool explicitLocation : {true, false}) {
+        for (size_t field = 0; field < entry.outputs.size(); ++field) {
+            auto &out = entry.outputs[field];
+            if (out.disabled ||
+                out.semantic != OutSemantic::UserOutput ||
+                out.has_explicit_location != explicitLocation)
+                continue;
+            const size_t count = grouped ? agg_leaf_count(mod, result.fields[field]) : 1;
+            if (!count || count > used.size())
+                return false;
+            if (!explicitLocation) {
+                auto first = std::search_n(used.begin(), used.end(), count, false);
+                if (first == used.end())
+                    return false;
+                out.user_loc = static_cast<uint32_t>(first - used.begin());
+            }
+            if (out.user_loc > used.size() - count)
+                return false;
+            for (size_t i = 0; i < count; ++i) {
+                if (used[out.user_loc + i])
+                    return false;
+                used[out.user_loc + i] = true;
+            }
+        }
+    }
+    return true;
+}
+
+static bool specialize_interface(const AirModule &mod, AirEntryPoint &entry, const NVAirCompileOptions *opts) {
+    if (!validate_constants(mod, opts))
+        return false;
+    std::unordered_map<uint32_t, std::vector<uint8_t>> globals;
+    std::unordered_set<uint32_t> defined, unresolved;
+    bool evaluated = false;
+    auto read = [&](uint32_t id, uint32_t &value) {
+        if (id == kInvalidId)
+            return true;
+        if (!evaluated) {
+            evaluate_air_globals(mod, opts, globals, defined, &unresolved);
+            evaluated = true;
+        }
+        auto it = globals.find(id);
+        if (it == globals.end() || unresolved.count(id) || it->second.empty() || it->second.size() > sizeof(value))
+            return false;
+        value = 0;
+        std::memcpy(&value, it->second.data(), it->second.size());
+        return true;
+    };
+    auto resolve = [&](auto &field, uint32_t &slot) {
+        uint32_t enabled = 1;
+        if (!read(field.predicate, enabled))
+            return false;
+        field.disabled = !enabled;
+        if (!field.disabled && !read(field.location_global_val, slot))
+            return false;
+        field.location_global_val = kInvalidId;
+        return true;
+    };
+    for (auto &arg : entry.args)
+        if (!resolve(arg, arg.location_index))
+            return false;
+    for (auto &out : entry.outputs)
+        if (!resolve(out, out.index))
+            return false;
+    return entry.stage != NVAIR_STAGE_VERTEX || assign_vertex_locations(mod, entry);
+}
+
 static NVAirStatus select_entry(const uint8_t *bc,
                                 size_t size,
                                 const NVAirCompileOptions *opts,
@@ -565,11 +722,8 @@ static NVAirStatus select_entry(const uint8_t *bc,
                                 AirModule &mod,
                                 AirEntryPoint &chosen,
                                 std::string &err) {
-    NVAirStatus st = parse_llvm_bitcode(bc, size, mod, err);
-    if (st != NVAIR_OK)
-        return st;
     std::vector<AirEntryPoint> entries;
-    st = decode_air_entry_points(mod, entries, err);
+    auto st = decode_module(bc, size, mod, entries, err);
     if (st != NVAIR_OK)
         return st;
     const char *name =
@@ -589,6 +743,10 @@ static NVAirStatus select_entry(const uint8_t *bc,
         return NVAIR_ERR_ENTRY_NOT_FOUND;
     }
     chosen = std::move(*match);
+    if (!specialize_interface(mod, chosen, opts)) {
+        err = "Missing function constant or unresolved AIR interface";
+        return NVAIR_ERR_UNSUPPORTED_IR;
+    }
     if (chosen.stage == NVAIR_STAGE_OBJECT || chosen.stage == NVAIR_STAGE_MESH) {
         if (chosen.func_index >= mod.functions.size())
             return NVAIR_ERR_UNSUPPORTED_IR;
@@ -664,6 +822,36 @@ static bool localize_mesh_offset(nir_builder *b, nir_intrinsic_instr *intrin, vo
     return true;
 }
 
+NVAirStatus compile_checked(NVAirCompiler *compiler,
+                            nir_shader *nir,
+                            const NVAirCompileOptions *options,
+                            struct nak_shader_bin *&bin,
+                            std::string &err,
+                            bool *requires_matrix) {
+    bin = nullptr;
+    struct nak_fs_key fs_key {};
+    fs_key.force_sample_shading = options && options->force_sample_shading;
+    const bool fragment = nir->info.stage == MESA_SHADER_FRAGMENT;
+    const uint8_t matrix_k = options && options->disable_tensor_cores ? 0u : compiler->matrix_k;
+    auto status = nvair_validate_nir_for_nak(nir, &compiler->dev, true, err, matrix_k, requires_matrix);
+    if (status == NVAIR_OK && nir->info.stage != MESA_SHADER_COMPUTE)
+        status = nvair_validate_sph_for_nak(&compiler->dev, nir, err);
+    if (status != NVAIR_OK)
+        return status;
+
+    bin = nak_compile_shader(nir,
+                             options && options->dump_asm,
+                             compiler->nak,
+                             static_cast<nir_variable_mode>(0),
+                             fragment ? &fs_key : nullptr,
+                             options && options->has_object_shader);
+    if (!bin) {
+        err = "NAK backend failed to compile NIR shader";
+        return NVAIR_ERR_NAK_COMPILE;
+    }
+    return NVAIR_OK;
+}
+
 NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
                                  const uint8_t *bc,
                                  size_t bc_size,
@@ -676,13 +864,21 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
     *out_result = nullptr;
 
     NVAirCompileOptions effective {};
-    opts = effective_options(compiler, opts, effective);
+    std::vector<NVAirLinkedFunction> links;
+    std::vector<nvair::LinkedAirUnit> linked_units;
+    std::string err;
+    auto settings = effective_options(compiler, opts, effective, links, linked_units, err);
+    if (settings != NVAIR_OK) {
+        *out_result =
+            &alloc_error_result(settings, compiler->dev.sm, err.empty() ? "Invalid compile options" : err)->pub;
+        return settings;
+    }
+    opts = &effective;
     const uint8_t matrix_k = opts && opts->disable_tensor_cores ? 0u : compiler->matrix_k;
     uint8_t cache_key[32] {};
 
     AirModule mod;
     AirEntryPoint chosen;
-    std::string err;
     NVAirStatus st = select_entry(bc, bc_size, opts, declared, mod, chosen, err);
     if (st != NVAIR_OK) {
         *out_result = &alloc_error_result(st, compiler->dev.sm, err)->pub;
@@ -716,61 +912,6 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
             fill_pub_from_cache(h, rec, cache_key);
             *out_result = &h->pub;
             return NVAIR_OK;
-        }
-    }
-
-    std::vector<nvair::LinkedAirUnit> linked_units;
-    if (opts && opts->linked_functions && opts->num_linked_functions > 0) {
-        linked_units.reserve(opts->num_linked_functions);
-        for (uint32_t i = 0; i < opts->num_linked_functions; ++i) {
-            const NVAirLinkedFunction &lf = opts->linked_functions[i];
-            if (!lf.bitcode || lf.bitcode_size < 4) {
-                continue;
-            }
-            const auto *lbytes = static_cast<const uint8_t *>(lf.bitcode);
-            const uint8_t *lbc = lbytes;
-            size_t lbc_size = lf.bitcode_size;
-            std::vector<nvair::MetallibSlice> lslices;
-            if (lbc_size >= 4 && std::memcmp(lbytes, "MTLB", 4) == 0) {
-                std::string lerr;
-                if (nvair::parse_metallib_container(lbytes, lbc_size, lslices, lerr) != NVAIR_OK || lslices.empty()) {
-                    continue;
-                }
-                const nvair::MetallibSlice *picked = &lslices[0];
-                if (lf.name && lf.name[0]) {
-                    for (const auto &sl : lslices) {
-                        if (std::strcmp(sl.entry.name, lf.name) == 0) {
-                            picked = &sl;
-                            break;
-                        }
-                    }
-                }
-                lbc = picked->bitcode_ptr;
-                lbc_size = picked->bitcode_size;
-            }
-            nvair::LinkedAirUnit unit;
-            if (lf.name && lf.name[0]) {
-                unit.name = lf.name;
-            }
-            unit.opts.function_constants = lf.function_constants;
-            unit.opts.num_function_constants = lf.num_function_constants;
-            std::string lerr;
-            if (nvair::parse_llvm_bitcode(lbc, lbc_size, unit.mod, lerr) == NVAIR_OK) {
-                if (unit.name.empty()) {
-                    for (const auto &f : unit.mod.functions) {
-                        if (!f.is_declaration && !f.blocks.empty()) {
-                            unit.name = f.name;
-                            break;
-                        }
-                    }
-                }
-                unit.function_id =
-                    lf.function_id
-                        ? lf.function_id
-                        : nvair_visible_function_id(
-                              unit.name.c_str(), lbc, lbc_size, lf.function_constants, lf.num_function_constants);
-                linked_units.push_back(std::move(unit));
-            }
         }
     }
 
@@ -1033,34 +1174,13 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
         cand->info.io_lowered = true;
         lower_nvair_mesh_task_payload(cand, has_task);
 
-        {
-            std::string verr;
-            NVAirStatus vst = nvair_validate_nir_for_nak(cand, &compiler->dev, true, verr, matrix_k, &requires_matrix);
-            if (vst == NVAIR_OK && cand->info.stage != MESA_SHADER_COMPUTE) {
-                vst = nvair_validate_sph_for_nak(&compiler->dev, cand, verr);
-            }
-            if (vst != NVAIR_OK) {
-                preflight_err_st = vst;
-                preflight_err_msg = verr;
-                cand->options = orig_opts;
-                return nullptr;
-            }
+        struct nak_shader_bin *out_bin = nullptr;
+        std::string verr;
+        const NVAirStatus status = compile_checked(compiler, cand, opts, out_bin, verr, &requires_matrix);
+        if (status != NVAIR_OK) {
+            preflight_err_st = status;
+            preflight_err_msg = std::move(verr);
         }
-
-        struct nak_fs_key fs_key {};
-        if (opts) {
-            fs_key.force_sample_shading = opts->force_sample_shading;
-        }
-        const bool dump_asm = opts ? opts->dump_asm : false;
-
-        struct nak_shader_bin *out_bin =
-            nak_compile_shader(cand,
-                               dump_asm,
-                               compiler->nak,
-                               static_cast<nir_variable_mode>(0),
-                               (cand->info.stage == MESA_SHADER_FRAGMENT) ? &fs_key : nullptr,
-                               has_task);
-
         cand->options = orig_opts;
         return out_bin;
     };
@@ -1368,6 +1488,21 @@ void nvair_compiler_destroy(NVAirCompiler *compiler) {
     nvair::release_glsl_types();
 }
 
+uint64_t nvair_visible_function_id(const char *name,
+                                   const void *bitcode,
+                                   size_t bitcode_size,
+                                   const NVAirFunctionConstant *fconsts,
+                                   uint32_t num_fconsts) {
+    if (!bitcode_size)
+        return nvair::valid_function_constants(fconsts, num_fconsts)
+                   ? nvair::hash_visible_function(name, nullptr, 0, fconsts, num_fconsts)
+                   : 0;
+    NVAirLinkedFunction link {name, bitcode, bitcode_size, fconsts, num_fconsts, 0};
+    nvair::LinkedAirUnit unit;
+    std::string err;
+    return nvair::prepare_link(link, unit, err) == NVAIR_OK ? unit.function_id : 0;
+}
+
 NVAirStatus nvair_metallib_list(
     const void *data, size_t size, NVAirMetallibEntry *out_entries, uint32_t max_entries, uint32_t *out_total_count) {
     if (!data || size == 0 || !out_total_count) {
@@ -1390,6 +1525,39 @@ NVAirStatus nvair_metallib_list(
     return NVAIR_OK;
 }
 
+NVAirStatus nvair_resolve_constant_indices(
+    const void *data, size_t size, const char *entry_name, const char *const *names, size_t count, uint64_t *indices) {
+    if (!entry_name || !*entry_name || (count && (!names || !indices)))
+        return NVAIR_ERR_INVALID_ARG;
+    const auto *bc = static_cast<const uint8_t *>(data);
+    NVAirStage stage = NVAIR_STAGE_UNKNOWN;
+    std::string err;
+    auto status = nvair::select_library_function(bc, size, entry_name, stage, err);
+    if (status != NVAIR_OK)
+        return status;
+    nvair::AirModule mod;
+    std::vector<nvair::AirEntryPoint> entries;
+    status = nvair::decode_module(bc, size, mod, entries, err);
+    if (status != NVAIR_OK)
+        return status;
+    if (std::none_of(entries.begin(), entries.end(), [&](const auto &ep) { return ep.name == entry_name; }))
+        return NVAIR_ERR_ENTRY_NOT_FOUND;
+    for (size_t i = 0; i < count; ++i) {
+        if (!names[i])
+            return NVAIR_ERR_INVALID_ARG;
+        indices[i] = UINT64_MAX;
+        for (const auto &[gid, name] : mod.func_const_names) {
+            if (name != names[i])
+                continue;
+            auto it = mod.func_const_globals.find(gid);
+            if (it == mod.func_const_globals.end() || (indices[i] != UINT64_MAX && indices[i] != it->second))
+                return NVAIR_ERR_UNSUPPORTED_IR;
+            indices[i] = it->second;
+        }
+    }
+    return NVAIR_OK;
+}
+
 NVAirStatus nvair_compile_metallib(NVAirCompiler *compiler,
                                    const void *data,
                                    size_t size,
@@ -1399,33 +1567,14 @@ NVAirStatus nvair_compile_metallib(NVAirCompiler *compiler,
         return NVAIR_ERR_INVALID_ARG;
     }
     const auto *bytes = static_cast<const uint8_t *>(data);
-    if (bytes[0] == 'M' && bytes[1] == 'T' && bytes[2] == 'L' && bytes[3] == 'B') {
-        std::vector<nvair::MetallibSlice> slices;
-        std::string err;
-        const NVAirStatus st = nvair::parse_metallib_container(bytes, size, slices, err);
-        if (st != NVAIR_OK) {
-            *out_result = &nvair::alloc_error_result(st, compiler->dev.sm, err)->pub;
-            return st;
-        }
-        const nvair::MetallibSlice *target = &slices[0];
-        if (options && options->entry_name && options->entry_name[0]) {
-            target = nullptr;
-            for (const auto &s : slices) {
-                if (std::strcmp(s.entry.name, options->entry_name) == 0) {
-                    target = &s;
-                    break;
-                }
-            }
-            if (!target) {
-                err = std::string("metallib function not found: ") + options->entry_name;
-                *out_result = &nvair::alloc_error_result(NVAIR_ERR_ENTRY_NOT_FOUND, compiler->dev.sm, err)->pub;
-                return NVAIR_ERR_ENTRY_NOT_FOUND;
-            }
-        }
-        return nvair::compile_bitcode_impl(
-            compiler, target->bitcode_ptr, target->bitcode_size, options, out_result, target->entry.stage);
+    NVAirStage stage = NVAIR_STAGE_UNKNOWN;
+    std::string err;
+    auto status = nvair::select_library_function(bytes, size, options ? options->entry_name : nullptr, stage, err);
+    if (status != NVAIR_OK) {
+        *out_result = &nvair::alloc_error_result(status, compiler->dev.sm, err)->pub;
+        return status;
     }
-    return nvair::compile_bitcode_impl(compiler, bytes, size, options, out_result);
+    return nvair::compile_bitcode_impl(compiler, bytes, size, options, out_result, stage);
 }
 
 NVAirStatus nvair_compile_bitcode(NVAirCompiler *compiler,
@@ -1460,7 +1609,7 @@ NVAirStatus nvair_compute_cache_key_and_stage(NVAirCompiler *compiler,
 static NVAirStatus selected_cache_key(NVAirCompiler *compiler,
                                       const void *payload,
                                       size_t payload_size,
-                                      bool is_metallib,
+                                      bool,
                                       const NVAirCompileOptions *options,
                                       uint8_t out_key[32],
                                       NVAirStage *out_stage,
@@ -1470,44 +1619,24 @@ static NVAirStatus selected_cache_key(NVAirCompiler *compiler,
     if (!compiler || !payload || payload_size < 4 || !out_key) {
         return NVAIR_ERR_INVALID_ARG;
     }
-    const auto *bytes = static_cast<const uint8_t *>(payload);
-    const uint8_t *bc = bytes;
+    const auto *bc = static_cast<const uint8_t *>(payload);
     size_t bc_size = payload_size;
     NVAirStage declared = NVAIR_STAGE_UNKNOWN;
-    std::vector<nvair::MetallibSlice> slices;
-    if ((is_metallib || (bytes[0] == 'M' && bytes[1] == 'T' && bytes[2] == 'L' && bytes[3] == 'B')) &&
-        payload_size >= 4 &&
-        std::memcmp(bytes, "MTLB", 4) == 0) {
-        std::string err;
-        const NVAirStatus st = nvair::parse_metallib_container(bytes, payload_size, slices, err);
-        if (st != NVAIR_OK || slices.empty()) {
-            return (st != NVAIR_OK) ? st : NVAIR_ERR_PARSE_METALLIB;
-        }
-        const nvair::MetallibSlice *target = &slices[0];
-        if (options && options->entry_name && options->entry_name[0]) {
-            target = nullptr;
-            for (const auto &s : slices) {
-                if (std::strcmp(s.entry.name, options->entry_name) == 0) {
-                    target = &s;
-                    break;
-                }
-            }
-            if (!target) {
-                return NVAIR_ERR_ENTRY_NOT_FOUND;
-            }
-        }
-        declared = target->entry.stage;
-        bc = target->bitcode_ptr;
-        bc_size = target->bitcode_size;
-    }
+    std::string err;
+    auto status = nvair::select_library_function(bc, bc_size, options ? options->entry_name : nullptr, declared, err);
+    if (status != NVAIR_OK)
+        return status;
     NVAirCompileOptions effective {};
-    options = nvair::effective_options(compiler, options, effective);
+    std::vector<NVAirLinkedFunction> links;
+    std::vector<nvair::LinkedAirUnit> linked_units;
+    status = nvair::effective_options(compiler, options, effective, links, linked_units, err);
+    if (status != NVAIR_OK)
+        return status;
+    options = &effective;
     nvair::AirModule mod;
     nvair::AirEntryPoint entry;
-    std::string err;
     const NVAirStatus st = nvair::select_entry(bc, bc_size, options, declared, mod, entry, err);
-    if (st != NVAIR_OK &&
-        (out_stage || out_group || mesh || nvair::mesh_stage(declared) || nvair::mesh_stage(entry.stage)))
+    if (st != NVAIR_OK)
         return st;
     NVAirMeshWorkgroup group {};
     if (!nvair::entry_cache_key(compiler, bc, bc_size, entry, options, out_key, group))
@@ -1607,8 +1736,6 @@ NVAirStatus nvair_result_deserialize(
     if (!nvair::cache_deserialize_record(data, size, expected_key, rec, key)) {
         return NVAIR_ERR_INVALID_ARG;
     }
-    if (rec.stage > NVAIR_STAGE_OBJECT || rec.stage != rec.reflection.stage)
-        return NVAIR_ERR_UNSUPPORTED_IR;
     if (expected_sm != 0 && rec.sm != expected_sm) {
         return NVAIR_ERR_UNSUPPORTED_SM;
     }

@@ -797,7 +797,42 @@ struct NVMTLComputeUpload {
     return [self ensureDescriptorPool] ? _descriptorBuffer : nil;
 }
 
-- (uint32_t)allocTicSlotWithDescriptor:(const NVMTLTicDesc *)tic {
+static uint32_t takeTicSlots(std::vector<uint32_t> &available, uint32_t &next, bool cube) {
+    if (!cube && !available.empty()) {
+        auto slot = available.back();
+        available.pop_back();
+        return slot;
+    }
+    const uint32_t count = cube ? NV_TEXTURE_CUBE_FACE_TIC_OFFSET + 1 : 1;
+    if (cube &&
+        available.size() >= count &&
+        available.back() == available[available.size() - count] + NV_TEXTURE_CUBE_FACE_TIC_OFFSET) {
+        const uint32_t slot = available[available.size() - count];
+        available.resize(available.size() - count);
+        return slot;
+    }
+    if (next <= kTicPoolCapacity - count) {
+        const uint32_t slot = next;
+        next += count;
+        return slot;
+    }
+    if (!cube)
+        return 0;
+    // A cube needs consecutive slots even when single descriptors have fragmented the pool.
+    if (next < kTicPoolCapacity)
+        available.push_back(next++);
+    std::sort(available.begin(), available.end());
+    auto pair = std::adjacent_find(available.begin(), available.end(), [](uint32_t a, uint32_t b) {
+        return b == a + NV_TEXTURE_CUBE_FACE_TIC_OFFSET;
+    });
+    if (pair == available.end())
+        return 0;
+    const auto slot = *pair;
+    available.erase(pair, pair + count);
+    return slot;
+}
+
+- (uint32_t)allocTicSlotWithDescriptor:(const NVMTLTicDesc *)tic cubeFaces:(const NVMTLTicDesc *_Nullable)faces {
     if (!tic) {
         return 0u;
     }
@@ -805,17 +840,13 @@ struct NVMTLComputeUpload {
     if (![self ensureDescriptorPoolLocked] || !_descriptorCpu) {
         return 0u;
     }
-    uint32_t slot = 0u;
-    if (!_freeTicSlots.empty()) {
-        slot = _freeTicSlots.back();
-        _freeTicSlots.pop_back();
-    } else if (_nextTicSlot < kTicPoolCapacity) {
-        slot = _nextTicSlot++;
-    } else {
-        return 0u;
-    }
+    const uint32_t slot = takeTicSlots(_freeTicSlots, _nextTicSlot, faces != nullptr);
+    if (!slot)
+        return 0;
     const uint32_t off = static_cast<uint32_t>(kTicPoolOffset) + slot * NVMTL_TIC_SIZE;
     memcpy(_descriptorCpu + off, tic, sizeof(*tic));
+    if (faces)
+        memcpy(_descriptorCpu + off + NV_TEXTURE_CUBE_FACE_TIC_OFFSET * NVMTL_TIC_SIZE, faces, sizeof(*faces));
     publishDescriptor(_ticPoolGeneration);
     return slot;
 }
@@ -933,6 +964,17 @@ static NVMTLBorderColor mapAirInlineBorderColor(uint8_t bc) {
     } else {
         sd.mip_filter = NVMTL_MIP_FILTER_NONE;
     }
+    static constexpr NVMTLCompareFunc compare[] {NVMTL_CMP_NEVER,
+                                                 NVMTL_CMP_LESS,
+                                                 NVMTL_CMP_LESS_EQUAL,
+                                                 NVMTL_CMP_GREATER,
+                                                 NVMTL_CMP_GREATER_EQUAL,
+                                                 NVMTL_CMP_EQUAL,
+                                                 NVMTL_CMP_NOT_EQUAL,
+                                                 NVMTL_CMP_ALWAYS};
+    constexpr unsigned kCompareShift = 16;
+    sd.compare_func = compare[(desc->raw_bits >> kCompareShift) & (std::size(compare) - 1)];
+    sd.compare_enable = sd.compare_func != NVMTL_CMP_NEVER;
     sd.max_anisotropy = desc->max_anisotropy ? desc->max_anisotropy : 1u;
     sd.normalized_coords = desc->normalized_coords;
     sd.lod_min_clamp = std::isfinite(desc->lod_min_clamp) ? desc->lod_min_clamp : 0.0f;
@@ -1261,11 +1303,12 @@ static bool copySurfaceRows(IOSurfaceRef surface,
     const size_t sphBytes = includeSph ? sizeof(result->sph) : 0u;
     const bool hasGsSph = includeSph && result->has_gs_sph;
     const size_t gsSphBytes = hasGsSph ? sizeof(result->gs_sph) : 0u;
-    const size_t gsSphOff = hasGsSph ? alignUp(sphBytes + static_cast<size_t>(result->code_size), 256u) : 0u;
+    const size_t gsSphOff =
+        hasGsSph ? alignUp(sphBytes + static_cast<size_t>(result->code_size), NVAIR_SHADER_ALIGNMENT) : 0u;
     const size_t afterCode = hasGsSph ? (gsSphOff + gsSphBytes) : (sphBytes + static_cast<size_t>(result->code_size));
     const bool hasRodata = (result->rodata != nullptr && result->rodata_size > 0u);
     const size_t rodataBytes = hasRodata ? static_cast<size_t>(result->rodata_size) : 0u;
-    const size_t rodataOff = hasRodata ? alignUp(afterCode, 256u) : 0u;
+    const size_t rodataOff = hasRodata ? alignUp(afterCode, NVAIR_SHADER_ALIGNMENT) : 0u;
     const size_t totalBytes = hasRodata ? (rodataOff + rodataBytes) : afterCode;
 
     NVMTLBuffer *targetSlab = nil;
@@ -1285,7 +1328,7 @@ static bool copySurfaceRows(IOSurfaceRef surface,
                 }
             }
         }
-        size_t off = alignUp(_shaderCursor, 256u);
+        size_t off = alignUp(_shaderCursor, NVAIR_SHADER_ALIGNMENT);
         if (!_activeShaderSlab || off + totalBytes > _activeShaderCap) {
             size_t slabBytes = alignUp(totalBytes > kShaderSlabSize ? totalBytes : kShaderSlabSize, 2u * 1024u * 1024u);
             NVMTLBuffer *newSlab = [[NVMTLBuffer alloc] initWithDevice:self
@@ -2284,10 +2327,10 @@ static bool copySurfaceRows(IOSurfaceRef surface,
 - (nullable id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
                                           iosurface:(IOSurfaceRef)iosurface
                                               plane:(NSUInteger)plane {
-    return static_cast<id<MTLTexture>>([[NVMTLTexture alloc] initWithDevice:self
-                                                                 descriptor:descriptor
-                                                                  iosurface:iosurface
-                                                                      plane:plane]);
+    return static_cast<id<MTLTexture>>([NVMTLTexture newTextureWithDevice:self
+                                                               descriptor:descriptor
+                                                                iosurface:iosurface
+                                                                    plane:plane]);
 }
 
 - (nullable id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
