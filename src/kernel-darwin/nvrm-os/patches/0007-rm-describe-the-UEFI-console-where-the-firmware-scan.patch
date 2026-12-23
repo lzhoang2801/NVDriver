@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fcomorenomartinez <17680200+fcomorenomartinez@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 05:19:50 +0100
+Subject: [PATCH] rm: describe the UEFI console where the firmware scans it out
+
+RM reserves the first 64 KiB of FB so that nothing is allocated at
+address zero, and memmgrAllocateConsoleRegion_GM107() describes the
+console from the region that follows. The firmware keeps scanning out
+from the start of FB, so importing NV01_MEMORY_FRAMEBUFFER_CONSOLE shows
+the boot screen 64 KiB further on: 8 rows higher at an 8192-byte pitch.
+
+Describe the console from the base of the zero-address region when both
+regions are reserved and adjacent. Region reservations are unchanged.
+
+Base OGKM commit: e6a2e01579fbbd1ca2ed43fef2ee2589e9bd8bd9
+---
+ .../src/kernel/gpu/mem_mgr/arch/maxwell/mem_mgr_gm107.c  | 16 ++++++++++++++++
+ 1 file changed, 16 insertions(+)
+
+diff --git a/src/nvidia/src/kernel/gpu/mem_mgr/arch/maxwell/mem_mgr_gm107.c b/src/nvidia/src/kernel/gpu/mem_mgr/arch/maxwell/mem_mgr_gm107.c
+index 86c34a4..d7739f7 100644
+--- a/src/nvidia/src/kernel/gpu/mem_mgr/arch/maxwell/mem_mgr_gm107.c
++++ b/src/nvidia/src/kernel/gpu/mem_mgr/arch/maxwell/mem_mgr_gm107.c
+@@ -2033,6 +2033,22 @@ memmgrAllocateConsoleRegion_GM107
+ 
+         regionSize = limit - base + 1;
+ 
++        //
++        // The firmware scans out from the start of FB. Reserving the zero FB
++        // address moved the console region past it, but not the pixels, so
++        // describe the console where they are. Both regions are reserved and
++        // adjacent.
++        //
++        if (consoleRegionId != 0 && !pMemoryManager->bIsConsoleVga)
++        {
++            const FB_REGION_DESCRIPTOR *pZeroRegion = &pMemoryManager->Ram.fbRegion[0];
++
++            if (pZeroRegion->bRsvdRegion && pZeroRegion->limit + 1 == base)
++            {
++                base = pZeroRegion->base;
++            }
++        }
++
+         // Once the console is reserved, we don't expect to reserve it again
+         NV_ASSERT_OR_RETURN(pMemoryManager->pReservedConsoleMemDesc == NULL,
+                         NV_ERR_STATE_IN_USE);

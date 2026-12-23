@@ -2395,6 +2395,7 @@ bool NVRMOpen::bringupNvkmsAndDisplay() {
             devParams.gpuId = _adapter->nv.gpu_id;
             devParams.privateData = this;
             devParams.eventCallback = &NVRMOpen::nvkmsEventCallback;
+            NVRMOpenRegistry::nvkmsReadFirmwareHeads(_adapter);
             _adapter->nvkmsKapiDevice = _adapter->nvkmsKapiTable.allocateDevice(&devParams);
             NVRMOpenRegistry::markNvkmsDeviceReady(_adapter);
 

@@ -890,6 +890,62 @@ bool nvkmsReadOutput(NVRMOpenAdapter *adapter,
     return ready;
 }
 
+// Scanout state the firmware left armed at boot, read once before NVKMS takes the display over.
+// Core channel class C67D: armed state cache at 0x680000 + 0x8000 + method.
+struct FirmwareHeads {
+    struct {
+        uint32_t control, pixelClock, size, syncEnd, blankEnd, blankStart;
+    } head[4];
+    uint32_t sor[4];
+    bool valid;
+};
+static FirmwareHeads gFirmwareHeads;
+
+extern "C" NvBool nvkmsFirmwareHeadMatches(NvU32 head,
+                                           NvU32 sor,
+                                           NvU32 rasterSize,
+                                           NvU32 rasterSyncEnd,
+                                           NvU32 rasterBlankEnd,
+                                           NvU32 rasterBlankStart,
+                                           NvU64 pixelClockHz,
+                                           NvBool hSyncNeg,
+                                           NvBool vSyncNeg) {
+    if (!gFirmwareHeads.valid || head >= 4 || sor >= 4) {
+        return NV_FALSE;
+    }
+    const auto &h = gFirmwareHeads.head[head];
+    const uint32_t protocol = (gFirmwareHeads.sor[sor] >> 8) & 0xfU;
+    const uint32_t polarity = (hSyncNeg ? 0x4U : 0U) | (vSyncNeg ? 0x8U : 0U);
+    // Same raster, 24 bpp RGB 4:4:4, and the SOR driven by this head alone over DisplayPort (DP_A or DP_B).
+    return h.size == rasterSize && h.syncEnd == rasterSyncEnd && h.blankEnd == rasterBlankEnd &&
+           h.blankStart == rasterBlankStart && h.pixelClock == pixelClockHz && (h.control & 0xfcU) == (0x40U | polarity) &&
+           (gFirmwareHeads.sor[sor] & 0xffU) == (1U << head) && (protocol == 8 || protocol == 9);
+}
+
+extern "C" void nvkmsFirmwareHeadRelease(void) { gFirmwareHeads.valid = false; }
+
+void nvkmsReadFirmwareHeads(NVRMOpenAdapter *adapter) {
+    if (!adapter || !adapter->info.bar0PhysAddr || adapter->info.bar0Length < 0x700000ULL) {
+        return;
+    }
+    IODeviceMemory *range = IODeviceMemory::withRange(adapter->info.bar0PhysAddr, 0x700000ULL);
+    IOMemoryMap *map = range ? range->map(kIOMapInhibitCache | kIOMapReadOnly) : nullptr;
+    if (map) {
+        const auto *regs = reinterpret_cast<const volatile uint32_t *>(map->getVirtualAddress());
+        const auto rd = [regs](uint32_t offset) { return regs[offset / sizeof(uint32_t)]; };
+        FirmwareHeads now {};
+        for (uint32_t h = 0; h < 4; ++h) {
+            const uint32_t b = 0x68a000U + h * 0x400U;
+            now.head[h] = {rd(b + 0x04), rd(b + 0x0c), rd(b + 0x64), rd(b + 0x68), rd(b + 0x6c), rd(b + 0x70)};
+            now.sor[h] = rd(0x688300U + h * 0x20U);
+        }
+        now.valid = true;
+        gFirmwareHeads = now;
+        map->release();
+    }
+    OSSafeReleaseNULL(range);
+}
+
 bool nvkmsApplyHead(NVRMOpenAdapter *adapter, NvKmsKapiDevice *device, uint32_t head, bool limited) {
     auto &scratch = *adapter->displayFlipScratch;
     if (!limited) {

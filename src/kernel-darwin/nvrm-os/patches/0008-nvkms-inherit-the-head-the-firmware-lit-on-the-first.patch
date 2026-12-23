@@ -1,0 +1,295 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fcomorenomartinez <17680200+fcomorenomartinez@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 06:00:00 +0100
+Subject: [PATCH] nvkms: inherit the head the firmware lit on the first modeset
+
+The first modeset shuts down the firmware's head and lights the panel
+again, even when the same head and SOR already scan out the requested
+raster.
+
+Prefer that head when assigning heads, and when the raster, color format
+and window owners allow it, drop only the software state that tracks it.
+The head is then programmed in a single UPDATE without being detached,
+and DPLib leaves the link alone. In any other case the modeset takes the
+usual path.
+
+EvoInitWindowMapping3() now records which windows change owner, since
+the firmware leaves the windows of the unlit heads unassigned and those
+must not prevent the inheritance.
+
+Base OGKM commit: e6a2e01579fbbd1ca2ed43fef2ee2589e9bd8bd9
+---
+ src/nvidia-modeset/src/nvkms-evo3.c    |  13 +++
+ src/nvidia-modeset/src/nvkms-modeset.c | 199 ++++++++++++++++++++++++++++++++-
+ 2 files changed, 210 insertions(+), 2 deletions(-)
+
+diff --git a/src/nvidia-modeset/src/nvkms-evo3.c b/src/nvidia-modeset/src/nvkms-evo3.c
+index 5b72247..1b4651b 100644
+--- a/src/nvidia-modeset/src/nvkms-evo3.c
++++ b/src/nvidia-modeset/src/nvkms-evo3.c
+@@ -1377,6 +1377,10 @@ static NvU32 GetWindowOwnerHead(const NVDevEvoRec *pDevEvo, const NvU32 win)
+     return pDevEvo->headForWindow[win];
+ }
+ 
++/* Defined in nvkms-modeset.c. */
++extern NvU32 nvkmsChangedWindowsMask;
++extern NvU32 nvkmsHeadsLosingWindowsMask;
++
+ static void EvoInitWindowMapping3(NVDevEvoPtr pDevEvo,
+                                   NVEvoModesetUpdateState *pModesetUpdateState)
+ {
+@@ -1403,6 +1407,8 @@ static void EvoInitWindowMapping3(NVDevEvoPtr pDevEvo,
+     }
+ 
+     pModesetUpdateState->windowMappingChanged = FALSE;
++    nvkmsChangedWindowsMask = 0;
++    nvkmsHeadsLosingWindowsMask = 0;
+ 
+     /* This core channel must be idle before reading state cache */
+     do {
+@@ -1425,7 +1431,14 @@ static void EvoInitWindowMapping3(NVDevEvoPtr pDevEvo,
+         NvU32 head = GetWindowOwnerHead(pDevEvo, win);
+ 
+         if (DRF_VAL(C37D, _WINDOW_SET_CONTROL, _OWNER, data) != head) {
++            const NvU32 owner =
++                DRF_VAL(C37D, _WINDOW_SET_CONTROL, _OWNER, data);
++
+             pModesetUpdateState->windowMappingChanged = TRUE;
++            nvkmsChangedWindowsMask |= NVBIT(win);
++            if (owner < pDevEvo->numHeads) {
++                nvkmsHeadsLosingWindowsMask |= NVBIT(owner);
++            }
+ 
+             nvDisableCoreInterlockUpdateState(pDevEvo,
+                                               updateState,
+diff --git a/src/nvidia-modeset/src/nvkms-modeset.c b/src/nvidia-modeset/src/nvkms-modeset.c
+index a7ad806..af7dfbe 100644
+--- a/src/nvidia-modeset/src/nvkms-modeset.c
++++ b/src/nvidia-modeset/src/nvkms-modeset.c
+@@ -110,6 +110,64 @@
+  */
+ NvBool nvkmsFirstModesetActive = FALSE;
+ 
++/*
++ * Set by EvoInitWindowMapping3(): the windows that get a different owner head,
++ * and the heads that currently own one of those.
++ */
++NvU32 nvkmsChangedWindowsMask = 0;
++NvU32 nvkmsHeadsLosingWindowsMask = 0;
++
++/*
++ * Provided by the OS layer: compare a proposed raster with the state that the
++ * firmware (GOP) left armed on a head at boot. Always FALSE after
++ * nvkmsFirmwareHeadRelease().
++ */
++extern NvBool nvkmsFirmwareHeadMatches(NvU32 head, NvU32 sor,
++                                       NvU32 rasterSize, NvU32 rasterSyncEnd,
++                                       NvU32 rasterBlankEnd,
++                                       NvU32 rasterBlankStart,
++                                       NvU64 pixelClockHz,
++                                       NvBool hSyncNeg, NvBool vSyncNeg);
++extern void nvkmsFirmwareHeadRelease(void);
++
++/*
++ * Return the head that the firmware lit for this dpy, if it already scans out
++ * exactly the proposed raster on the same SOR; NV_INVALID_HEAD otherwise.
++ */
++static NvU32 GetMatchingFirmwareHead(
++    const NVDispEvoRec *pDispEvo,
++    const NVDpyEvoRec *pDpyEvo,
++    const NVHwModeTimingsEvo *pTimings)
++{
++    const NVConnectorEvoRec *pConnectorEvo = pDpyEvo->pConnectorEvo;
++
++    if (!nvConnectorUsesDPLib(pConnectorEvo) || nvDpyEvoIsDPMST(pDpyEvo) ||
++        (pConnectorEvo->or.primary == NV_INVALID_OR)) {
++        return NV_INVALID_HEAD;
++    }
++
++    for (NvU32 head = 0; head < pDispEvo->pDevEvo->numHeads; head++) {
++        if (nvDpyIdListIsEmpty(pDispEvo->vbiosDpyConfig[head]) ||
++            (pDispEvo->headState[head].pConnectorEvo != pConnectorEvo) ||
++            (pConnectorEvo->or.ownerHeadMask[pConnectorEvo->or.primary] !=
++                NVBIT(head))) {
++            continue;
++        }
++#define PACK(_p) (((NvU32)pTimings->_p.y << 16) | pTimings->_p.x)
++        if (nvkmsFirmwareHeadMatches(head, pConnectorEvo->or.primary,
++                                     PACK(rasterSize), PACK(rasterSyncEnd),
++                                     PACK(rasterBlankEnd),
++                                     PACK(rasterBlankStart),
++                                     pTimings->pixelClockHz,
++                                     pTimings->hSyncPol, pTimings->vSyncPol)) {
++            return head;
++        }
++#undef PACK
++    }
++
++    return NV_INVALID_HEAD;
++}
++
+ static NvBool
+ AssignProposedHdmiFrlConfig(
+     NVProposedModeSetStateOneApiHead *pProposedApiHead,
+@@ -941,8 +999,15 @@ static NvBool AssignProposedHwHeadsGeneric(
+                         &pProposedApiHead->timings,
+                         &pProposedApiHead->modeValidationParams));
+ 
+-            NvU32 foundHead = GetFreeHeads(pDevEvo, apiHead, pDpyEvo,
+-                                           freeHwHeadsMask);
++            NvU32 foundHead = pDevEvo->coreInitMethodsPending ?
++                GetMatchingFirmwareHead(pDispEvo, pDpyEvo,
++                                        &pProposedApiHead->timings) :
++                NV_INVALID_HEAD;
++            if ((foundHead == NV_INVALID_HEAD) ||
++                !HeadIsFree(pDevEvo, apiHead, freeHwHeadsMask, foundHead)) {
++                foundHead = GetFreeHeads(pDevEvo, apiHead, pDpyEvo,
++                                         freeHwHeadsMask);
++            }
+             if (foundHead != NV_INVALID_HEAD) {
+                 foundHeadsMask = NVBIT(foundHead);
+             }
+@@ -3746,6 +3811,133 @@ static void AllocatePostModesetDispBandwidth(NVDispEvoPtr pDispEvo,
+     }
+ }
+ 
++/*
++ * A window cannot leave a head while that head is active, and a window that
++ * gets a new owner cannot be interlocked with the core UPDATE. Allow the
++ * latter only for windows that stay empty.
++ */
++static NvBool FirmwareHeadWindowsAreCompatible(
++    const NVDevEvoRec *pDevEvo,
++    const NvU32 head,
++    const NVFlipEvoHwState *pFlip)
++{
++    if ((nvkmsHeadsLosingWindowsMask & NVBIT(head)) != 0x0) {
++        return FALSE;
++    }
++
++    for (NvU32 layer = 0; layer < pDevEvo->head[head].numLayers; layer++) {
++        for (NvU32 win = 0; win < pDevEvo->numWindows; win++) {
++            if ((pDevEvo->window[win] == pDevEvo->head[head].layer[layer]) &&
++                ((nvkmsChangedWindowsMask & NVBIT(win)) != 0) &&
++                (pFlip->layer[layer].pSurfaceEvo[NVKMS_LEFT] != NULL)) {
++                return FALSE;
++            }
++        }
++    }
++
++    return TRUE;
++}
++
++/*
++ * First modeset after boot: if the firmware already scans out the proposed
++ * raster on the proposed head and SOR, drop only the software state that
++ * tracks the firmware's head. The head is then programmed in a single UPDATE
++ * without being detached, and DPLib sees no head change, so it leaves the
++ * firmware's link alone (it keeps driving its firmware group, which the next
++ * detach shuts down as usual).
++ */
++static void InheritFirmwareHead(
++    NVDispEvoPtr pDispEvo,
++    const NVProposedModeSetHwState *pProposed,
++    const NVProposedModeSetHwStateOneDisp *pProposedDisp,
++    NVModeSetWorkArea *pWorkArea)
++{
++    NVDevEvoPtr pDevEvo = pDispEvo->pDevEvo;
++    const NvU32 sd = pDispEvo->displayOwner;
++
++    for (NvU32 apiHead = 0; apiHead < pDevEvo->numApiHeads; apiHead++) {
++        const NVProposedModeSetStateOneApiHead *pProposedApiHead =
++            &pProposedDisp->apiHead[apiHead];
++        NVDispApiHeadStateEvoRec *pApiHeadState =
++            &pDispEvo->apiHeadState[apiHead];
++        NVDpyEvoPtr pDpyEvo =
++            nvGetOneArbitraryDpyEvo(pProposedApiHead->dpyIdList, pDispEvo);
++        NVDpyEvoPtr pBootDpyEvo;
++        NVDispHeadStateEvoPtr pHeadState;
++        NvU32 head;
++
++        if (!pProposedApiHead->changed || (pDpyEvo == NULL) ||
++            !nvApiHeadIsActive(pDispEvo, apiHead)) {
++            continue;
++        }
++
++        head = GetMatchingFirmwareHead(pDispEvo, pDpyEvo,
++                                       &pProposedApiHead->timings);
++
++        if (head == NV_INVALID_HEAD) {
++            continue;
++        }
++
++        if ((pProposedApiHead->hwHeadsMask != NVBIT(head)) ||
++            (pApiHeadState->hwHeadsMask != NVBIT(head))) {
++            continue;
++        }
++
++        if ((pProposedApiHead->attributes.color.format !=
++                NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_RGB) ||
++            (pProposedApiHead->attributes.color.bpc !=
++                NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_8)) {
++            continue;
++        }
++
++        if (pProposedApiHead->dscInfo.type != NV_DSC_INFO_EVO_TYPE_DISABLED) {
++            continue;
++        }
++
++        if (!FirmwareHeadWindowsAreCompatible(
++                pDevEvo, head, &pProposed->sd[sd].head[head].flip)) {
++            continue;
++        }
++
++        /*
++         * Every window that shows something on this head keeps its owner, so
++         * its flip can be interlocked with the core UPDATE. It has to be: that
++         * UPDATE resets the usage bounds of the window that still scans out
++         * the firmware's image.
++         */
++        pWorkArea->modesetUpdateState.windowMappingChanged = FALSE;
++
++        pHeadState = &pDispEvo->headState[head];
++        pBootDpyEvo = nvGetOneArbitraryDpyEvo(pApiHeadState->activeDpys,
++                                              pDispEvo);
++
++        pWorkArea->sd[sd].apiHead[apiHead].oldActiveRmId =
++            pHeadState->activeRmId;
++
++        pDpyEvo->pConnectorEvo->or.ownerHeadMask[
++            pDpyEvo->pConnectorEvo->or.primary] &= ~NVBIT(head);
++
++        pHeadState->pConnectorEvo = NULL;
++        pHeadState->activeRmId = 0;
++        nvkms_memset(&pHeadState->timings, 0, sizeof(pHeadState->timings));
++        nvkms_memset(&pDevEvo->gpus[sd].headState[head], 0,
++                     sizeof(pDevEvo->gpus[sd].headState[head]));
++        pDevEvo->gpus[sd].headState[head].cursor.cursorCompParams =
++            nvDefaultCursorCompositionParams(pDevEvo);
++
++        pWorkArea->sd[sd].changedDpyIdList =
++            nvAddDpyIdListToDpyIdList(pApiHeadState->activeDpys,
++                                      pWorkArea->sd[sd].changedDpyIdList);
++        pApiHeadState->activeDpys = nvEmptyDpyIdList();
++        if (pBootDpyEvo != NULL) {
++            pBootDpyEvo->apiHead = NV_INVALID_HEAD;
++        }
++        nvAssignHwHeadsMaskApiHeadState(pApiHeadState, 0x0);
++
++        return;
++    }
++}
++
+ /*!
+  * Update the disp with the modifications described in pProposedDisp.
+  *
+@@ -3821,6 +4013,9 @@ ApplyProposedModeSetHwStateOneDisp(
+          * to head n.
+          */
+         pDevEvo->hal->InitWindowMapping(pDispEvo, &pWorkArea->modesetUpdateState);
++
++        InheritFirmwareHead(pDispEvo, pProposed, pProposedDisp, pWorkArea);
++        nvkmsFirmwareHeadRelease();
+     }
+ 
+     /*

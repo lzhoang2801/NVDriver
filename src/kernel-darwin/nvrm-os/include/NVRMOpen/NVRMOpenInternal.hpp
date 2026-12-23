@@ -842,6 +842,7 @@ bool nvkmsReadOutput(NVRMOpenAdapter *adapter,
                      NvKmsKapiDynamicDisplayParams &display,
                      NvKmsConnectorSignalFormat signal,
                      NVRMOutputCaps &caps);
+void nvkmsReadFirmwareHeads(NVRMOpenAdapter *adapter);
 bool nvkmsApplyHead(NVRMOpenAdapter *adapter, NvKmsKapiDevice *device, uint32_t head, bool limited);
 bool nvkmsNeeds420(NvKmsKapiDevice *device, NvKmsKapiDisplay display, const NvKmsKapiDisplayModeTimings &timing);
 bool nvkmsQueryDpyAttribute(NVRMOpenAdapter *adapter,
