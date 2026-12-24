@@ -255,8 +255,8 @@ struct NVMTLFenceOrder {
 @property(nonatomic, readonly) uint64_t channelResetGeneration;
 @property(nonatomic, readonly) uint64_t liveChannelResetGeneration;
 @property(nonatomic, readonly) uint64_t bar1WcRingCap;
-- (BOOL)reserveBar1Bytes:(uint64_t)bytes;
-- (void)releaseBar1Bytes:(uint64_t)bytes;
+- (BOOL)reserveBar1Bytes:(uint64_t)bytes managed:(BOOL)managed;
+- (void)releaseBar1Bytes:(uint64_t)bytes managed:(BOOL)managed;
 @property(nonatomic, readonly) BOOL compressionSupported;
 @property(nonatomic, readonly) uint32_t linearClampTscSlot;
 
@@ -451,7 +451,10 @@ struct NVMTLFenceOrder {
 @property(nonatomic, readonly, nullable) const NVSharedStatusPage *statusPagePtr;
 
 - (nullable instancetype)initStatusPageWithDevice:(NVMTLDevice *)device;
-- (nullable instancetype)initBar1VramWithDevice:(NVMTLDevice *)device length:(NSUInteger)length;
+- (nullable instancetype)initBar1VramWithDevice:(NVMTLDevice *)device
+                                         length:(NSUInteger)length
+                                        options:(MTLResourceOptions)options
+                                          bytes:(nullable const void *)bytes;
 - (nullable instancetype)initWithDevice:(NVMTLDevice *)device
                                  length:(NSUInteger)length
                                 options:(MTLResourceOptions)options
@@ -464,7 +467,6 @@ struct NVMTLFenceOrder {
                                offset:(NSUInteger)offset
                                length:(NSUInteger)length
                          isVramBacked:(BOOL)isVramBacked;
-- (void)markDirtyRange:(NSRange)range;
 - (nullable id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
                                              offset:(NSUInteger)offset
                                         bytesPerRow:(NSUInteger)bytesPerRow;
@@ -892,6 +894,7 @@ static inline bool functionTableRangeFits(NSRange range, NSUInteger count) {
 @end
 
 struct NVMTLStageHwCbufs {
+    uint32_t readOnlyBuffers;
     uint8_t num_cbufs;
     uint8_t slots[NV_MAX_HW_CBUFS];
     uint32_t max_bytes[NV_MAX_HW_CBUFS];

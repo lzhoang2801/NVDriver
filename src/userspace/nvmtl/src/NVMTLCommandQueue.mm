@@ -400,7 +400,6 @@ static bool supportsRejectionCallbacks() {
                          candidate:(NVMTLSubmissionState &)candidate
                            scratch:(const NVMTLSlmAllocation &)slm
                 usedGraphicsEngine:(BOOL)usedGraphicsEngine
-                    needSysmemRead:(BOOL)needSysmemRead
                           outEntry:(NVMTLGpfifoWireEntry *)outEntry {
     if (!outEntry || !slice.valid || !slice.cpuPtr || slice.gpuVa == 0u) {
         return NO;
@@ -462,7 +461,7 @@ static bool supportsRejectionCallbacks() {
         state.tsc = NVMTLChannelField {devTscGen, candidate.sequence, true};
     outEntry->gpu_va = slice.gpuVa;
     outEntry->dword_count = static_cast<uint32_t>(dw);
-    outEntry->flags = needSysmemRead ? NVMTL_GPFIFO_FLAG_SYNC : 0u;
+    outEntry->flags = 0u;
     return YES;
 }
 
@@ -2104,32 +2103,24 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
         for (const auto &packet : _generation->packets) {
             if (packet.type == NVMTL_KERNEL_CMD_REQUIRE_PTE_KINDS)
                 _generation->requiresPteAdmission = true;
-            if (packet.type != NVMTL_KERNEL_CMD_GPFIFO_SUBMIT) {
+            if (packet.type != NVMTL_KERNEL_CMD_GPFIFO_SUBMIT || !packet.prologue.valid)
                 continue;
-            }
             uint8_t *firstEntry = start + packet.offset + sizeof(NVMTLPacketPrefix);
             NVMTLGpfifoWireEntry entry {};
-            if (packet.prologue.valid) {
-                if (![queue emitQueuePrologueIntoSlice:packet.prologue
-                                             candidate:candidate
-                                               scratch:packet.slm
-                                    usedGraphicsEngine:_generation->usedGraphicsEngine
-                                        needSysmemRead:_generation->needSysmemRead
-                                              outEntry:&entry]) {
-                    return NO;
-                }
-                _generation->submission = candidate;
-            } else if (_generation->needSysmemRead) {
-                memcpy(&entry, firstEntry, sizeof(entry));
-                entry.flags |= NVMTL_GPFIFO_FLAG_SYNC;
-            } else {
-                continue;
+            if (![queue emitQueuePrologueIntoSlice:packet.prologue
+                                         candidate:candidate
+                                           scratch:packet.slm
+                                usedGraphicsEngine:_generation->usedGraphicsEngine
+                                          outEntry:&entry]) {
+                return NO;
             }
+            _generation->submission = candidate;
             entries.push_back({firstEntry, entry});
         }
 
         uint32_t submitFlags = NVMTL_SUBMIT_FLAG_EXPLICIT_COH;
         if (_generation->needSysmemRead) {
+            // The kernel orders the segment invalidate. Only GPU-generated indirect pushes need an extra fetch wait.
             submitFlags |= NVMTL_SUBMIT_FLAG_SYSMEM_READ;
         }
         if (_generation->needSysmemWrite) {

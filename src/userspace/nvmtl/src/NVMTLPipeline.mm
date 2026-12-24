@@ -864,8 +864,40 @@ static NVAirShaderResult *compileFunctionToAir(NVMTLDevice *device,
                                   present ? &layout : nullptr);
 }
 
-static void copyReflectionHwCbufs(const NVAirReflection &refl, NVMTLStageHwCbufs *dst) {
+static uint32_t readOnlyRenderBuffers(const NVAirReflection &refl, MTLVertexDescriptor *vertices) {
+    if (refl.num_bindings > NVAIR_MAX_BINDINGS)
+        return 0u;
+    uint32_t reads = 0u;
+    // Render AIR describes access per binding. The disjoint-buffer proof masks are compute-only.
+    uint32_t writes = 0u;
+    for (uint32_t i = 0; i < refl.num_bindings; ++i) {
+        const auto &b = refl.bindings[i];
+        if (b.kind == NVAIR_BINDING_INDIRECT_BUFFER || b.kind == NVAIR_BINDING_VISIBLE_FUNCTION_TABLE)
+            return 0u;
+        if (b.kind != NVAIR_BINDING_BUFFER)
+            continue;
+        if (b.slot >= NV_ROOT_CBUF_MAX_BUFFERS || b.array_size > 1u)
+            return 0u;
+        if (b.address_space == NVAIR_ADDRESS_SPACE_CONSTANT || b.access == NVAIR_ACCESS_READ)
+            reads |= 1u << b.slot;
+        else
+            writes |= 1u << b.slot;
+    }
+    if (vertices) {
+        for (NSUInteger i = 0; i < NVMTL_MAX_VERTEX_ATTRIBS; ++i) {
+            MTLVertexAttributeDescriptor *attr = vertices.attributes[i];
+            if (attr.format != MTLVertexFormatInvalid && attr.bufferIndex < NV_ROOT_CBUF_MAX_BUFFERS)
+                reads |= 1u << attr.bufferIndex;
+        }
+    }
+    return reads & ~writes;
+}
+
+static void copyReflectionHwCbufs(const NVAirReflection &refl,
+                                  NVMTLStageHwCbufs *dst,
+                                  MTLVertexDescriptor *vertices = nil) {
     memset(dst, 0, sizeof(*dst));
+    dst->readOnlyBuffers = readOnlyRenderBuffers(refl, vertices);
     uint8_t n = refl.num_hw_cbufs;
     if (n > NV_MAX_HW_CBUFS) {
         n = NV_MAX_HW_CBUFS;
@@ -1741,7 +1773,7 @@ static NVAirShaderResult *compileVertex(NVMTLDevice *device,
         if (!vs) {
             return nil;
         }
-        copyReflectionHwCbufs(vs->reflection, &_vsHwCbufs);
+        copyReflectionHwCbufs(vs->reflection, &_vsHwCbufs, tess.enabled ? nil : descriptor.vertexDescriptor);
         if (wantReflection) {
             vsReflCopy = vs->reflection;
             hasVsRefl = YES;

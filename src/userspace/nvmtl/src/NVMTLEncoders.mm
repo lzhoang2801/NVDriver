@@ -532,10 +532,10 @@ struct NVMTLDispatchPlan {
         uint32_t limit;
         uint32_t runs;
 
-        void configure(NSUInteger extent, NSUInteger stride, NSUInteger count, uint32_t maxGroups) {
+        void configure(NSUInteger extent, NSUInteger stride, NSUInteger groupCount, uint32_t maxGroups) {
             grid = static_cast<uint32_t>(extent);
             nominal = static_cast<uint32_t>(stride);
-            groups = static_cast<uint32_t>(count);
+            groups = static_cast<uint32_t>(groupCount);
             const uint32_t last = grid - (groups - 1u) * nominal;
             tail = last < nominal ? last : 0u;
             limit = maxGroups;
@@ -581,6 +581,17 @@ struct NVMTLDispatchPlan {
     }
 };
 
+struct NVMTLRenderBuffers {
+    __strong id<MTLBuffer> slots[NV_ROOT_CBUF_MAX_BUFFERS] {};
+    uint32_t bound = 0u;
+
+    void bind(NSUInteger index, id<MTLBuffer> buffer) {
+        slots[index] = buffer;
+        const uint32_t bit = 1u << index;
+        bound = buffer ? bound | bit : bound & ~bit;
+    }
+};
+
 @implementation NVMTLRenderCommandEncoder {
     NVMTLCommandBuffer *_cmdBuf;
     NVMTLDevice *_nvDevice;
@@ -614,6 +625,7 @@ struct NVMTLDispatchPlan {
     NVMTLScissorRect _scissors[NVMTL_MAX_VIEWPORTS];
     uint16_t _viewportValidMask;
     uint16_t _scissorValidMask;
+    NVMTLRenderBuffers _vsBuffers, _fsBuffers, _objBuffers, _meshBuffers;
     NVMTLFunctionTableOwners _vsTableOwners, _fsTableOwners, _objTableOwners, _meshTableOwners;
     NVMTLRootCbuf _vsCbuf;
     id<MTLBuffer> _factorBuffer;
@@ -1214,9 +1226,23 @@ struct NVMTLDispatchPlan {
     }
 }
 
-- (bool)flushDrawStateWithBaseVertex:(int32_t)baseVertex baseInstance:(uint32_t)baseInstance {
+- (void)trackRenderBuffers:(const NVMTLRenderBuffers &)buffers stage:(const NVMTLStageHwCbufs *)stage {
+    const uint32_t reads = stage && !_isDetached ? stage->readOnlyBuffers : 0u;
+    for (uint32_t mask = buffers.bound; mask; mask &= mask - 1u) {
+        const unsigned index = __builtin_ctz(mask);
+        id<MTLBuffer> buffer = buffers.slots[index];
+        const bool readOnly = (reads & (1u << index)) &&
+                              [buffer isKindOfClass:[NVMTLBuffer class]] &&
+                              !static_cast<NVMTLBuffer *>(buffer).parentHeap;
+        [self trackRes:buffer access:readOnly ? kNVMTLResAccessRead : kNVMTLResAccessReadWrite];
+    }
+}
+
+- (bool)flushDrawStateWithBaseVertex:(int32_t)baseVertex baseInstance:(uint32_t)baseInstance indirect:(bool)indirect {
     if (!compatibleFunctionTables(_vsTableOwners, _pipeline) || !compatibleFunctionTables(_fsTableOwners, _pipeline))
         return false;
+    [self trackRenderBuffers:_vsBuffers stage:indirect ? nullptr : _pipeline.vsHwCbufs];
+    [self trackRenderBuffers:_fsBuffers stage:indirect ? nullptr : _pipeline.fsHwCbufs];
     if (_pipeline) {
         [self requireSlm:_pipeline.maxSlmBytesPerLane crs:_pipeline.maxCrsBytesPerWarp];
     }
@@ -1329,7 +1355,8 @@ struct NVMTLDispatchPlan {
                        gridThreads:(MTLSize)gridThreads
                              objTg:(MTLSize)objTg
                             meshTg:(MTLSize)meshTg
-                           partial:(bool)partial {
+                           partial:(bool)partial
+                          indirect:(bool)indirect {
     if (!objTg.width)
         objTg = [_pipeline defaultMeshGroup:true];
     if (!meshTg.width)
@@ -1351,6 +1378,9 @@ struct NVMTLDispatchPlan {
                                                                        bindings:&bindings];
     if (![self matchesRenderPass:hwPipe])
         return false;
+    [self trackRenderBuffers:_objBuffers stage:indirect ? nullptr : &bindings->object.cbufs];
+    [self trackRenderBuffers:_meshBuffers stage:indirect ? nullptr : &bindings->mesh.cbufs];
+    [self trackRenderBuffers:_fsBuffers stage:indirect ? nullptr : _pipeline.fsHwCbufs];
     [self trackRes:bindings->object.buffer access:kNVMTLResAccessRead];
     [self trackRes:bindings->mesh.buffer access:kNVMTLResAccessRead];
     [self requireSlm:std::max({_pipeline.maxSlmBytesPerLane, bindings->object.slm, bindings->mesh.slm})
@@ -1760,7 +1790,7 @@ struct NVMTLDispatchPlan {
         return;
     }
     _vsTableOwners.erase(index);
-    [self trackRes:buffer];
+    _vsBuffers.bind(index, buffer);
     const uint64_t baseVa = resolveBufferGpuVa(buffer, 0u);
     const uint64_t totalLen = buffer ? static_cast<uint64_t>(buffer.length) : 0u;
     const bool prevBound = (_vsBufBaseVa[index] != 0u || _vsCbuf.buffer_sizes[index] != 0u);
@@ -1834,6 +1864,7 @@ struct NVMTLDispatchPlan {
     if (!bytes || length == 0u || index >= NV_ROOT_CBUF_MAX_BUFFERS) {
         return;
     }
+    _vsBuffers.bind(index, nil);
     _vsBufBaseVa[index] = 0u;
     _vsBufLen[index] = 0u;
     const NSUInteger allocLen = (length + kNVMTLSlabMask) & ~static_cast<NSUInteger>(kNVMTLSlabMask);
@@ -1943,7 +1974,7 @@ struct NVMTLDispatchPlan {
         return;
     }
     _fsTableOwners.erase(index);
-    [self trackRes:buffer];
+    _fsBuffers.bind(index, buffer);
     const uint64_t baseVa = resolveBufferGpuVa(buffer, 0u);
     const uint64_t totalLen = buffer ? static_cast<uint64_t>(buffer.length) : 0u;
     _fsBufBaseVa[index] = baseVa;
@@ -2014,6 +2045,7 @@ struct NVMTLDispatchPlan {
     if (!bytes || length == 0u || index >= NV_ROOT_CBUF_MAX_BUFFERS) {
         return;
     }
+    _fsBuffers.bind(index, nil);
     _fsBufBaseVa[index] = 0u;
     _fsBufLen[index] = 0u;
     const NSUInteger allocLen = (length + kNVMTLSlabMask) & ~static_cast<NSUInteger>(kNVMTLSlabMask);
@@ -2098,7 +2130,8 @@ struct NVMTLDispatchPlan {
         return;
     if ((_pipeline && _pipeline.hwPipeline->tessellation.enabled) ||
         ![self flushDrawStateWithBaseVertex:static_cast<int32_t>(vertexStart)
-                               baseInstance:static_cast<uint32_t>(baseInstance)]) {
+                               baseInstance:static_cast<uint32_t>(baseInstance)
+                                   indirect:false]) {
         [self markEncodingError];
         return;
     }
@@ -2157,7 +2190,8 @@ struct NVMTLDispatchPlan {
     _hw3d.indexed_prim_restart_index = (indexType == MTLIndexTypeUInt16) ? UINT16_MAX : UINT32_MAX;
     if ((_pipeline && _pipeline.hwPipeline->tessellation.enabled) ||
         ![self flushDrawStateWithBaseVertex:static_cast<int32_t>(baseVertex)
-                               baseInstance:static_cast<uint32_t>(baseInstance)]) {
+                               baseInstance:static_cast<uint32_t>(baseInstance)
+                                   indirect:false]) {
         [self markEncodingError];
         return;
     }
@@ -2211,7 +2245,7 @@ struct NVMTLDispatchPlan {
         return;
     }
     _objTableOwners.erase(index);
-    [self trackRes:buffer];
+    _objBuffers.bind(index, buffer);
     const uint64_t baseVa = resolveBufferGpuVa(buffer, 0u);
     const uint64_t totalLen = buffer ? static_cast<uint64_t>(buffer.length) : 0u;
     _objBufBaseVa[index] = baseVa;
@@ -2275,6 +2309,7 @@ struct NVMTLDispatchPlan {
     if (!bytes || length == 0u || index >= NV_ROOT_CBUF_MAX_BUFFERS) {
         return;
     }
+    _objBuffers.bind(index, nil);
     _objBufBaseVa[index] = 0u;
     _objBufLen[index] = 0u;
     const NSUInteger allocLen = (length + kNVMTLSlabMask) & ~static_cast<NSUInteger>(kNVMTLSlabMask);
@@ -2358,7 +2393,7 @@ struct NVMTLDispatchPlan {
         return;
     }
     _meshTableOwners.erase(index);
-    [self trackRes:buffer];
+    _meshBuffers.bind(index, buffer);
     const uint64_t baseVa = resolveBufferGpuVa(buffer, 0u);
     const uint64_t totalLen = buffer ? static_cast<uint64_t>(buffer.length) : 0u;
     _meshBufBaseVa[index] = baseVa;
@@ -2422,6 +2457,7 @@ struct NVMTLDispatchPlan {
     if (!bytes || length == 0u || index >= NV_ROOT_CBUF_MAX_BUFFERS) {
         return;
     }
+    _meshBuffers.bind(index, nil);
     _meshBufBaseVa[index] = 0u;
     _meshBufLen[index] = 0u;
     const NSUInteger allocLen = (length + kNVMTLSlabMask) & ~static_cast<NSUInteger>(kNVMTLSlabMask);
@@ -2498,7 +2534,8 @@ struct NVMTLDispatchPlan {
                               gridThreads:MTLSizeMake(0u, 0u, 0u)
                                     objTg:threadsPerObjectThreadgroup
                                    meshTg:threadsPerMeshThreadgroup
-                                  partial:false] ||
+                                  partial:false
+                                 indirect:false] ||
         !nvmtl_emit_draw_mesh(_nvDevice.hwInfo,
                               [self activePushBuf],
                               static_cast<uint32_t>(threadgroupsPerGrid.width),
@@ -2564,7 +2601,8 @@ struct NVMTLDispatchPlan {
                                   gridThreads:object ? threadsPerGrid : MTLSize {}
                                         objTg:physical
                                        meshTg:threadsPerMeshThreadgroup
-                                      partial:partial] ||
+                                      partial:partial
+                                     indirect:false] ||
             !nvmtl_emit_draw_mesh(_nvDevice.hwInfo,
                                   pb,
                                   static_cast<uint32_t>(run.width),
@@ -2599,7 +2637,8 @@ struct NVMTLDispatchPlan {
                               gridThreads:MTLSizeMake(0u, 0u, 0u)
                                     objTg:threadsPerObjectThreadgroup
                                    meshTg:threadsPerMeshThreadgroup
-                                  partial:false] ||
+                                  partial:false
+                                 indirect:true] ||
         !nvmtl_emit_draw_mesh_indirect(
             _nvDevice.hwInfo, [self activePushBuf], indVa, _lastObjCbVa, (object ? _objCbuf : _meshCbuf).tg_threads)) {
         [self markEncodingError];
@@ -2613,7 +2652,7 @@ struct NVMTLDispatchPlan {
     [self invalidateZcull];
     // The macro writes base vertex and instance into the selected VS root.
     _vsCbufDirty = true;
-    const bool ready = [self flushDrawStateWithBaseVertex:0 baseInstance:0u];
+    const bool ready = [self flushDrawStateWithBaseVertex:0 baseInstance:0u indirect:true];
     _vsCbufDirty = true;
     return ready;
 }
@@ -3063,7 +3102,9 @@ struct NVMTLDispatchPlan {
             [self prepareIndirectDraw] &&
             nvmtl_emit_draw_indirect(_nvDevice.hwInfo, [self activePushBuf], NVMTL_PRIM_PATCH, indirectVa, _lastVsCbVa);
     }
-    if (![self flushDrawStateWithBaseVertex:static_cast<int32_t>(start) baseInstance:static_cast<uint32_t>(base)])
+    if (![self flushDrawStateWithBaseVertex:static_cast<int32_t>(start)
+                               baseInstance:static_cast<uint32_t>(base)
+                                   indirect:false])
         return false;
     [self prepareDrawZcull];
     return nvmtl_emit_draw_primitives(_nvDevice.hwInfo,
@@ -3232,6 +3273,10 @@ struct NVMTLDispatchPlan {
         return;
     }
     [self trackRes:icb access:kNVMTLResAccessRead];
+    if (inheritBufs) {
+        [self trackRenderBuffers:_vsBuffers stage:nullptr];
+        [self trackRenderBuffers:_fsBuffers stage:nullptr];
+    }
     if (indirectRangeBuffer)
         [self trackRes:indirectRangeBuffer access:kNVMTLResAccessRead];
     [self trackRes:prepSlice.backingBuffer access:kNVMTLResAccessRead];
@@ -3632,6 +3677,10 @@ struct NVMTLDispatchPlan {
 
 - (void)endEncoding {
     [self flushActiveVisibilityQuery];
+    _vsBuffers = NVMTLRenderBuffers {};
+    _fsBuffers = NVMTLRenderBuffers {};
+    _objBuffers = NVMTLRenderBuffers {};
+    _meshBuffers = NVMTLRenderBuffers {};
     _vsTableOwners.clear();
     _fsTableOwners.clear();
     _objTableOwners.clear();
@@ -6142,7 +6191,8 @@ static bool initBlitTexture(NVMTLCopySurface &surface,
         }
     }
     [_cmdBuf trackResource:resource access:kNVMTLResAccessRead];
-    [_cmdBuf markNeedsSysmemWrite];
+    if (resource.storageMode != MTLStorageModePrivate)
+        [_cmdBuf markNeedsSysmemWrite];
     NVMTLPushBuf *pb = [_cmdBuf ensurePushSpaceDwords:32u];
     if (![self prepareForCopyOpOnPushBuf:pb])
         [_cmdBuf markPushBufferError];
