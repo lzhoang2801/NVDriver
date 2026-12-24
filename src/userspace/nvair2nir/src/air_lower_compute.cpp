@@ -71,11 +71,16 @@ void AirToNirConverter::inline_resolved_callee(const AirInst &inst,
                                                nir_variable *ext_ret_var,
                                                const std::vector<nir_variable *> *ext_ret_agg_vars,
                                                const std::vector<nir_def *> *pre_args,
-                                               const std::vector<AggValue> *pre_agg_args) {
+                                               const std::vector<AggValue> *pre_agg_args,
+                                               IndirectReturn *merged) {
     const bool same_module = (&callee_mod == &mod);
     AirToNirConverter sub(callee_mod, ep, callee, callee_opts, nir, b.impl, refl, err);
     bind_stage_arguments(inst, sub);
     sub.patch_ids = patch_ids;
+    if (auto site = pointer_facts.calls.find(&inst); site != pointer_facts.calls.end()) {
+        if (auto it = site->second.find(&callee); it != site->second.end())
+            sub.pointer_facts = std::move(it->second);
+    }
     if (opencl_pointers) {
         auto call = opencl_pointers->calls.find(&inst);
         if (call != opencl_pointers->calls.end())
@@ -130,8 +135,6 @@ void AirToNirConverter::inline_resolved_callee(const AirInst &inst,
             if (sub.multi_block) {
                 sub.create_cross_var(param_vid, param_ty);
             }
-            if (auto it = aggregate_pointers.find(op_vid); it != aggregate_pointers.end())
-                sub.aggregate_pointers.emplace(param_vid, it->second);
             sub.bind_agg(param_vid, resolved_aggs[k]);
         } else {
             if (sub.multi_block) {
@@ -139,10 +142,6 @@ void AirToNirConverter::inline_resolved_callee(const AirInst &inst,
             }
             sub.bind_val(param_vid, resolved_args[k]);
             if (has_op) {
-                if (same_module) {
-                    if (auto it = pointer_spills.find(op_vid); it != pointer_spills.end())
-                        sub.pointer_spills.emplace(param_vid, it->second);
-                }
                 sub.ptr_addrspace[param_vid] = get_ptr_space(op_vid);
                 if (sub.ptr_addrspace[param_vid] == kAddrSpaceThreadgroup)
                     sub.shared_ranges[param_vid] = shared_range(op_vid);
@@ -157,7 +156,9 @@ void AirToNirConverter::inline_resolved_callee(const AirInst &inst,
                 if (ka_raw > 0u) {
                     sub.ptr_known_align[param_vid] = std::min<uint32_t>(std::min<uint32_t>(ka_raw, 16u), ma);
                 }
-                if (cs_pa.is_readonly || fn_pa.is_readonly || write_protected_ptrs.count(op_vid))
+                if (readonly_call_argument(inst, static_cast<uint32_t>(k + 1u)) ||
+                    fn_pa.is_readonly ||
+                    write_protected_ptrs.count(op_vid))
                     sub.write_protected_ptrs.insert(param_vid);
                 if (readonly_ptrs.count(op_vid)) {
                     sub.readonly_ptrs.insert(param_vid);
@@ -212,8 +213,7 @@ void AirToNirConverter::inline_resolved_callee(const AirInst &inst,
         }
     }
 
-    if (same_module)
-        sub.shared_globals = std::move(shared_globals);
+    sub.shared_globals = std::move(shared_globals);
     sub.run_body();
     collectives.merge(sub.collectives);
     shared_capacity = sub.shared_capacity;
@@ -221,12 +221,16 @@ void AirToNirConverter::inline_resolved_callee(const AirInst &inst,
     if (sub.fatal_status != NVAIR_OK)
         fatal_status = sub.fatal_status;
     b.cursor = sub.b.cursor;
-    if (same_module) {
-        shared_globals = std::move(sub.shared_globals);
+    shared_globals = std::move(sub.shared_globals);
+    if (same_module)
         const_global_rodata_offsets = std::move(sub.const_global_rodata_offsets);
-    }
 
-    if (has_ret && !use_ext_ret) {
+    if (merged && has_ret) {
+        if (sub.inline_has_ret_meta)
+            merged->scalar =
+                merged->scalar ? merge_leaf_meta(*merged->scalar, sub.inline_ret_meta) : sub.inline_ret_meta;
+        merge_aggregate_meta(merged->aggregate, sub.inline_ret_agg_meta);
+    } else if (has_ret && !use_ext_ret) {
         if (is_aggregate_type(mod, inst.type_id)) {
             AggValue av;
             if (!sub.inline_ret_agg_vars.empty()) {
@@ -261,6 +265,9 @@ bool AirToNirConverter::air_type_shape_compatible(const AirModule &mod_a,
         return false;
     }
     if (agg_a) {
+        // A truncated prefix cannot establish that all pointer leaves agree.
+        if (agg_leaf_count(mod_a, ty_a) > kMaxAggLeaves || agg_leaf_count(mod_b, ty_b) > kMaxAggLeaves)
+            return false;
         std::vector<uint32_t> la, lb;
         flatten_agg_leaves(mod_a, ty_a, la);
         flatten_agg_leaves(mod_b, ty_b, lb);
@@ -268,14 +275,16 @@ bool AirToNirConverter::air_type_shape_compatible(const AirModule &mod_a,
             return false;
         }
         for (size_t i = 0; i < la.size(); ++i) {
-            if (value_num_components(mod_a, la[i]) != value_num_components(mod_b, lb[i]) ||
-                scalar_bit_size(mod_a, la[i]) != scalar_bit_size(mod_b, lb[i]) ||
-                is_float_type(mod_a, la[i]) != is_float_type(mod_b, lb[i])) {
+            if (!air_type_shape_compatible(mod_a, la[i], mod_b, lb[i])) {
                 return false;
             }
         }
         return true;
     }
+    const bool ptr_a = is_pointer_type(mod_a, ty_a);
+    const bool ptr_b = is_pointer_type(mod_b, ty_b);
+    if (ptr_a || ptr_b)
+        return ptr_a && ptr_b && mod_a.types[ty_a].addrspace == mod_b.types[ty_b].addrspace;
     return value_num_components(mod_a, ty_a) == value_num_components(mod_b, ty_b) &&
            scalar_bit_size(mod_a, ty_a) == scalar_bit_size(mod_b, ty_b) &&
            is_float_type(mod_a, ty_a) == is_float_type(mod_b, ty_b);
@@ -318,24 +327,16 @@ bool AirToNirConverter::callee_matches_indirect_call(const AirInst &inst,
     return true;
 }
 
-bool AirToNirConverter::try_lower_indirect_call(const AirInst &inst) {
-    if (inline_depth >= kMaxInlineDepth) {
-        return false;
-    }
-    struct IndirectCand {
-        uint32_t id;
-        uint32_t alt_id;
-        const AirModule *cmod;
-        const AirFunction *cfn;
-        const NVAirCompileOptions *copts;
-    };
+std::vector<AirToNirConverter::IndirectCand> AirToNirConverter::indirect_candidates(const AirInst &inst) const {
+    if (inline_depth >= kMaxInlineDepth)
+        return {};
     std::vector<IndirectCand> cands;
     std::unordered_set<uint32_t> seen_ids;
 
     if (linked_units) {
         for (const auto &unit : *linked_units) {
             const uint32_t id32 = static_cast<uint32_t>(unit.function_id);
-            if (id32 == 0u || seen_ids.count(id32)) {
+            if (unit.function_index >= unit.mod.functions.size() || !id32 || seen_ids.count(id32)) {
                 continue;
             }
             const auto *picked = &unit.mod.functions[unit.function_index];
@@ -373,6 +374,12 @@ bool AirToNirConverter::try_lower_indirect_call(const AirInst &inst) {
         }
     }
 
+    return cands;
+}
+
+bool AirToNirConverter::try_lower_indirect_call(const AirInst &inst) {
+    const auto cands = indirect_candidates(inst);
+    IndirectReturn merged;
     const bool has_ret = (inst.result_val != kInvalidId &&
                           inst.type_id < mod.types.size() &&
                           mod.types[inst.type_id].kind != TypeKind::Void);
@@ -426,11 +433,12 @@ bool AirToNirConverter::try_lower_indirect_call(const AirInst &inst) {
                                ret_var,
                                ret_agg_vars.empty() ? nullptr : &ret_agg_vars,
                                &eval_args,
-                               &eval_agg_args);
-        if (ci + 1 < cands.size()) {
-            nir_push_else(&b, ifs.back());
-        }
+                               &eval_agg_args,
+                               &merged);
+        nir_push_else(&b, ifs.back());
     }
+    // A missing function cannot supply the return value or initialize caller storage.
+    nir_jump(&b, nir_jump_halt);
     for (auto it = ifs.rbegin(); it != ifs.rend(); ++it) {
         nir_pop_if(&b, *it);
     }
@@ -441,8 +449,11 @@ bool AirToNirConverter::try_lower_indirect_call(const AirInst &inst) {
             for (nir_variable *v : ret_agg_vars) {
                 av.fields.push_back(nir_load_var(&b, v));
             }
+            av.meta = std::move(merged.aggregate);
             bind_agg(inst.result_val, av);
         } else if (ret_var) {
+            if (merged.scalar)
+                apply_leaf_meta(inst.result_val, *merged.scalar);
             bind_val(inst.result_val, nir_load_var(&b, ret_var));
         }
     }
@@ -463,7 +474,7 @@ AirToNirConverter::InlineTarget AirToNirConverter::resolve_module_call(const std
     }
     if (linked_units) {
         for (const auto &unit : *linked_units) {
-            if (unit.function_index == kInvalidId)
+            if (unit.function_index >= unit.mod.functions.size())
                 continue;
             const auto &f = unit.mod.functions[unit.function_index];
             if (matches(f))
@@ -638,7 +649,7 @@ void AirToNirConverter::lower_simdgroup_matrix_call(const AirInst &inst, const s
                 return;
             }
         }
-        if (!check_memory_access(inst.operands[first], matrix_store))
+        if (matrix_store ? !check_call_output(inst, 2) : !check_memory_access(inst.operands[first], false))
             return;
         const unsigned pbits = is_32bit_addrspace(get_ptr_space(inst.operands[first])) ? 32u : 64u;
         nir_def *shape_or_pitch = arg(first);
@@ -988,7 +999,7 @@ void AirToNirConverter::lower_memory_call(const AirInst &inst, bool fill, bool m
         return;
     }
 
-    if (!check_memory_access(args[1], true) || (!fill && !check_memory_access(args[2], false)))
+    if (!check_call_output(inst, 1) || (!fill && !check_memory_access(args[2], false)))
         return;
     const uint32_t dst = get_ptr_space(args[1]);
     const uint32_t src = fill ? kAddrSpacePrivate : get_ptr_space(args[2]);
@@ -1726,6 +1737,26 @@ static bool valid_shuffle_fill(
     return true;
 }
 
+bool AirToNirConverter::readonly_call_argument(const AirInst &inst, uint32_t index) const {
+    if (mod.get_param_attr(inst.param_attr_id, index).is_readonly)
+        return true;
+    const auto *callee = get_value(mod, &fn, inst.operands.front());
+    return callee &&
+           callee->kind == ValueKind::Function &&
+           callee->func_index < mod.functions.size() &&
+           mod.get_param_attr(mod.functions[callee->func_index].param_attr_id, index).is_readonly;
+}
+
+bool AirToNirConverter::check_call_output(const AirInst &inst, uint32_t index) {
+    const auto dst = inst.operands[index];
+    if (readonly_call_argument(inst, index)) {
+        fatal_status = NVAIR_ERR_UNSUPPORTED_IR;
+        err = "read-only output argument";
+        return false;
+    }
+    return check_memory_access(dst, true);
+}
+
 void AirToNirConverter::lower_call(const AirInst &inst) {
     if (inst.operands.empty()) {
         fatal_status = NVAIR_ERR_UNSUPPORTED_IR;
@@ -1806,20 +1837,12 @@ void AirToNirConverter::lower_call(const AirInst &inst) {
         return;
     }
 
-    auto writable_output = [&](uint32_t index) {
-        const uint32_t dst = inst.operands[index];
-        return cv->func_index < mod.functions.size() &&
-               !mod.get_param_attr(mod.functions[cv->func_index].param_attr_id, index).is_readonly &&
-               !mod.get_param_attr(inst.param_attr_id, index).is_readonly &&
-               !hw_cbuf_ptrs.count(dst) &&
-               check_memory_access(dst, true);
-    };
     const bool coherent_store = cname.starts_with("air.store.device_coherent.");
     if (coherent_store || cname.starts_with("air.load.device_coherent.")) {
         const uint32_t index = coherent_store ? 2u : 1u;
         if (index >= inst.operands.size() ||
             get_ptr_space(inst.operands[index]) != kAddrSpaceDevice ||
-            (coherent_store ? !writable_output(index) : hw_cbuf_ptrs.count(inst.operands[index]) != 0)) {
+            (coherent_store ? !check_call_output(inst, index) : hw_cbuf_ptrs.count(inst.operands[index]) != 0)) {
             fatal_status = NVAIR_ERR_UNSUPPORTED_IR;
             err = "invalid device-coherent memory operand";
             return;
@@ -2084,10 +2107,10 @@ void AirToNirConverter::lower_call(const AirInst &inst) {
         cname.find("llvm.invariant.") == 0) {
         return;
     }
-    const bool fill = cname.find("llvm.memset.") == 0;
+    const bool memset_call = cname.starts_with("llvm.memset.");
     const bool move = cname.find("llvm.memmove.") == 0;
-    if (fill || move || cname.find("llvm.memcpy.") == 0) {
-        lower_memory_call(inst, fill, move);
+    if (memset_call || move || cname.find("llvm.memcpy.") == 0) {
+        lower_memory_call(inst, memset_call, move);
         return;
     }
 
@@ -2363,7 +2386,7 @@ void AirToNirConverter::lower_call(const AirInst &inst) {
 
     if (cname.find("air.atomic.") == 0 && inst.operands.size() >= 2) {
         const bool load = cname.find(".load.") != std::string::npos;
-        if (!check_memory_access(inst.operands[1], !load))
+        if (load ? !check_memory_access(inst.operands[1], false) : !check_call_output(inst, 1))
             return;
         uint32_t aspace = get_ptr_space(inst.operands[1]);
         if (aspace != kAddrSpaceObjectPayload && cname.find(".local.") != std::string::npos) {
@@ -2410,7 +2433,7 @@ void AirToNirConverter::lower_call(const AirInst &inst) {
                                                       (mod.types[exp_av->type_id].kind == TypeKind::Pointer ||
                                                        mod.types[exp_av->type_id].kind == TypeKind::OpaquePointer));
             if (exp_is_ptr) {
-                if (!check_memory_access(exp_vid, true))
+                if (!check_call_output(inst, 2))
                     return;
                 const unsigned ebits = desired->bit_size;
                 const uint32_t ealign =
@@ -2551,6 +2574,10 @@ void AirToNirConverter::lower_call(const AirInst &inst) {
         return;
     }
 
+    lower_math_call(inst, cname);
+}
+
+void AirToNirConverter::lower_math_call(const AirInst &inst, const std::string &cname) {
     std::string m = cname;
     const bool native = opts && opts->opencl_mode && m.find("air.native_") == 0;
     const bool is_fast_prefix = native || (m.find("air.fast_") == 0);
@@ -2575,17 +2602,14 @@ void AirToNirConverter::lower_call(const AirInst &inst) {
         b.fp_math_ctrl = air_fmf_to_nir_fp_ctrl(inst.fast_math);
     }
 
-    const auto raw_arg = arg;
     {
         auto arg = [&](size_t idx) -> nir_def * {
-            nir_def *v = raw_arg(idx);
-            if (1 + idx < inst.operands.size()) {
-                const AirValue *ov = get_value(mod, &fn, inst.operands[1 + idx]);
-                if (ov && is_bfloat_type(ov->type_id) && v->bit_size == 16u) {
-                    return bf16_to_f32(v);
-                }
-            }
-            return v;
+            if (1 + idx >= inst.operands.size())
+                return nir_imm_int(&b, 0);
+            const auto id = inst.operands[1 + idx];
+            auto *v = get_val(id);
+            const auto *operand = get_value(mod, &fn, id);
+            return operand && is_bfloat_type(operand->type_id) && v->bit_size == 16u ? bf16_to_f32(v) : v;
         };
 
         nir_def *res = nullptr;
@@ -2673,8 +2697,7 @@ void AirToNirConverter::lower_call(const AirInst &inst) {
                 const uint32_t dst = inst.operands[2];
                 const uint32_t space = get_ptr_space(dst);
                 if ((space == kAddrSpacePrivate || space == kAddrSpaceDevice || space == kAddrSpaceThreadgroup) &&
-                    writable_output(2) &&
-                    !readonly_ptrs.count(dst)) {
+                    check_call_output(inst, 2)) {
                     nir_def *x = nir_f2f32(&b, arg(0));
                     nir_def *sign = nullptr;
                     nir_def *phase = nullptr;
@@ -2808,18 +2831,18 @@ void AirToNirConverter::lower_call(const AirInst &inst) {
             nir_def *orig = arg(0);
             const bool f16 = (orig->bit_size == 16u);
             nir_def *x = f16 ? nir_f2f32(&b, orig) : orig;
-            nir_def *ep = nir_fexp2(&b, nir_fmul_imm(&b, x, 1.4426950408889634));
-            nir_def *em = nir_fexp2(&b, nir_fmul_imm(&b, nir_fneg(&b, x), 1.4426950408889634));
-            res = nir_fmul_imm(&b, nir_fsub(&b, ep, em), 0.5);
+            nir_def *positive = nir_fexp2(&b, nir_fmul_imm(&b, x, 1.4426950408889634));
+            nir_def *negative = nir_fexp2(&b, nir_fmul_imm(&b, nir_fneg(&b, x), 1.4426950408889634));
+            res = nir_fmul_imm(&b, nir_fsub(&b, positive, negative), 0.5);
             if (f16)
                 res = nir_f2f16(&b, res);
         } else if (m.find("cosh.") == 0) {
             nir_def *orig = arg(0);
             const bool f16 = (orig->bit_size == 16u);
             nir_def *x = f16 ? nir_f2f32(&b, orig) : orig;
-            nir_def *ep = nir_fexp2(&b, nir_fmul_imm(&b, x, 1.4426950408889634));
-            nir_def *em = nir_fexp2(&b, nir_fmul_imm(&b, nir_fneg(&b, x), 1.4426950408889634));
-            res = nir_fmul_imm(&b, nir_fadd(&b, ep, em), 0.5);
+            nir_def *positive = nir_fexp2(&b, nir_fmul_imm(&b, x, 1.4426950408889634));
+            nir_def *negative = nir_fexp2(&b, nir_fmul_imm(&b, nir_fneg(&b, x), 1.4426950408889634));
+            res = nir_fmul_imm(&b, nir_fadd(&b, positive, negative), 0.5);
             if (f16)
                 res = nir_f2f16(&b, res);
         } else if (m.find("fmod.") == 0) {

@@ -16,6 +16,7 @@
 #include <cstring>
 #include <functional>
 #include <map>
+#include <optional>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -60,6 +61,11 @@ static inline ArgSemantic graphics_arg_semantic(const AirModule &mod, uint32_t t
 }
 unsigned scalar_bit_size(const AirModule &mod, uint32_t ty_id);
 unsigned value_num_components(const AirModule &mod, uint32_t ty_id);
+inline bool is_pointer_type(const AirModule &mod, uint32_t type) {
+    return type < mod.types.size() &&
+           (mod.types[type].kind == TypeKind::Pointer || mod.types[type].kind == TypeKind::OpaquePointer);
+}
+
 bool is_aggregate_type(const AirModule &mod, uint32_t ty_id);
 uint32_t normalize_align_mul(uint32_t align, unsigned bit_size);
 uint32_t effective_access_align(unsigned comps, unsigned bit_size, uint32_t align);
@@ -179,6 +185,11 @@ struct PointerFact {
     bool declared_readonly = false;
 };
 
+struct PointerFacts {
+    std::unordered_map<uint32_t, PointerFact> values;
+    std::map<const AirInst *, std::map<const AirFunction *, PointerFacts>> calls;
+};
+
 struct OpenCLPointer {
     // Zero means no incoming origin has reached this value yet.
     uint32_t alignment = 0;
@@ -279,7 +290,7 @@ struct AirToNirConverter {
     std::unordered_map<uint32_t, std::vector<AggLeafMeta>> cross_agg_meta;
 
     std::unordered_map<uint32_t, uint32_t> ptr_addrspace;
-    std::unordered_map<uint32_t, std::vector<PointerFact>> aggregate_pointers;
+    PointerFacts pointer_facts;
 
     std::unordered_map<uint32_t, uint32_t> ptr_known_align;
 
@@ -326,20 +337,13 @@ struct AirToNirConverter {
         std::vector<AllocaStep> steps;
     };
 
-    struct PointerSpill {
-        uint32_t type;
-        std::vector<PointerFact> fields;
-    };
-
     std::unordered_map<uint32_t, AllocaPath> alloca_paths;
-    std::unordered_map<uint32_t, AllocaPath> scratch_paths;
-    std::unordered_map<uint32_t, PointerSpill> pointer_spills;
 
     std::unordered_map<uint32_t, const glsl_type *> promotable_alloca_types;
 
     std::unordered_set<uint32_t> lifetime_only_casts;
 
-    std::unordered_map<uint32_t, SharedRange> shared_globals;
+    std::map<std::pair<const AirModule *, uint32_t>, SharedRange> shared_globals;
     std::unordered_map<uint32_t, SharedRange> shared_ranges;
     std::unordered_map<nir_def *, nir_def *> shared_displacements;
     nir_variable *shared_capacity = nullptr;
@@ -800,6 +804,18 @@ struct AirToNirConverter {
     bool lower_graphics_call(const AirInst &inst, const std::string &cname);
     void emit_inline_return(const AirInst &inst);
     static std::string strip_visible_fn_suffix(const std::string &name);
+    struct IndirectReturn {
+        std::optional<AggLeafMeta> scalar;
+        std::vector<AggLeafMeta> aggregate;
+    };
+    struct IndirectCand {
+        uint32_t id;
+        uint32_t alt_id;
+        const AirModule *cmod;
+        const AirFunction *cfn;
+        const NVAirCompileOptions *copts;
+    };
+    std::vector<IndirectCand> indirect_candidates(const AirInst &inst) const;
     void inline_resolved_callee(const AirInst &inst,
                                 const AirModule &callee_mod,
                                 const AirFunction &callee,
@@ -807,7 +823,8 @@ struct AirToNirConverter {
                                 nir_variable *ext_ret_var,
                                 const std::vector<nir_variable *> *ext_ret_agg_vars,
                                 const std::vector<nir_def *> *pre_args = nullptr,
-                                const std::vector<AggValue> *pre_agg_args = nullptr);
+                                const std::vector<AggValue> *pre_agg_args = nullptr,
+                                IndirectReturn *merged = nullptr);
     static bool air_type_shape_compatible(const AirModule &mod_a, uint32_t ty_a, const AirModule &mod_b, uint32_t ty_b);
     bool callee_matches_indirect_call(const AirInst &inst,
                                       const AirModule &callee_mod,
@@ -830,7 +847,10 @@ struct AirToNirConverter {
     bool lower_opencl_vector(const AirInst &inst, const std::string &name);
     bool lower_opencl_copy(const AirInst &inst, std::string_view name);
     bool lower_opencl_call(const AirInst &inst, const std::string &name);
+    bool readonly_call_argument(const AirInst &inst, uint32_t index) const;
+    bool check_call_output(const AirInst &inst, uint32_t index);
     void lower_call(const AirInst &inst);
+    void lower_math_call(const AirInst &inst, const std::string &cname);
     void store_value(
         uint32_t ptr_vid, nir_def *val, uint32_t alignment = 0, uint32_t ordering = 0, bool is_vol = false);
     void lower_instruction(const AirInst &inst);

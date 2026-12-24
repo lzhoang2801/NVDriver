@@ -1419,28 +1419,28 @@ uint32_t AirToNirConverter::get_ptr_space(uint32_t vid) const {
     if (!v) {
         return kAddrSpaceDevice;
     }
+    const uint32_t space = is_pointer_type(mod, v->type_id) ? mod.types[v->type_id].addrspace : v->addrspace;
+    if (space != kAddrSpaceGeneric)
+        return space;
     if (v->kind == ValueKind::ConstExpr) {
         uint32_t base_vid = kInvalidId;
         uint64_t boff = 0;
-        if (v->expr_op == ConstCast && v->expr_operands.size() >= 3) {
+        if (v->expr_op == ConstCast &&
+            v->expr_operands.size() >= 3 &&
+            static_cast<CastKind>(v->expr_operands[0]) != CastKind::IntToPtr) {
             return get_ptr_space(v->expr_operands[2]);
         }
         if (decode_const_gep(mod, fn, *v, base_vid, boff)) {
             return get_ptr_space(base_vid);
         }
     }
-    if (v->type_id < mod.types.size()) {
-        const AirType &t = mod.types[v->type_id];
-        if (t.kind == TypeKind::Pointer || t.kind == TypeKind::OpaquePointer) {
-            return t.addrspace;
-        }
-    }
-    return v->addrspace;
+    return space;
 }
 
 bool AirToNirConverter::check_memory_access(uint32_t vid, bool write) {
     const uint32_t space = get_ptr_space(vid);
-    if (space == kAddrSpaceGeneric || (write && (space == kAddrSpaceConstant || write_protected_ptrs.count(vid)))) {
+    if (space == kAddrSpaceGeneric ||
+        (write && (space == kAddrSpaceConstant || hw_cbuf_ptrs.count(vid) || write_protected_ptrs.count(vid)))) {
         fatal_status = NVAIR_ERR_UNSUPPORTED_IR;
         err = write ? "store to unresolved or read-only pointer" : "load from unresolved pointer";
         return false;
@@ -1449,7 +1449,8 @@ bool AirToNirConverter::check_memory_access(uint32_t vid, bool write) {
 }
 
 SharedRange AirToNirConverter::shared_global(uint32_t gid) {
-    if (auto it = shared_globals.find(gid); it != shared_globals.end())
+    const auto key = std::make_pair(&mod, gid);
+    if (auto it = shared_globals.find(key); it != shared_globals.end())
         return it->second;
     const auto &v = mod.values[gid];
     const uint64_t bytes = mod.type_size_bytes(v.global_elem_type);
@@ -1469,7 +1470,7 @@ SharedRange AirToNirConverter::shared_global(uint32_t gid) {
     nir->info.shared_size = static_cast<uint32_t>(offset + size);
     ptr_known_align[gid] = ptr_max_align[gid] = std::min(align, 16u);
     SharedRange range {static_cast<uint32_t>(offset), static_cast<uint32_t>(bytes)};
-    shared_globals.emplace(gid, range);
+    shared_globals.emplace(key, range);
     return range;
 }
 
@@ -2621,6 +2622,8 @@ void AirToNirConverter::lower_instruction(const AirInst &inst) {
             break;
         }
         const auto ck = static_cast<CastKind>(inst.subop);
+        if (ck == CastKind::AddrSpaceCast && !check_memory_access(src_vid, false))
+            return;
         if (ck == CastKind::BitCast || ck == CastKind::AddrSpaceCast) {
             const uint32_t ka = get_known_ptr_align(src_vid);
             if (ka > 0u) {
