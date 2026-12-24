@@ -1011,14 +1011,54 @@ void NVChannel::detachOwnerQueue(NVCommandQueue *queue) {
     }
 }
 
+void NVChannel::commitForeignInvalidationsLocked() {
+    for (uint32_t i = 0; i < _pendingForeignCount; ++i) {
+        const auto &p = _pendingForeign[i];
+        auto &inv = _invalForeign[p.index];
+        if (inv.gen != p.gen || static_cast<int32_t>(p.stamp - inv.stamp) > 0) {
+            inv.stamp = p.stamp;
+            inv.gen = p.gen;
+        }
+    }
+    _pendingForeignCount = 0;
+}
+
+void NVChannel::resetForeignInvalidationsLocked() {
+    memset(_invalForeign, 0, sizeof(_invalForeign));
+    _pendingForeignCount = 0;
+}
+
 void NVChannel::mergeDependency(IOAccelEvent *source, IOAccelEvent *merged, bool *foreign) {
     // IOAccel can discard an already completed wait. Its producer still wrote through L2.
-    if (foreign && !*foreign) {
+    if (foreign) {
         for (const auto &entry : source->entries) {
             const int index = __atomic_load_n(&entry.stampIndex, __ATOMIC_ACQUIRE);
-            if (index >= 0 && index != _stampIndex) {
-                *foreign = true;
-                break;
+            if (index < 0 || index == _stampIndex || static_cast<uint32_t>(index) >= 128U) {
+                continue;
+            }
+            const uint32_t target = __atomic_load_n(&entry.targetStamp, __ATOMIC_ACQUIRE);
+            const uint32_t gen = _accel ? _accel->getStampSlotGen(index) : 0U;
+            const auto &inv = _invalForeign[index];
+            if (gen != 0U && inv.gen == gen && static_cast<uint32_t>(inv.stamp - target) < (1U << 29)) {
+                continue;
+            }
+            *foreign = true;
+            if (gen != 0U) {
+                bool updated = false;
+                for (uint32_t i = 0; i < _pendingForeignCount; ++i) {
+                    if (_pendingForeign[i].index == static_cast<uint16_t>(index)) {
+                        if (_pendingForeign[i].gen != gen ||
+                            static_cast<int32_t>(target - _pendingForeign[i].stamp) > 0) {
+                            _pendingForeign[i].stamp = target;
+                            _pendingForeign[i].gen = gen;
+                        }
+                        updated = true;
+                        break;
+                    }
+                }
+                if (!updated && _pendingForeignCount < kMaxPendingForeign) {
+                    _pendingForeign[_pendingForeignCount++] = {static_cast<uint16_t>(index), target, gen};
+                }
             }
         }
     }
@@ -1158,6 +1198,9 @@ IOReturn NVChannel::emitPrologueAndBarrierLocked(const vendevtBarrierRec *barrie
             _pbPutTotal = baseTotal + static_cast<uint64_t>(n);
             if (_engineType == NVRM_ENGINE_GR && (invalidate || deferredCompute)) {
                 __atomic_store_n(&_computeCachesStale, (submitFlags & kNVSubmitFlagNoCompute) != 0, __ATOMIC_RELEASE);
+            }
+            if (invalidate) {
+                commitForeignInvalidationsLocked();
             }
             if (boundSubch) {
                 __atomic_store_n(&_needSubchBind, false, __ATOMIC_RELEASE);
@@ -2354,6 +2397,7 @@ void NVChannel::resumeFromSleep() {
     for (auto &ready : _metalReady)
         __atomic_store_n(&ready, false, __ATOMIC_RELEASE);
     __atomic_store_n(&_computeCachesStale, false, __ATOMIC_RELEASE);
+    resetForeignInvalidationsLocked();
     __atomic_store_n(&_needSubchBind, true, __ATOMIC_RELEASE);
     _sleeping = _offline || _stopUnconfirmed;
     IOLockUnlock(_ringLock);
@@ -2520,6 +2564,7 @@ bool NVChannel::resetLocked(uint32_t error) {
     for (auto &ready : _metalReady)
         __atomic_store_n(&ready, false, __ATOMIC_RELEASE);
     __atomic_store_n(&_computeCachesStale, false, __ATOMIC_RELEASE);
+    resetForeignInvalidationsLocked();
     __atomic_store_n(&_needSubchBind, true, __ATOMIC_RELEASE);
     return true;
 }
@@ -2965,6 +3010,7 @@ void NVCommandQueue::processSegmentKernelCommands(IOAccelSegmentResourceList *re
     }
 
     if (activeCh != nullptr && _accel != nullptr) {
+        activeCh->clearPendingForeign();
         NVEventMachine *em = _accel->getEventMachine();
         if (em != nullptr) {
             em->initEvent(&_pendingBarrierEvent);
@@ -3081,6 +3127,9 @@ void NVCommandQueue::processSegmentKernelCommands(IOAccelSegmentResourceList *re
                 }
             }
         }
+    }
+    if (activeCh != nullptr) {
+        activeCh->clearPendingForeign();
     }
     if (usingSharedCh) {
         activeCh->unlockSharedSubmit();

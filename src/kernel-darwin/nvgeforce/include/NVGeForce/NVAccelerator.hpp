@@ -28,6 +28,7 @@ class NVSysMemory;
 class NVMappingSnapshot;
 class NVVidMemory;
 class NVAccelerator;
+struct NVVramRetirement;
 struct NVPagingZeroRange;
 struct NVPagingLinearCopyRange;
 struct NVPagingTexBlitDesc;
@@ -122,6 +123,8 @@ private:
     NVSharedStatusPage *_statusPage = nullptr;
     IOLock *_statusLock = nullptr;
     friend class NVVideoSession;
+    friend class NVVidMemory;
+    friend struct NVVramRetirement;
     NVVideoSession *_deferredVideo = nullptr;
     void deferVideoSession(NVVideoSession *session);
     bool drainVideoSessions();
@@ -132,6 +135,7 @@ private:
     NVEventMachine *_eventMachine = nullptr;
     IOLock *_stampAllocLock = nullptr;
     uint64_t _stampBitmap[2] {};
+    uint32_t _stampSlotGen[kNVNumStamps] {};
     NVChannel *_stampChannels[kNVNumStamps] {};
     IOWorkLoop *_rcWorkLoop = nullptr;
     IOInterruptEventSource *_rcEventSource = nullptr;
@@ -158,36 +162,59 @@ private:
     static constexpr uint32_t kSysPagingMaxEntries = 128U;
     static constexpr uint64_t kSysPagingMaxTotalBytes = 512ULL << 20;
     static constexpr uint32_t kSysPagingEvictBatch = 4U;
-    static constexpr uint32_t kMaxVramSlabs = 128U;
+    static constexpr uint32_t kMaxVramSlabs = 128;
     static constexpr uint64_t kVramSlabBytes = 2ULL << 20;
-    static constexpr uint64_t kVramSubAllocPageBytes = 4096ULL;
-    static constexpr uint32_t kVramSlabPages = 512U;
-    static constexpr uint32_t kWarmEmptyVramSlabs = 2U;
-    struct NVVramSlab {
-        NVRMMemoryHandle *rmMem;
-        NVRMMemoryDesc rmDesc;
-        uint64_t pagingGpuVa;
-        uint64_t usedBitmap[8];
-        uint64_t dirtyBitmap[8];
-        uint64_t scrubbingBitmap[8];
-        uint32_t usedPages;
-        uint32_t dirtyPages;
-        uint32_t scrubbingPages;
-        uint32_t initStamp;
-        uint32_t scrubStamp;
-        bool active;
-        bool initFailed;
-        bool initInFlight;
-        bool scrubInFlight;
-        bool scrubSubmitted;
-        IOAccelEvent initEvent;
+    static constexpr uint64_t kVramPageBytes = 4ULL << 10;
+    static constexpr uint64_t kVramBigPageBytes = 64ULL << 10;
+    static constexpr uint32_t kVramSlabPages = kVramSlabBytes / kVramPageBytes;
+    static constexpr uint64_t kMaxCachedVramBytes = 64ULL << 20;
+    static constexpr uint32_t kWarmEmptyVramSlabs = 8;
+    static constexpr uint64_t kWarmEmptyVramBytes = 64ULL << 20;
+    static constexpr uint32_t kScrubRanges = 16;
+    struct VramAllocation {
+        NVRMMemoryHandle *rm;
+        NVRMMemoryDesc desc;
+        uint64_t pagingVa;
+        uint64_t offset;
+        int32_t index;
     };
+    struct NVVramSlab {
+        enum class Page : uint8_t { Clean, Live, Dirty, Scrubbing };
+        VramAllocation backing;
+        uint32_t pages;
+        uint32_t live;
+        uint32_t pagingPins;
+        uint32_t dirty;
+        bool loading;
+        bool busy;
+        bool discard;
+        Page state[kVramSlabPages];
+
+        bool take(uint32_t count, VramAllocation &out);
+        uint32_t beginScrub(NVPagingZeroRange *ranges);
+        void finishScrub(bool completed);
+    };
+    class PagingSubmission {
+    public:
+        explicit PagingSubmission(NVAccelerator *accel);
+        ~PagingSubmission();
+        explicit operator bool() const { return _accel != nullptr; }
+        PagingSubmission(const PagingSubmission &) = delete;
+        PagingSubmission &operator=(const PagingSubmission &) = delete;
+
+    private:
+        NVAccelerator *_accel = nullptr;
+    };
+    // stop owns one use until the last callback has been detached.
+    uint32_t _pagingUsers = 1;
+    void endPagingUse();
     struct NVPagingSlot {
         NVRMMemoryHandle *rmMem;
         uint64_t gpuVa;
         uint64_t baseByteOff;
         IOAccelMemory *accelMem;
         uint64_t pagingTag;
+        uint32_t slabSlot;
         bool cachedPagingVa;
         bool cachedSysPin;
         bool trimCache;
@@ -196,6 +223,7 @@ private:
         bool active;
         uint32_t stampValue;
         uint64_t stageEndTotal;
+        NVVramSlab *scrub;
         NVPagingSlot slots[2];
     };
     NVPagingRetireOp _pagingRetireRing[kPagingRetireRingSize] {};
@@ -223,6 +251,7 @@ private:
     uint64_t _ptimerCalibGpuNs = 0;
     bool _ptimerSuspended = false;
 
+    // Accelerator and paging locks precede this leaf lock. Never enter RM or IOAccel while holding it.
     IOLock *_vramSlabLock = nullptr;
     NVVramSlab *_vramSlabs = nullptr;
 
@@ -237,12 +266,19 @@ private:
     void unmapStampMemoryFromGpu();
     bool initTsPoolMemory();
     void destroyTsPoolMemory();
-    void sweepVramSlabScrubsLocked();
-    __attribute__((noinline)) void scrubVramSlabPages(int32_t slabIdx,
-                                                      NVRMMemoryHandle *scrubRm,
-                                                      uint64_t scrubPagingVa,
-                                                      const uint64_t scrubBitmap[8]);
-    void destroyVramSlabPool();
+    bool submitVramScrub(NVVramSlab &slab, const NVPagingZeroRange *ranges, uint32_t count, bool waitForSpace);
+    enum class VramResult : uint8_t { Bypass, Ready, Failed };
+    VramResult allocVram(uint64_t bytes, VramAllocation &out);
+    void returnVram(const VramAllocation &allocation, bool evicted);
+    NVVramRetirement *_pendingVram = nullptr;
+    bool _retryingVram = false;
+    bool retireVram(const VramAllocation &allocation, uint64_t tag, NVVramRetirement *record, bool evicted);
+    bool retryVramRetirements();
+    bool trimVram(bool all);
+    bool destroyVramSlabPool();
+    void releaseStoppedResources();
+    bool hasVramCapacity(uint64_t bytes) const;
+    IOReturn allocateVramBacking(uint64_t bytes, uint32_t flags, NVRMMemoryHandle **rm, NVRMMemoryDesc *desc);
     bool initPagingStageRing();
     void destroyPagingStageRing();
     uint32_t collectRetiredPagingOpsLocked(NVPagingRetireOp *outOps, uint32_t maxOps);
@@ -336,6 +372,12 @@ public:
     uint64_t getStampGpuVa(int stampIndex) const;
     int allocStampIndex(bool allowReserve = false);
     void freeStampIndex(int stampIndex);
+    uint32_t getStampSlotGen(int stampIndex) const {
+        if (stampIndex < 0 || static_cast<uint32_t>(stampIndex) >= kNVNumStamps) {
+            return 0U;
+        }
+        return __atomic_load_n(&_stampSlotGen[stampIndex], __ATOMIC_ACQUIRE);
+    }
     bool registerChannelForStamp(int stampIndex, NVChannel *channel);
     void unregisterChannelForStamp(int stampIndex, NVChannel *channel);
     NVChannel *lookupChannelForStamp(int stampIndex);
@@ -348,31 +390,15 @@ public:
     void scheduleRcRecovery();
     bool gpuPtimerRangeToHostTicks(uint64_t startNs, uint64_t endNs, uint64_t &startTicks, uint64_t &endTicks);
     IOAccelFenceMachine *getFenceMachine() const;
-    bool canAdmitVramAllocation(uint64_t bytes) const;
+    bool canAdmitVramAllocation(uint64_t bytes);
     void accountVramAlloc(uint64_t bytes);
     void accountVramFree(uint64_t bytes);
 
-    bool allocVramSubAlloc(uint64_t sizeBytes,
-                           NVRMMemoryHandle **outRmMem,
-                           NVRMMemoryDesc *outDesc,
-                           uint64_t *outOffset,
-                           uint64_t *outBlockSize,
-                           int32_t *outSlabIdx,
-                           uint64_t *outSlabPagingVa,
-                           bool *outHasZeroEv,
-                           IOAccelEvent *outZeroEv);
-    void freeVramSubAlloc(int32_t slabIdx, uint64_t offset, uint64_t size);
     bool submitPagingZero(NVVidMemory *vidMem,
                           NVRMMemoryHandle *vidRm,
                           uint64_t sizeBytes,
                           const IOAccelEvent *waitEv,
                           IOAccelEvent *outStampEv);
-    bool submitPagingZeroRanges(NVRMMemoryHandle *slabRm,
-                                uint64_t baseGpuVa,
-                                const NVPagingZeroRange *ranges,
-                                uint32_t rangeCount,
-                                uint32_t *outStampVal,
-                                IOAccelEvent *outStampEv);
     bool submitPagingCopyLinear(IOAccelMemory *srcMem,
                                 NVRMMemoryHandle *srcVidRm,
                                 uint64_t srcOff,
@@ -407,10 +433,11 @@ public:
     bool drainPagingForRmMemory(NVRMMemoryHandle *rmMem) { return rmMem && drainPagingForTag(0, rmMem); }
     bool drainPagingForAccelMem(IOAccelMemory *mem);
     bool drainAllPagingOps();
-    void evictSysPagingCacheEntry(NVSysMemory *sysMem, bool closeCache);
+    bool evictSysPagingCacheEntry(NVSysMemory *sysMem, bool closeCache);
     void finishSysPagingPromotion(NVSysMemory *sysMem, IOAccelSysMemory *shadow);
     void reopenSysPagingCacheEntry(NVSysMemory *sysMem);
 
+    virtual void unwireAllVidMemory() APPLE_KEXT_OVERRIDE;
     virtual void acceleratorDidLock(const char *caller, int line) APPLE_KEXT_OVERRIDE;
     virtual void acceleratorWillUnlock(const char *caller, int line) APPLE_KEXT_OVERRIDE;
     bool beginExternalMapOperation();

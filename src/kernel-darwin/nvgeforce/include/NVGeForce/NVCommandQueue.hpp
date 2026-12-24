@@ -216,6 +216,21 @@ private:
     NVBlockFence::Submission *_submissions = nullptr;
     bool _recovering = false;
     bool _computeCachesStale = false;
+    struct ForeignInval {
+        uint32_t stamp;
+        uint32_t gen;
+    };
+    struct PendingForeign {
+        uint16_t index;
+        uint32_t stamp;
+        uint32_t gen;
+    };
+    static constexpr uint32_t kMaxPendingForeign = 8U;
+    ForeignInval _invalForeign[128] {};
+    PendingForeign _pendingForeign[kMaxPendingForeign] {};
+    uint32_t _pendingForeignCount = 0;
+    void commitForeignInvalidationsLocked();
+    void resetForeignInvalidationsLocked();
     struct SubmitContext {
         const NVBlockFence *fence;
         const vendevtCommandRec *stamp;
@@ -306,6 +321,7 @@ public:
     void lockSharedSubmit();
     void unlockSharedSubmit();
 
+    void clearPendingForeign() { _pendingForeignCount = 0; }
     void mergeDependency(IOAccelEvent *source, IOAccelEvent *merged, bool *foreign);
     int getStampIndex() const { return _stampIndex; }
     uint32_t getEngineType() const { return _engineType; }

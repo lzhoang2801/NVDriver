@@ -17,6 +17,7 @@
 #include "NVRMOpen/NVRMOpenKPI.h"
 
 class NVAccelerator;
+struct NVVramRetirement;
 class NVChannel;
 class NVBlockFence;
 
@@ -146,6 +147,7 @@ static constexpr uint32_t kNVResFlagStatusPage = (1U << 8);
 static constexpr uint32_t kNVResFlagBlockLinear = (1U << 10);
 static constexpr uint32_t kNVResFlagScanout = (1U << 11);
 static constexpr uint32_t kNVResFlagAppBar1 = (1U << 12);
+static constexpr uint32_t kNVResFlagManagedConstants = (1U << 13);
 
 static constexpr uint32_t kNVTexMaxMipLevels = 16U;
 
@@ -478,7 +480,7 @@ private:
 public:
     static NVSysMemory *withAccelerator(NVAccelerator *accel);
     bool collectPages(uint64_t offset, uint64_t *pages, uint32_t count);
-    void releasePagingMapping(bool closeCache = false);
+    bool releasePagingMapping(bool closeCache = false);
     uint32_t bumpPagingTouchCount();
 
     virtual IOReturn setPurgeable(unsigned int state, unsigned int *outPrev) APPLE_KEXT_OVERRIDE;
@@ -507,12 +509,12 @@ private:
         uint32_t kind;
         uint32_t resetGeneration;
     };
-    static constexpr uint32_t kInlineBindings = 4U;
-    Binding _localBindings[kInlineBindings] {};
-    Binding *_bindings = _localBindings;
-    uint32_t _bindingCapacity = kInlineBindings;
+    friend struct NVVramRetirement;
+    NVVramRetirement *_retirement = nullptr;
+    Binding *_bindings = nullptr;
     uint32_t _bindingCount = 0;
-    uint32_t _bindingOps = 0;
+    IOLock *_bindingLock = nullptr;
+    bool _bindingActive = false;
     bool _retiring = false;
     bool _bindingFault = false;
     uint32_t _purgeGeneration = 0;
@@ -524,20 +526,16 @@ private:
     bool growBindingsLocked();
     bool bindTask(NVMemoryMap *map, NVRMVASpaceHandle *vas, uint64_t gpuVa, uint64_t length);
     bool unbindTask(NVMemoryMap *map);
-    void finishBindingOpLocked();
     NVRMMemoryHandle *_rmMem = nullptr;
     NVRMMemoryDesc _rmMemDesc {};
     NVRMMemoryHandle *_pagingMappedRm = nullptr;
     uint64_t _pagingTag = 0;
     uint64_t _pagingGpuVa = 0;
     uint64_t _rmSubOffset = 0;
-    uint64_t _rmSubSize = 0;
     int32_t _vramSlabIdx = -1;
     uint32_t _nvResFlags = 0;
     bool _subAllocZeroed = false;
-    bool _subAllocHasEv = false;
     bool _freeing {false};
-    IOAccelEvent _subAllocZeroEv {};
     uint32_t _displayPinCount = 0;
     bool _unwiring = false;
     NVRMDisplaySurfaceHandle *_displaySurf = nullptr;
@@ -553,13 +551,10 @@ public:
     const NVRMMemoryDesc &getRmMemoryDesc() const { return _rmMemDesc; }
     bool isBar1CpuVisible() const { return (_nvResFlags & kNVResFlagBar1CpuVisible) != 0; }
     uint64_t getRmSubOffset() const { return _rmSubOffset; }
-    uint64_t getLogicalSizeBytes() const {
-        return (_vramSlabIdx >= 0 && _rmSubSize > 0) ? _rmSubSize : _rmMemDesc.sizeBytes;
-    }
+    uint64_t getLogicalSizeBytes() const { return _rmMemDesc.sizeBytes; }
     bool isSubAllocated() const { return (_vramSlabIdx >= 0); }
-    bool consumeSubAllocZeroEvent(bool *outHasEvent, IOAccelEvent *outEv);
     uint64_t getPagingTag() const { return _pagingTag; }
-    bool acquirePagingGpuVa(NVRMMemoryHandle *expectedRm, uint64_t *outVa);
+    bool acquirePagingGpuVa(NVRMMemoryHandle *expectedRm, uint64_t *outVa, uint32_t &slabSlot);
 
     void lockMaps();
     void unlockMaps();
