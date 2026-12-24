@@ -686,24 +686,38 @@ static bool resolveSurfaceLayout(const NVMTLDeviceInfo *dev,
                                  uint32_t bpp,
                                  const NVResourceInfoReturn *info,
                                  NVMTLTextureLayout &layout) {
-    // Multi-plane surfaces are excluded from the kernel's tiled device cache.
+    // Multi-plane surfaces are excluded from the kernel's device cache.
     if (!info)
         return planeCount > 1u;
     if (info->magic != kNVResInfoMagic)
         return false;
-    if (!(info->flags & kNVResInfoFlagBlockLinear))
+    const bool pitched = info->flags & kNVResInfoFlagPitchLinear;
+    const bool tiled = info->flags & kNVResInfoFlagBlockLinear;
+    if (!pitched && !tiled)
         return !(info->flags & (kNVResInfoFlagVram | kNVResInfoFlagCompressed));
     if (planeCount > 1u ||
         !(info->flags & kNVResInfoFlagVram) ||
+        (info->flags & kNVResInfoFlagCompressed) ||
+        (pitched && tiled) ||
         !bpp ||
-        td.width != info->reserved[kNVSurfaceWidth] ||
-        td.height != info->reserved[kNVSurfaceHeight] ||
+        !td.width ||
+        !td.height ||
+        td.width > info->reserved[kNVSurfaceWidth] ||
+        td.height > info->reserved[kNVSurfaceHeight] ||
+        info->reserved[kNVSurfaceWidth] > td.explicit_row_stride_bytes / bpp ||
         td.explicit_row_stride_bytes != info->reserved[kNVSurfaceLinearPitch])
         return false;
 
-    td.linear = false;
-    td.explicit_row_stride_bytes = 0u;
-    if (!nvmtl_texture_layout_init(dev, &td, &layout) || layout.is_linear)
+    if (tiled && (td.width != info->reserved[kNVSurfaceWidth] || td.height != info->reserved[kNVSurfaceHeight]))
+        return false;
+    const uint32_t pitch = info->reserved[kNVSurfaceTilePitch];
+    if (pitched && (!pitch ||
+                    info->reserved[kNVSurfaceWidth] > pitch / bpp ||
+                    info->reserved[kNVSurfaceHeight] > info->sizeBytes / pitch))
+        return false;
+    td.linear = pitched;
+    td.explicit_row_stride_bytes = pitched ? pitch : 0u;
+    if (!nvmtl_texture_layout_init(dev, &td, &layout) || layout.is_linear != pitched)
         return false;
     const auto &level = layout.levels[0];
     NVSurfaceGeometry geometry {};
@@ -732,8 +746,8 @@ static bool supportsLockedSurfaceAccess(IOSurfaceRef surface, NSUInteger plane, 
            desc.arrayLength == 1 &&
            desc.sampleCount == 1 &&
            desc.depth == 1 &&
-           desc.width == IOSurfaceGetWidth(surface) &&
-           desc.height == IOSurfaceGetHeight(surface);
+           desc.width <= IOSurfaceGetWidth(surface) &&
+           desc.height <= IOSurfaceGetHeight(surface);
 }
 
 static bool validLinearRegion(const NVMTLTextureLayout &layout,
@@ -1656,7 +1670,7 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
     if (!resolveSurfaceLayout(
             device.hwInfo, td, IOSurfaceGetPlaneCount(iosurface), bpp, identified ? &info : nullptr, _layout))
         return nil;
-    if (!_layout.is_linear) {
+    if (info.flags & kNVResInfoFlagVram) {
         _usesLockedSurfaceAccess = supportsLockedSurfaceAccess(iosurface, plane, descriptor);
         _isVramBacked = YES;
     }

@@ -902,6 +902,31 @@ static bool validate_render_targets(const NVMTLDeviceInfo *dev,
     return true;
 }
 
+bool nvmtl_render_pass_needs_shadow(const NVMTLRenderPassDesc *rp) {
+    // Pitched color targets require an entirely pitched, aligned color-only pass.
+    const uint32_t alignment = 128u;
+    bool linear = false;
+    bool tiled = rp->depth_stencil.has_depth || rp->depth_stencil.has_stencil;
+    for (uint32_t i = 0; i < rp->color_count; ++i) {
+        const NVMTLColorAttachmentHW *att = &rp->color[i];
+        if (!att->enabled)
+            continue;
+        const NVMTLTextureLayout *layout = att->layout;
+        if (!layout->is_linear) {
+            tiled = true;
+            continue;
+        }
+        linear = true;
+        const NVMTLTextureLevel *level = &layout->levels[att->mip_level];
+        const uint64_t addr = att->gpu_va + level->offset_bytes + att->base_slice * layout->array_stride_bytes;
+        if (addr % alignment ||
+            level->row_stride_bytes % alignment ||
+            (rp->layer_count > 1 && layout->array_stride_bytes % alignment))
+            return true;
+    }
+    return linear && tiled;
+}
+
 bool nvmtl_render_pass_is_valid(const NVMTLDeviceInfo *dev, const NVMTLRenderPassDesc *rp) {
     NVMTLFormatInfo formats[NVMTL_MAX_COLOR_TARGETS];
     uint32_t zs_fmt = 0u;
@@ -973,7 +998,7 @@ bool nvmtl_emit_zcull_end(NVMTLPushBuf *pb, bool store) {
 bool nvmtl_emit_render_pass_begin(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, const NVMTLRenderPassDesc *rp) {
     NVMTLFormatInfo formats[NVMTL_MAX_COLOR_TARGETS];
     uint32_t zs_fmt = 0u;
-    if (!pb || !validate_render_targets(dev, rp, formats, &zs_fmt)) {
+    if (!pb || !validate_render_targets(dev, rp, formats, &zs_fmt) || nvmtl_render_pass_needs_shadow(rp)) {
         return false;
     }
     const uint32_t color_count = rp->color_count;

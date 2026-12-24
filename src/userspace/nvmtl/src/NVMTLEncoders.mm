@@ -204,7 +204,6 @@ static bool emitFullscreenBlitPass(NVMTLDevice *dev,
     [cmdBuf trackResource:fs.backingBuffer access:kNVMTLResAccessRead];
     [cmdBuf trackResource:dstTex access:kNVMTLResAccessWrite];
 
-    NVMTLPushBuf *pb = [cmdBuf ensurePushSpaceDwords:kRenderPushDwords];
     const NVMTLDeviceInfo *hw = dev.hwInfo;
 
     NVMTLRenderPassDesc rp {};
@@ -235,6 +234,10 @@ static bool emitFullscreenBlitPass(NVMTLDevice *dev,
         rp.color[0].slice_count = 1u;
         rp.color[0].load_action = NVMTL_LOAD_DONT_CARE;
     }
+    NVMTLRenderPass::ColorShadow shadow {};
+    if (!depth && nvmtl_render_pass_needs_shadow(&rp) && !shadow.redirect(cmdBuf, rp, 0, dstTex))
+        return false;
+    NVMTLPushBuf *pb = [cmdBuf ensurePushSpaceDwords:kRenderPushDwords];
     if (!nvmtl_emit_barrier(hw, pb) || !nvmtl_emit_render_pass_begin(hw, pb, &rp)) {
         return false;
     }
@@ -285,7 +288,8 @@ static bool emitFullscreenBlitPass(NVMTLDevice *dev,
     }
     memcpy(cbSlab.cpuPtr, &fsCb, sizeof(fsCb));
     return nvmtl_emit_bind_root_cbuf_graphics(hw, pb, cbSlab.gpuVa, NVMTL_STAGE_BIT_FRAGMENT) &&
-           nvmtl_emit_draw_primitives(hw, pb, NVMTL_PRIM_TRIANGLE, 0u, 3u, 1u, 0u);
+           nvmtl_emit_draw_primitives(hw, pb, NVMTL_PRIM_TRIANGLE, 0u, 3u, 1u, 0u) &&
+           (!shadow.linear || shadow.copy(cmdBuf, false));
 }
 
 static uint32_t toFenceRenderStages(MTLRenderStages stages) {
@@ -395,6 +399,12 @@ static bool finishRenderPass(NVMTLDevice *dev, NVMTLCommandBuffer *cmdBuf, const
     NVMTLRenderPassDesc resolves {};
     if (!pass.planStores(dev.hwInfo, resolves))
         return false;
+    for (uint32_t i = 0; i < pass.hw.color_count; ++i) {
+        if (pass.shadows[i].linear &&
+            pass.color[i].store == MTLStoreActionStore &&
+            !pass.shadows[i].copy(cmdBuf, false))
+            return false;
+    }
     if (pass.zcullCandidate)
         [cmdBuf finishZcullWithStore:pass.depth.store == MTLStoreActionStore &&
                                      !pass.depth.resolve.texture &&
@@ -639,6 +649,7 @@ struct NVMTLDispatchPlan {
     uint64_t _visOffset;
     std::unique_ptr<NVMTLRenderPass> _pass;
     std::unique_ptr<NVMTLRenderPass::ResolveChanges> _resolveChanges;
+    std::vector<NVMTLRenderPass::ColorShadow> _detachedShadows;
     uint32_t _sampleCount;
     NVAirRenderTargetFormats _formats;
 }
@@ -1028,6 +1039,10 @@ struct NVMTLDispatchPlan {
     [self allocateDetachedPushSlab];
     if (_detOverflowError)
         return nil;
+    for (const auto &shadow : pass.shadows) {
+        if (shadow.linear && !appendCommandRecord(_detachedShadows, shadow))
+            return nil;
+    }
     [self initCommonStateWithPass:pass];
     return _detOverflowError ? nil : self;
 }
@@ -3344,28 +3359,65 @@ struct NVMTLDispatchPlan {
     }
 }
 
+- (void)renderBarrierAfter:(MTLRenderStages)after
+                    before:(MTLRenderStages)before
+                   targets:(BOOL)targets
+                 resources:(const id<MTLResource> _Nonnull *_Nullable)resources
+                     count:(NSUInteger)count {
+    if (_detachedEnded || _detOverflowError)
+        return;
+    const uint32_t stages = toHwRenderStageMask(after);
+    if (targets && (!stages || (stages & NVMTL_STAGE_BIT_FRAGMENT))) {
+        const auto *shadows = _pass ? _pass->shadows : _detachedShadows.data();
+        const size_t n = _pass ? _pass->hw.color_count : _detachedShadows.size();
+        bool published = false;
+        for (size_t i = 0; i < n; ++i) {
+            const auto &shadow = shadows[i];
+            if (!shadow.linear)
+                continue;
+            if (resources && std::none_of(resources, resources + count, [&](id<MTLResource> resource) {
+                    return shadow.aliases(resource);
+                }))
+                continue;
+            [self trackRes:shadow.linear access:kNVMTLResAccessWrite];
+            if (!shadow.emitCopy(_nvDevice.hwInfo, false, ^NVMTLPushBuf *(size_t words) {
+                    return [self pushBufEnsureDwords:words];
+                })) {
+                [self markEncodingError];
+                return;
+            }
+            published = true;
+        }
+        // The copy finishes with a full render barrier and texture cache invalidation.
+        if (published)
+            return;
+    }
+    if (!nvmtl_emit_render_stage_barrier(
+            _nvDevice.hwInfo, [self pushBufEnsureDwords:16u], stages, toHwRenderStageMask(before)))
+        [self markEncodingError];
+}
+
 - (void)memoryBarrierWithScope:(MTLBarrierScope)scope
                    afterStages:(MTLRenderStages)after
                   beforeStages:(MTLRenderStages)before {
-    (void)scope;
-    nvmtl_emit_render_stage_barrier(
-        _nvDevice.hwInfo, [self pushBufEnsureDwords:16u], toHwRenderStageMask(after), toHwRenderStageMask(before));
+    [self renderBarrierAfter:after
+                      before:before
+                     targets:(scope & MTLBarrierScopeRenderTargets) != 0
+                   resources:nullptr
+                       count:0];
 }
 
 - (void)memoryBarrierWithResources:(const id<MTLResource> _Nonnull *_Nonnull)resources
                              count:(NSUInteger)count
                        afterStages:(MTLRenderStages)after
                       beforeStages:(MTLRenderStages)before {
-    (void)resources;
-    (void)count;
-    [self memoryBarrierWithScope:MTLBarrierScopeTextures | MTLBarrierScopeBuffers
-                     afterStages:after
-                    beforeStages:before];
+    [self renderBarrierAfter:after before:before targets:count != 0 resources:resources count:count];
 }
 
 - (void)textureBarrier {
-    nvmtl_emit_render_stage_barrier(
-        _nvDevice.hwInfo, [self pushBufEnsureDwords:16u], NVMTL_STAGE_BIT_FRAGMENT, NVMTL_STAGE_BIT_FRAGMENT);
+    [self memoryBarrierWithScope:MTLBarrierScopeRenderTargets
+                     afterStages:MTLRenderStageFragment
+                    beforeStages:MTLRenderStageFragment];
 }
 
 - (void)updateFence:(id<MTLFence>)fence afterStages:(MTLRenderStages)stages {
@@ -3413,6 +3465,7 @@ struct NVMTLDispatchPlan {
             [self flushDetachedPushWithSync:NO];
             __builtin_ia32_sfence();
             std::atomic_thread_fence(std::memory_order_release);
+            _detachedShadows.clear();
             _detachedEnded = YES;
         }
         _pipeline = nil;

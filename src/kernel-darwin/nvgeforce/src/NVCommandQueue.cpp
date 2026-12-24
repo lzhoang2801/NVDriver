@@ -1966,8 +1966,11 @@ IOReturn NVChannel::emitPagingCopyTexture(uint64_t linearBaseVa,
                 continue;
             }
             const bool toTiled = (d.linearToTiled != 0);
-            const uint64_t srcVa = toTiled ? (linearBaseVa + d.linearOffsetBytes) : (tiledBaseVa + d.tiledOffsetBytes);
-            const uint64_t dstVa = toTiled ? (tiledBaseVa + d.tiledOffsetBytes) : (linearBaseVa + d.linearOffsetBytes);
+            uint64_t cacheVa = tiledBaseVa + d.tiledOffsetBytes;
+            if (d.pitchLinear)
+                cacheVa += static_cast<uint64_t>(d.tiledOriginYEl) * d.tiledRowPitch + d.tiledOriginXBytes;
+            const uint64_t srcVa = toTiled ? linearBaseVa + d.linearOffsetBytes : cacheVa;
+            const uint64_t dstVa = toTiled ? cacheVa : linearBaseVa + d.linearOffsetBytes;
             const uint32_t srcPitch = toTiled ? d.linearRowPitch : d.tiledRowPitch;
             const uint32_t dstPitch = toTiled ? d.tiledRowPitch : d.linearRowPitch;
 
@@ -1982,7 +1985,9 @@ IOReturn NVChannel::emitPagingCopyTexture(uint64_t linearBaseVa,
             pb[n++] = d.heightEl;
 
             const uint32_t blkWord = encodeBlockSizeWord(d.yLog2, d.zLog2, d.blackwellGobKind, isBlackwellB);
-            if (toTiled) {
+            uint32_t layoutBits = kLaunchDmaSrcPitch | kLaunchDmaDstPitch;
+            if (!d.pitchLinear && toTiled) {
+                layoutBits = kLaunchDmaSrcPitch;
                 pb[n++] = makeIncMethodHeader(kCopySubch, kCopyMethodSetDstBlockSize, 5);
                 pb[n++] = blkWord;
                 pb[n++] = d.tiledFullWidthBytes;
@@ -1992,7 +1997,8 @@ IOReturn NVChannel::emitPagingCopyTexture(uint64_t linearBaseVa,
                 pb[n++] = makeIncMethodHeader(kCopySubch, kCopyMethodDstOriginX, 2);
                 pb[n++] = d.tiledOriginXBytes;
                 pb[n++] = d.tiledOriginYEl;
-            } else {
+            } else if (!d.pitchLinear) {
+                layoutBits = kLaunchDmaDstPitch;
                 pb[n++] = makeIncMethodHeader(kCopySubch, kCopyMethodSetSrcBlockSize, 5);
                 pb[n++] = blkWord;
                 pb[n++] = d.tiledFullWidthBytes;
@@ -2004,7 +2010,6 @@ IOReturn NVChannel::emitPagingCopyTexture(uint64_t linearBaseVa,
                 pb[n++] = d.tiledOriginYEl;
             }
 
-            const uint32_t layoutBits = toTiled ? kLaunchDmaSrcPitch : kLaunchDmaDstPitch;
             const bool isFinalBlit = (b == lastValidBlit);
             const uint32_t xferFlags =
                 isFinalBlit ? (kLaunchDmaNonPipelined | kLaunchDmaFlushEnable) : kLaunchDmaPipelined;

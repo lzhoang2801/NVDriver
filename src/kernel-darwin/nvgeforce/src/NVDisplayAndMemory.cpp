@@ -1880,6 +1880,10 @@ IOAccelResource2 *NVResource::resolveStorageResource(IOAccelResource2 *res) {
     return nvMergeResourceEventsIntoBarrier(nullptr, res, nullptr, false);
 }
 
+bool NVResource::hasPitchLinearCache() const {
+    return _linearShadowInfo && !(_nvResFlags & kNVResFlagBlockLinear) && accelDevCacheSurface(this);
+}
+
 uint32_t NVResource::getLinearPitch() const {
     if (_linearShadowInfo != nullptr && _linearShadowInfo->levels[0].linearRowPitch != 0) {
         return _linearShadowInfo->levels[0].linearRowPitch;
@@ -2250,7 +2254,8 @@ bool NVResource::buildLinearShadowBlits(bool linearToTiled,
                 d.yLog2 = lv.yLog2;
                 d.zLog2 = lv.zLog2;
                 d.blackwellGobKind = lv.blackwellGobKind;
-                d.linearToTiled = linearToTiled ? 1U : 0U;
+                d.linearToTiled = linearToTiled;
+                d.pitchLinear = hasPitchLinearCache();
             }
         }
     }
@@ -2358,7 +2363,8 @@ bool NVResource::buildDirtyTexRectBlitsFrom(bool linearToTiled,
         d.yLog2 = lv.yLog2;
         d.zLog2 = lv.zLog2;
         d.blackwellGobKind = lv.blackwellGobKind;
-        d.linearToTiled = linearToTiled ? 1U : 0U;
+        d.linearToTiled = linearToTiled;
+        d.pitchLinear = hasPitchLinearCache();
     }
     if (idx == 0) {
         IOFree(blits, sizeof(NVPagingTexBlitDesc) * validCount);
@@ -3519,7 +3525,7 @@ bool NVResource::getResourceInfo(IOAccelGetResourceInfoReturnData *out, unsigned
         }
     }
     if (_linearShadowInfo != nullptr) {
-        info.flags |= kNVResInfoFlagBlockLinear;
+        info.flags |= hasPitchLinearCache() ? kNVResInfoFlagPitchLinear : kNVResInfoFlagBlockLinear;
         const NVTexLinearLevelInfo &lv0 = _linearShadowInfo->levels[0];
         info.reserved[0] = lv0.tiledRowStrideBytes;
         info.reserved[1] = static_cast<uint32_t>(lv0.yLog2) |
@@ -3576,7 +3582,17 @@ void NVResource::calculateIOSurfaceDeviceCacheVRAMBytes(unsigned long long *outV
         uint8_t yLog2 = 0, bwGobKind = 0;
         uint32_t tiledRowStride = 0;
         uint64_t rawBytes = 0;
-        computeBlockLinear2DLayout(isBlackwellB, w, h, bpp, &yLog2, &bwGobKind, &tiledRowStride, &rawBytes, &vramBytes);
+        const bool displayable = surf->isDisplayable();
+        if (displayable) {
+            computeBlockLinear2DLayout(
+                isBlackwellB, w, h, bpp, &yLog2, &bwGobKind, &tiledRowStride, &rawBytes, &vramBytes);
+        } else {
+            // A pitch color target needs 128-byte rows even when the IOSurface has a smaller CPU pitch.
+            constexpr uint32_t alignment = 128U;
+            tiledRowStride = (w * bpp + alignment - 1U) & ~(alignment - 1U);
+            rawBytes = static_cast<uint64_t>(tiledRowStride) * h;
+            vramBytes = alignVramAllocSizeKernel(rawBytes);
+        }
         pitchBytes = tiledRowStride;
 
         if (_linearShadowInfo == nullptr) {
@@ -3608,11 +3624,11 @@ void NVResource::calculateIOSurfaceDeviceCacheVRAMBytes(unsigned long long *outV
             _width = w;
             _height = h;
             _pitch = tiledRowStride;
-            _nvResFlags = kNVResFlagLinearShadow | kNVResFlagBlockLinear;
+            _nvResFlags = kNVResFlagLinearShadow;
+            if (displayable)
+                _nvResFlags |= kNVResFlagBlockLinear;
             uint32_t format = 0;
-            if (surf->isDisplayable() &&
-                linOff == 0 &&
-                translateIOSurfacePixelFormat(surf->getPixelFormat(), &format)) {
+            if (displayable && linOff == 0 && translateIOSurfacePixelFormat(surf->getPixelFormat(), &format)) {
                 _nvResFlags |= kNVResFlagScanout;
             }
         } else {

@@ -166,7 +166,8 @@ struct NVPagingTexBlitDesc {
     uint8_t yLog2;
     uint8_t zLog2;
     uint8_t blackwellGobKind;
-    uint8_t linearToTiled;
+    uint8_t linearToTiled : 1;
+    uint8_t pitchLinear : 1;
 };
 
 class NVChannel : public IOAccelChannel2 {

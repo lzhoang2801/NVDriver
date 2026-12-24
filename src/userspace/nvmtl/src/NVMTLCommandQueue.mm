@@ -1431,6 +1431,15 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
     return YES;
 }
 
+- (void)trackInternalResource:(id)resource {
+    [self trackResource:resource access:kNVMTLResAccessReadWrite];
+    if (!_retainedRefs) {
+        if (!_generation->retainedObjects)
+            _generation->retainedObjects = [[NSMutableArray alloc] init];
+        [_generation->retainedObjects addObject:resource];
+    }
+}
+
 - (void)trackResource:(nullable id)resource access:(uint32_t)access {
     if (!resource) {
         return;
@@ -2264,12 +2273,7 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
             z = NVMTLZcullState {};
             return;
         }
-        if (!_retainedRefs) {
-            if (!_generation->retainedObjects)
-                _generation->retainedObjects = [[NSMutableArray alloc] init];
-            [_generation->retainedObjects addObject:z.metadata];
-        }
-        [self trackResource:z.metadata access:kNVMTLResAccessReadWrite];
+        [self trackInternalResource:z.metadata];
     }
     [self flushPushBufferWithFlags:0];
     const bool z32 =

@@ -25,6 +25,20 @@ struct NVMTLRenderPass {
         bool removed;
     };
 
+    struct ColorShadow {
+        NVMTLTexture *linear;
+        NVMTLTexture *tiled;
+        NVMTLCopySurface original;
+
+        bool redirect(NVMTLCommandBuffer *cmdBuf,
+                      NVMTLRenderPassDesc &rp,
+                      uint32_t index,
+                      NVMTLTexture * __strong & texture);
+        bool aliases(id<MTLResource> resource) const;
+        bool copy(NVMTLCommandBuffer *cmdBuf, bool load) const;
+        bool emitCopy(const NVMTLDeviceInfo *dev, bool load, NVMTLPushBuf * (^reserve)(size_t)) const;
+    };
+
     struct Attachment {
         NVMTLTexture *texture;
         MTLStoreAction store;
@@ -47,6 +61,7 @@ struct NVMTLRenderPass {
     };
 
     NVMTLRenderPassDesc hw {};
+    ColorShadow shadows[NVMTL_MAX_COLOR_TARGETS] {};
     Attachment color[NVMTL_MAX_COLOR_TARGETS] {};
     Attachment depth {};
     Attachment stencil {};

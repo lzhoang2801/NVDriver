@@ -775,6 +775,7 @@ bool nvmtl_emit_compute_barrier_scoped(
 bool nvmtl_emit_copy_barrier(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb);
 
 void nvmtl_pack_sample_positions(const NVMTLRenderPassDesc *rp, uint32_t words[4]);
+bool nvmtl_render_pass_needs_shadow(const NVMTLRenderPassDesc *rp);
 bool nvmtl_render_pass_is_valid(const NVMTLDeviceInfo *dev, const NVMTLRenderPassDesc *rp);
 bool nvmtl_preflight_zcull(const NVMTLDeviceInfo *dev, uint32_t width, uint32_t height, NVMTLZcullLayout *out);
 bool nvmtl_zcull_layout(const NVMTLDeviceInfo *dev, uint32_t width, uint32_t height, NVMTLZcullLayout *out);

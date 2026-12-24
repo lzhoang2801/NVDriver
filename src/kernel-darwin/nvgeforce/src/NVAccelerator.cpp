@@ -3657,12 +3657,14 @@ bool NVAccelerator::submitSwapCopy(IOAccelEvent *ev, IOAccelResource2 *src, IOAc
 
     const uint32_t bpp = from.format == NVRM_DISPLAY_FMT_RF16GF16BF16AF16 ? 8U : 4U;
     const uint64_t lineBytes = static_cast<uint64_t>(width) * bpp;
-    const bool linearToTiled = to.storage->hasLinearShadow();
+    const bool linearToTiled =
+        to.storage->hasLinearShadow() && (!to.storage->hasPitchLinearCache() || !from.storage->hasLinearShadow());
     const auto &linear = linearToTiled ? from : to;
     const auto &other = linearToTiled ? to : from;
-    const uint32_t pitch = linear.storage->getLinearPitch();
+    const bool pitched = linear.storage->hasPitchLinearCache();
+    const uint32_t pitch = pitched ? linear.storage->getPitch() : linear.storage->getLinearPitch();
     const uint64_t bytes = static_cast<uint64_t>(pitch) * height;
-    if (linear.storage->hasLinearShadow() || pitch < lineBytes || bytes > linear.memory->getLength()) {
+    if ((!pitched && linear.storage->hasLinearShadow()) || pitch < lineBytes || bytes > linear.memory->getLength()) {
         return false;
     }
 
@@ -3683,7 +3685,8 @@ bool NVAccelerator::submitSwapCopy(IOAccelEvent *ev, IOAccelResource2 *src, IOAc
             level.yLog2 > 5U) {
             return false;
         }
-        const uint32_t rows = 8U << level.yLog2;
+        const bool pitchLinear = other.storage->hasPitchLinearCache();
+        const uint32_t rows = pitchLinear ? 1U : 8U << level.yLog2;
         const uint64_t tiledBytes =
             static_cast<uint64_t>(level.tiledRowStrideBytes) * ((height + rows - 1U) & ~(rows - 1U));
         const uint64_t length = other.memory->getLength();
@@ -3704,6 +3707,7 @@ bool NVAccelerator::submitSwapCopy(IOAccelEvent *ev, IOAccelResource2 *src, IOAc
         blit.zLog2 = level.zLog2;
         blit.blackwellGobKind = level.blackwellGobKind;
         blit.linearToTiled = linearToTiled;
+        blit.pitchLinear = pitchLinear;
         if (!submitPagingCopyTexture(
                 linear.memory, other.memory, other.vid, &blit, 1U, linearToTiled, &waitEv, &swapEv, linear.vid)) {
             return false;

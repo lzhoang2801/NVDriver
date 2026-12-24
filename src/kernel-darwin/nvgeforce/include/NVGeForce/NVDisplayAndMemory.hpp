@@ -199,6 +199,7 @@ static constexpr uint32_t kNVResInfoFlagVram = (1U << 2);
 static constexpr uint32_t kNVResInfoFlagBlockLinear = (1U << 3);
 static constexpr uint32_t kNVResInfoFlagStatusMapped = (1U << 4);
 static constexpr uint32_t kNVResInfoFlagPteVerified = (1U << 5);
+static constexpr uint32_t kNVResInfoFlagPitchLinear = (1U << 6);
 
 static constexpr uint32_t kNVDirtyVendorTexRectBase = 0x10000000U;
 
@@ -376,6 +377,7 @@ public:
     uint32_t getHeight() const { return _height; }
     uint32_t getPitch() const { return _pitch; }
     uint32_t getLinearPitch() const;
+    bool hasPitchLinearCache() const;
     bool resolveDisplayPixelFormat(uint32_t *outFmt) const;
     IOAccelMemory *preparedMemory() const;
     bool matchesPreparedKind(NVRMVASpaceHandle *vas, uint32_t expectedKind) const;

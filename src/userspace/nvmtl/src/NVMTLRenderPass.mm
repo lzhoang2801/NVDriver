@@ -212,6 +212,15 @@ std::unique_ptr<NVMTLRenderPass> NVMTLRenderPass::prepare(NVMTLCommandBuffer *cm
     }
     if (!nvmtl_render_pass_is_valid(dev.hwInfo, &rp))
         return nullptr;
+    if (nvmtl_render_pass_needs_shadow(&rp)) {
+        for (uint32_t i = 0; i < rp.color_count; ++i) {
+            const auto &att = rp.color[i];
+            if (att.enabled &&
+                att.layout->is_linear &&
+                !pass->shadows[i].redirect(cmdBuf, rp, i, pass->color[i].texture))
+                return nullptr;
+        }
+    }
     pass->visibilityBuffer = descriptor.visibilityResultBuffer;
     pass->openGLMode = readFlag(descriptor, sel_registerName("openGLModeEnabled"));
     pass->pointCoordYFlip = readFlag(descriptor, sel_registerName("pointCoordYFlipEnabled"));
@@ -229,6 +238,76 @@ std::unique_ptr<NVMTLRenderPass> NVMTLRenderPass::prepare(NVMTLCommandBuffer *cm
         }
     }
     return pass;
+}
+
+bool NVMTLRenderPass::ColorShadow::redirect(NVMTLCommandBuffer *cmdBuf,
+                                            NVMTLRenderPassDesc &rp,
+                                            uint32_t index,
+                                            NVMTLTexture *__strong &texture) {
+    auto &att = rp.color[index];
+    linear = texture;
+    original.gpu_va = att.gpu_va;
+    original.layout = att.layout;
+    original.mip_level = att.mip_level;
+    original.slice = att.base_slice;
+    auto *desc = [[MTLTextureDescriptor alloc] init];
+    desc.pixelFormat = texture.pixelFormat;
+    desc.width = rp.render_width;
+    desc.height = rp.render_height;
+    desc.textureType = MTLTextureType2DArray;
+    desc.arrayLength = rp.layer_count;
+    desc.storageMode = MTLStorageModePrivate;
+    desc.usage = MTLTextureUsageRenderTarget;
+    texture = [NVMTLTexture newTextureWithDevice:cmdBuf.nvDevice descriptor:desc];
+    if (!texture || !texture.hwLayout || texture.hwLayout->is_linear)
+        return false;
+    tiled = texture;
+    [cmdBuf trackInternalResource:texture];
+    att.layout = texture.hwLayout;
+    att.gpu_va = texture.textureGpuVa;
+    att.mip_level = 0;
+    att.base_slice = 0;
+    return true;
+}
+
+bool NVMTLRenderPass::ColorShadow::aliases(id<MTLResource> resource) const {
+    auto *root = linear.rootTexture;
+    if (resource == linear || resource == root.backingBuffer)
+        return true;
+    if (![resource isKindOfClass:[NVMTLTexture class]])
+        return false;
+    auto *other = static_cast<NVMTLTexture *>(resource).rootTexture;
+    return root == other ||
+           (root.surfaceRef && root.surfaceRef == other.surfaceRef) ||
+           (root.backingBuffer && root.backingBuffer == other.backingBuffer);
+}
+
+bool NVMTLRenderPass::ColorShadow::copy(NVMTLCommandBuffer *cmdBuf, bool load) const {
+    [cmdBuf trackResource:linear access:load ? kNVMTLResAccessRead : kNVMTLResAccessWrite];
+    return emitCopy(cmdBuf.nvDevice.hwInfo, load, ^NVMTLPushBuf *(size_t words) {
+        return [cmdBuf ensurePushSpaceDwords:words];
+    });
+}
+
+bool NVMTLRenderPass::ColorShadow::emitCopy(const NVMTLDeviceInfo *dev,
+                                            bool load,
+                                            NVMTLPushBuf * (^reserve)(size_t)) const {
+    NVMTLCopySurface target {};
+    target.gpu_va = tiled.textureGpuVa;
+    target.layout = tiled.hwLayout;
+    const auto *src = load ? &original : &target;
+    const auto *dst = load ? &target : &original;
+    const auto &layout = *target.layout;
+    NVMTLCopyRequirements req {};
+    if (!nvmtl_copy_texture_requirements(dev, src, dst, layout.width, layout.height, layout.array_len, &req))
+        return false;
+    constexpr size_t barrierDwords = 14u + 8u + 14u;
+    auto *pb = reserve(req.dwords + barrierDwords);
+    return pb &&
+           nvmtl_emit_barrier(dev, pb) &&
+           nvmtl_emit_copy_texture(dev, pb, src, dst, layout.width, layout.height, layout.array_len) &&
+           nvmtl_emit_copy_barrier(dev, pb) &&
+           nvmtl_emit_barrier(dev, pb);
 }
 
 static bool supportsZcull(const NVMTLRenderPass &pass) {
@@ -315,6 +394,10 @@ bool NVMTLRenderPass::begin(NVMTLCommandBuffer *cmdBuf, bool parallel) {
     if (![cmdBuf beginRenderEncodingWithDwords:needDw + timestampDw directClear:directClear])
         return false;
     const NVMTLDeviceInfo *dev = cmdBuf.nvDevice.hwInfo;
+    for (uint32_t i = 0; i < hw.color_count; ++i) {
+        if (shadows[i].linear && hw.color[i].load_action == NVMTL_LOAD_LOAD && !shadows[i].copy(cmdBuf, true))
+            return false;
+    }
     if (!nvmtl_emit_render_pass_begin(dev, [cmdBuf ensurePushSpaceDwords:needDw], &hw))
         return false;
 
