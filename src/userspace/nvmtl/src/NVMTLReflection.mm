@@ -1559,6 +1559,156 @@ dispatch_data_t reflectionFromBitcode(id bitcode, MTLFunctionType stage) {
     return result;
 }
 
+// macOS 26 x86_64 stitching reflection uses a packed argument stream, not AIRR.
+// Only handle visible functions carrying an explicit stitching signature.
+dispatch_data_t stitchingReflectionFromBitcode(id bitcode, NSString *name) {
+    dispatch_data_t result = nil;
+    withAirModule(bitcode, [&](const NVMTLAirReflectionWriter &api, void *, void *module) {
+        auto count = api.resolve<unsigned (*)(void *, const char *)>("LLVMGetNamedMetadataNumOperands");
+        auto get = api.resolve<void (*)(void *, const char *, void **)>("LLVMGetNamedMetadataOperands");
+        auto node = api.resolve<void *(*)(void *)>("LLVMIsAMDNode");
+        if (!api.hasMetadata || !count || !get || !node || !name.UTF8String) return;
+        auto fn = api.findFunction(module, name.UTF8String);
+        unsigned n = count(module, "air.visible");
+        if (!fn || !n || n > 65536) return;
+        std::vector<void *> entries(n);
+        get(module, "air.visible", entries.data());
+        auto children = [&](void *v) {
+            unsigned k = v && node(v) ? api.operandCount(v) : 0;
+            std::vector<void *> out(k <= 1024 ? k : 0);
+            if (!out.empty()) api.operands(v, out.data());
+            return out;
+        };
+        auto str = [&](void *v) {
+            unsigned len = 0;
+            const char *s = v && api.isString(v) ? api.string(v, &len) : nullptr;
+            return s && len <= 4096 ? std::string(s, len) : std::string();
+        };
+        for (auto entry : entries) {
+            auto f = children(entry);
+            if (f.size() < 4 || f[0] != fn) continue;
+            auto sig = children(f[3]);
+            if (sig.size()<2 || str(sig[0])!="air.stitching_info") return;
+            auto isInt = api.resolve<void *(*)(void *)>("LLVMIsAConstantInt");
+            auto value = api.resolve<uint64_t (*)(void *)>("LLVMConstIntGetZExtValue");
+            if (!isInt || !value) return;
+            auto number = [&](void *v) -> uint32_t {
+                return v && isInt(v) && value(v)<0xffffffffu ? uint32_t(value(v)) : UINT32_MAX;
+            };
+            NSMutableData *buf = [NSMutableData data];
+            auto word = [&](uint32_t x) { [buf appendBytes:&x length:4]; };
+            auto text = [&](const std::string &s) {
+                [buf appendBytes:s.c_str() length:s.size()+1];
+            };
+            // Use logical stitching types. A Core Image sampler spans multiple AIR inputs.
+            auto type = [&](auto &self, void *v, unsigned depth) -> bool {
+                auto t = children(v);
+                if (depth>2 || t.size()<4 || buf.length>1048576) return false;
+                auto tag = str(t[0]);
+                uint32_t size=number(t[1]), align=number(t[2]);
+                if (!size || !align || size>65536 || align>256) return false;
+                uint32_t dt=0, element=0, texture=0;
+                auto scalar = [&](const std::string &s) -> uint32_t {
+                    if (s=="air.float_type") return MTLDataTypeFloat;
+                    if (s=="air.half_type") return MTLDataTypeHalf;
+                    if (s=="air.int_type") return MTLDataTypeInt;
+                    if (s=="air.uint_type") return MTLDataTypeUInt;
+                    if (s=="air.short_type") return MTLDataTypeShort;
+                    if (s=="air.ushort_type") return MTLDataTypeUShort;
+                    if (s=="air.bool_type") return MTLDataTypeBool;
+                    return 0;
+                };
+                if (tag=="air.vector_type" || tag=="air.matrix_type") {
+                    if (t.size()<6) return false;
+                    auto base=children(t[4]);
+                    if (base.empty() || !(dt=scalar(str(base[0])))) return false;
+                    unsigned cols=number(t[5]);
+                    if (cols<2 || cols>4) return false;
+                    if (tag=="air.vector_type") dt+=cols-1;
+                    else {
+                        if (t.size()<7 || (dt!=MTLDataTypeFloat && dt!=MTLDataTypeHalf)) return false;
+                        unsigned rows=number(t[6]);
+                        if (rows<2 || rows>4 || rows!=cols) return false;
+                        dt+=4+(cols-2)*3+rows-2;
+                    }
+                } else if (tag=="air.texture_2d_type") {
+                    if (t.size()<6 || str(t[5])!="sample") return false;
+                    auto base=children(t[4]);
+                    if (base.empty() || !(element=scalar(str(base[0])))) return false;
+                    dt=MTLDataTypeTexture;
+                    texture=MTLTextureType2D;
+                } else if (tag=="air.sampler_type") dt=MTLDataTypeSampler;
+                else if (tag=="air.struct_type") {
+                    if (depth || t.size()<6) return false;
+                    auto name=str(t[4]);
+                    if (name!="coreimage::Sampler" && name!="coreimage::Destination") return false;
+                    dt=MTLDataTypeStruct;
+                } else if (tag=="air.lvalue_reference_type" && t.size()==5) {
+                    auto m=children(t[4]);
+                    if (m.size()!=7 || str(m[0])!="air.matrix_type" ||
+                        number(m[5])!=4 || number(m[6])!=4) return false;
+                    auto base=children(m[4]);
+                    if (base.empty() || str(base[0])!="air.float_type") return false;
+                    dt=MTLDataTypePointer;
+                    element=MTLDataTypeFloat4x4;
+                    size=number(m[1]); align=number(m[2]);
+                    if (size!=64 || align!=16) return false;
+                } else if (!(dt=scalar(tag))) return false;
+                word(dt); word(size); word(align); word(element);
+                word(texture); word(0); word(0); word(1);
+                if (dt==MTLDataTypeStruct) {
+                    auto fields=children(t[5]);
+                    if (str(t[4])=="coreimage::Destination") {
+                        // CIColorKernel adds _dst even when the kernel ignores coordinates.
+                        if (fields.size()!=1 || size!=8 || align!=8) return false;
+                        auto field=children(fields[0]);
+                        if (field.size()<5 || number(field[1])!=0 || number(field[2])!=8 ||
+                            str(field[4])!="c") return false;
+                        auto vec=children(field[3]);
+                        if (vec.size()!=6 || str(vec[0])!="air.vector_type" ||
+                            number(vec[5])!=2) return false;
+                        auto base=children(vec[4]);
+                        if (base.empty() || str(base[0])!="air.float_type") return false;
+                    } else if (fields.size()!=4) return false;
+                    text(str(t[4])); word(uint32_t(fields.size()));
+                    for (auto field:fields) {
+                        auto m=children(field);
+                        if (m.size()<5 || str(m[0])!="air.record_field" ||
+                            number(m[1])>=size || str(m[4]).find('\0')!=std::string::npos) return false;
+                        text(str(m[4])); word(number(m[1])); word(0);
+                        if (!self(self,m[3],depth+1)) return false;
+                    }
+                }
+                return true;
+            };
+            // Version zero. Count includes a final record for the return value.
+            word(0); word(0); word(uint32_t(sig.size()-1));
+            for (size_t i=0;i<sig.size()-1;++i) {
+                bool output=i==sig.size()-2;
+                auto arg=children(output ? sig[1] : sig[i+2]);
+                if (!output && (arg.size()<3 || str(arg[0])!="air.stitching_argument")) return;
+                auto info=output ? arg : children(arg[1]);
+                if (info.size()<2 || str(info[0])!="air.stitching_type") return;
+                auto label=output ? std::string() : str(arg[2]);
+                if (label.find('\0')!=std::string::npos) return;
+                text(label); word(0x214); word(uint32_t(i)); word(0);
+                if (!type(type,info[1],0)) return;
+            }
+            uint32_t end = uint32_t(buf.length);
+            [buf replaceBytesInRange:NSMakeRange(4,4) withBytes:&end];
+            word(0);
+            result = dispatch_data_create(buf.bytes, buf.length, nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+            return;
+        }
+    });
+    if (!result) {
+        // Metal ignores the status and dereferences the data, so describe unsupported types as an empty signature.
+        static constexpr uint32_t kEmpty[] = {0u, 12u, 0u, 0u};
+        result = dispatch_data_create(kEmpty, sizeof(kEmpty), nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+    }
+    return result;
+}
+
 static NSData *openCLMetadata(id<MTLFunction> function, const NVAirReflection &refl, NSUInteger count) {
     NSMutableDictionary *info = [[NSMutableDictionary alloc] init];
     if (refl.has_fixed_workgroup_size) {

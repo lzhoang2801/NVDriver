@@ -35,3 +35,4 @@ MTLComputePipelineReflection *openCLReflection(id<MTLFunction> function,
 NSData *extractNSDataFromBitcodeObj(id obj);
 dispatch_data_t embeddedReflection(id<MTLFunction> function);
 dispatch_data_t reflectionFromBitcode(id bitcode, MTLFunctionType stage);
+dispatch_data_t stitchingReflectionFromBitcode(id bitcode, NSString *name);
