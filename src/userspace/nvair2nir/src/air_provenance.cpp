@@ -236,124 +236,62 @@ bool AirToNirConverter::int_derives_from_ptrtoint(uint32_t vid, int depth) const
     return false;
 }
 
-uint32_t AirToNirConverter::compute_gep_max_align(const AirInst &inst) const {
-    if (inst.operands.empty()) {
-        return 16u;
-    }
-    uint32_t max_al = get_ptr_max_align(inst.operands[0]);
-    uint32_t cur_ty = inst.explicit_type_id;
+uint32_t AirToNirConverter::gep_offset_alignment(const AirInst &inst, uint32_t *constant) const {
+    uint32_t alignment = 16u;
+    auto add = [&](uint64_t offset) {
+        if (constant)
+            *constant += static_cast<uint32_t>(offset);
+        else
+            alignment = align_for_byte_offset(alignment, offset);
+    };
+    uint32_t type = inst.explicit_type_id;
     for (size_t i = 1; i < inst.operands.size(); ++i) {
-        const uint32_t idx_vid = inst.operands[i];
-        const AirValue *iv = get_value(mod, &fn, idx_vid);
-        const bool idx_is_const = (iv && (iv->kind == ValueKind::ConstInt || iv->kind == ValueKind::ConstNull));
-        const int64_t const_idx = (iv && iv->kind == ValueKind::ConstInt) ? static_cast<int64_t>(iv->int_val) : 0;
-
-        if (i == 1) {
-            const uint64_t stride = mod.type_size_bytes(cur_ty);
-            if (stride > 0) {
-                if (idx_is_const) {
-                    if (const_idx != 0) {
-                        const uint64_t mag = static_cast<uint64_t>(const_idx < 0 ? -const_idx : const_idx);
-                        max_al = align_for_byte_offset(max_al, mag * stride);
-                    }
-                } else {
-                    const uint32_t step_al =
-                        std::min<uint32_t>(16u, pow2_factor_u64(stride) * compute_int_align(idx_vid));
-                    max_al = std::min(max_al, step_al);
-                }
-            }
-        } else if (cur_ty < mod.types.size()) {
-            const AirType &t = mod.types[cur_ty];
+        if (type >= mod.types.size())
+            return 1u;
+        const auto index = inst.operands[i];
+        const auto *value = get_value(mod, &fn, index);
+        const bool literal = value && (value->kind == ValueKind::ConstInt || value->kind == ValueKind::ConstNull);
+        const uint64_t n = literal && value->kind == ValueKind::ConstInt ? value->int_val : 0u;
+        if (i > 1) {
+            const auto &t = mod.types[type];
             if (t.kind == TypeKind::Struct) {
-                if (!idx_is_const) {
-                    max_al = 1u;
-                    cur_ty = kInvalidId;
-                } else {
-                    const uint32_t field = static_cast<uint32_t>(const_idx);
-                    const uint64_t foff = mod.struct_field_offset(cur_ty, field);
-                    if (foff != 0ULL) {
-                        max_al = align_for_byte_offset(max_al, foff);
-                    }
-                    cur_ty = (field < t.fields.size()) ? t.fields[field] : kInvalidId;
-                }
-            } else if (t.kind == TypeKind::Array || t.kind == TypeKind::Vector) {
-                const uint64_t stride = mod.type_size_bytes(t.elem_type);
-                if (stride > 0) {
-                    if (idx_is_const) {
-                        if (const_idx != 0) {
-                            const uint64_t mag = static_cast<uint64_t>(const_idx < 0 ? -const_idx : const_idx);
-                            max_al = align_for_byte_offset(max_al, mag * stride);
-                        }
-                    } else {
-                        const uint32_t step_al =
-                            std::min<uint32_t>(16u, pow2_factor_u64(stride) * compute_int_align(idx_vid));
-                        max_al = std::min(max_al, step_al);
-                    }
-                }
-                cur_ty = t.elem_type;
+                if (!literal || n >= t.fields.size())
+                    return 1u;
+                add(mod.struct_field_offset(type, static_cast<uint32_t>(n)));
+                type = t.fields[n];
+                continue;
             }
+            if (t.kind != TypeKind::Array && t.kind != TypeKind::Vector)
+                return 1u;
+            type = t.elem_type;
         }
+        const auto stride = mod.type_size_bytes(type);
+        if (literal)
+            add(n * stride);
+        else
+            alignment = std::min(alignment, pow2_factor_u64(stride) * compute_int_align(index));
     }
-    return max_al ? max_al : 1u;
+    return alignment;
 }
 
-uint32_t AirToNirConverter::compute_gep_known_align(const AirInst &inst) const {
-    if (inst.operands.empty()) {
-        return 0u;
-    }
-    uint32_t cur_al = get_known_ptr_align(inst.operands[0]);
-    if (cur_al == 0u) {
-        return 0u;
-    }
-    uint32_t cur_ty = inst.explicit_type_id;
-    for (size_t i = 1; i < inst.operands.size(); ++i) {
-        const uint32_t idx_vid = inst.operands[i];
-        const AirValue *iv = get_value(mod, &fn, idx_vid);
-        const bool idx_is_const = (iv && (iv->kind == ValueKind::ConstInt || iv->kind == ValueKind::ConstNull));
-        const int64_t const_idx = (iv && iv->kind == ValueKind::ConstInt) ? static_cast<int64_t>(iv->int_val) : 0;
-
-        if (i == 1) {
-            const uint64_t stride = mod.type_size_bytes(cur_ty);
-            if (stride > 0) {
-                if (idx_is_const) {
-                    if (const_idx != 0) {
-                        const uint64_t mag = static_cast<uint64_t>(const_idx < 0 ? -const_idx : const_idx);
-                        cur_al = align_for_byte_offset(cur_al, mag * stride);
-                    }
-                } else {
-                    const uint32_t step_al =
-                        std::min<uint32_t>(16u, pow2_factor_u64(stride) * compute_int_align(idx_vid));
-                    cur_al = std::min(cur_al, step_al);
-                }
-            }
-        } else if (cur_ty < mod.types.size()) {
-            const AirType &t = mod.types[cur_ty];
-            if (t.kind == TypeKind::Struct) {
-                const uint32_t field = idx_is_const ? static_cast<uint32_t>(const_idx) : 0u;
-                const uint64_t foff = mod.struct_field_offset(cur_ty, field);
-                if (foff != 0ULL) {
-                    cur_al = align_for_byte_offset(cur_al, foff);
-                }
-                cur_ty = (field < t.fields.size()) ? t.fields[field] : kInvalidId;
-            } else if (t.kind == TypeKind::Array || t.kind == TypeKind::Vector) {
-                const uint64_t stride = mod.type_size_bytes(t.elem_type);
-                if (stride > 0) {
-                    if (idx_is_const) {
-                        if (const_idx != 0) {
-                            const uint64_t mag = static_cast<uint64_t>(const_idx < 0 ? -const_idx : const_idx);
-                            cur_al = align_for_byte_offset(cur_al, mag * stride);
-                        }
-                    } else {
-                        const uint32_t step_al =
-                            std::min<uint32_t>(16u, pow2_factor_u64(stride) * compute_int_align(idx_vid));
-                        cur_al = std::min(cur_al, step_al);
-                    }
-                }
-                cur_ty = t.elem_type;
-            }
+bool AirToNirConverter::propagate_gep_alignment(const AirInst &inst) {
+    const auto base = inst.operands.front();
+    const auto alignment = gep_offset_alignment(inst);
+    const auto known = std::min(get_known_ptr_align(base), alignment);
+    const auto maximum = std::min(get_ptr_max_align(base), alignment);
+    bool changed = false;
+    auto constrain = [&](auto &bounds, uint32_t bound) {
+        auto [it, inserted] = bounds.try_emplace(inst.result_val, bound);
+        if (inserted || bound < it->second) {
+            it->second = bound;
+            changed = true;
         }
-    }
-    return cur_al ? std::min<uint32_t>(cur_al, 16u) : 1u;
+    };
+    if (known)
+        constrain(ptr_known_align, known);
+    if (maximum < 16u)
+        constrain(ptr_max_align, maximum);
+    return changed;
 }
 
 uint32_t AirToNirConverter::get_known_ptr_align(uint32_t vid, int depth) const {
@@ -1204,7 +1142,87 @@ void AirToNirConverter::analyze_hw_cbuf_args(const std::unordered_map<uint32_t, 
     }
 }
 
-void AirToNirConverter::find_escaped_allocas() {
+void AirToNirConverter::promote_constant_tables() {
+    if (ep.stage != NVAIR_STAGE_COMPUTE || !rodata_pool || promotable_alloca_types.empty())
+        return;
+
+    // Smaller arrays are normally scalarized. Keep the original AIR access qualifiers until the proof is complete.
+    constexpr unsigned kMinTableWords = 16;
+    struct Table {
+        unsigned length;
+        std::vector<uint32_t> words;
+        bool indexed = false;
+    };
+    std::map<uint32_t, Table> tables;
+    for (const auto &[root, type] : promotable_alloca_types) {
+        if (!glsl_type_is_array(type) || glsl_get_length(type) < kMinTableWords)
+            continue;
+        const auto it = alloca_paths.find(root);
+        if (it == alloca_paths.end() || it->second.cur_air_ty >= mod.types.size())
+            continue;
+        const auto &storage = mod.types[it->second.cur_air_ty];
+        const auto element = it->second.is_counted_array ? it->second.cur_air_ty : storage.elem_type;
+        if (element >= mod.types.size())
+            continue;
+        const auto &elem = mod.types[element];
+        if (elem.kind == TypeKind::Float || (elem.kind == TypeKind::Integer && elem.bit_width == 32))
+            tables.emplace(root, Table {glsl_get_length(type), {}});
+    }
+    if (tables.empty())
+        return;
+
+    // Only direct, ordered initialization in the entry block dominates every subsequent indexed read.
+    for (const auto &block : fn.blocks) {
+        for (auto ii : block.insts) {
+            const auto &inst = fn.insts[ii];
+            if (inst.operands.empty() || inst.op == InstOp::Gep || lifetime_only_casts.count(inst.result_val))
+                continue;
+            auto path = alloca_paths.find(inst.operands.front());
+            if (path == alloca_paths.end())
+                continue;
+            auto it = tables.find(path->second.root_alloca);
+            if (it == tables.end())
+                continue;
+            const auto &steps = path->second.steps;
+            if (inst.is_volatile || inst.atomic_ordering || steps.size() != 1) {
+                tables.erase(it);
+                continue;
+            }
+            auto &table = it->second;
+            const auto &step = steps.front();
+            if (inst.op == InstOp::Load && step.kind == AllocaStep::ArrayDyn && table.words.size() == table.length) {
+                table.indexed = true;
+                continue;
+            }
+            if (inst.op != InstOp::Store ||
+                &block != &fn.blocks.front() ||
+                step.kind != AllocaStep::ArrayConst ||
+                step.idx != table.words.size() ||
+                step.idx >= table.length) {
+                tables.erase(it);
+                continue;
+            }
+            const auto *v = get_value(mod, &fn, inst.operands[1]);
+            if (v && (v->kind == ValueKind::ConstInt || v->kind == ValueKind::ConstNull))
+                table.words.push_back(static_cast<uint32_t>(v->int_val));
+            else if (v && v->kind == ValueKind::ConstFloat)
+                table.words.push_back(static_cast<uint32_t>(v->float_bits));
+            else
+                tables.erase(it);
+        }
+    }
+    for (const auto &[root, table] : tables) {
+        const size_t bytes = table.words.size() * sizeof(uint32_t);
+        const size_t offset = rodata_pool->size();
+        if (!table.indexed || offset > kMaxSectionBytes || bytes > kMaxSectionBytes - offset)
+            continue;
+        constant_tables.emplace(root, ConstantTable {static_cast<uint32_t>(offset), table.length});
+        rodata_pool->resize(offset + bytes);
+        std::memcpy(rodata_pool->data() + offset, table.words.data(), bytes);
+    }
+}
+
+void AirToNirConverter::find_escaped_allocas(bool analyze_spills) {
     std::unordered_set<uint32_t> scratch_only;
     for (const auto &[id, spill] : pointer_spills) {
         scratch_only.insert(id);
@@ -1428,7 +1446,6 @@ void AirToNirConverter::find_escaped_allocas() {
         }
     }
 
-    // Validate every use of every tracked alloca/GEP pointer.
     for (const auto &inst : fn.insts) {
         for (size_t oi = 0; oi < inst.operands.size(); ++oi) {
             const uint32_t opv = inst.operands[oi];
@@ -1507,6 +1524,9 @@ void AirToNirConverter::find_escaped_allocas() {
         if (auto it = alloca_paths.find(id); it == alloca_paths.end() || it->second.is_counted_array)
             escaped_allocas.insert(id);
     }
+    // A private spill can have a unique source even when it is too large for NIR variable promotion.
+    if (analyze_spills)
+        propagate_pointer_spills();
     for (auto it = alloca_paths.begin(); it != alloca_paths.end();) {
         if (escaped_allocas.count(it->second.root_alloca)) {
             it = alloca_paths.erase(it);
@@ -1538,15 +1558,44 @@ void AirToNirConverter::find_escaped_allocas() {
     }
 }
 
-void AirToNirConverter::propagate_interpolant_spills() {
-    if (ep.stage != NVAIR_STAGE_FRAGMENT || stage_in_vars.empty() || alloca_paths.empty() || fn.blocks.empty()) {
+void AirToNirConverter::propagate_pointer_spills() {
+    const bool opencl = opts && opts->opencl_mode;
+    if ((!opencl && (ep.stage != NVAIR_STAGE_FRAGMENT || stage_in_vars.empty())) ||
+        alloca_paths.empty() ||
+        fn.blocks.empty()) {
         return;
     }
 
     using Spills = std::unordered_map<uint32_t, uint32_t>;
+    auto whole_slot = [&](uint32_t ptr, const AllocaPath &path) {
+        if (escaped_allocas.count(path.root_alloca) || path.is_counted_array || path.cur_air_ty >= mod.types.size())
+            return false;
+        const auto kind = mod.types[path.cur_air_ty].kind;
+        const bool pointer = kind == TypeKind::Pointer || kind == TypeKind::OpaquePointer;
+        if (opencl)
+            return path.steps.empty() && (pointer || is_aggregate_type(mod, path.cur_air_ty));
+        return ptr == path.root_alloca && pointer;
+    };
+    auto store_source = [&](const Spills &spills, uint32_t src) {
+        if (opencl)
+            return src;
+        if (auto reload = spills.find(src); reload != spills.end() && !alloca_paths.count(src))
+            return reload->second;
+        return stage_in_vars.count(src) ? src : kInvalidId;
+    };
     auto transfer = [&](const AirBasicBlock &block, Spills &spills, bool bindLoads) {
         for (uint32_t ii : block.insts) {
             const AirInst &inst = fn.insts[ii];
+            if (inst.op == InstOp::Call && !inst.operands.empty()) {
+                const auto *callee = get_value(mod, &fn, inst.operands.front());
+                if (callee && is_memory_marker(callee->name))
+                    continue;
+                // A helper or memory intrinsic may overwrite a scratch slot through an alias.
+                for (size_t i = 1; i < inst.operands.size(); ++i)
+                    if (auto it = alloca_paths.find(inst.operands[i]); it != alloca_paths.end())
+                        spills.erase(it->second.root_alloca);
+                continue;
+            }
             if ((inst.op != InstOp::Store && inst.op != InstOp::Load) || inst.operands.empty()) {
                 continue;
             }
@@ -1559,17 +1608,9 @@ void AirToNirConverter::propagate_interpolant_spills() {
             if (inst.op == InstOp::Store) {
                 spills.erase(path.root_alloca);
             }
-            if (ptr != path.root_alloca ||
-                path.is_counted_array ||
-                path.cur_air_ty >= mod.types.size() ||
-                inst.is_volatile ||
-                inst.atomic_ordering) {
+            if (inst.is_volatile || inst.atomic_ordering || !whole_slot(ptr, path))
                 continue;
-            }
             const TypeKind kind = mod.types[path.cur_air_ty].kind;
-            if (kind != TypeKind::Pointer && kind != TypeKind::OpaquePointer) {
-                continue;
-            }
             if (inst.op == InstOp::Store && inst.operands.size() == 2) {
                 const uint32_t src = inst.operands[1];
                 const AirValue *val = get_value(mod, &fn, src);
@@ -1582,25 +1623,23 @@ void AirToNirConverter::propagate_interpolant_spills() {
                                       stored.addrspace == mod.types[path.cur_air_ty].addrspace;
                 if (val->type_id != path.cur_air_ty && !inferred)
                     continue;
-                if (auto reload = spills.find(src); reload != spills.end() && !alloca_paths.count(src))
-                    spills[ptr] = reload->second;
-                else if (stage_in_vars.count(src))
-                    spills[ptr] = src;
+                if (const auto source = store_source(spills, src); source != kInvalidId)
+                    spills[path.root_alloca] = source;
             } else if (inst.op == InstOp::Load && inst.type_id == path.cur_air_ty) {
-                auto src = spills.find(ptr);
+                auto src = spills.find(path.root_alloca);
                 if (src != spills.end()) {
                     // A re-spill copies the loaded value even if its original slot is overwritten.
                     const uint32_t input = src->second;
-                    spills[inst.result_val] = input;
+                    if (!opencl)
+                        spills[inst.result_val] = input;
                     if (bindLoads)
-                        stage_reload_sources[inst.result_val] = input;
+                        pointer_reload_sources[inst.result_val] = input;
                 }
             }
         }
     };
 
-    // GL-AIR spills opaque inputs before branching. Bind reloads only after every
-    // reachable predecessor, including loop back-edges, agrees on the same input.
+    // Bind a reload only if every reachable predecessor, including back edges, agrees on its source.
     std::vector<Spills> incoming(fn.blocks.size());
     std::vector<bool> reached(fn.blocks.size());
     std::vector<uint32_t> pending {0u};
@@ -1691,8 +1730,8 @@ StageInRef AirToNirConverter::stage_input_alias(const AirInst &inst) const {
         return {};
     uint32_t source = inst.operands[first];
     if (inst.op == InstOp::Load) {
-        auto stored = stage_reload_sources.find(inst.result_val);
-        if (stored == stage_reload_sources.end())
+        auto stored = pointer_reload_sources.find(inst.result_val);
+        if (stored == pointer_reload_sources.end())
             return {};
         source = stored->second;
     }
@@ -1895,9 +1934,52 @@ bool AirToNirConverter::propagate_stage_inputs(StageFields *returned) {
             return false;
         }
     }
-    if (!returned)
-        propagate_interpolant_spills();
     return true;
+}
+
+static bool append_pointer_sources(const AirInst &inst, std::vector<uint32_t> &pending) {
+    const auto &a = inst.operands;
+    if (!a.empty() && (inst.op == InstOp::Gep ||
+                       inst.op == InstOp::Freeze ||
+                       (inst.op == InstOp::Cast && (static_cast<CastKind>(inst.subop) == CastKind::BitCast ||
+                                                    static_cast<CastKind>(inst.subop) == CastKind::AddrSpaceCast))))
+        pending.push_back(a[0]);
+    else if (inst.op == InstOp::Select && a.size() == 3)
+        pending.insert(pending.end(), a.begin() + 1, a.end());
+    else if (inst.op == InstOp::Phi && !a.empty())
+        pending.insert(pending.end(), a.begin(), a.end());
+    else
+        return false;
+    return true;
+}
+
+uint64_t AirToNirConverter::scratch_mask(uint32_t vid) {
+    if (auto it = scratch_ptr_mask.find(vid); it != scratch_ptr_mask.end())
+        return it->second;
+
+    if (scratch_ptr_mask.empty() || !opencl_pointers || !opencl_pointers->values.count(vid))
+        return 0;
+
+    // Walk back edges to the assigned regions. An unknown input invalidates the entire union.
+    std::vector<uint32_t> pending {vid};
+    std::unordered_set<uint32_t> seen;
+    uint64_t mask = 0;
+    while (!pending.empty()) {
+        const auto id = pending.back();
+        pending.pop_back();
+        if (!seen.insert(id).second)
+            continue;
+        if (auto it = scratch_ptr_mask.find(id); it != scratch_ptr_mask.end()) {
+            mask |= it->second;
+            continue;
+        }
+        auto def = def_inst_map.find(id);
+        if (def == def_inst_map.end() || !append_pointer_sources(*def->second, pending))
+            return 0;
+    }
+    if (mask)
+        scratch_ptr_mask[vid] = mask;
+    return mask;
 }
 
 SharedRange AirToNirConverter::shared_range(uint32_t vid) {
@@ -1923,19 +2005,7 @@ SharedRange AirToNirConverter::shared_range(uint32_t vid) {
         }
         auto it = def_inst_map.find(id);
         if (it != def_inst_map.end()) {
-            const auto &inst = *it->second;
-            const auto &a = inst.operands;
-            if (!a.empty() &&
-                (inst.op == InstOp::Gep ||
-                 inst.op == InstOp::Freeze ||
-                 (inst.op == InstOp::Cast && (static_cast<CastKind>(inst.subop) == CastKind::BitCast ||
-                                              static_cast<CastKind>(inst.subop) == CastKind::AddrSpaceCast))))
-                pending.push_back(a[0]);
-            else if (inst.op == InstOp::Select && a.size() == 3)
-                pending.insert(pending.end(), a.begin() + 1, a.end());
-            else if (inst.op == InstOp::Phi && !a.empty())
-                pending.insert(pending.end(), a.begin(), a.end());
-            else
+            if (!append_pointer_sources(*it->second, pending))
                 return {};
             continue;
         }
@@ -2515,7 +2585,7 @@ struct PointerFlow {
     }
 };
 
-void AirToNirConverter::propagate_pointer_provenance() {
+void AirToNirConverter::initialize_pointer_provenance() {
     def_inst_map.clear();
     def_inst_map.reserve(fn.insts.size());
     for (const auto &inst : fn.insts) {
@@ -2525,9 +2595,6 @@ void AirToNirConverter::propagate_pointer_provenance() {
     }
     if (!is_inlined && ep.stage == NVAIR_STAGE_COMPUTE)
         analyze_disjoint_buffers();
-    PointerFlow {}.solve(*this);
-    if (fatal_status != NVAIR_OK)
-        return;
     for (const auto &inst : fn.insts) {
         if (inst.op == InstOp::Alloca) {
             if (!promotable_alloca_types.count(inst.result_val)) {
@@ -2543,6 +2610,13 @@ void AirToNirConverter::propagate_pointer_provenance() {
             }
         }
     }
+}
+
+void AirToNirConverter::propagate_pointer_provenance() {
+    initialize_pointer_provenance();
+    PointerFlow {}.solve(*this);
+    if (fatal_status != NVAIR_OK)
+        return;
     // Greatest fixed point for read-only provenance so loop-carried pointer PHIs
     // (p = phi [ro_base, gep(p, stride)]) keep read-only provenance while any mixed
     // non-readonly branch is pruned in the subsequent refinement pass.
@@ -2564,22 +2638,7 @@ void AirToNirConverter::propagate_pointer_provenance() {
                     const_global_ptrs[inst.result_val] = cgp;
                     changed = true;
                 }
-                const uint32_t ka = compute_gep_known_align(inst);
-                if (ka > 0u) {
-                    auto kait = ptr_known_align.find(inst.result_val);
-                    if (kait == ptr_known_align.end() || ka < kait->second) {
-                        ptr_known_align[inst.result_val] = ka;
-                        changed = true;
-                    }
-                }
-                const uint32_t ma = compute_gep_max_align(inst);
-                if (ma < 16u) {
-                    auto mait = ptr_max_align.find(inst.result_val);
-                    if (mait == ptr_max_align.end() || ma < mait->second) {
-                        ptr_max_align[inst.result_val] = ma;
-                        changed = true;
-                    }
-                }
+                changed |= propagate_gep_alignment(inst);
             } else if (inst.op == InstOp::Cast &&
                        !inst.operands.empty() &&
                        (static_cast<CastKind>(inst.subop) == CastKind::BitCast ||

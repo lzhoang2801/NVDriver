@@ -156,7 +156,8 @@ bool AirToNirConverter::is_inlineable_terminal_block(uint32_t bb) const {
 }
 
 void AirToNirConverter::emit_terminal_jump(InstOp op) {
-    if (op == InstOp::Ret && nir->info.stage == MESA_SHADER_FRAGMENT) {
+    // Keep early exits in the control flow seen by work-group divergence analysis.
+    if (op == InstOp::Ret && (nir->info.stage == MESA_SHADER_FRAGMENT || (opts && opts->opencl_mode))) {
         nir_jump(&b, nir_jump_return);
     } else {
         nir_jump(&b, nir_jump_halt);
@@ -823,7 +824,7 @@ bool AirToNirConverter::try_emit_structured_cfg(nir_variable *pc_var) {
         return bi == ai;
     };
 
-    // Collect natural loops for all dominating back-edges; reject irreducible back-edges.
+    // Only dominating back-edges form natural loops.
     std::unordered_map<uint32_t, std::unordered_set<uint32_t>> loop_nodes;
     for (uint32_t u : rpo) {
         for (uint32_t v : succ[u]) {

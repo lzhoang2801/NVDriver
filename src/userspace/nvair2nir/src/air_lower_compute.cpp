@@ -76,8 +76,12 @@ void AirToNirConverter::inline_resolved_callee(const AirInst &inst,
     AirToNirConverter sub(callee_mod, ep, callee, callee_opts, nir, b.impl, refl, err);
     bind_stage_arguments(inst, sub);
     sub.patch_ids = patch_ids;
+    if (opencl_pointers) {
+        auto call = opencl_pointers->calls.find(&inst);
+        if (call != opencl_pointers->calls.end())
+            sub.opencl_pointers = &call->second;
+    }
     sub.target_sm = target_sm;
-    sub.scratch_cursor = scratch_cursor;
     sub.scratch_layout = scratch_layout;
     sub.rodata_pool = rodata_pool;
     if (same_module) {
@@ -176,10 +180,8 @@ void AirToNirConverter::inline_resolved_callee(const AirInst &inst,
                 if (sit != handle_samp_slot.end()) {
                     sub.handle_samp_slot[param_vid] = sit->second;
                 }
-                auto smit = scratch_ptr_mask.find(op_vid);
-                if (smit != scratch_ptr_mask.end()) {
-                    sub.scratch_ptr_mask[param_vid] = smit->second;
-                }
+                if (const auto mask = scratch_mask(op_vid))
+                    sub.scratch_ptr_mask[param_vid] = mask;
             }
         }
     }
@@ -213,12 +215,12 @@ void AirToNirConverter::inline_resolved_callee(const AirInst &inst,
     if (same_module)
         sub.shared_globals = std::move(shared_globals);
     sub.run_body();
+    collectives.merge(sub.collectives);
     shared_capacity = sub.shared_capacity;
     unavailable_values.insert(sub.unavailable_values.begin(), sub.unavailable_values.end());
     if (sub.fatal_status != NVAIR_OK)
         fatal_status = sub.fatal_status;
     b.cursor = sub.b.cursor;
-    scratch_cursor = sub.scratch_cursor;
     if (same_module) {
         shared_globals = std::move(sub.shared_globals);
         const_global_rodata_offsets = std::move(sub.const_global_rodata_offsets);
@@ -447,14 +449,17 @@ bool AirToNirConverter::try_lower_indirect_call(const AirInst &inst) {
     return true;
 }
 
-AirToNirConverter::InlineTarget AirToNirConverter::resolve_module_call(const std::string &cname) const {
+AirToNirConverter::InlineTarget AirToNirConverter::resolve_module_call(const std::string &cname,
+                                                                       InlineTarget caller) const {
     if (cname.empty() || inline_depth >= kMaxInlineDepth)
         return {};
+    if (!caller.module)
+        caller = InlineTarget {&mod, &fn, opts};
     const auto base = strip_visible_fn_suffix(cname);
     auto matches = [&](const AirFunction &f) { return f.name == cname || f.name == base; };
-    for (const auto &f : mod.functions) {
-        if (!f.is_declaration && !f.blocks.empty() && matches(f) && &f != &fn)
-            return {&mod, &f, opts};
+    for (const auto &f : caller.module->functions) {
+        if (!f.is_declaration && !f.blocks.empty() && matches(f) && &f != caller.function)
+            return {caller.module, &f, caller.options};
     }
     if (linked_units) {
         for (const auto &unit : *linked_units) {
@@ -1078,17 +1083,10 @@ void AirToNirConverter::lower_memory_call(const AirInst &inst, bool fill, bool m
         return;
     }
 
-    auto markDynamic = [&](uint32_t vid) {
-        const auto it = scratch_ptr_mask.find(vid);
-        if (it != scratch_ptr_mask.end() && it->second)
-            mark_scratch_regions_dynamic(it->second);
-        else
-            mark_scratch_untracked();
-    };
     if (dst == kAddrSpacePrivate)
-        markDynamic(args[1]);
+        mark_dynamic_scratch_access(args[1]);
     if (!fill && !constant && src == kAddrSpacePrivate)
-        markDynamic(args[2]);
+        mark_dynamic_scratch_access(args[2]);
 
     // When the destination starts above the source, memmove must consume the high bytes first.
     nir_def *reverse = move && !constant && src == dst ? nir_ult(&b, from, to) : nullptr;
@@ -1175,6 +1173,377 @@ static nir_rounding_mode opencl_rounding(const std::string &name) {
     return nir_rounding_mode_undef;
 }
 
+bool AirToNirConverter::valid_opencl_access(const AirInst &inst, unsigned arg, unsigned bytes, bool write) const {
+    const auto ptr = inst.operands[arg];
+    const auto pointer = opencl_pointer(ptr);
+    if (align_for_byte_offset(pointer.alignment, pointer.offset) < bytes)
+        return false;
+    if (!write)
+        return true;
+    const auto *callee = get_value(mod, &fn, inst.operands.front());
+    if (!callee || callee->func_index >= mod.functions.size() || pointer.write_protected)
+        return false;
+    const auto call = mod.get_param_attr(inst.param_attr_id, arg);
+    const auto decl = mod.get_param_attr(mod.functions[callee->func_index].param_attr_id, arg);
+    return !call.is_readonly && !call.is_readnone && !decl.is_readonly && !decl.is_readnone;
+}
+
+bool AirToNirConverter::validate_collectives() {
+    // Only after inlining and SSA construction can a caller's branch or loop make a helper divergent.
+    nir_divergence_analysis_impl(b.impl, nir_divergence_across_subgroups);
+    nir_foreach_block(block, b.impl) {
+        nir_foreach_instr_safe(instr, block) {
+            if (!collectives.count(instr))
+                continue;
+            if (block->divergent)
+                return false;
+            auto *intrinsic = nir_instr_as_intrinsic(instr);
+            if (intrinsic->intrinsic == nir_intrinsic_barrier)
+                continue;
+            if (nir_src_is_divergent(&intrinsic->src[0]))
+                return false;
+            nir_instr_remove(instr);
+        }
+    }
+    nir_progress(true, b.impl, nir_metadata_control_flow);
+    return true;
+}
+
+struct OpenCLShape {
+    unsigned lanes = 1;
+    unsigned bits = 0;
+    bool floating = false;
+
+    bool matches(const AirModule &mod, uint32_t type) const {
+        if (type >= mod.types.size())
+            return false;
+        if (lanes > 1) {
+            const auto &vec = mod.types[type];
+            if (vec.kind != TypeKind::Vector || vec.num_elems != lanes || vec.elem_type >= mod.types.size())
+                return false;
+            type = vec.elem_type;
+        }
+        const auto &elem = mod.types[type];
+        if (floating)
+            return elem.kind == (bits == 16 ? TypeKind::Half : TypeKind::Float);
+        return elem.kind == TypeKind::Integer && elem.bit_width == bits;
+    }
+
+    bool matchesPointer(const AirModule &mod, const AirType &ptr) const {
+        return ptr.kind == TypeKind::OpaquePointer || (ptr.kind == TypeKind::Pointer && matches(mod, ptr.elem_type));
+    }
+
+    bool parse(std::string_view suffix) {
+        if (suffix.starts_with('v')) {
+            suffix.remove_prefix(1);
+            size_t end = suffix.find_first_of("if");
+            if (end == std::string_view::npos)
+                return false;
+            auto width = suffix.substr(0, end);
+            if (width == "2")
+                lanes = 2;
+            else if (width == "3")
+                lanes = 3;
+            else if (width == "4")
+                lanes = 4;
+            else if (width == "8")
+                lanes = 8;
+            else if (width == "16")
+                lanes = 16;
+            else
+                return false;
+            suffix.remove_prefix(end);
+        }
+        floating = suffix.starts_with('f');
+        if (suffix == "i8")
+            bits = 8;
+        else if (suffix == "i16" || suffix == "f16")
+            bits = 16;
+        else if (suffix == "i32" || suffix == "f32")
+            bits = 32;
+        else if (suffix == "i64")
+            bits = 64;
+        else
+            return false;
+        return true;
+    }
+};
+
+bool AirToNirConverter::opencl_event_type(uint32_t type) const {
+    if (type >= mod.types.size())
+        return false;
+    const auto &handle = mod.types[type];
+    if (handle.addrspace != kAddrSpaceThreadgroup)
+        return false;
+    if (handle.kind == TypeKind::OpaquePointer)
+        return true;
+    return handle.kind == TypeKind::Pointer &&
+           handle.elem_type < mod.types.size() &&
+           mod.types[handle.elem_type].kind == TypeKind::Opaque &&
+           mod.types[handle.elem_type].name == "struct._work_group_event_t";
+}
+
+bool AirToNirConverter::lower_opencl_copy(const AirInst &inst, std::string_view name) {
+    const auto &args = inst.operands;
+    auto pointer = [&](unsigned type, unsigned space) {
+        if (type >= mod.types.size())
+            return false;
+        const auto &t = mod.types[type];
+        return (t.kind == TypeKind::Pointer || t.kind == TypeKind::OpaquePointer) && t.addrspace == space;
+    };
+    auto matches = [&](size_t i, unsigned space, const OpenCLShape *shape = nullptr) {
+        const auto *v = get_value(mod, &fn, args[i]);
+        return v &&
+               pointer(v->type_id, space) &&
+               get_ptr_space(args[i]) == space &&
+               (!shape || shape->matchesPointer(mod, mod.types[v->type_id]));
+    };
+    auto integer = [&](unsigned i, unsigned bits) {
+        const auto *v = get_value(mod, &fn, args[i]);
+        return v &&
+               v->type_id < mod.types.size() &&
+               mod.types[v->type_id].kind == TypeKind::Integer &&
+               mod.types[v->type_id].bit_width == bits;
+    };
+    auto require_uniform = [&](nir_def *value) {
+        nir_use(&b, value);
+        collectives.insert(nir_builder_last_instr(&b));
+    };
+    constexpr auto modes = static_cast<nir_variable_mode>(nir_var_mem_shared | nir_var_mem_global);
+    if (name == "air.wait_wg_events") {
+        if (args.size() != 3 || !integer(1, 32) || !matches(2, kAddrSpacePrivate) || inst.result_val != kInvalidId)
+            return false;
+        const auto &list = mod.types[get_value(mod, &fn, args[2])->type_id];
+        if ((list.kind == TypeKind::Pointer && !opencl_event_type(list.elem_type)) ||
+            !opencl_pointer(args[2]).event_list)
+            return false;
+        require_uniform(get_val(args[1]));
+        require_uniform(get_val(args[2]));
+        emit_barrier(&b, SCOPE_WORKGROUP, SCOPE_WORKGROUP, modes);
+        return true;
+    }
+    if (!opencl_event_type(inst.type_id) || inst.result_val == kInvalidId)
+        return false;
+    if (name == "air.get_null_wg_event") {
+        if (args.size() != 1)
+            return false;
+        bind_val(inst.result_val, nir_imm_int(&b, 0));
+        return true;
+    }
+    constexpr std::string_view stridedPrefix = "air.async_wg_strided_copy.";
+    constexpr std::string_view copyPrefix = "air.async_wg_copy.";
+    const bool strided = name.starts_with(stridedPrefix);
+    if (args.size() != (strided ? 6 : 5) || !integer(3, 64) || (strided && !integer(4, 64)))
+        return false;
+    // AIR encodes the dependency token as a pointer, but the copy never dereferences it.
+    const auto *event = get_value(mod, &fn, args.back());
+    if (!event || !opencl_event_type(event->type_id))
+        return false;
+    name.remove_prefix(strided ? stridedPrefix.size() : copyPrefix.size());
+    const bool toShared = name.starts_with("p3");
+    const size_t dot = name.find('.');
+    if (dot == std::string_view::npos ||
+        dot <= 2 ||
+        !name.starts_with(toShared ? "p3" : "p1") ||
+        !name.substr(dot + 1).starts_with(toShared ? "p1" : "p3") ||
+        name.substr(2, dot - 2) != name.substr(dot + 3))
+        return false;
+    OpenCLShape shape;
+    if (!shape.parse(name.substr(2, dot - 2)))
+        return false;
+    const unsigned local = toShared ? 1 : 2, global = toShared ? 2 : 1;
+    if (!matches(local, kAddrSpaceThreadgroup, &shape) ||
+        !matches(global, kAddrSpaceDevice, &shape) ||
+        hw_cbuf_ptrs.count(args[global]))
+        return false;
+
+    // Cooperate over the physical group, including edge groups. A three-lane array element includes its padding.
+    const unsigned lanes = shape.lanes == 3 ? 4 : shape.lanes;
+    const unsigned bytes = shape.bits / CHAR_BIT;
+    const unsigned stride = lanes * bytes;
+    if (!valid_opencl_access(inst, 1, bytes, true) || !valid_opencl_access(inst, 2, bytes, false))
+        return false;
+    auto *count = get_val(args[3]);
+    auto *step = strided ? get_val(args[4]) : nir_imm_int64(&b, 1);
+    auto *shared = get_val(args[local]);
+    auto *device = get_val(args[global]);
+    if (count->bit_size != 64 ||
+        step->bit_size != 64 ||
+        shared->bit_size != 32 ||
+        device->bit_size != 64 ||
+        count->num_components != 1 ||
+        step->num_components != 1 ||
+        shared->num_components != 1 ||
+        device->num_components != 1)
+        return false;
+    require_uniform(count);
+    if (strided)
+        require_uniform(step);
+    require_uniform(device);
+    require_uniform(shared);
+    require_uniform(get_val(args.back()));
+    auto *size = nir_imul_imm(&b, count, stride);
+    auto *valid = nir_uge(&b, nir_imm_int64(&b, UINT32_MAX), nir_iadd(&b, nir_u2u64(&b, shared), size));
+    valid = nir_iand(&b, valid, nir_uge(&b, nir_imm_int64(&b, UINT32_MAX / stride), count));
+    if (auto *fits = shared_condition(args[local], shared, size, true))
+        valid = nir_iand(&b, valid, fits);
+    auto *guard = nir_push_if(&b, valid);
+    auto *dims = nir_load_workgroup_size(&b);
+    auto *threads =
+        nir_imul(&b, nir_channel(&b, dims, 0), nir_imul(&b, nir_channel(&b, dims, 1), nir_channel(&b, dims, 2)));
+    auto *cursor = nir_local_variable_create(b.impl, glsl_uint64_t_type(), nullptr);
+    nir_store_var(&b, cursor, nir_u2u64(&b, nir_load_local_invocation_index(&b)), 1);
+    nir_push_loop(&b);
+    auto *i = nir_load_var(&b, cursor);
+    nir_break_if(&b, nir_uge(&b, i, count));
+    auto *at = nir_iadd(&b, shared, nir_imul_imm(&b, nir_u2u32(&b, i), stride));
+    auto *addr = nir_iadd(&b, device, nir_imul_imm(&b, nir_imul(&b, i, step), stride));
+    for (unsigned lane = 0; lane < lanes; ++lane) {
+        auto *s = nir_iadd_imm(&b, at, lane * bytes);
+        auto *g = nir_iadd_imm(&b, addr, lane * bytes);
+        if (toShared)
+            emit_store_shared(&b, emit_load_global(&b, 1, shape.bits, g, bytes, false), s, bytes);
+        else
+            emit_store_global(&b, emit_load_shared(&b, 1, shape.bits, s, bytes), g, bytes);
+    }
+    nir_store_var(&b, cursor, nir_iadd(&b, i, nir_u2u64(&b, threads)), 1);
+    nir_pop_loop(&b, nullptr);
+    end_shared(guard);
+    // Complete every copy before returning an opaque event, including chained copies.
+    emit_barrier(&b, SCOPE_WORKGROUP, SCOPE_WORKGROUP, modes);
+    bind_val(inst.result_val, nir_imm_int(&b, 1));
+    return true;
+}
+
+bool AirToNirConverter::lower_opencl_vector(const AirInst &inst, const std::string &name) {
+    const bool load = name.starts_with("air.vload");
+    const bool convert = name.find("_half.") != std::string::npos;
+    const bool loadHalf = convert && load;
+    const bool storeHalf = convert && !load;
+    if (inst.operands.size() != (load ? 3u : 4u))
+        return false;
+    const uint32_t ptr = inst.operands.back();
+    const uint32_t space = get_ptr_space(ptr);
+    const bool shared = space == kAddrSpaceThreadgroup;
+    const bool scratch = space == kAddrSpacePrivate;
+    if ((!scratch && !shared && space != kAddrSpaceDevice && !(load && space == kAddrSpaceConstant)) ||
+        hw_cbuf_ptrs.count(ptr))
+        return false;
+    const auto *arg = get_value(mod, &fn, inst.operands[1]);
+    const auto *pointer = get_value(mod, &fn, ptr);
+    if (!arg || !pointer || pointer->type_id >= mod.types.size() || mod.types[pointer->type_id].addrspace != space)
+        return false;
+    const unsigned type = load ? inst.type_id : arg->type_id;
+    if (type >= mod.types.size() || load != (inst.result_val != kInvalidId))
+        return false;
+    const auto *offset = get_value(mod, &fn, inst.operands[load ? 1 : 2]);
+    if (!offset || offset->type_id >= mod.types.size() || mod.types[offset->type_id].kind != TypeKind::Integer)
+        return false;
+    const auto offsetBits = mod.types[offset->type_id].bit_width;
+    if (offsetBits != 32 && offsetBits != 64)
+        return false;
+    const std::string_view prefix = scratch                       ? "private."
+                                    : shared                      ? "local."
+                                    : space == kAddrSpaceConstant ? "constant."
+                                                                  : "global.";
+    std::string_view suffix = name;
+    suffix.remove_prefix(name.find('.', sizeof("air.") - 1) + 1);
+    if (!suffix.starts_with(prefix))
+        return false;
+    suffix.remove_prefix(prefix.size());
+    if (storeHalf && opencl_rounding(name) != nir_rounding_mode_undef) {
+        const auto dot = suffix.find('.');
+        if (dot != 3)
+            return false;
+        suffix.remove_prefix(dot + 1);
+    }
+    OpenCLShape shape;
+    if (!shape.parse(suffix) ||
+        !shape.matches(mod, type) ||
+        shape.lanes > NIR_MAX_VEC_COMPONENTS ||
+        (!convert && shape.lanes == 1) ||
+        (convert && (shape.bits != 32 || !shape.floating)))
+        return false;
+    const unsigned lanes = shape.lanes;
+    const unsigned memBits = convert ? 16 : shape.bits;
+    const OpenCLShape scalar {1, memBits, shape.floating};
+    const unsigned bytes = memBits / CHAR_BIT;
+    if (!scalar.matchesPointer(mod, mod.types[pointer->type_id]) ||
+        !valid_opencl_access(inst, load ? 2 : 3, bytes, !load))
+        return false;
+    auto *value = load ? nullptr : get_val(inst.operands[1]);
+    auto *index = get_val(inst.operands[load ? 1 : 2]);
+    if (index->num_components != 1 ||
+        index->bit_size != offsetBits ||
+        (value && (value->num_components != lanes || value->bit_size != shape.bits)))
+        return false;
+    index = nir_u2u64(&b, index);
+    const bool aligned = name.find("a_half.") != std::string::npos;
+    const unsigned stride = (aligned && lanes == 3 ? 4 : lanes) * bytes;
+    auto *base = get_val(ptr);
+    if (base->num_components != 1 || base->bit_size != (shared || scratch ? 32 : 64))
+        return false;
+    auto *addr = nir_iadd(&b, nir_u2u64(&b, base), nir_imul_imm(&b, index, stride));
+    nir_if *guard = nullptr;
+    if (shared || scratch) {
+        auto *valid = nir_uge(&b, nir_imm_int64(&b, UINT32_MAX - bytes * lanes), addr);
+        valid = nir_iand(&b, valid, nir_uge(&b, nir_imm_int64(&b, UINT32_MAX / stride), index));
+        addr = nir_u2u32(&b, addr);
+        if (scratch) {
+            const auto mask = scratch_mask(ptr);
+            if (!std::has_single_bit(mask) || !scratch_layout)
+                return false;
+            const auto region = static_cast<size_t>(std::countr_zero(mask));
+            if (region >= scratch_layout->regions.size())
+                return false;
+            const auto &range = scratch_layout->regions[region];
+            if (bytes * lanes > range.end - range.start)
+                return false;
+            auto *relative = nir_iadd_imm(&b, addr, -static_cast<int64_t>(range.start));
+            valid =
+                nir_iand(&b, valid, nir_uge(&b, nir_imm_int(&b, range.end - range.start - bytes * lanes), relative));
+            mark_scratch_regions_dynamic(mask);
+        } else if (auto *fits = shared_condition(ptr, addr, nir_imm_int64(&b, bytes * lanes), true)) {
+            valid = nir_iand(&b, valid, fits);
+        }
+        guard = nir_push_if(&b, valid);
+    }
+    nir_def *channels[NIR_MAX_VEC_COMPONENTS] {};
+    for (unsigned i = 0; i < lanes; ++i) {
+        auto *at = nir_iadd_imm(&b, addr, i * bytes);
+        if (load) {
+            auto *v = shared    ? emit_load_shared(&b, 1, memBits, at, bytes)
+                      : scratch ? emit_load_scratch(&b, 1, memBits, at, bytes)
+                                : emit_load_global(&b, 1, memBits, at, bytes, space == kAddrSpaceConstant);
+            channels[i] = loadHalf ? nir_f2f32(&b, v) : v;
+        } else {
+            auto *v = nir_channel(&b, value, i);
+            if (storeHalf) {
+                const auto mode = opencl_rounding(name);
+                v = nir_convert_alu_types(&b,
+                                          16,
+                                          v,
+                                          nir_type_float32,
+                                          nir_type_float16,
+                                          mode == nir_rounding_mode_undef ? nir_rounding_mode_rtne : mode,
+                                          false,
+                                          nir_fp_no_fast_math);
+            }
+            if (shared)
+                emit_store_shared(&b, v, at, bytes);
+            else if (scratch)
+                emit_store_scratch(&b, v, at, bytes);
+            else
+                emit_store_global(&b, v, at, bytes);
+        }
+    }
+    if (load)
+        bind_val(inst.result_val, end_shared(guard, nir_vec(&b, channels, lanes)));
+    else
+        end_shared(guard);
+    return true;
+}
+
 bool AirToNirConverter::lower_opencl_call(const AirInst &inst, const std::string &name) {
     auto invalid = [&]() {
         fatal_status = NVAIR_ERR_UNSUPPORTED_IR;
@@ -1221,63 +1590,18 @@ bool AirToNirConverter::lower_opencl_call(const AirInst &inst, const std::string
         bind_val(inst.result_val, is_signed ? nir_iabs_diff(&b, x, y) : nir_uabs_diff(&b, x, y));
         return true;
     }
-    bool load_half = name.find("air.vload_half.") == 0 || name.find("air.vloada_half.") == 0;
-    bool store_half = name.find("air.vstore_half.") == 0 || name.find("air.vstorea_half.") == 0;
-    if (load_half || store_half) {
-        if (inst.operands.size() != (load_half ? 3u : 4u)) {
-            return invalid();
-        }
-        const uint32_t ptr = inst.operands.back();
-        if (!check_memory_access(ptr, store_half))
-            return true;
-        const uint32_t space = get_ptr_space(ptr);
-        const bool shared = space == kAddrSpaceThreadgroup;
-        if ((!shared && space != kAddrSpaceDevice && !(load_half && space == kAddrSpaceConstant)) ||
-            hw_cbuf_ptrs.count(ptr)) {
-            return invalid();
-        }
-        nir_def *value = load_half ? nullptr : get_val(inst.operands[1]);
-        const unsigned lanes = load_half ? value_num_components(mod, inst.type_id) : value->num_components;
-        const bool aligned = name.find("a_half.") != std::string::npos;
-        const unsigned stride = aligned && lanes == 3 ? 4 : lanes;
-        const unsigned bits = shared ? 32 : 64;
-        nir_def *index = get_val(inst.operands[load_half ? 1 : 2]);
-        if (index->num_components != 1 ||
-            lanes == 0 ||
-            lanes > 16 ||
-            (load_half ? scalar_bit_size(mod, inst.type_id) : value->bit_size) != 32) {
-            return invalid();
-        }
-        nir_def *offset = nir_imul_imm(&b, coerce_bits(&b, index, bits, false), 2 * stride);
-        nir_def *addr = nir_iadd(&b, coerce_bits(&b, get_val(ptr), bits, false), offset);
-        nir_def *channels[16] {};
-        for (unsigned i = 0; i < lanes; ++i) {
-            nir_def *at = nir_iadd_imm(&b, addr, i * 2);
-            if (load_half) {
-                nir_def *h = shared ? emit_load_shared(&b, 1, 16, at, 2)
-                                    : emit_load_global(&b, 1, 16, at, 2, space == kAddrSpaceConstant);
-                channels[i] = nir_f2f32(&b, h);
-            } else {
-                nir_rounding_mode mode = opencl_rounding(name);
-                nir_def *h = nir_convert_alu_types(&b,
-                                                   16,
-                                                   nir_channel(&b, value, i),
-                                                   nir_type_float32,
-                                                   nir_type_float16,
-                                                   mode == nir_rounding_mode_undef ? nir_rounding_mode_rtne : mode,
-                                                   false,
-                                                   nir_fp_no_fast_math);
-                if (shared)
-                    emit_store_shared(&b, h, at, 2);
-                else
-                    emit_store_global(&b, h, at, 2);
-            }
-        }
-        if (load_half) {
-            bind_val(inst.result_val, nir_vec(&b, channels, lanes));
-        }
-        return true;
-    }
+    if (name == "air.wait_wg_events" ||
+        name == "air.get_null_wg_event" ||
+        name.starts_with("air.async_wg_copy.") ||
+        name.starts_with("air.async_wg_strided_copy."))
+        return lower_opencl_copy(inst, name) || invalid();
+    if (name.starts_with("air.vload.") ||
+        name.starts_with("air.vstore.") ||
+        name.starts_with("air.vload_half.") ||
+        name.starts_with("air.vloada_half.") ||
+        name.starts_with("air.vstore_half.") ||
+        name.starts_with("air.vstorea_half."))
+        return lower_opencl_vector(inst, name) || invalid();
     const bool order = name.find("air.get_channel_order_texture_") == 0;
     if (order || name.find("air.get_channel_data_type_texture_") == 0) {
         if (inst.operands.size() != 2) {
@@ -1576,6 +1900,8 @@ void AirToNirConverter::lower_call(const AirInst &inst) {
         }
         if (exec_scope != SCOPE_NONE || modes != 0u) {
             emit_barrier(&b, exec_scope, mem_scope, static_cast<nir_variable_mode>(modes));
+            if (opts && opts->opencl_mode && exec_scope == SCOPE_WORKGROUP)
+                collectives.insert(nir_builder_last_instr(&b));
         }
         return;
     }

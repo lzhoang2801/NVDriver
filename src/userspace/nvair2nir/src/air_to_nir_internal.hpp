@@ -179,6 +179,36 @@ struct PointerFact {
     bool declared_readonly = false;
 };
 
+struct OpenCLPointer {
+    // Zero means no incoming origin has reached this value yet.
+    uint32_t alignment = 0;
+    uint32_t offset = 0;
+    bool write_protected = false;
+    bool event_list = false;
+
+    bool operator==(const OpenCLPointer &) const = default;
+
+    bool merge(const OpenCLPointer &other) {
+        if (!other.alignment)
+            return false;
+        const auto before = *this;
+        if (!alignment) {
+            *this = other;
+        } else {
+            alignment = align_for_byte_offset(std::min(alignment, other.alignment), offset - other.offset);
+            offset %= alignment;
+            write_protected |= other.write_protected;
+            event_list &= other.event_list;
+        }
+        return *this != before;
+    }
+};
+
+struct OpenCLPointerFacts {
+    std::unordered_map<uint32_t, OpenCLPointer> values;
+    std::map<const AirInst *, OpenCLPointerFacts> calls;
+};
+
 struct AggLeafMeta {
     SharedRange shared;
     uint32_t known_align = 0;
@@ -259,6 +289,8 @@ struct AirToNirConverter {
 
     std::unordered_set<uint32_t> readonly_ptrs;
     std::unordered_set<uint32_t> write_protected_ptrs;
+    OpenCLPointerFacts *opencl_pointers = nullptr;
+    std::unordered_set<nir_instr *> collectives;
 
     nir_if *last_load_guard = nullptr;
 
@@ -275,6 +307,11 @@ struct AirToNirConverter {
 
     std::unordered_map<uint32_t, nir_variable *> local_alloca_vars;
 
+    struct ConstantTable {
+        uint32_t offset;
+        uint32_t length;
+    };
+    std::unordered_map<uint32_t, ConstantTable> constant_tables;
     std::unordered_set<uint32_t> escaped_allocas;
 
     struct AllocaStep {
@@ -317,25 +354,27 @@ struct AirToNirConverter {
 
     // Presence marks an opaque input carrier. A null variable means its binding is unresolved.
     std::unordered_map<uint32_t, StageInRef> stage_in_vars;
-    std::unordered_map<uint32_t, uint32_t> stage_reload_sources;
+    std::unordered_map<uint32_t, uint32_t> pointer_reload_sources;
     // Bit indices follow the same flattened leaf order as AggValue::meta.
     using StageFields = std::bitset<kMaxAggLeaves>;
     std::unordered_map<uint32_t, StageFields> stage_aggregate_fields;
 
     NVAirStatus fatal_status = NVAIR_OK;
 
-    uint32_t scratch_cursor = 0;
-
     uint8_t target_sm = 75u;
 
     ScratchLayoutInfo *scratch_layout = nullptr;
 
     std::unordered_map<uint32_t, uint64_t> scratch_ptr_mask;
+    uint64_t scratch_mask(uint32_t vid);
 
     struct OversizedAggSlot {
         uint32_t scratch_off = 0;
         uint32_t byte_size = 0;
         uint32_t type_id = kInvalidId;
+
+        // Extracted subobjects can start inside a packed parent.
+        uint32_t alignment() const { return align_for_byte_offset(alignof(uint32_t), scratch_off); }
     };
 
     std::unordered_map<uint32_t, OversizedAggSlot> oversized_agg_slots;
@@ -392,17 +431,10 @@ struct AirToNirConverter {
             &b, SCOPE_NONE, sc, mode, static_cast<nir_memory_semantics>(NIR_MEMORY_ACQUIRE | NIR_MEMORY_MAKE_VISIBLE));
     }
 
-    uint32_t alloc_scratch_temp(uint32_t byte_size, uint32_t align = 4u) {
-        const uint32_t a = std::max<uint32_t>(4u, align);
-        const uint32_t off = (scratch_cursor + a - 1u) & ~(a - 1u);
-        const uint32_t sz = std::max<uint32_t>(4u, byte_size);
-        scratch_cursor = off + sz;
-        nir->scratch_size = scratch_cursor;
-        if (scratch_layout) {
-            scratch_layout->regions.push_back({off, scratch_cursor, true});
-        }
-        return off;
-    }
+    uint32_t alloc_scratch(uint64_t element_size,
+                           uint64_t count = 1,
+                           uint64_t align = alignof(uint32_t),
+                           uint32_t alloca_id = kInvalidId);
 
     void emit_mem_copy_loop(uint32_t dst_aspace,
                             nir_def *dst_base,
@@ -434,6 +466,14 @@ struct AirToNirConverter {
         if (scratch_layout) {
             scratch_layout->has_untracked_ptr = true;
         }
+    }
+
+    void mark_dynamic_scratch_access(uint32_t vid) {
+        const auto it = scratch_ptr_mask.find(vid);
+        if (it != scratch_ptr_mask.end() && it->second)
+            mark_scratch_regions_dynamic(it->second);
+        else
+            mark_scratch_untracked();
     }
 
     std::unordered_map<uint32_t, std::vector<uint8_t>> const_global_bytes;
@@ -525,6 +565,10 @@ struct AirToNirConverter {
     nir_def *const_global_address(uint32_t vid, const ConstGlobalPtr &ptr);
     uint32_t get_ptr_space(uint32_t vid) const;
     bool check_memory_access(uint32_t vid, bool write);
+    OpenCLPointer opencl_pointer(uint32_t vid) const;
+    bool opencl_event_type(uint32_t type) const;
+    bool valid_opencl_access(const AirInst &inst, unsigned arg, unsigned bytes, bool write) const;
+    bool validate_collectives();
     nir_def *materialize_const(const AirValue &v);
     nir_def *lookup_function_constant(uint32_t fc_index, uint32_t elem_ty);
     void reject_stage_input() {
@@ -621,8 +665,8 @@ struct AirToNirConverter {
     uint32_t compute_int_align_rec(uint32_t vid, int depth, std::unordered_set<uint32_t> &visited) const;
     uint32_t compute_int_align(uint32_t vid, int depth = 0) const;
     bool int_derives_from_ptrtoint(uint32_t vid, int depth = 0) const;
-    uint32_t compute_gep_max_align(const AirInst &inst) const;
-    uint32_t compute_gep_known_align(const AirInst &inst) const;
+    uint32_t gep_offset_alignment(const AirInst &inst, uint32_t *constant = nullptr) const;
+    bool propagate_gep_alignment(const AirInst &inst);
     uint32_t get_known_ptr_align(uint32_t vid, int depth = 0) const;
     void materialize_const_agg(const AirValue *v, uint32_t ty_id, AggValue &out, int depth = 0);
     OversizedAggSlot allocate_scratch_agg(uint32_t type);
@@ -774,7 +818,7 @@ struct AirToNirConverter {
         const AirFunction *function;
         const NVAirCompileOptions *options;
     };
-    InlineTarget resolve_module_call(const std::string &cname) const;
+    InlineTarget resolve_module_call(const std::string &cname, InlineTarget caller = InlineTarget {}) const;
     void bind_stage_arguments(const AirInst &inst, AirToNirConverter &sub) const;
     void lower_simdgroup_matrix_call(const AirInst &inst, const std::string &cname);
     void lower_memory_call(const AirInst &inst, bool fill, bool move);
@@ -783,6 +827,8 @@ struct AirToNirConverter {
     nir_def *global_position();
     nir_def *opencl_channel(uint32_t handle, bool order);
     bool lower_integer_call(const AirInst &inst, const std::string &name);
+    bool lower_opencl_vector(const AirInst &inst, const std::string &name);
+    bool lower_opencl_copy(const AirInst &inst, std::string_view name);
     bool lower_opencl_call(const AirInst &inst, const std::string &name);
     void lower_call(const AirInst &inst);
     void store_value(
@@ -862,15 +908,23 @@ struct AirToNirConverter {
     }
 
     void store_alloca_agg(nir_deref_instr *d, uint32_t ty_id, const AggValue &av, size_t &cursor);
-    void find_escaped_allocas();
-    void propagate_interpolant_spills();
+    void find_escaped_allocas(bool analyze_spills = false);
+    bool uses_opencl_pointers() const;
+    void propagate_opencl_pointers();
+    void promote_constant_tables();
+    void propagate_pointer_spills();
     StageInRef stage_input_alias(const AirInst &inst) const;
     bool stage_call_result(const AirInst &inst, StageFields &fields) const;
     bool propagate_stage_inputs(StageFields *returned = nullptr);
+    void initialize_pointer_provenance();
     void propagate_pointer_provenance();
     void run_body();
     NVAirStatus run() {
+        OpenCLPointerFacts pointers;
+        if (opts && opts->opencl_mode && uses_opencl_pointers())
+            opencl_pointers = &pointers;
         run_body();
+        opencl_pointers = nullptr;
         if (fatal_status != NVAIR_OK) {
             return fatal_status;
         }
@@ -879,7 +933,7 @@ struct AirToNirConverter {
             b.cursor = nir_before_impl(b.impl);
             nir_store_var(&b, shared_capacity, nir_imm_int(&b, nir->info.shared_size), 1);
         }
-        if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+        if (nir->info.stage == MESA_SHADER_FRAGMENT || (opts && opts->opencl_mode)) {
             nir_lower_returns(nir);
         }
         nir_split_struct_vars(nir, nir_var_function_temp);
@@ -888,6 +942,10 @@ struct AirToNirConverter {
         nir_opt_copy_prop_vars(nir);
         nir_opt_dead_write_vars(nir);
         nir_lower_vars_to_ssa(nir);
+        if (!collectives.empty() && !validate_collectives()) {
+            err = "Nonuniform OpenCL work-group collective";
+            return NVAIR_ERR_UNSUPPORTED_IR;
+        }
         for (;;) {
             bool progress = false;
             progress |= nir_opt_copy_prop(nir);

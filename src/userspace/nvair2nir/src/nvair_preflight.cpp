@@ -20,6 +20,7 @@
 #include "nouveau/headers/nvidia/classes/clc5c0.h"
 #include "nouveau/headers/nvidia/classes/clc6c0.h"
 #include "nouveau/headers/nvidia/classes/clcbc0.h"
+#include "nouveau/headers/nvidia/classes/clcdc0.h"
 
 #include "nouveau/compiler/nak_private.h"
 
@@ -959,8 +960,12 @@ NVAirStatus nvair_validate_qmd_for_nak(const struct nv_device_info *dev,
         out_err = "NAK QMD pre-flight: shared memory exceeds target SM limit";
         return NVAIR_ERR_UNSUPPORTED_IR;
     }
-    if ((qmd_info->addr & kProgramAlignMask) != 0ull) {
-        out_err = "NAK QMD pre-flight: QMD program address must be 256-byte aligned";
+    // Both address fields span 49 bits on QMD 2.2/3.0 and 57 bits after the distinct shifts on QMD 5.0.
+    constexpr uint64_t kQmdAddressLimit = UINT64_C(1) << 49;
+    constexpr uint64_t kBlackwellAddressLimit = UINT64_C(1) << 57;
+    const uint64_t limit = dev->cls_compute >= BLACKWELL_COMPUTE_A ? kBlackwellAddressLimit : kQmdAddressLimit;
+    if (qmd_info->addr >= limit || (qmd_info->addr & kProgramAlignMask) != 0ull) {
+        out_err = "NAK QMD pre-flight: invalid program address";
         return NVAIR_ERR_UNSUPPORTED_IR;
     }
     if (qmd_info->num_cbufs > 8u) {
@@ -976,6 +981,7 @@ NVAirStatus nvair_validate_qmd_for_nak(const struct nv_device_info *dev,
         }
         if (cb.index >= 8u ||
             cb.size > NV_HW_CBUF_MAX_BYTES ||
+            cb.addr > limit - cb.size ||
             (cb.addr & cb_addr_align_mask) != 0ull ||
             (cb.size & cb_size_align_mask) != 0u) {
             out_err = "NAK QMD pre-flight: invalid constant buffer descriptor";
