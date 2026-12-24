@@ -4530,8 +4530,12 @@ static inline uint64_t icbReadU64(const uint8_t *slot, uint32_t off) {
     if (!slot || index >= NV_ROOT_CBUF_MAX_BUFFERS) {
         return;
     }
-    icbWriteU64(
-        slot, NV_ICB_OFF_BUFS_A + static_cast<uint32_t>(index) * 8u, bufferAddress(buffer, offset, _backing.device));
+    const uint64_t address = bufferAddress(buffer, offset, _backing.device);
+    const NSUInteger remaining = address ? buffer.length - offset : 0;
+    icbWriteU64(slot, NV_ICB_OFF_BUFS_A + static_cast<uint32_t>(index) * 8u, address);
+    icbWriteU32(slot,
+                NV_ICB_OFF_VTX_SIZES + static_cast<uint32_t>(index) * 4u,
+                static_cast<uint32_t>(std::min<NSUInteger>(remaining, UINT32_MAX)));
     icbWriteU32(slot, NV_ICB_OFF_BUF_MASK_A, icbReadU32(slot, NV_ICB_OFF_BUF_MASK_A) | (1u << index));
     uint32_t s32 = (stride != kNVMTLAttributeStrideStatic && stride <= UINT32_MAX) ? static_cast<uint32_t>(stride) : 0u;
     icbWriteU32(slot, NV_ICB_OFF_VTX_STRIDES + static_cast<uint32_t>(index) * 4u, s32);
@@ -4578,6 +4582,120 @@ static inline uint64_t icbReadU64(const uint8_t *slot, uint32_t off) {
     if (slot) {
         icbWriteU32(slot, NV_ICB_OFF_FLAGS, icbReadU32(slot, NV_ICB_OFF_FLAGS) & ~NV_ICB_FLAG_BARRIER);
     }
+}
+
+- (void)recordPatches:(NSUInteger)points
+                start:(NSUInteger)start
+                count:(NSUInteger)count
+              patches:(nullable id<MTLBuffer>)patches
+          patchOffset:(NSUInteger)patchOffset
+              indexed:(bool)indexed
+              indices:(nullable id<MTLBuffer>)indices
+          indexOffset:(NSUInteger)indexOffset
+            instances:(NSUInteger)instances
+                 base:(NSUInteger)base
+              factors:(id<MTLBuffer>)factors
+               offset:(NSUInteger)offset
+               stride:(NSUInteger)stride {
+    uint8_t *slot = icbSlotCpuPtrMut(_backing, _index);
+    if (!slot)
+        return;
+    icbWriteU32(slot, NV_ICB_OFF_CMD_TYPE, NV_ICB_CMD_NONE);
+    const auto type = indexed ? MTLIndirectCommandTypeDrawIndexedPatches : MTLIndirectCommandTypeDrawPatches;
+    if (!(_icb.icbDescriptor.commandTypes & type) ||
+        points > NVAIR_MAX_PATCH_POINTS ||
+        !count ||
+        !instances ||
+        start > UINT32_MAX ||
+        count > UINT32_MAX ||
+        instances > UINT32_MAX ||
+        base > UINT32_MAX ||
+        start + count - 1 > UINT32_MAX ||
+        base + instances - 1 > UINT32_MAX ||
+        stride > UINT32_MAX ||
+        stride % sizeof(uint32_t))
+        return;
+    NVAirPatchDraw draw {};
+    draw.factors = bufferAddress(factors, offset, _backing.device);
+    if (!draw.factors || draw.factors % alignof(uint32_t) || factors.length - offset > UINT32_MAX)
+        return;
+    draw.factor_bytes = static_cast<uint32_t>(factors.length - offset);
+    draw.instance_stride = static_cast<uint32_t>(stride);
+    if (patches) {
+        draw.patches = bufferAddress(patches, patchOffset, _backing.device);
+        if (!draw.patches || draw.patches % alignof(uint32_t))
+            return;
+        draw.patch_count =
+            static_cast<uint32_t>(std::min<NSUInteger>(UINT32_MAX, (patches.length - patchOffset) / sizeof(uint32_t)));
+        if (start + count > draw.patch_count)
+            return;
+    }
+    if (indexed) {
+        draw.points = bufferAddress(indices, indexOffset, _backing.device);
+        if (!draw.points || draw.points % alignof(uint16_t))
+            return;
+        // The executing pipeline selects the index width, so the slot carries bytes.
+        draw.point_count = static_cast<uint32_t>(std::min<NSUInteger>(UINT32_MAX, indices.length - indexOffset));
+    }
+    memcpy(slot + NV_ICB_OFF_PATCH, &draw, sizeof(draw));
+    icbWriteU32(slot, NV_ICB_OFF_P1, static_cast<uint32_t>(points));
+    icbWriteU32(slot, NV_ICB_OFF_P2, static_cast<uint32_t>(start));
+    icbWriteU32(slot, NV_ICB_OFF_P3, static_cast<uint32_t>(count));
+    icbWriteU32(slot, NV_ICB_OFF_P4, static_cast<uint32_t>(instances));
+    icbWriteU32(slot, NV_ICB_OFF_P6, static_cast<uint32_t>(base));
+    icbWriteU32(slot, NV_ICB_OFF_CMD_TYPE, indexed ? NV_ICB_CMD_PATCH_INDEXED : NV_ICB_CMD_PATCH);
+}
+
+- (void)drawPatches:(NSUInteger)points
+                                patchStart:(NSUInteger)start
+                                patchCount:(NSUInteger)count
+                          patchIndexBuffer:(nullable id<MTLBuffer>)patches
+                    patchIndexBufferOffset:(NSUInteger)patchOffset
+                             instanceCount:(NSUInteger)instances
+                              baseInstance:(NSUInteger)base
+                  tessellationFactorBuffer:(id<MTLBuffer>)factors
+            tessellationFactorBufferOffset:(NSUInteger)offset
+    tessellationFactorBufferInstanceStride:(NSUInteger)stride {
+    [self recordPatches:points
+                  start:start
+                  count:count
+                patches:patches
+            patchOffset:patchOffset
+                indexed:false
+                indices:nil
+            indexOffset:0
+              instances:instances
+                   base:base
+                factors:factors
+                 offset:offset
+                 stride:stride];
+}
+
+- (void)drawIndexedPatches:(NSUInteger)points
+                                patchStart:(NSUInteger)start
+                                patchCount:(NSUInteger)count
+                          patchIndexBuffer:(nullable id<MTLBuffer>)patches
+                    patchIndexBufferOffset:(NSUInteger)patchOffset
+                   controlPointIndexBuffer:(id<MTLBuffer>)indices
+             controlPointIndexBufferOffset:(NSUInteger)indexOffset
+                             instanceCount:(NSUInteger)instances
+                              baseInstance:(NSUInteger)base
+                  tessellationFactorBuffer:(id<MTLBuffer>)factors
+            tessellationFactorBufferOffset:(NSUInteger)offset
+    tessellationFactorBufferInstanceStride:(NSUInteger)stride {
+    [self recordPatches:points
+                  start:start
+                  count:count
+                patches:patches
+            patchOffset:patchOffset
+                indexed:true
+                indices:indices
+            indexOffset:indexOffset
+              instances:instances
+                   base:base
+                factors:factors
+                 offset:offset
+                 stride:stride];
 }
 
 - (void)drawPrimitives:(MTLPrimitiveType)primitiveType
@@ -4634,6 +4752,10 @@ static inline uint64_t icbReadU64(const uint8_t *slot, uint32_t off) {
         return MTLIndirectCommandTypeDraw;
     if (ct == NV_ICB_CMD_DRAW_INDEXED)
         return MTLIndirectCommandTypeDrawIndexed;
+    if (ct == NV_ICB_CMD_PATCH)
+        return MTLIndirectCommandTypeDrawPatches;
+    if (ct == NV_ICB_CMD_PATCH_INDEXED)
+        return MTLIndirectCommandTypeDrawIndexedPatches;
     return 0u;
 }
 

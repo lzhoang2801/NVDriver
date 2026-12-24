@@ -895,6 +895,8 @@ struct NVMTLMeshBindings {
 @property(nonatomic, readonly) NVMTLDevice *nvDevice;
 @property(nonatomic, readonly) const NVMTLRenderPipelineHW *hwPipeline;
 @property(nonatomic, readonly, nullable) NVMTLBuffer *vertexShaderBuffer;
+@property(nonatomic, readonly, nullable) NVMTLBuffer *patchVertexBuffer;
+@property(nonatomic, readonly, nullable) NVMTLBuffer *patchControlBuffer;
 @property(nonatomic, readonly, nullable) NVMTLBuffer *fragmentShaderBuffer;
 @property(nonatomic, readonly, nullable) NVMTLBuffer *objectShaderBuffer;
 @property(nonatomic, readonly, nullable) NVMTLBuffer *meshShaderBuffer;

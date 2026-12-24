@@ -41,6 +41,8 @@ static bool is_valid_bit_size(unsigned bits) {
 static bool is_valid_nir_stage(mesa_shader_stage stage) {
     switch (stage) {
     case MESA_SHADER_VERTEX:
+    case MESA_SHADER_TESS_CTRL:
+    case MESA_SHADER_TESS_EVAL:
     case MESA_SHADER_FRAGMENT:
     case MESA_SHADER_COMPUTE:
     case MESA_SHADER_TASK:
@@ -608,6 +610,13 @@ NVAirStatus nvair_validate_nir_for_nak(const nir_shader *nir,
         out_err = "NAK pre-flight: unsupported shader stage";
         return NVAIR_ERR_UNSUPPORTED_IR;
     }
+    if ((nir->info.stage == MESA_SHADER_TESS_CTRL && nir->info.tess.tcs_vertices_out != 1) ||
+        (nir->info.stage == MESA_SHADER_TESS_EVAL &&
+         nir->info.tess._primitive_mode != TESS_PRIMITIVE_TRIANGLES &&
+         nir->info.tess._primitive_mode != TESS_PRIMITIVE_QUADS)) {
+        out_err = "Invalid tessellator stage configuration";
+        return NVAIR_ERR_UNSUPPORTED_IR;
+    }
     if (post_lower && !nir->info.io_lowered) {
         out_err = "NAK pre-flight: post-lower validation requires io_lowered";
         return NVAIR_ERR_UNSUPPORTED_IR;
@@ -812,6 +821,19 @@ NVAirStatus nvair_validate_sph_for_nak(const struct nv_device_info *dev, const n
                     return NVAIR_ERR_UNSUPPORTED_IR;
                 }
                 const nir_io_semantics sem = nir_intrinsic_io_semantics(intrin);
+                if (nir->info.stage == MESA_SHADER_TESS_CTRL) {
+                    const bool valid = input ? sem.location == VARYING_SLOT_VAR0
+                                             : sem.location == VARYING_SLOT_PATCH0 ||
+                                                   sem.location == VARYING_SLOT_TESS_LEVEL_OUTER ||
+                                                   sem.location == VARYING_SLOT_TESS_LEVEL_INNER;
+                    if (!valid) {
+                        out_err = "Invalid tessellation control attribute";
+                        return NVAIR_ERR_UNSUPPORTED_IR;
+                    }
+                    continue;
+                }
+                if (sem.location == VARYING_SLOT_PATCH0 && input && nir->info.stage == MESA_SHADER_TESS_EVAL)
+                    continue;
                 if (input) {
                     if (nir->info.stage == MESA_SHADER_VERTEX) {
                         if (sem.location >= VERT_ATTRIB_GENERIC0 && (sem.location - VERT_ATTRIB_GENERIC0) >= 32u) {

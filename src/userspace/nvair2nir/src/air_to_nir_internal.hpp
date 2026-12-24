@@ -729,6 +729,11 @@ struct AirToNirConverter {
     nir_def *lower_gep(const AirInst &inst);
     void lower_texture_call(const AirInst &inst, const std::string &cname, const AirTexCallInfo &tc);
     nir_intrinsic_op interpolation_op(const AirInst &inst, std::string_view name, const StageInRef &ref) const;
+    nir_def *patch_ids = nullptr;
+    nir_def *patch_index(nir_def *index, uint32_t address_offset, uint32_t count_offset, uint32_t bytes);
+    nir_def *load_stage_index(nir_def *index, nir_def *base, nir_def *count, unsigned bytes);
+    nir_def *grid_attribute_index(const NVAirStageAttribute &attr);
+    nir_def *fetch_attribute(const AirArgDesc &field, uint32_t type, nir_def *point);
     bool lower_graphics_call(const AirInst &inst, const std::string &cname);
     void emit_inline_return(const AirInst &inst);
     static std::string strip_visible_fn_suffix(const std::string &name);

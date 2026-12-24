@@ -7,6 +7,9 @@
 
 #include "air_to_nir_internal.hpp"
 
+#include "compiler/nir/nir_format_convert.h"
+#include "util/format/u_format.h"
+
 #include <cctype>
 #include <string_view>
 
@@ -159,8 +162,270 @@ static const glsl_type *stage_io_storage(const glsl_type *logical, const AirOutD
     return glsl_vector_type(GLSL_TYPE_UINT, components);
 }
 
+static pipe_format stage_format(uint32_t format) {
+    switch (format) {
+    case NVMTLVertexFormatUChar2:
+        return PIPE_FORMAT_R8G8_UINT;
+    case NVMTLVertexFormatUChar3:
+        return PIPE_FORMAT_R8G8B8_UINT;
+    case NVMTLVertexFormatUChar4:
+        return PIPE_FORMAT_R8G8B8A8_UINT;
+    case NVMTLVertexFormatChar2:
+        return PIPE_FORMAT_R8G8_SINT;
+    case NVMTLVertexFormatChar3:
+        return PIPE_FORMAT_R8G8B8_SINT;
+    case NVMTLVertexFormatChar4:
+        return PIPE_FORMAT_R8G8B8A8_SINT;
+    case NVMTLVertexFormatUChar2Normalized:
+        return PIPE_FORMAT_R8G8_UNORM;
+    case NVMTLVertexFormatUChar3Normalized:
+        return PIPE_FORMAT_R8G8B8_UNORM;
+    case NVMTLVertexFormatUChar4Normalized:
+        return PIPE_FORMAT_R8G8B8A8_UNORM;
+    case NVMTLVertexFormatChar2Normalized:
+        return PIPE_FORMAT_R8G8_SNORM;
+    case NVMTLVertexFormatChar3Normalized:
+        return PIPE_FORMAT_R8G8B8_SNORM;
+    case NVMTLVertexFormatChar4Normalized:
+        return PIPE_FORMAT_R8G8B8A8_SNORM;
+    case NVMTLVertexFormatUShort2:
+        return PIPE_FORMAT_R16G16_UINT;
+    case NVMTLVertexFormatUShort3:
+        return PIPE_FORMAT_R16G16B16_UINT;
+    case NVMTLVertexFormatUShort4:
+        return PIPE_FORMAT_R16G16B16A16_UINT;
+    case NVMTLVertexFormatShort2:
+        return PIPE_FORMAT_R16G16_SINT;
+    case NVMTLVertexFormatShort3:
+        return PIPE_FORMAT_R16G16B16_SINT;
+    case NVMTLVertexFormatShort4:
+        return PIPE_FORMAT_R16G16B16A16_SINT;
+    case NVMTLVertexFormatUShort2Normalized:
+        return PIPE_FORMAT_R16G16_UNORM;
+    case NVMTLVertexFormatUShort3Normalized:
+        return PIPE_FORMAT_R16G16B16_UNORM;
+    case NVMTLVertexFormatUShort4Normalized:
+        return PIPE_FORMAT_R16G16B16A16_UNORM;
+    case NVMTLVertexFormatShort2Normalized:
+        return PIPE_FORMAT_R16G16_SNORM;
+    case NVMTLVertexFormatShort3Normalized:
+        return PIPE_FORMAT_R16G16B16_SNORM;
+    case NVMTLVertexFormatShort4Normalized:
+        return PIPE_FORMAT_R16G16B16A16_SNORM;
+    case NVMTLVertexFormatHalf2:
+        return PIPE_FORMAT_R16G16_FLOAT;
+    case NVMTLVertexFormatHalf3:
+        return PIPE_FORMAT_R16G16B16_FLOAT;
+    case NVMTLVertexFormatHalf4:
+        return PIPE_FORMAT_R16G16B16A16_FLOAT;
+    case NVMTLVertexFormatFloat:
+        return PIPE_FORMAT_R32_FLOAT;
+    case NVMTLVertexFormatFloat2:
+        return PIPE_FORMAT_R32G32_FLOAT;
+    case NVMTLVertexFormatFloat3:
+        return PIPE_FORMAT_R32G32B32_FLOAT;
+    case NVMTLVertexFormatFloat4:
+        return PIPE_FORMAT_R32G32B32A32_FLOAT;
+    case NVMTLVertexFormatInt:
+        return PIPE_FORMAT_R32_SINT;
+    case NVMTLVertexFormatInt2:
+        return PIPE_FORMAT_R32G32_SINT;
+    case NVMTLVertexFormatInt3:
+        return PIPE_FORMAT_R32G32B32_SINT;
+    case NVMTLVertexFormatInt4:
+        return PIPE_FORMAT_R32G32B32A32_SINT;
+    case NVMTLVertexFormatUInt:
+        return PIPE_FORMAT_R32_UINT;
+    case NVMTLVertexFormatUInt2:
+        return PIPE_FORMAT_R32G32_UINT;
+    case NVMTLVertexFormatUInt3:
+        return PIPE_FORMAT_R32G32B32_UINT;
+    case NVMTLVertexFormatUInt4:
+        return PIPE_FORMAT_R32G32B32A32_UINT;
+    case NVMTLVertexFormatInt1010102Normalized:
+        return PIPE_FORMAT_R10G10B10A2_SNORM;
+    case NVMTLVertexFormatUInt1010102Normalized:
+        return PIPE_FORMAT_R10G10B10A2_UNORM;
+    case NVMTLVertexFormatUChar4Normalized_BGRA:
+        return PIPE_FORMAT_B8G8R8A8_UNORM;
+    case NVMTLVertexFormatUChar:
+        return PIPE_FORMAT_R8_UINT;
+    case NVMTLVertexFormatChar:
+        return PIPE_FORMAT_R8_SINT;
+    case NVMTLVertexFormatUCharNormalized:
+        return PIPE_FORMAT_R8_UNORM;
+    case NVMTLVertexFormatCharNormalized:
+        return PIPE_FORMAT_R8_SNORM;
+    case NVMTLVertexFormatUShort:
+        return PIPE_FORMAT_R16_UINT;
+    case NVMTLVertexFormatShort:
+        return PIPE_FORMAT_R16_SINT;
+    case NVMTLVertexFormatUShortNormalized:
+        return PIPE_FORMAT_R16_UNORM;
+    case NVMTLVertexFormatShortNormalized:
+        return PIPE_FORMAT_R16_SNORM;
+    case NVMTLVertexFormatHalf:
+        return PIPE_FORMAT_R16_FLOAT;
+    case NVMTLVertexFormatFloatRG11B10:
+        return PIPE_FORMAT_R11G11B10_FLOAT;
+    case NVMTLVertexFormatFloatRGB9E5:
+        return PIPE_FORMAT_R9G9B9E5_FLOAT;
+    default:
+        return PIPE_FORMAT_NONE;
+    }
+}
+
+nir_def *AirToNirConverter::patch_index(nir_def *index,
+                                        uint32_t address_offset,
+                                        uint32_t count_offset,
+                                        uint32_t bytes) {
+    auto load = [&](unsigned off, unsigned bits) {
+        return emit_ldc(
+            &b, 1, bits, NV_ROOT_CBUF_INDEX, nir_imm_int(&b, NV_ROOT_CBUF_TG_OFFSETS_OFFSET + off), bits / CHAR_BIT);
+    };
+    nir_def *base = load(address_offset, 64);
+    nir_def *count = load(count_offset, 32);
+    return load_stage_index(index, base, count, bytes);
+}
+
+nir_def *AirToNirConverter::load_stage_index(nir_def *index, nir_def *base, nir_def *count, unsigned bytes) {
+    nir_def *valid = nir_ult(&b, index, count);
+    nir_push_if(&b, valid);
+    nir_def *offset = nir_umul_2x32_64(&b, index, nir_imm_int(&b, bytes));
+    nir_def *value = nir_u2u32(&b, emit_load_global(&b, 1, bytes * CHAR_BIT, nir_iadd(&b, base, offset), bytes, false));
+    nir_push_else(&b, nullptr);
+    nir_def *fallback = nir_bcsel(&b, nir_ieq_imm(&b, base, 0), index, nir_imm_int(&b, -1));
+    nir_pop_if(&b, nullptr);
+    return nir_if_phi(&b, value, fallback);
+}
+
+nir_def *AirToNirConverter::grid_attribute_index(const NVAirStageAttribute &attr) {
+    const auto &layout = *opts->stage_input;
+    const bool indexed = attr.step == NVAIR_STEP_INDEXED_X || attr.step == NVAIR_STEP_INDEXED_Y;
+    const unsigned axis = attr.step == NVAIR_STEP_GRID_Y || attr.step == NVAIR_STEP_INDEXED_Y;
+    auto root = [&](unsigned offset, unsigned bits = 32) {
+        return emit_ldc(&b, 1, bits, NV_ROOT_CBUF_INDEX, nir_imm_int(&b, offset), bits / CHAR_BIT);
+    };
+    nir_def *region = root(NV_ROOT_CBUF_STAGE_REGION_VA_OFFSET, 64);
+    nir_push_if(&b, nir_ine_imm(&b, region, 0));
+    auto field = [&](unsigned i) {
+        return emit_load_global(
+            &b, 1, 32, nir_iadd_imm(&b, region, (i + axis) * sizeof(uint32_t)), sizeof(uint32_t), false);
+    };
+    // The indirect Metal argument contains two uint3 vectors. Only X and Y can step attributes.
+    nir_def *indirect = nir_vec2(&b, field(0), field(3));
+    nir_push_else(&b, nullptr);
+    auto direct = [&](unsigned i) { return root(NV_ROOT_CBUF_STAGE_REGION_OFFSET + (i + axis) * sizeof(uint32_t)); };
+    nir_def *bounds = nir_vec2(&b, direct(0), direct(2));
+    nir_pop_if(&b, nullptr);
+    nir_def *range = nir_if_phi(&b, indirect, bounds);
+    nir_def *origin = nir_channel(&b, range, 0);
+    nir_def *size = nir_channel(&b, range, 1);
+    nir_def *grid = nir_channel(&b, global_position(), axis);
+    nir_def *index = nir_umin(&b, nir_udiv_imm(&b, grid, attr.step_rate), nir_iadd_imm(&b, size, -1));
+    if (indexed) {
+        const unsigned slot = layout.index_buffer;
+        refl.stage_input_buffer_mask |= 1u << slot;
+        nir_def *base = root(NV_ROOT_CBUF_BUFFERS_OFFSET + slot * sizeof(uint64_t), 64);
+        nir_def *length = root(NV_ROOT_CBUF_BUFFER_SIZES_OFFSET + slot * sizeof(uint32_t));
+        index = load_stage_index(index, base, nir_udiv_imm(&b, length, layout.index_bytes), layout.index_bytes);
+    }
+    return nir_uadd_sat(&b, index, origin);
+}
+
+nir_def *AirToNirConverter::fetch_attribute(const AirArgDesc &field, uint32_t type, nir_def *point) {
+    const unsigned bits = scalar_bit_size(mod, type);
+    const unsigned lanes = value_num_components(mod, type);
+    auto invalid = [&]() {
+        fatal_status = NVAIR_ERR_UNSUPPORTED_IR;
+        err = "Invalid stage attribute " + std::to_string(field.location_index);
+        return make_zero_def(&b, mod, type);
+    };
+    if (field.disabled)
+        return make_zero_def(&b, mod, type);
+    const bool compute = ep.stage == NVAIR_STAGE_COMPUTE;
+    if ((!patch_ids && !compute) ||
+        !opts ||
+        !opts->stage_input ||
+        field.location_index >= NV_ROOT_CBUF_MAX_BUFFERS ||
+        !field.has_location ||
+        !lanes ||
+        lanes > 4 ||
+        (bits != 16 && bits != 32))
+        return invalid();
+    const auto &attr = opts->stage_input->attributes[field.location_index];
+    const auto format = stage_format(attr.format);
+    if (format == PIPE_FORMAT_NONE ||
+        attr.buffer >= NV_ROOT_CBUF_MAX_BUFFERS ||
+        !attr.step_rate ||
+        (compute ? attr.step < NVAIR_STEP_GRID_X || attr.step > NVAIR_STEP_INDEXED_Y
+                 : attr.step != (point ? NVAIR_STEP_CONTROL_POINT : NVAIR_STEP_PATCH)) ||
+        (attr.step >= NVAIR_STEP_INDEXED_X && (opts->stage_input->index_buffer >= NV_ROOT_CBUF_MAX_BUFFERS ||
+                                               (opts->stage_input->index_bytes != sizeof(uint16_t) &&
+                                                opts->stage_input->index_bytes != sizeof(uint32_t)))) ||
+        util_format_is_pure_integer(format) == is_float_type(mod, type))
+        return invalid();
+    const unsigned size = util_format_get_blocksize(format);
+    if (!size || size > 16 || attr.offset > UINT32_MAX - size)
+        return invalid();
+    nir_def *index;
+    if (compute) {
+        refl.stage_input_buffer_mask |= 1u << attr.buffer;
+        index = grid_attribute_index(attr);
+    } else {
+        index = nir_udiv_imm(&b, point ? point : nir_channel(&b, patch_ids, 0), attr.step_rate);
+    }
+    nir_def *offset = nir_umul_2x32_64(&b, index, nir_imm_int(&b, attr.stride));
+    nir_def *base = emit_ldc(&b,
+                             1,
+                             64,
+                             NV_ROOT_CBUF_INDEX,
+                             nir_imm_int(&b, NV_ROOT_CBUF_BUFFERS_OFFSET + attr.buffer * sizeof(uint64_t)),
+                             8);
+    nir_def *length = emit_ldc(&b,
+                               1,
+                               32,
+                               NV_ROOT_CBUF_INDEX,
+                               nir_imm_int(&b, NV_ROOT_CBUF_BUFFER_SIZES_OFFSET + attr.buffer * sizeof(uint32_t)),
+                               4);
+    nir_def *end = nir_iadd_imm(&b, offset, static_cast<int64_t>(attr.offset) + size);
+    nir_push_if(&b, nir_uge(&b, nir_u2u64(&b, length), end));
+    nir_def *address = nir_iadd_imm(&b, nir_iadd(&b, base, offset), attr.offset);
+    nir_def *words[4] {};
+    for (unsigned i = 0; i < size; i += sizeof(uint32_t)) {
+        const unsigned left = size - i;
+        nir_def *at = nir_iadd_imm(&b, address, i);
+        nir_def *word = nir_u2u32(&b, emit_load_global(&b, 1, left >= 4 ? 32 : left >= 2 ? 16 : 8, at, 1, false));
+        if (left == 3) {
+            nir_def *last = emit_load_global(&b, 1, 8, nir_iadd_imm(&b, at, 2), 1, false);
+            word = nir_ior(&b, word, nir_ishl_imm(&b, nir_u2u32(&b, last), 16));
+        }
+        words[i / sizeof(uint32_t)] = word;
+    }
+    nir_def *packed = nir_vec(&b, words, DIV_ROUND_UP(size, sizeof(uint32_t)));
+    nir_def *value = nir_trim_vector(&b, nir_format_unpack_rgba(&b, packed, format), lanes);
+    value = is_float_type(mod, type) ? nir_f2fN(&b, value, bits) : nir_u2uN(&b, value, bits);
+    nir_push_else(&b, nullptr);
+    nir_def *zero = nir_imm_zero(&b, lanes, bits);
+    nir_pop_if(&b, nullptr);
+    return nir_if_phi(&b, value, zero);
+}
+
 void AirToNirConverter::populate_entry_args() {
     refl.stage = ep.stage;
+    refl.patch_points = ep.patch_points;
+    refl.patch_quad = ep.patch_quad;
+    if (ep.patch_points) {
+        auto *ids = nir_variable_create(nir, nir_var_shader_in, glsl_uvec2_type(), "patch_ids");
+        ids->data.location = VARYING_SLOT_PATCH0;
+        ids->data.patch = true;
+        nir_def *raw = nir_load_var(&b, ids);
+        nir_def *patch = patch_index(nir_channel(&b, raw, 0),
+                                     offsetof(NVAirPatchDraw, patches),
+                                     offsetof(NVAirPatchDraw, patch_count),
+                                     sizeof(uint32_t));
+        patch_ids = nir_vec2(&b, patch, nir_channel(&b, raw, 1));
+    }
     std::memcpy(refl.air_version, ep.air_version, sizeof(refl.air_version));
     std::memcpy(refl.metal_version, ep.metal_version, sizeof(refl.metal_version));
     std::snprintf(refl.entry_name, sizeof(refl.entry_name), "%s", ep.name.c_str());
@@ -466,10 +731,45 @@ void AirToNirConverter::populate_entry_args() {
             arg_def = coerce_bits(&b, resize_vec(&b, g, comps), bits, false);
             break;
         }
+        case ArgSemantic::ComputeInput:
+            if (ep.stage != NVAIR_STAGE_COMPUTE || !ad) {
+                fatal_status = NVAIR_ERR_UNSUPPORTED_IR;
+                err = "Unexpected compute stage input";
+                return;
+            }
+            arg_def = ad->unused ? make_zero_def(&b, mod, ty_id) : fetch_attribute(*ad, ty_id, nullptr);
+            break;
+        case ArgSemantic::PatchControlPoints:
+        case ArgSemantic::PatchPosition:
+        case ArgSemantic::PatchId:
+        case ArgSemantic::PatchInput:
+            if (!patch_ids) {
+                err = "Missing AIR patch declaration";
+                fatal_status = NVAIR_ERR_UNSUPPORTED_IR;
+                return;
+            }
+            if (sem == ArgSemantic::PatchPosition)
+                arg_def = resize_vec(&b, nir_load_tess_coord(&b), comps);
+            else if (sem == ArgSemantic::PatchId)
+                arg_def = coerce_bits(&b, nir_channel(&b, patch_ids, 0), bits, false);
+            else if (sem == ArgSemantic::PatchInput)
+                arg_def = fetch_attribute(*ad, ty_id, nullptr);
+            else
+                arg_def = nir_imm_int(&b, 0);
+            break;
         case ArgSemantic::VertexId:
+            if (patch_ids) {
+                err = "Vertex ID is unavailable during tessellation evaluation";
+                fatal_status = NVAIR_ERR_UNSUPPORTED_IR;
+                return;
+            }
             arg_def = coerce_bits(&b, nir_load_vertex_id(&b), bits, false);
             break;
         case ArgSemantic::InstanceId: {
+            if (patch_ids) {
+                arg_def = coerce_bits(&b, nir_channel(&b, patch_ids, 1), bits, false);
+                break;
+            }
             nir_def *instance = nir_load_instance_id(&b);
             // NIR exposes the zero-based instance, Metal includes the draw's base instance.
             if (ep.metal_instance_id)
@@ -1109,13 +1409,45 @@ bool AirToNirConverter::lower_graphics_call(const AirInst &inst, const std::stri
         return nir_imm_int(&b, 0);
     };
 
+    if (cname.ends_with(".MTL_CONTROL_POINT_FN")) {
+        if (!patch_ids ||
+            !opts ||
+            !opts->stage_input ||
+            inst.operands.size() != 3 ||
+            inst.type_id >= mod.types.size() ||
+            mod.types[inst.type_id].kind != TypeKind::Struct ||
+            mod.types[inst.type_id].fields.size() != ep.control_point_fields.size())
+            return false;
+        const unsigned bytes = opts->stage_input->index_bytes;
+        nir_def *cp = arg(0);
+        if ((bytes && bytes != sizeof(uint16_t) && bytes != sizeof(uint32_t)) ||
+            cp->num_components != 1 ||
+            cp->bit_size != 32)
+            return false;
+        nir_def *patch = nir_channel(&b, patch_ids, 0);
+        nir_def *point = nir_iadd(&b, nir_umul_2x32_64(&b, patch, nir_imm_int(&b, ep.patch_points)), nir_u2u64(&b, cp));
+        nir_def *valid = nir_iand(&b, nir_ult_imm(&b, cp, ep.patch_points), nir_ult_imm(&b, point, UINT32_MAX));
+        point = nir_bcsel(&b, valid, nir_u2u32(&b, point), nir_imm_int(&b, -1));
+        if (bytes)
+            point = patch_index(point, offsetof(NVAirPatchDraw, points), offsetof(NVAirPatchDraw, point_count), bytes);
+        AggValue result;
+        const auto &fields = mod.types[inst.type_id].fields;
+        for (size_t i = 0; i < fields.size(); ++i)
+            result.fields.push_back(fetch_attribute(ep.control_point_fields[i], fields[i], point));
+        bind_agg(inst.result_val, result);
+        return true;
+    }
     if (cname.find("air.get_vertex_id") == 0) {
+        if (patch_ids)
+            return false;
         nir_def *vid = (ep.stage == NVAIR_STAGE_VERTEX) ? nir_load_vertex_id(&b) : nir_imm_int(&b, 0);
         bind_val(inst.result_val, coerce_bits(&b, vid, scalar_bit_size(mod, inst.type_id), false));
         return true;
     }
     if (cname.find("air.get_instance_id") == 0) {
-        nir_def *iid = (ep.stage == NVAIR_STAGE_VERTEX) ? nir_load_instance_id(&b) : nir_imm_int(&b, 0);
+        nir_def *iid = patch_ids                          ? nir_channel(&b, patch_ids, 1)
+                       : (ep.stage == NVAIR_STAGE_VERTEX) ? nir_load_instance_id(&b)
+                                                          : nir_imm_int(&b, 0);
         bind_val(inst.result_val, coerce_bits(&b, iid, scalar_bit_size(mod, inst.type_id), false));
         return true;
     }

@@ -336,6 +336,11 @@ enum class ArgSemantic : uint8_t {
     Threadgroup,
     StageInput,
     Position,
+    PatchId,
+    PatchPosition,
+    PatchInput,
+    ComputeInput,
+    PatchControlPoints,
     VertexId,
     InstanceId,
     BaseVertex,
@@ -447,6 +452,9 @@ struct AirOutDesc {
 struct AirEntryPoint {
     uint32_t max_mesh_workgroups = 0;
     NVAirObjectStorage object_storage {};
+    uint8_t patch_points = 0;
+    bool patch_quad = false;
+    std::vector<AirArgDesc> control_point_fields;
     bool metal_instance_id = false;
     NVAirStage stage = NVAIR_STAGE_UNKNOWN;
     uint32_t func_index = kInvalidId;

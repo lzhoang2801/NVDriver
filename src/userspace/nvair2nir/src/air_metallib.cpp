@@ -21,6 +21,7 @@ static constexpr uint32_t make_fourcc(char a, char b, char c, char d) {
 static constexpr uint32_t kMagicMtlb = make_fourcc('M', 'T', 'L', 'B');
 static constexpr uint32_t kTagName = make_fourcc('N', 'A', 'M', 'E');
 static constexpr uint32_t kTagType = make_fourcc('T', 'Y', 'P', 'E');
+static constexpr uint32_t kTagTess = make_fourcc('T', 'E', 'S', 'S');
 static constexpr uint32_t kTagHash = make_fourcc('H', 'A', 'S', 'H');
 static constexpr uint32_t kTagMdsz = make_fourcc('M', 'D', 'S', 'Z');
 static constexpr uint32_t kTagOfft = make_fourcc('O', 'F', 'F', 'T');
@@ -145,6 +146,10 @@ NVAirStatus parse_metallib_container(const uint8_t *data,
                 slice.entry.name[len] = '\0';
             } else if (tag == kTagType && tag_sz >= 1) {
                 slice.entry.stage = map_mtlb_stage(payload[0]);
+            } else if (tag == kTagTess && tag_sz == 1) {
+                constexpr unsigned typeBits = 2;
+                slice.entry.patch_type = payload[0] & ((1u << typeBits) - 1u);
+                slice.entry.patch_points = payload[0] >> typeBits;
             } else if (tag == kTagHash && tag_sz >= 32) {
                 std::memcpy(slice.entry.sha256, payload, 32);
                 has_hash = true;

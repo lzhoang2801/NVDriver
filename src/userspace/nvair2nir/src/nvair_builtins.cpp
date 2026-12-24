@@ -40,6 +40,17 @@ NVAirStatus nvair_compile_builtin_shader(NVAirCompiler *compiler,
     NVAirStage air_stage = NVAIR_STAGE_COMPUTE;
     const char *name = "nvmtl_builtin";
     switch (kind) {
+    case NVAIR_BUILTIN_PATCH_VS:
+        stage = MESA_SHADER_VERTEX;
+        air_stage = NVAIR_STAGE_VERTEX;
+        name = "nvmtl_patch_vs";
+        break;
+    case NVAIR_BUILTIN_TRIANGLE_TCS:
+    case NVAIR_BUILTIN_QUAD_TCS:
+        stage = MESA_SHADER_TESS_CTRL;
+        air_stage = NVAIR_STAGE_VERTEX;
+        name = "nvmtl_patch_tcs";
+        break;
     case NVAIR_BUILTIN_FULLSCREEN_VS:
         stage = MESA_SHADER_VERTEX;
         air_stage = NVAIR_STAGE_VERTEX;
@@ -125,7 +136,71 @@ NVAirStatus nvair_compile_builtin_shader(NVAirCompiler *compiler,
         return &ld->def;
     };
 
-    if (kind == NVAIR_BUILTIN_FULLSCREEN_VS) {
+    if (kind == NVAIR_BUILTIN_PATCH_VS) {
+        // A single hardware vertex carries the draw index and instance through each patch.
+        nir_variable *ids = nir_variable_create(nir, nir_var_shader_out, glsl_uvec2_type(), "ids");
+        ids->data.location = VARYING_SLOT_VAR0;
+        nir_def *instance = nir_iadd(&b, nir_load_instance_id(&b), nir_load_base_instance(&b));
+        nir_store_var(&b, ids, nir_vec2(&b, nir_load_vertex_id(&b), instance), BITFIELD_MASK(2));
+    } else if (stage == MESA_SHADER_TESS_CTRL) {
+        nir->info.tess.tcs_vertices_out = 1;
+        const bool quad = kind == NVAIR_BUILTIN_QUAD_TCS;
+        const unsigned edges = quad ? 4 : 3;
+        const unsigned inside = quad ? 2 : 1;
+        const unsigned bytes = (edges + inside) * sizeof(uint16_t);
+        auto root = [&](unsigned offset, unsigned bits = 32) {
+            return ldc_root(1, bits, NV_ROOT_CBUF_TG_OFFSETS_OFFSET + offset);
+        };
+        auto *input = nir_variable_create(nir, nir_var_shader_in, glsl_array_type(glsl_uvec2_type(), 1, 0), "ids");
+        input->data.location = VARYING_SLOT_VAR0;
+        nir_def *ids = nir_load_array_var_imm(&b, input, 0);
+        nir_def *draw = nir_channel(&b, ids, 0);
+        nir_def *instance = nir_channel(&b, ids, 1);
+        auto *output = nir_variable_create(nir, nir_var_shader_out, glsl_uvec2_type(), "patch_ids");
+        output->data.location = VARYING_SLOT_PATCH0;
+        output->data.patch = true;
+        nir_store_var(&b, output, ids, BITFIELD_MASK(2));
+
+        // The factor stream uses the draw index, before optional patch remapping.
+        nir_def *patchOffset = nir_umul_2x32_64(&b, draw, root(offsetof(NVAirPatchDraw, patch_stride)));
+        nir_def *instanceOffset = nir_umul_2x32_64(&b, instance, root(offsetof(NVAirPatchDraw, instance_stride)));
+        nir_def *offset = nir_iadd(&b, patchOffset, instanceOffset);
+        nir_def *available = nir_u2u64(&b, root(offsetof(NVAirPatchDraw, factor_bytes)));
+        nir_def *valid = nir_iand(
+            &b, nir_uge(&b, available, instanceOffset), nir_uge(&b, available, nir_iadd_imm(&b, offset, bytes)));
+        nir_def *base = root(offsetof(NVAirPatchDraw, factors), 64);
+        nir_def *addr = nir_iadd(&b, base, nir_bcsel(&b, valid, offset, nir_imm_int64(&b, 0)));
+        nir_def *scale = root(offsetof(NVAirPatchDraw, scale));
+        nir_def *limit = root(offsetof(NVAirPatchDraw, max_factor));
+        nir_def *pow2 = nir_ine_imm(&b, root(offsetof(NVAirPatchDraw, power_of_two)), 0);
+        nir_def *levels[6] {};
+        for (unsigned i = 0; i < edges + inside; i += 2) {
+            nir_def *pair = nir_unpack_half_2x16(&b, load_glob(1, 32, nir_iadd_imm(&b, addr, i * sizeof(uint16_t)), 4));
+            for (unsigned j = 0; j < 2; ++j) {
+                nir_def *factor = nir_channel(&b, pair, j);
+                nir_def *scaled = nir_fmax(&b, nir_imm_float(&b, 1.0f), nir_fmul(&b, factor, scale));
+                nir_def *rounded = nir_fexp2(&b, nir_fceil(&b, nir_flog2(&b, scaled)));
+                nir_def *level = nir_fmin(&b, limit, nir_bcsel(&b, pow2, rounded, scaled));
+                if (i + j < edges) {
+                    nir_def *positive = nir_flt(&b, nir_imm_float(&b, 0.0f), factor);
+                    level = nir_bcsel(&b, nir_iand(&b, valid, positive), level, nir_imm_float(&b, 0.0f));
+                }
+                levels[i + j] = level;
+            }
+        }
+        auto write = [&](gl_varying_slot slot, nir_def **values, unsigned count) {
+            auto *var =
+                nir_variable_create(nir, nir_var_shader_out, glsl_array_type(glsl_float_type(), count, 0), "levels");
+            var->data.location = slot;
+            var->data.patch = true;
+            // All factors of one array occupy components of a single SPH attribute.
+            var->data.compact = true;
+            for (unsigned i = 0; i < count; ++i)
+                nir_store_array_var_imm(&b, var, i, values[i], 1);
+        };
+        write(VARYING_SLOT_TESS_LEVEL_OUTER, levels, edges);
+        write(VARYING_SLOT_TESS_LEVEL_INNER, levels + edges, inside);
+    } else if (kind == NVAIR_BUILTIN_FULLSCREEN_VS) {
         nir_def *vid = nir_load_vertex_id(&b);
         nir_def *is1 = nir_ieq_imm(&b, vid, 1);
         nir_def *is2 = nir_ieq_imm(&b, vid, 2);
@@ -635,9 +710,11 @@ NVAirStatus nvair_compile_builtin_shader(NVAirCompiler *compiler,
         static_assert(NV_ICB_OFF_BUFS_A + NV_ROOT_CBUF_MAX_BUFFERS * 8 <= NV_ICB_OFF_BUFS_B);
         static_assert(NV_ICB_OFF_BUFS_B + NV_ROOT_CBUF_MAX_BUFFERS * 8 <= NV_ICB_OFF_TG_MEM_LENS);
         static_assert(NV_ICB_OFF_TG_MEM_LENS + NV_ROOT_CBUF_MAX_TG_BUFFERS * 4 <= NV_ICB_OFF_VTX_STRIDES);
-        static_assert(NV_ICB_OFF_VTX_STRIDES + NV_ROOT_CBUF_MAX_BUFFERS * 4 <= NV_ICB_SLOT_BYTES);
+        static_assert(NV_ICB_OFF_VTX_SIZES + NV_ROOT_CBUF_MAX_BUFFERS * sizeof(uint32_t) <= NV_ICB_OFF_VTX_STRIDES);
+        static_assert(NV_ICB_OFF_VTX_STRIDES + NV_ROOT_CBUF_MAX_BUFFERS * 4 <= NV_ICB_OFF_PATCH);
+        static_assert(NV_ICB_OFF_PATCH + sizeof(NVAirPatchDraw) <= NV_ICB_SLOT_BYTES);
         // Barrier, stream bindings, two root buffers, draw setup and indexed draw.
-        constexpr unsigned maxWords = 2 + 8 * NV_ROOT_CBUF_MAX_BUFFERS + 11 + 7 + 16;
+        constexpr unsigned maxWords = 2 + 8 * NV_ROOT_CBUF_MAX_BUFFERS + 13 + 7 + 16;
         static_assert(maxWords <= NV_ICB_RENDER_PUSH_INHERIT_DW);
         static_assert(maxWords + NV_ICB_RENDER_TMPL_MAX_DWORDS <= NV_ICB_RENDER_PUSH_SWITCH_DW);
         nir->info.workgroup_size[0] = NVAIR_WARP_SIZE;
@@ -743,7 +820,10 @@ NVAirStatus nvair_compile_builtin_shader(NVAirCompiler *compiler,
                     icb_va,
                     nir_iadd_imm(&b, nir_ishl_imm(&b, nir_u2u64(&b, cmd_idx), NV_ICB_SLOT_SHIFT), NV_ICB_HEADER_BYTES));
                 nir_def *cmd_type = load_glob(1, 32, nir_iadd_imm(&b, slot_va, NV_ICB_OFF_CMD_TYPE), 4);
-                nir_def *is_draw = nir_ieq_imm(&b, cmd_type, NV_ICB_CMD_DRAW);
+                nir_def *indexed_patch = nir_ieq_imm(&b, cmd_type, NV_ICB_CMD_PATCH_INDEXED);
+                nir_def *patch = nir_ior(&b, indexed_patch, nir_ieq_imm(&b, cmd_type, NV_ICB_CMD_PATCH));
+                // Patch indexing is a TES fetch. The hardware draws one non-indexed vertex per patch.
+                nir_def *is_draw = nir_ior(&b, patch, nir_ieq_imm(&b, cmd_type, NV_ICB_CMD_DRAW));
                 nir_def *is_draw_idx = nir_ieq_imm(&b, cmd_type, NV_ICB_CMD_DRAW_INDEXED);
                 nir_push_if(&b, nir_ior(&b, is_draw, is_draw_idx));
                 {
@@ -797,6 +877,54 @@ NVAirStatus nvair_compile_builtin_shader(NVAirCompiler *compiler,
                             fieldMatches(nir_unpack_32_2x16_split_y(&b, formats), nir_unpack_32_2x16_split_y(&b, pass));
                         matches = nir_iand(&b, matches, nir_iand(&b, lo, hi));
                     }
+                    auto patchWord = [&](size_t offset) {
+                        return load_glob(1, 32, nir_iadd_imm(&b, slot_va, NV_ICB_OFF_PATCH + offset), sizeof(uint32_t));
+                    };
+                    auto *is_tess = nir_ine_imm(&b, templateWord(offsetof(NVAirIcbRenderTemplate, patch_enabled)), 0);
+                    matches = nir_iand(&b, matches, nir_ieq(&b, is_tess, patch));
+                    auto *index_bytes = templateWord(offsetof(NVAirIcbRenderTemplate, patch.index_bytes));
+                    auto *compatible =
+                        nir_iand(&b,
+                                 nir_ieq(&b, idx_type, templateWord(offsetof(NVAirIcbRenderTemplate, patch.points))),
+                                 nir_ieq(&b, indexed_patch, nir_ine_imm(&b, index_bytes, 0)));
+                    // Check the last record before emitting any draw. Both products can exceed 32 bits.
+                    auto *last_patch = nir_iadd(&b, p2, nir_iadd_imm(&b, p3, -1));
+                    auto *last_instance = nir_iadd(&b, base_inst, nir_iadd_imm(&b, inst_cnt, -1));
+                    compatible =
+                        nir_iand(&b,
+                                 compatible,
+                                 nir_iand(&b, nir_uge(&b, last_patch, p2), nir_uge(&b, last_instance, base_inst)));
+                    auto *patch_offset = nir_umul_2x32_64(
+                        &b, last_patch, templateWord(offsetof(NVAirIcbRenderTemplate, patch.patch_stride)));
+                    auto *instance_stride = nir_bcsel(
+                        &b,
+                        nir_ine_imm(&b, templateWord(offsetof(NVAirIcbRenderTemplate, patch.per_instance)), 0),
+                        patchWord(offsetof(NVAirPatchDraw, instance_stride)),
+                        nir_imm_int(&b, 0));
+                    auto *instance_offset = nir_umul_2x32_64(&b, last_instance, instance_stride);
+                    auto *available = nir_u2u64(&b, patchWord(offsetof(NVAirPatchDraw, factor_bytes)));
+                    auto *record_bytes =
+                        nir_u2u64(&b, templateWord(offsetof(NVAirIcbRenderTemplate, patch.factor_bytes)));
+                    auto *end = nir_iadd(&b, patch_offset, record_bytes);
+                    compatible = nir_iand(&b,
+                                          compatible,
+                                          nir_iand(&b,
+                                                   nir_uge(&b, available, end),
+                                                   nir_uge(&b, nir_isub(&b, available, end), instance_offset)));
+                    // Remapped point indices are checked at the TES fetch.
+                    auto *remapped = nir_ine_imm(&b, patchWord(offsetof(NVAirPatchDraw, patch_count)), 0);
+                    auto *point_stride = nir_imul(&b, idx_type, index_bytes);
+                    auto *point_offset =
+                        nir_umul_2x32_64(&b, nir_bcsel(&b, remapped, nir_imm_int(&b, 0), last_patch), point_stride);
+                    auto *point_end = nir_iadd(&b, point_offset, nir_u2u64(&b, point_stride));
+                    compatible = nir_iand(
+                        &b,
+                        compatible,
+                        nir_uge(&b, nir_u2u64(&b, patchWord(offsetof(NVAirPatchDraw, point_count))), point_end));
+                    auto *misaligned =
+                        nir_iand(&b, patchWord(offsetof(NVAirPatchDraw, points)), nir_iadd_imm(&b, index_bytes, -1));
+                    compatible = nir_iand(&b, compatible, nir_ieq_imm(&b, misaligned, 0));
+                    matches = nir_iand(&b, matches, nir_ior(&b, nir_inot(&b, patch), compatible));
                     // A rejected template leaves the prefilled NOP slot untouched.
                     nir_def *words = load_glob(1, 32, active_pipe, sizeof(uint32_t));
                     nir_store_var(&b, count, nir_bcsel(&b, matches, words, nir_imm_int(&b, 0)), 1);
@@ -845,6 +973,40 @@ NVAirStatus nvair_compile_builtin_shader(NVAirCompiler *compiler,
                             for (unsigned k = 0; k < n; k += 4)
                                 store_glob(templateWord(srcOff + k), nir_iadd_imm(&b, dst, dstOff + k), 4);
                         };
+                        nir_push_if(&b, patch);
+                        {
+                            auto storePatch = [&](size_t offset, nir_def *value) {
+                                store_glob(value,
+                                           nir_iadd_imm(&b, dst_vs_cb, NV_ROOT_CBUF_TG_OFFSETS_OFFSET + offset),
+                                           sizeof(uint32_t));
+                            };
+                            for (size_t off = 0; off < offsetof(NVAirPatchDraw, point_count); off += sizeof(uint32_t))
+                                storePatch(off, patchWord(off));
+                            auto *bytes = templateWord(offsetof(NVAirIcbRenderTemplate, patch.index_bytes));
+                            auto *shift = nir_bcsel(
+                                &b, nir_ieq_imm(&b, bytes, sizeof(uint32_t)), nir_imm_int(&b, 2), nir_imm_int(&b, 1));
+                            storePatch(offsetof(NVAirPatchDraw, point_count),
+                                       nir_ushr(&b, patchWord(offsetof(NVAirPatchDraw, point_count)), shift));
+                            storePatch(offsetof(NVAirPatchDraw, patch_stride),
+                                       templateWord(offsetof(NVAirIcbRenderTemplate, patch.patch_stride)));
+                            auto *per_instance = templateWord(offsetof(NVAirIcbRenderTemplate, patch.per_instance));
+                            storePatch(offsetof(NVAirPatchDraw, instance_stride),
+                                       nir_bcsel(&b,
+                                                 nir_ine_imm(&b, per_instance, 0),
+                                                 patchWord(offsetof(NVAirPatchDraw, instance_stride)),
+                                                 nir_imm_int(&b, 0)));
+                            auto *scale = templateWord(offsetof(NVAirIcbRenderTemplate, patch.scale_enabled));
+                            storePatch(offsetof(NVAirPatchDraw, scale),
+                                       nir_bcsel(&b,
+                                                 nir_ine_imm(&b, scale, 0),
+                                                 p32(offsetof(NVAirIcbRenderPrepParams, factor_scale)),
+                                                 nir_imm_float(&b, 1)));
+                            storePatch(offsetof(NVAirPatchDraw, max_factor),
+                                       templateWord(offsetof(NVAirIcbRenderTemplate, patch.max_factor)));
+                            storePatch(offsetof(NVAirPatchDraw, power_of_two),
+                                       templateWord(offsetof(NVAirIcbRenderTemplate, patch.power_of_two)));
+                        }
+                        nir_pop_if(&b, nullptr);
                         nir_def *samples = templateWord(offsetof(NVAirIcbRenderTemplate, sample_count));
                         store_glob(nir_umax(&b, samples, nir_imm_int(&b, 1)),
                                    nir_iadd_imm(&b, dst_fs_cb, NV_ROOT_CBUF_SAMPLE_COUNT_OFFSET),
@@ -889,12 +1051,12 @@ NVAirStatus nvair_compile_builtin_shader(NVAirCompiler *compiler,
                                                                   nir_ishl_imm(&b, nir_u2u64(&b, i), 3)),
                                                          8);
                                 store_glob(bva, nir_iadd(&b, dst_vs_cb, nir_ishl_imm(&b, nir_u2u64(&b, i), 3)), 8);
+                                auto *offset = nir_ishl_imm(&b, nir_u2u64(&b, i), 2);
+                                auto *size = load_glob(
+                                    1, 32, nir_iadd(&b, nir_iadd_imm(&b, slot_va, NV_ICB_OFF_VTX_SIZES), offset), 4);
                                 store_glob(
-                                    nir_bcsel(
-                                        &b, nir_ine_imm(&b, bva, 0), nir_imm_int(&b, UINT32_MAX), nir_imm_int(&b, 0)),
-                                    nir_iadd(&b,
-                                             nir_iadd_imm(&b, dst_vs_cb, NV_ROOT_CBUF_BUFFER_SIZES_OFFSET),
-                                             nir_ishl_imm(&b, nir_u2u64(&b, i), 2)),
+                                    size,
+                                    nir_iadd(&b, nir_iadd_imm(&b, dst_vs_cb, NV_ROOT_CBUF_BUFFER_SIZES_OFFSET), offset),
                                     4);
                             }
                             nir_pop_if(&b, nullptr);
@@ -1081,6 +1243,10 @@ NVAirStatus nvair_compile_builtin_shader(NVAirCompiler *compiler,
                         emit_dw(nir_unpack_64_2x32_split_y(&b, dst_vs_cb));
                         emit_dw(nir_unpack_64_2x32_split_x(&b, dst_vs_cb));
                         emit_dw(p32(offsetof(NVAirIcbRenderPrepParams, hw_cb_bind_vs)));
+                        nir_push_if(&b, patch);
+                        emit_dw(p32(offsetof(NVAirIcbRenderPrepParams, hw_cb_bind_tcs)));
+                        emit_dw(p32(offsetof(NVAirIcbRenderPrepParams, hw_cb_bind_tes)));
+                        nir_pop_if(&b, nullptr);
 
                         emit_dw(cb_sel_hdr);
                         emit_dw(cb_sz);
@@ -1098,7 +1264,7 @@ NVAirStatus nvair_compile_builtin_shader(NVAirCompiler *compiler,
                                                nir_iadd_imm(&b, p_va, offsetof(NVAirIcbRenderPrepParams, hw_topo)),
                                                nir_ishl_imm(&b, nir_u2u64(&b, pt_clamped), 2)),
                                       4);
-                        emit_dw(topo_dw);
+                        emit_dw(nir_bcsel(&b, patch, p32(offsetof(NVAirIcbRenderPrepParams, hw_topo[5])), topo_dw));
                         emit_dw(p32(offsetof(NVAirIcbRenderPrepParams, hw_base_vtx_hdr)));
                         nir_def *hw_base = nir_bcsel(&b, is_draw_idx, base_vtx, nir_imm_int(&b, 0));
                         emit_dw(hw_base);

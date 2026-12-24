@@ -717,6 +717,9 @@ static bool specialize_interface(const AirModule &mod, AirEntryPoint &entry, con
     for (auto &arg : entry.args)
         if (!resolve(arg, arg.location_index))
             return false;
+    for (auto &attr : entry.control_point_fields)
+        if (!resolve(attr, attr.location_index))
+            return false;
     for (auto &out : entry.outputs)
         if (!resolve(out, out.index))
             return false;

@@ -1612,6 +1612,11 @@ void AirToNirConverter::lower_call(const AirInst &inst) {
                 nir_bcsel(&b, nir_ige_imm(&b, stride64, 0), nir_u2u32(&b, stride64), nir_imm_int(&b, 0));
             nir_def *soff = nir_ishl_imm(&b, nir_u2u64(&b, bidx), 2);
             emit_store_global(&b, stride32, nir_iadd(&b, nir_iadd_imm(&b, slot_va, NV_ICB_OFF_VTX_STRIDES), soff), 4);
+            if (cname.starts_with("air.set_vertex_buffer_render_command")) {
+                // GPU-encoded primitive draws supply a raw pointer without a Metal buffer extent.
+                auto *size = nir_bcsel(&b, nir_ine_imm(&b, buf_va, 0), nir_imm_int(&b, UINT32_MAX), nir_imm_int(&b, 0));
+                emit_store_global(&b, size, nir_iadd(&b, nir_iadd_imm(&b, slot_va, NV_ICB_OFF_VTX_SIZES), soff), 4);
+            }
             nir_pop_if(&b, nullptr);
             return;
         }

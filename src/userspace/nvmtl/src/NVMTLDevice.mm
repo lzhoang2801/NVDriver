@@ -356,7 +356,7 @@ struct NVMTLShaderUpload {
     uint64_t _bar1TrimDeadline;
     bool _bar1TrimScheduled;
     std::mutex _builtinLock;
-    NVMTLShaderCodeSlice _builtinSlices[10];
+    NVMTLShaderCodeSlice _builtinSlices[NVAIR_BUILTIN_COUNT];
     std::shared_ptr<NVMTLShaderUpload> _recentUploads[8];
     std::vector<std::shared_ptr<NVMTLShaderUpload>> _pendingUploads;
 #ifdef DEBUG
@@ -1530,7 +1530,7 @@ static bool copySurfaceRows(IOSurfaceRef surface,
 
 - (NVMTLShaderCodeSlice)builtinShaderSlice:(NVAirBuiltinShader)kind {
     const uint32_t idx = static_cast<uint32_t>(kind);
-    if (idx >= 10u || !_airCompiler) {
+    if (idx >= NVAIR_BUILTIN_COUNT || !_airCompiler) {
         NVMTLShaderCodeSlice empty {};
         return empty;
     }
@@ -1981,10 +1981,10 @@ static bool copySurfaceRows(IOSurfaceRef surface,
     return YES;
 }
 - (BOOL)supportsTessellation {
-    return NO;
+    return YES;
 }
 - (BOOL)supportsIndirectTessellation {
-    return NO;
+    return YES;
 }
 - (BOOL)supportsRaytracingFromRender {
     return NO;

@@ -26,7 +26,7 @@
 namespace nvair {
 
 static constexpr uint32_t kCacheMagic = 0x4E565343u;
-static constexpr uint32_t kCacheFormatVersion = 46u;
+static constexpr uint32_t kCacheFormatVersion = 47u;
 static constexpr uint32_t kDiskCacheVersion = NVAIR_CODEGEN_REVISION;
 
 using Sha256Ctx = CC_SHA256_CTX;
@@ -124,6 +124,11 @@ static bool valid_cache_header(const DiskHeader &hdr, bool disk, size_t bytes, c
         !profile ||
         hdr.stage > NVAIR_STAGE_OBJECT ||
         r.stage != hdr.stage ||
+        r.patch_points > NVAIR_MAX_PATCH_POINTS ||
+        (r.patch_points && r.stage != NVAIR_STAGE_VERTEX) ||
+        (r.patch_quad && !r.patch_points) ||
+        (r.stage_input_buffer_mask &&
+         (r.stage != NVAIR_STAGE_COMPUTE || (r.stage_input_buffer_mask >> NV_ROOT_CBUF_MAX_BUFFERS))) ||
         !hdr.code_size ||
         hdr.code_size % instructionBytes ||
         hdr.code_size / instructionBytes != hdr.num_instrs ||
@@ -479,6 +484,8 @@ void compute_compile_cache_key(uint8_t sm,
             sha256_update(ctx, value, std::strlen(value) + 1);
         };
         hash_name(opts->entry_name);
+        if (opts->stage_input)
+            sha256_update(ctx, opts->stage_input, sizeof(*opts->stage_input));
         sha256_update(ctx, &opts->dump_nir, sizeof(opts->dump_nir));
         sha256_update(ctx, &opts->skip_cache, sizeof(opts->skip_cache));
         sha256_update(ctx, opts->workgroup_size_override, sizeof(opts->workgroup_size_override));

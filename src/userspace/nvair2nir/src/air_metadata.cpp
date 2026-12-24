@@ -318,6 +318,30 @@ static bool parse_arg_tuple(const AirModule &mod, const AirMetadata &tup, AirArg
             }
         } else if (tag == "air.position") {
             desc.semantic = ArgSemantic::Position;
+        } else if (tag == "air.patch_control_point_input") {
+            if (!ep || !ep->control_point_fields.empty())
+                return false;
+            desc.semantic = ArgSemantic::PatchControlPoints;
+            for (; i < tup.operands.size(); ++i) {
+                const auto *field = resolve_md_1based(mod, tup.operands[i]);
+                if (!field || field->kind != MdKind::Tuple || field->operands.empty())
+                    return false;
+                std::string key;
+                if (md_as_string(mod, field->operands[0], key) && key == "air.patch_control_point_function")
+                    continue;
+                AirArgDesc attr;
+                if (!parse_arg_tuple(mod, *field, attr, nullptr) || !attr.has_location)
+                    return false;
+                ep->control_point_fields.push_back(std::move(attr));
+            }
+        } else if (tag == "air.stage_in") {
+            desc.semantic = ArgSemantic::ComputeInput;
+        } else if (tag == "air.patch_input") {
+            desc.semantic = ArgSemantic::PatchInput;
+        } else if (tag == "air.patch_id") {
+            desc.semantic = ArgSemantic::PatchId;
+        } else if (tag == "air.position_in_patch") {
+            desc.semantic = ArgSemantic::PatchPosition;
         } else if (tag == "air.vertex_id") {
             desc.semantic = ArgSemantic::VertexId;
         } else if (tag == "air.instance_id") {
@@ -832,7 +856,25 @@ static NVAirStatus parse_stage_entries(const AirModule &mod,
             if (!md_as_string(mod, extra->operands[0], tag)) {
                 continue;
             }
-            if (stage == NVAIR_STAGE_OBJECT && tag == "air.max_mesh_work_groups") {
+            if (tag == "air.patch") {
+                std::string domain, key;
+                uint64_t points = 0;
+                if (stage != NVAIR_STAGE_VERTEX ||
+                    ep.patch_points ||
+                    extra->operands.size() != 4 ||
+                    !md_as_string(mod, extra->operands[1], domain) ||
+                    (domain != "quad" && domain != "triangle") ||
+                    !md_as_string(mod, extra->operands[2], key) ||
+                    key != "air.patch_control_point" ||
+                    !md_as_u64(mod, extra->operands[3], points) ||
+                    !points ||
+                    points > NVAIR_MAX_PATCH_POINTS) {
+                    out_err = "Invalid AIR patch declaration";
+                    return NVAIR_ERR_UNSUPPORTED_IR;
+                }
+                ep.patch_quad = domain == "quad";
+                ep.patch_points = static_cast<uint8_t>(points);
+            } else if (stage == NVAIR_STAGE_OBJECT && tag == "air.max_mesh_work_groups") {
                 uint64_t n = 0;
                 if (extra->operands.size() != 2 ||
                     !md_as_u64(mod, extra->operands[1], n) ||

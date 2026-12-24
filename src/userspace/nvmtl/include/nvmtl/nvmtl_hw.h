@@ -68,6 +68,7 @@ enum {
 #define NVMTL_STAGE_BIT_MESH (1u << 2)
 #define NVMTL_STAGE_BIT_OBJECT (1u << 3)
 #define NVMTL_STAGE_BIT_COMPUTE (1u << 4)
+#define NVMTL_STAGE_BIT_TESSELLATION (1u << 5)
 
 typedef enum NVMTLTextureDim {
     NVMTL_TEX_DIM_1D = 1,
@@ -174,6 +175,7 @@ typedef enum NVMTLPrimitiveType {
     NVMTL_PRIM_LINE_STRIP = 2,
     NVMTL_PRIM_TRIANGLE = 3,
     NVMTL_PRIM_TRIANGLE_STRIP = 4,
+    NVMTL_PRIM_PATCH,
 } NVMTLPrimitiveType;
 
 typedef enum NVMTLIndexType {
@@ -368,13 +370,15 @@ typedef struct NVMTLTscDesc {
 
 typedef struct NVMTLRootCbuf {
     uint64_t buffers[NV_ROOT_CBUF_MAX_BUFFERS];
-    uint64_t pad0;
+    uint64_t stage_region_va;
     uint32_t buffer_sizes[NV_ROOT_CBUF_MAX_BUFFERS];
     uint32_t pad1;
     uint32_t textures[NV_ROOT_CBUF_MAX_TEXTURES];
     uint32_t samplers[NV_ROOT_CBUF_MAX_SAMPLERS];
-    uint32_t tg_offsets[NV_ROOT_CBUF_MAX_TG_BUFFERS];
-    uint32_t pad2;
+    union {
+        uint32_t tg_offsets[NV_ROOT_CBUF_MAX_TG_BUFFERS];
+        NVAirPatchDraw patch;
+    };
     uint32_t grid_threads[4];
     uint32_t grid_groups[4];
     uint32_t tg_threads[4];
@@ -386,7 +390,13 @@ typedef struct NVMTLRootCbuf {
         uint32_t sample_locs[4];
         uint32_t dispatch_tg[4];
     };
-    uint32_t sample_masks[NV_ROOT_CBUF_SAMPLE_MASK_WORDS];
+    union {
+        uint32_t sample_masks[NV_ROOT_CBUF_SAMPLE_MASK_WORDS];
+        struct {
+            uint32_t origin[2];
+            uint32_t size[2];
+        } stage_region;
+    };
     uint64_t printf_buf;
     uint64_t rodata_va;
     uint32_t sample_count;
@@ -507,7 +517,25 @@ typedef struct NVMTLVertexStreamLayoutHW {
     uint32_t divisor;
 } NVMTLVertexStreamLayoutHW;
 
+typedef struct NVMTLTessellationHW {
+    NVMTLShaderBindHW vertex;
+    NVMTLShaderBindHW control;
+    uint8_t points;
+    uint8_t index_bytes;
+    uint8_t max_factor;
+    bool enabled;
+    bool quad;
+    bool counter_clockwise;
+    bool fractional_odd;
+    bool fractional_even;
+    bool power_of_two;
+    bool per_patch;
+    bool per_instance;
+    bool scale_enabled;
+} NVMTLTessellationHW;
+
 typedef struct NVMTLRenderPipelineHW {
+    NVMTLTessellationHW tessellation;
     NVMTLShaderBindHW vertex_shader;
     NVMTLShaderBindHW fragment_shader;
     NVMTLShaderBindHW object_shader;

@@ -38,6 +38,8 @@ _Static_assert(sizeof(struct nv_device_info) <= sizeof(((NVMTLDeviceInfo *)0)->n
 _Static_assert(sizeof(struct nil_image) <= sizeof(((NVMTLTextureLayout *)0)->nil_image_raw),
                "nil_image_raw buffer too small for nil_image");
 
+_Static_assert(offsetof(NVMTLRootCbuf, stage_region_va) == NV_ROOT_CBUF_STAGE_REGION_VA_OFFSET, "stage region pointer");
+_Static_assert(offsetof(NVMTLRootCbuf, stage_region) == NV_ROOT_CBUF_STAGE_REGION_OFFSET, "stage region bounds");
 _Static_assert(offsetof(NVMTLRootCbuf, buffers) == NV_ROOT_CBUF_BUFFERS_OFFSET, "root cbuf buffers offset mismatch");
 _Static_assert(offsetof(NVMTLRootCbuf, buffer_sizes) == NV_ROOT_CBUF_BUFFER_SIZES_OFFSET,
                "root cbuf buffer_sizes offset mismatch");

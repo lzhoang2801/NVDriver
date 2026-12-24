@@ -3752,13 +3752,16 @@ NVAirStatus translate_air_to_nir(const AirModule &mod,
         return NVAIR_ERR_ENTRY_NOT_FOUND;
     }
 
-    const mesa_shader_stage stage = map_stage(ep.stage);
+    const mesa_shader_stage stage = ep.patch_points ? MESA_SHADER_TESS_EVAL : map_stage(ep.stage);
     nir_shader *nir = nir_shader_create(nullptr, stage, nak_nir_options(nak));
     if (!nir) {
         out_err = "failed to allocate nir_shader";
         return NVAIR_ERR_OUT_OF_MEMORY;
     }
 
+    if (ep.patch_points) {
+        nir->info.tess._primitive_mode = ep.patch_quad ? TESS_PRIMITIVE_QUADS : TESS_PRIMITIVE_TRIANGLES;
+    }
     nir->info.name = ralloc_strdup(nir, ep.name.c_str());
     nir->info.next_stage = MESA_SHADER_NONE;
     nir->info.api_subgroup_size = NAK_SUBGROUP_SIZE;

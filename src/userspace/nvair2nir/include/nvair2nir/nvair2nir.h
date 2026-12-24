@@ -8,7 +8,7 @@
 #ifndef NVAIR2NIR_NVAIR2NIR_H
 #define NVAIR2NIR_NVAIR2NIR_H
 
-#define NVAIR_CODEGEN_REVISION 98u
+#define NVAIR_CODEGEN_REVISION 100u
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -29,6 +29,8 @@ extern "C" {
 
 #define NV_ROOT_CBUF_INDEX 0u
 #define NV_ROOT_CBUF_BUFFERS_OFFSET 0x000u
+#define NV_ROOT_CBUF_STAGE_REGION_VA_OFFSET (NV_ROOT_CBUF_MAX_BUFFERS * 8u)
+#define NV_ROOT_CBUF_STAGE_REGION_OFFSET NV_ROOT_CBUF_SAMPLE_MASKS_OFFSET
 #define NV_ROOT_CBUF_MAX_BUFFERS 31u
 #define NV_ROOT_CBUF_BUFFER_SIZES_OFFSET 0x100u
 #define NV_ROOT_CBUF_TEXTURES_OFFSET 0x180u
@@ -83,6 +85,8 @@ extern "C" {
 #define NV_ICB_CMD_DRAW_INDEXED 2u
 #define NV_ICB_CMD_DISPATCH_GROUPS 3u
 #define NV_ICB_CMD_DISPATCH_THREADS 4u
+#define NV_ICB_CMD_PATCH 5u
+#define NV_ICB_CMD_PATCH_INDEXED 6u
 
 #define NV_ICB_FLAG_BARRIER (1u << 0)
 #define NV_ICB_FLAG_HAS_PIPELINE (1u << 1)
@@ -111,7 +115,10 @@ extern "C" {
 #define NV_ICB_OFF_BUFS_A 0x060u
 #define NV_ICB_OFF_BUFS_B 0x160u
 #define NV_ICB_OFF_TG_MEM_LENS 0x260u
+// Render slots use the compute threadgroup length table for vertex byte counts.
+#define NV_ICB_OFF_VTX_SIZES NV_ICB_OFF_TG_MEM_LENS
 #define NV_ICB_OFF_VTX_STRIDES 0x2E0u
+#define NV_ICB_OFF_PATCH 0x360u
 
 typedef struct NVAirIcbComputeTemplate {
     uint32_t qmd[96];
@@ -155,7 +162,19 @@ typedef struct NVAirIcbRenderTemplate {
     uint32_t count;
     uint32_t stream_mask;
     uint64_t vs_rodata;
-    uint32_t strides[NV_ROOT_CBUF_MAX_BUFFERS];
+    union {
+        uint32_t strides[NV_ROOT_CBUF_MAX_BUFFERS];
+        struct {
+            uint32_t points;
+            uint32_t index_bytes;
+            uint32_t factor_bytes;
+            uint32_t patch_stride;
+            uint32_t per_instance;
+            uint32_t scale_enabled;
+            float max_factor;
+            uint32_t power_of_two;
+        } patch;
+    };
     uint32_t sample_count;
     uint64_t fs_rodata;
     uint32_t vs_inline[NV_ROOT_CBUF_MAX_INLINE_SAMPLERS];
@@ -163,6 +182,7 @@ typedef struct NVAirIcbRenderTemplate {
     uint32_t sample_masks[NV_ROOT_CBUF_SAMPLE_MASK_WORDS];
     uint32_t words[NV_ICB_RENDER_TMPL_MAX_DWORDS];
     NVAirRenderTargetFormats formats;
+    uint32_t patch_enabled;
 } NVAirIcbRenderTemplate;
 
 #define NV_ICB_RENDER_TMPL_DW_COUNT_OFF offsetof(NVAirIcbRenderTemplate, count)
@@ -214,10 +234,13 @@ typedef struct NVAirIcbRenderPrepParams {
     uint32_t hw_inv_cache;
     uint32_t hw_cb_sel_hdr;
     uint32_t hw_cb_size;
+    float factor_scale;
     uint32_t hw_cb_bind_vs;
+    uint32_t hw_cb_bind_tcs;
+    uint32_t hw_cb_bind_tes;
     uint32_t hw_cb_bind_fs;
     uint32_t hw_cb_inv_nowfi;
-    uint32_t hw_topo[5];
+    uint32_t hw_topo[6];
     uint32_t hw_base_vtx_hdr;
     uint32_t hw_base_inst_hdr;
     uint32_t hw_idx_va_hdr;
@@ -297,8 +320,110 @@ typedef struct NVAirLinkedFunction {
 
 typedef struct NVAirStageIO NVAirStageIO;
 
+enum NVMTLVertexFormat {
+    NVMTLVertexFormatUChar2 = 1,
+    NVMTLVertexFormatUChar3 = 2,
+    NVMTLVertexFormatUChar4 = 3,
+    NVMTLVertexFormatChar2 = 4,
+    NVMTLVertexFormatChar3 = 5,
+    NVMTLVertexFormatChar4 = 6,
+    NVMTLVertexFormatUChar2Normalized = 7,
+    NVMTLVertexFormatUChar3Normalized = 8,
+    NVMTLVertexFormatUChar4Normalized = 9,
+    NVMTLVertexFormatChar2Normalized = 10,
+    NVMTLVertexFormatChar3Normalized = 11,
+    NVMTLVertexFormatChar4Normalized = 12,
+    NVMTLVertexFormatUShort2 = 13,
+    NVMTLVertexFormatUShort3 = 14,
+    NVMTLVertexFormatUShort4 = 15,
+    NVMTLVertexFormatShort2 = 16,
+    NVMTLVertexFormatShort3 = 17,
+    NVMTLVertexFormatShort4 = 18,
+    NVMTLVertexFormatUShort2Normalized = 19,
+    NVMTLVertexFormatUShort3Normalized = 20,
+    NVMTLVertexFormatUShort4Normalized = 21,
+    NVMTLVertexFormatShort2Normalized = 22,
+    NVMTLVertexFormatShort3Normalized = 23,
+    NVMTLVertexFormatShort4Normalized = 24,
+    NVMTLVertexFormatHalf2 = 25,
+    NVMTLVertexFormatHalf3 = 26,
+    NVMTLVertexFormatHalf4 = 27,
+    NVMTLVertexFormatFloat = 28,
+    NVMTLVertexFormatFloat2 = 29,
+    NVMTLVertexFormatFloat3 = 30,
+    NVMTLVertexFormatFloat4 = 31,
+    NVMTLVertexFormatInt = 32,
+    NVMTLVertexFormatInt2 = 33,
+    NVMTLVertexFormatInt3 = 34,
+    NVMTLVertexFormatInt4 = 35,
+    NVMTLVertexFormatUInt = 36,
+    NVMTLVertexFormatUInt2 = 37,
+    NVMTLVertexFormatUInt3 = 38,
+    NVMTLVertexFormatUInt4 = 39,
+    NVMTLVertexFormatInt1010102Normalized = 40,
+    NVMTLVertexFormatUInt1010102Normalized = 41,
+    NVMTLVertexFormatUChar4Normalized_BGRA = 42,
+    NVMTLVertexFormatUChar = 45,
+    NVMTLVertexFormatChar = 46,
+    NVMTLVertexFormatUCharNormalized = 47,
+    NVMTLVertexFormatCharNormalized = 48,
+    NVMTLVertexFormatUShort = 49,
+    NVMTLVertexFormatShort = 50,
+    NVMTLVertexFormatUShortNormalized = 51,
+    NVMTLVertexFormatShortNormalized = 52,
+    NVMTLVertexFormatHalf = 53,
+    NVMTLVertexFormatFloatRG11B10 = 54,
+    NVMTLVertexFormatFloatRGB9E5 = 55,
+};
+
+enum { NVAIR_MAX_PATCH_POINTS = 32, NVAIR_MAX_TESS_FACTOR = 64 };
+
+enum {
+    NVAIR_STEP_PATCH,
+    NVAIR_STEP_CONTROL_POINT,
+    NVAIR_STEP_GRID_X,
+    NVAIR_STEP_GRID_Y,
+    NVAIR_STEP_INDEXED_X,
+    NVAIR_STEP_INDEXED_Y,
+};
+
+typedef struct NVAirStageAttribute {
+    uint32_t buffer;
+    uint32_t format;
+    uint32_t offset;
+    uint32_t stride;
+    uint32_t step_rate;
+    uint32_t step;
+} NVAirStageAttribute;
+
+typedef struct NVAirStageInputLayout {
+    NVAirStageAttribute attributes[NV_ROOT_CBUF_MAX_BUFFERS];
+    uint32_t index_bytes;
+    uint32_t index_buffer;
+    uint32_t partition;
+    uint32_t winding;
+    uint32_t factor_step;
+    uint32_t factor_scale;
+    uint32_t max_factor;
+} NVAirStageInputLayout;
+
+typedef struct NVAirPatchDraw {
+    uint64_t factors;
+    uint64_t patches;
+    uint64_t points;
+    uint32_t factor_bytes;
+    uint32_t patch_count;
+    uint32_t point_count;
+    uint32_t patch_stride;
+    uint32_t instance_stride;
+    float scale;
+    float max_factor;
+    uint32_t power_of_two;
+} NVAirPatchDraw;
+
 typedef struct NVAirCompileOptions {
     const char *entry_name;
+    const NVAirStageInputLayout *stage_input;
     const NVAirFunctionConstant *function_constants;
     uint32_t num_function_constants;
     const NVAirLinkedFunction *linked_functions;
@@ -391,6 +516,8 @@ typedef struct NVAirObjectStorage {
 
 typedef struct NVAirReflection {
     NVAirStage stage;
+    uint8_t patch_points;
+    bool patch_quad;
     uint16_t air_version[3];
     uint16_t metal_version[3];
     char entry_name[128];
@@ -413,6 +540,7 @@ typedef struct NVAirReflection {
     uint32_t hw_cbuf_max_bytes[NV_MAX_HW_CBUFS];
     uint32_t disjoint_ro_buffer_mask;
     uint32_t writable_buffer_mask;
+    uint32_t stage_input_buffer_mask;
     bool has_untracked_global_writes;
     bool requires_disjoint_buffers;
     NVAirMeshEntry entry;
@@ -502,6 +630,8 @@ typedef struct NVAirMetallibEntry {
     NVAirStage stage;
     uint16_t air_version[2];
     uint16_t lang_version[2];
+    uint8_t patch_type;
+    uint8_t patch_points;
     uint64_t bitcode_offset;
     uint64_t bitcode_size;
     uint8_t sha256[32];
@@ -620,6 +750,10 @@ typedef enum NVAirBuiltinShader {
     NVAIR_BUILTIN_MSAA_DEPTH_RESOLVE_FS = 7,
     NVAIR_BUILTIN_BUFFER_COPY_CS = 8,
     NVAIR_BUILTIN_BUFFER_FILL_CS = 9,
+    NVAIR_BUILTIN_PATCH_VS,
+    NVAIR_BUILTIN_TRIANGLE_TCS,
+    NVAIR_BUILTIN_QUAD_TCS,
+    NVAIR_BUILTIN_COUNT,
 } NVAirBuiltinShader;
 
 NVAIR_API NVAirStatus nvair_compile_builtin_shader(NVAirCompiler *compiler,
