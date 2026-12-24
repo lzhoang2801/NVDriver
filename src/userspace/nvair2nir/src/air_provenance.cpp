@@ -7,7 +7,25 @@
 
 #include "air_to_nir_internal.hpp"
 
+#include <deque>
+#include <span>
+
 namespace nvair {
+
+static bool is_memory_marker(const std::string &name) {
+    return name.starts_with("llvm.lifetime.") || name.starts_with("llvm.dbg.") || name.starts_with("llvm.invariant.");
+}
+
+static bool is_memory_copy_or_fill(const std::string &name) {
+    return name.starts_with("llvm.memcpy.") || name.starts_with("llvm.memmove.") || name.starts_with("llvm.memset.");
+}
+
+static uint64_t memory_intrinsic_bytes(const AirModule &mod, const AirFunction &fn, const AirInst &inst) {
+    const auto &args = inst.operands;
+    const auto *size = args.size() > 3 ? get_value(mod, &fn, args[3]) : nullptr;
+    return size && (size->kind == ValueKind::ConstInt || size->kind == ValueKind::ConstNull) ? size->int_val
+                                                                                             : UINT64_MAX;
+}
 
 uint32_t AirToNirConverter::pow2_factor_u64(uint64_t v) {
     if (v == 0ULL) {
@@ -373,6 +391,19 @@ uint32_t AirToNirConverter::get_known_ptr_align(uint32_t vid, int depth) const {
     return 0u;
 }
 
+static bool is_sincos(std::string_view name) {
+    if (!name.starts_with("air."))
+        return false;
+    name.remove_prefix(4);
+    for (std::string_view prefix : {"fast_", "precise_", "native_"}) {
+        if (name.starts_with(prefix)) {
+            name.remove_prefix(prefix.size());
+            break;
+        }
+    }
+    return name.starts_with("sincos.") || name.starts_with("sincospi.");
+}
+
 bool AirToNirConverter::is_known_readonly_decl_name(const std::string &cn) {
     return cn.find("air.read_texture_") == 0 ||
            cn.find("air.sample_") == 0 ||
@@ -485,8 +516,9 @@ bool AirToNirConverter::fn_may_write_global_memory(const AirFunction &cur_fn,
                     if (ck == CastKind::AddrSpaceCast && inst.type_id < mod.types.size()) {
                         const AirType &dt = mod.types[inst.type_id];
                         if ((dt.kind == TypeKind::Pointer || dt.kind == TypeKind::OpaquePointer) &&
-                            dt.addrspace != 0u &&
-                            sp == 0u) {
+                            dt.addrspace != kAddrSpacePrivate &&
+                            dt.addrspace != kAddrSpaceGeneric &&
+                            sp == kAddrSpacePrivate) {
                             sp = dt.addrspace;
                         }
                     }
@@ -499,7 +531,7 @@ bool AirToNirConverter::fn_may_write_global_memory(const AirFunction &cur_fn,
             } else if (inst.op == InstOp::Select && inst.operands.size() >= 3) {
                 const uint32_t s1 = lookup_aspace(inst.operands[1]);
                 const uint32_t s2 = lookup_aspace(inst.operands[2]);
-                const uint32_t sp = (s1 == s2) ? s1 : kAddrSpaceDevice;
+                const uint32_t sp = (s1 == s2) ? s1 : kAddrSpaceGeneric;
                 auto it = aspace_map.find(inst.result_val);
                 if (it == aspace_map.end() || it->second != sp) {
                     aspace_map[inst.result_val] = sp;
@@ -547,6 +579,11 @@ bool AirToNirConverter::fn_may_write_global_memory(const AirFunction &cur_fn,
             }
             const AirFunction &callee = mod.functions[cv->func_index];
             const std::string &cn = callee.name;
+            if (is_sincos(cn)) {
+                if (inst.operands.size() != 3 || !covered_write(inst.operands[2]))
+                    return true;
+                continue;
+            }
             if (cn.find("llvm.memcpy.") == 0 || cn.find("llvm.memmove.") == 0 || cn.find("llvm.memset.") == 0) {
                 if (inst.operands.size() < 2 || !covered_write(inst.operands[1])) {
                     return true;
@@ -584,9 +621,7 @@ bool AirToNirConverter::fn_may_write_global_memory(const AirFunction &cur_fn,
                 }
                 return true;
             }
-            if (cn.find("llvm.lifetime.") == 0 ||
-                cn.find("llvm.dbg.") == 0 ||
-                cn.find("llvm.invariant.") == 0 ||
+            if (is_memory_marker(cn) ||
                 cn == "llvm.assume" ||
                 cn.find("llvm.expect.") == 0 ||
                 cn.find("air.discard_fragment") == 0) {
@@ -717,9 +752,14 @@ bool AirToNirConverter::fn_param_may_be_written_or_escape(const AirFunction &cur
             }
             const AirFunction &callee = mod.functions[cv->func_index];
             const std::string &cn = callee.name;
+            if (is_sincos(cn)) {
+                if (inst.operands.size() != 3 || tracked.count(inst.operands[2]))
+                    return true;
+                continue;
+            }
             if (ordered_read && cn.starts_with("air.load.device_coherent."))
                 *ordered_read = true;
-            if (cn.find("llvm.lifetime.") == 0 || cn.find("llvm.dbg.") == 0 || cn.find("llvm.invariant.") == 0) {
+            if (is_memory_marker(cn)) {
                 continue;
             }
             if (cn.find("llvm.memcpy.") == 0 || cn.find("llvm.memmove.") == 0) {
@@ -1039,7 +1079,7 @@ void AirToNirConverter::analyze_hw_cbuf_fn(const AirFunction &cur_fn,
             }
             const AirValue *cv = get_value(mod, &cur_fn, inst.operands[0]);
             const std::string &cn = cv ? cv->name : "";
-            if (cn.find("llvm.lifetime.") == 0 || cn.find("llvm.dbg.") == 0 || cn.find("llvm.invariant.") == 0) {
+            if (is_memory_marker(cn)) {
                 continue;
             }
             if (cv && cv->kind == ValueKind::Function && cv->func_index < mod.functions.size()) {
@@ -1165,6 +1205,11 @@ void AirToNirConverter::analyze_hw_cbuf_args(const std::unordered_map<uint32_t, 
 }
 
 void AirToNirConverter::find_escaped_allocas() {
+    std::unordered_set<uint32_t> scratch_only;
+    for (const auto &[id, spill] : pointer_spills) {
+        scratch_only.insert(id);
+        alloca_paths[id] = AllocaPath {id, spill.type, false, {}};
+    }
     std::unordered_map<uint32_t, const glsl_type *> candidate_types;
     for (const auto &inst : fn.insts) {
         if (inst.op != InstOp::Alloca) {
@@ -1211,7 +1256,7 @@ void AirToNirConverter::find_escaped_allocas() {
         if (inst.op == InstOp::Call && !inst.operands.empty()) {
             const AirValue *cv = get_value(mod, &fn, inst.operands[0]);
             const std::string &cn = cv ? cv->name : "";
-            if (cn.find("llvm.lifetime.") == 0 || cn.find("llvm.dbg.") == 0 || cn.find("llvm.invariant.") == 0) {
+            if (is_memory_marker(cn)) {
                 is_noop_call = true;
             }
         }
@@ -1263,6 +1308,13 @@ void AirToNirConverter::find_escaped_allocas() {
                                 }
                                 if (!base.is_counted_array && base.cur_air_ty < mod.types.size()) {
                                     const AirType &ct = mod.types[base.cur_air_ty];
+                                    if (is_aggregate_type(mod, base.cur_air_ty) &&
+                                        mod.types[de].kind == TypeKind::Integer) {
+                                        scratch_only.insert(base.root_alloca);
+                                        alloca_paths[inst.result_val] = base;
+                                        changed = true;
+                                        continue;
+                                    }
                                     if ((ct.kind == TypeKind::Array ||
                                          (ct.kind == TypeKind::Vector && ct.num_elems <= 16)) &&
                                         ct.elem_type == de) {
@@ -1392,27 +1444,26 @@ void AirToNirConverter::find_escaped_allocas() {
                 if (!alloca_paths.count(inst.result_val)) {
                     escaped_allocas.insert(path.root_alloca);
                 }
-            } else if (inst.op == InstOp::Load && oi == 0) {
-                if (is_aggregate_type(mod, path.cur_air_ty)) {
-                    if (inst.type_id != path.cur_air_ty || count_agg_leaves(inst.type_id) > 32u) {
-                        escaped_allocas.insert(path.root_alloca);
-                    }
-                } else if (is_aggregate_type(mod, inst.type_id) ||
-                           scalar_bit_size(mod, inst.type_id) != scalar_bit_size(mod, path.cur_air_ty) ||
-                           value_num_components(mod, inst.type_id) != value_num_components(mod, path.cur_air_ty)) {
-                    escaped_allocas.insert(path.root_alloca);
-                }
-            } else if (inst.op == InstOp::Store && oi == 0) {
-                const AirValue *sv = (inst.operands.size() > 1) ? get_value(mod, &fn, inst.operands[1]) : nullptr;
-                if (!sv) {
+            } else if ((inst.op == InstOp::Load || inst.op == InstOp::Store) && oi == 0) {
+                const bool store = inst.op == InstOp::Store;
+                const auto *value =
+                    store && inst.operands.size() == 2 ? get_value(mod, &fn, inst.operands[1]) : nullptr;
+                const auto type = store ? (value ? value->type_id : kInvalidId) : inst.type_id;
+                if (type >= mod.types.size()) {
                     escaped_allocas.insert(path.root_alloca);
                 } else if (is_aggregate_type(mod, path.cur_air_ty)) {
-                    if (sv->type_id != path.cur_air_ty || count_agg_leaves(sv->type_id) > 32u) {
-                        escaped_allocas.insert(path.root_alloca);
+                    constexpr size_t kMaxPromotedLeaves = 32;
+                    if (type != path.cur_air_ty) {
+                        if (store && mod.type_size_bytes(type) <= mod.type_size_bytes(path.cur_air_ty))
+                            scratch_only.insert(path.root_alloca);
+                        else
+                            escaped_allocas.insert(path.root_alloca);
+                    } else if (agg_leaf_count(mod, type) > kMaxPromotedLeaves) {
+                        scratch_only.insert(path.root_alloca);
                     }
-                } else if (is_aggregate_type(mod, sv->type_id) ||
-                           scalar_bit_size(mod, sv->type_id) != scalar_bit_size(mod, path.cur_air_ty) ||
-                           value_num_components(mod, sv->type_id) != value_num_components(mod, path.cur_air_ty)) {
+                } else if (is_aggregate_type(mod, type) ||
+                           scalar_bit_size(mod, type) != scalar_bit_size(mod, path.cur_air_ty) ||
+                           value_num_components(mod, type) != value_num_components(mod, path.cur_air_ty)) {
                     escaped_allocas.insert(path.root_alloca);
                 }
             } else if (inst.op == InstOp::Cast && oi == 0 && alloca_paths.count(inst.result_val)) {
@@ -1425,25 +1476,48 @@ void AirToNirConverter::find_escaped_allocas() {
             } else if (inst.op == InstOp::Call && !inst.operands.empty()) {
                 const AirValue *cv = get_value(mod, &fn, inst.operands[0]);
                 const std::string &cn = cv ? cv->name : "";
-                if (cn.find("llvm.lifetime.") != 0 && cn.find("llvm.dbg.") != 0 && cn.find("llvm.invariant.") != 0) {
-                    escaped_allocas.insert(path.root_alloca);
+                if (is_memory_marker(cn))
+                    continue;
+                if (is_memory_copy_or_fill(cn) && (oi == 1 || oi == 2)) {
+                    if (memory_intrinsic_bytes(mod, fn, inst) <= mod.type_size_bytes(path.cur_air_ty))
+                        scratch_only.insert(path.root_alloca);
+                    else
+                        escaped_allocas.insert(path.root_alloca);
+                    continue;
                 }
+                // A helper taking the whole object needs a stable scratch address.
+                const auto target = resolve_module_call(cn);
+                if (opv == path.root_alloca &&
+                    !path.is_counted_array &&
+                    target.module == &mod &&
+                    target.function &&
+                    oi &&
+                    oi <= target.function->arg_vals.size())
+                    scratch_only.insert(opv);
+                else
+                    escaped_allocas.insert(path.root_alloca);
             } else {
                 escaped_allocas.insert(path.root_alloca);
             }
         }
     }
 
-    // Remove escaped roots and collect surviving promotable alloca variable types.
+    // Keep scratch paths separate from promotable dereferences.
+    for (auto id : scratch_only) {
+        if (auto it = alloca_paths.find(id); it == alloca_paths.end() || it->second.is_counted_array)
+            escaped_allocas.insert(id);
+    }
     for (auto it = alloca_paths.begin(); it != alloca_paths.end();) {
         if (escaped_allocas.count(it->second.root_alloca)) {
             it = alloca_paths.erase(it);
+        } else if (scratch_only.count(it->second.root_alloca)) {
+            scratch_paths.insert(alloca_paths.extract(it++));
         } else {
             ++it;
         }
     }
     for (const auto &kv : candidate_types) {
-        if (!escaped_allocas.count(kv.first)) {
+        if (!escaped_allocas.count(kv.first) && !scratch_only.count(kv.first)) {
             promotable_alloca_types[kv.first] = kv.second;
         }
     }
@@ -1660,22 +1734,23 @@ void AirToNirConverter::bind_stage_arguments(const AirInst &inst, AirToNirConver
     }
 }
 
+static bool is_pointer_type(const AirModule &mod, uint32_t type) {
+    return type < mod.types.size() &&
+           (mod.types[type].kind == TypeKind::Pointer || mod.types[type].kind == TypeKind::OpaquePointer);
+}
+
 bool AirToNirConverter::stage_call_result(const AirInst &inst, StageFields &fields) const {
     fields.reset();
     if (inst.result_val == kInvalidId)
         return true;
     if (inst.type_id >= mod.types.size())
         return false;
-    auto pointer = [&](uint32_t type) {
-        return type < mod.types.size() &&
-               (mod.types[type].kind == TypeKind::Pointer || mod.types[type].kind == TypeKind::OpaquePointer);
-    };
     if (is_aggregate_type(mod, inst.type_id)) {
         std::vector<uint32_t> leaves;
         flatten_agg_leaves(mod, inst.type_id, leaves);
-        if (std::none_of(leaves.begin(), leaves.end(), pointer))
+        if (std::none_of(leaves.begin(), leaves.end(), [&](uint32_t type) { return is_pointer_type(mod, type); }))
             return true;
-    } else if (!pointer(inst.type_id)) {
+    } else if (!is_pointer_type(mod, inst.type_id)) {
         return true;
     }
 
@@ -1960,6 +2035,486 @@ void AirToNirConverter::analyze_disjoint_buffers() {
     refl.requires_disjoint_buffers = true;
 }
 
+// Each call site has its own graph. Only edges between corresponding pointer leaves carry facts.
+struct PointerFlow {
+    struct Node {
+        PointerFact fact;
+        uint32_t cast_space = kInvalidId;
+        uint32_t loaded_space = kInvalidId;
+        std::vector<Node *> users;
+
+        bool merge(PointerFact incoming) {
+            const auto old = fact;
+            if (loaded_space != kInvalidId) {
+                // Resources referenced through an argument buffer have independent access permissions.
+                if (incoming.space == kInvalidId)
+                    return false;
+                const bool buffer = incoming.space == kAddrSpaceDevice || incoming.space == kAddrSpaceConstant;
+                incoming = PointerFact {buffer ? loaded_space : kAddrSpaceGeneric};
+            }
+            if (incoming.space != kInvalidId) {
+                // Device and constant pointers share a GPU address, but a cast cannot grant write access.
+                if (cast_space != kInvalidId && incoming.space != cast_space) {
+                    const auto global = [](uint32_t space) {
+                        return space == kAddrSpaceDevice || space == kAddrSpaceConstant;
+                    };
+                    incoming.declared_readonly |= incoming.space == kAddrSpaceConstant;
+                    incoming.space = global(incoming.space) && global(cast_space) ? cast_space : kAddrSpaceGeneric;
+                }
+                if (fact.space == kInvalidId)
+                    fact.space = incoming.space;
+                else if (fact.space != incoming.space)
+                    fact.space = kAddrSpaceGeneric;
+            }
+            fact.declared_readonly |= incoming.declared_readonly;
+            return old.space != fact.space || old.declared_readonly != fact.declared_readonly;
+        }
+    };
+
+    using Fields = std::vector<Node *>;
+    using Range = std::span<Node *const>;
+    using Values = std::unordered_map<uint32_t, Fields>;
+    static constexpr size_t kMaxNodes = 64u * 1024u;
+    std::deque<Node> nodes;
+    std::unordered_set<const AirFunction *> active;
+    bool exceeded = false;
+
+    bool allocate(Fields &out, size_t count) {
+        if (count > kMaxNodes - nodes.size()) {
+            exceeded = true;
+            return false;
+        }
+        out.resize(count);
+        for (auto &n : out)
+            n = &nodes.emplace_back();
+        return true;
+    }
+
+    static void link(Range dst, Range src) {
+        for (size_t i = 0; i < dst.size(); ++i) {
+            if (dst.size() == src.size())
+                src[i]->users.push_back(dst[i]);
+            else
+                dst[i]->fact.space = kAddrSpaceGeneric;
+        }
+    }
+
+    struct Frame {
+        PointerFlow &flow;
+        const AirToNirConverter &ctx;
+        Values values {};
+        Values slots {};
+        struct Leaf {
+            uint32_t space;
+            uint64_t offset;
+            uint64_t size;
+        };
+        std::unordered_map<uint32_t, std::vector<Leaf>> layouts {};
+
+        // A scalar array consumes no pointer slots, regardless of its length.
+        const std::vector<Leaf> &layout(uint32_t type, unsigned depth = 0) {
+            auto [it, added] = layouts.try_emplace(type);
+            auto &leaves = it->second;
+            if (!added || type >= ctx.mod.types.size())
+                return leaves;
+            const auto &t = ctx.mod.types[type];
+            if (depth > kMaxAggregateDepth) {
+                flow.exceeded = true;
+            } else if (is_pointer_type(ctx.mod, type)) {
+                leaves.push_back({t.addrspace, 0, ctx.mod.type_size_bytes(type)});
+            } else if (t.kind == TypeKind::Array) {
+                const auto &element = layout(t.elem_type, depth + 1);
+                if (!element.empty()) {
+                    if (t.num_elems > kMaxAggLeaves / element.size()) {
+                        flow.exceeded = true;
+                        return leaves;
+                    }
+                    const auto stride = ctx.mod.type_size_bytes(t.elem_type);
+                    for (uint64_t i = 0; i < t.num_elems; ++i)
+                        for (auto leaf : element)
+                            leaves.push_back({leaf.space, i * stride + leaf.offset, leaf.size});
+                }
+            } else if (t.kind == TypeKind::Struct) {
+                for (uint32_t i = 0; i < t.fields.size(); ++i) {
+                    const auto &part = layout(t.fields[i], depth + 1);
+                    if (&part == &leaves || part.size() > kMaxAggLeaves - leaves.size()) {
+                        flow.exceeded = true;
+                        break;
+                    }
+                    if (part.empty())
+                        continue;
+                    const auto offset = ctx.mod.struct_field_offset(type, i);
+                    for (auto leaf : part)
+                        leaves.push_back({leaf.space, offset + leaf.offset, leaf.size});
+                }
+            }
+            return leaves;
+        }
+
+        const Fields &fields(uint32_t id) {
+            auto [it, added] = values.try_emplace(id);
+            auto &out = it->second;
+            if (!added)
+                return out;
+            const auto *v = get_value(ctx.mod, &ctx.fn, id);
+            if (!v)
+                return out;
+            const auto &leaves = layout(v->type_id);
+            if (leaves.empty() || !flow.allocate(out, leaves.size()) || v->kind == ValueKind::Instruction)
+                return out;
+            const auto saved = ctx.aggregate_pointers.find(id);
+            for (size_t i = 0; i < out.size(); ++i) {
+                if (saved != ctx.aggregate_pointers.end() && i < saved->second.size())
+                    out[i]->fact = saved->second[i];
+                else
+                    out[i]->fact =
+                        PointerFact {is_aggregate_type(ctx.mod, v->type_id) ? leaves[i].space : ctx.get_ptr_space(id),
+                                     ctx.write_protected_ptrs.count(id) != 0};
+            }
+            return out;
+        }
+
+        bool step(uint32_t &type, size_t &first, uint32_t index) {
+            const auto &mod = ctx.mod;
+            if (type >= mod.types.size())
+                return false;
+            const auto &t = mod.types[type];
+            if (t.kind == TypeKind::Struct && index < t.fields.size()) {
+                for (size_t i = 0; i < index; ++i)
+                    first += layout(t.fields[i]).size();
+                type = t.fields[index];
+            } else if (t.kind == TypeKind::Array && index < t.num_elems) {
+                first += index * layout(t.elem_type).size();
+                type = t.elem_type;
+            } else {
+                return false;
+            }
+            return true;
+        }
+
+        Range slot(uint32_t id, bool write, uint64_t bytes = UINT64_MAX) {
+            if (!bytes)
+                return {};
+            const auto &paths = ctx.scratch_paths.count(id) ? ctx.scratch_paths : ctx.alloca_paths;
+            auto it_path = paths.find(id);
+            if (it_path == paths.end())
+                return {};
+            const auto &path = it_path->second;
+            const auto root = paths.find(path.root_alloca);
+            if (root == paths.end())
+                return {};
+            bool counted = root->second.is_counted_array;
+            uint32_t type = root->second.cur_air_ty;
+            const auto width = layout(type).size();
+            if (!width)
+                return {};
+            auto [it, added] = slots.try_emplace(path.root_alloca);
+            auto &all = it->second;
+            if (added) {
+                size_t n = 1;
+                if (counted) {
+                    const auto var = ctx.promotable_alloca_types.find(path.root_alloca);
+                    if (var == ctx.promotable_alloca_types.end())
+                        return {};
+                    n = glsl_get_length(var->second);
+                }
+                if (n > kMaxAggLeaves / width) {
+                    flow.exceeded = true;
+                    return {};
+                }
+                if (!flow.allocate(all, n * width))
+                    return {};
+                if (auto saved = ctx.pointer_spills.find(path.root_alloca); saved != ctx.pointer_spills.end()) {
+                    if (saved->second.fields.size() != all.size()) {
+                        link(all, {});
+                        return {};
+                    }
+                    for (size_t i = 0; i < all.size(); ++i)
+                        all[i]->fact = saved->second.fields[i];
+                }
+            }
+            if (all.empty())
+                return {};
+            size_t first = 0;
+            Range selected = all;
+            for (const auto &s : path.steps) {
+                if (selected.empty())
+                    return {};
+                if (s.kind == AirToNirConverter::AllocaStep::ArrayDyn) {
+                    if (write)
+                        link(selected, {});
+                    return {};
+                }
+                if (counted) {
+                    first = width * s.idx;
+                    counted = false;
+                } else if (!step(type, first, s.idx)) {
+                    if (write)
+                        link(selected, {});
+                    return {};
+                }
+                const size_t count = layout(type).size();
+                if (first > all.size() || count > all.size() - first) {
+                    if (write)
+                        link(selected, {});
+                    return {};
+                }
+                selected = Range(all).subspan(first, count);
+            }
+            if (counted)
+                selected = selected.first(width);
+            // The GEP selects the subobject, so a byte write starts at offset zero in its layout.
+            if (bytes != UINT64_MAX) {
+                const auto &leaves = layout(type);
+                for (size_t i = 0; i < selected.size(); ++i) {
+                    if (bytes <= leaves[i].offset)
+                        return selected.first(i);
+                    if (bytes - leaves[i].offset < leaves[i].size)
+                        return selected.first(i + 1);
+                }
+            }
+            return selected;
+        }
+
+        void aggregate(const AirInst &inst, Range out) {
+            const auto &args = inst.operands;
+            const auto *base = get_value(ctx.mod, &ctx.fn, args.front());
+            uint32_t type = base ? base->type_id : kInvalidId;
+            size_t first = 0;
+            for (uint32_t index : inst.indices) {
+                if (!step(type, first, index))
+                    return link(out, {});
+            }
+            const Range src = fields(args.front());
+            const size_t count = layout(type).size();
+            if (first > src.size() || count > src.size() - first)
+                return link(out, {});
+            if (inst.op == InstOp::ExtractVal)
+                return link(out, src.subspan(first, count));
+            if (src.size() != out.size())
+                return link(out, {});
+            if (!count)
+                return link(out, src);
+            link(out.first(first), src.first(first));
+            link(out.subspan(first, count), fields(args[1]));
+            link(out.subspan(first + count), src.subspan(first + count));
+        }
+    };
+
+    void call(Frame &frame, const AirInst &inst, const Fields *out) {
+        const auto &ctx = frame.ctx;
+        const auto &args = inst.operands;
+        const auto *callee = get_value(ctx.mod, &ctx.fn, args.front());
+        if (callee && is_memory_marker(callee->name))
+            return;
+        if (callee && is_memory_copy_or_fill(callee->name) && args.size() > 1) {
+            link(frame.slot(args[1], true, memory_intrinsic_bytes(ctx.mod, ctx.fn, inst)), {});
+            return;
+        }
+        const auto target = callee && callee->kind == ValueKind::Function ? ctx.resolve_module_call(callee->name)
+                                                                          : AirToNirConverter::InlineTarget {};
+        if (!target.function || active.count(target.function)) {
+            if (out)
+                link(*out, {});
+            for (size_t i = 1; i < args.size(); ++i)
+                if (ctx.scratch_paths.count(args[i]))
+                    link(frame.slot(args[i], true), {});
+            return;
+        }
+        AirToNirConverter sub(
+            *target.module, ctx.ep, *target.function, target.options, ctx.nir, ctx.b.impl, ctx.refl, ctx.err);
+        ctx.bind_stage_arguments(inst, sub);
+        Frame callee_frame {*this, sub};
+        for (size_t i = 0; i < sub.fn.arg_vals.size() && i + 1 < args.size(); ++i) {
+            const auto id = args[i + 1];
+            const auto param = sub.fn.arg_vals[i];
+            if (auto it = ctx.scratch_paths.find(id); it != ctx.scratch_paths.end()) {
+                auto slot = frame.slot(id, true);
+                if (!slot.empty()) {
+                    sub.pointer_spills.emplace(param, AirToNirConverter::PointerSpill {it->second.cur_air_ty, {}});
+                    callee_frame.slots[param].assign(slot.begin(), slot.end());
+                }
+            }
+            const auto &actual = frame.fields(id);
+            if (actual.empty())
+                continue;
+            auto &formal = callee_frame.values[param];
+            const uint32_t index = static_cast<uint32_t>(i + 1);
+            if (!ctx.mod.get_param_attr(inst.param_attr_id, index).is_readonly &&
+                !sub.mod.get_param_attr(sub.fn.param_attr_id, index).is_readonly) {
+                formal = actual;
+            } else if (allocate(formal, actual.size())) {
+                for (auto *leaf : formal)
+                    leaf->fact.declared_readonly = true;
+                link(formal, actual);
+            }
+        }
+        sub.find_escaped_allocas();
+        for (const auto &[param, slots] : callee_frame.slots)
+            if (!sub.scratch_paths.count(param))
+                link(slots, {});
+        connect(callee_frame, out);
+    }
+
+    void connect(Frame &frame, const Fields *result = nullptr) {
+        const auto &ctx = frame.ctx;
+        const auto &mod = ctx.mod;
+        const auto &fn = ctx.fn;
+        active.insert(&fn);
+        bool has_return = false;
+        for (const auto &inst : fn.insts) {
+            const auto &args = inst.operands;
+            if (exceeded)
+                return;
+            if (inst.op == InstOp::Store && args.size() == 2) {
+                const auto path = ctx.scratch_paths.find(args.front());
+                if (path != ctx.scratch_paths.end() && is_aggregate_type(mod, path->second.cur_air_ty)) {
+                    const auto *value = get_value(mod, &fn, args[1]);
+                    if (value && value->type_id != path->second.cur_air_ty) {
+                        link(frame.slot(args.front(), true, mod.type_size_bytes(value->type_id)), {});
+                        continue;
+                    }
+                }
+                const auto dst = frame.slot(args.front(), true);
+                if (!dst.empty())
+                    link(dst, frame.fields(args[1]));
+                continue;
+            }
+            if (result && inst.op == InstOp::Ret && !args.empty()) {
+                link(*result, frame.fields(args.front()));
+                has_return = true;
+            }
+            const bool has_fields = inst.result_val != kInvalidId &&
+                                    (is_pointer_type(mod, inst.type_id) || is_aggregate_type(mod, inst.type_id)) &&
+                                    !frame.fields(inst.result_val).empty();
+            if (inst.op == InstOp::Call && !args.empty()) {
+                if (has_fields || std::any_of(args.begin() + 1, args.end(), [&](uint32_t id) {
+                        return ctx.scratch_paths.count(id) != 0;
+                    }))
+                    call(frame, inst, has_fields ? &frame.fields(inst.result_val) : nullptr);
+                continue;
+            }
+            if (!has_fields)
+                continue;
+            const auto &out = frame.fields(inst.result_val);
+            const auto space = mod.types[inst.type_id].addrspace;
+            switch (inst.op) {
+            case InstOp::Load: {
+                if (ctx.alloca_paths.count(args.front()) || ctx.scratch_paths.count(args.front())) {
+                    link(out, frame.slot(args.front(), false));
+                    break;
+                }
+                const auto &address = frame.fields(args.front());
+                if (address.size() != 1) {
+                    link(out, {});
+                    break;
+                }
+                const auto &leaves = frame.layout(inst.type_id);
+                for (size_t i = 0; i < out.size(); ++i) {
+                    out[i]->loaded_space = leaves[i].space;
+                    address.front()->users.push_back(out[i]);
+                }
+                break;
+            }
+            case InstOp::Alloca:
+                out.front()->fact.space = kAddrSpacePrivate;
+                break;
+            case InstOp::Cast:
+                if (!is_pointer_type(mod, inst.type_id)) {
+                    link(out, {});
+                    break;
+                }
+                if (static_cast<CastKind>(inst.subop) == CastKind::IntToPtr) {
+                    out.front()->fact.space = space == kAddrSpacePrivate ? kAddrSpaceDevice : space;
+                    break;
+                }
+                if (static_cast<CastKind>(inst.subop) == CastKind::AddrSpaceCast &&
+                    space != kAddrSpacePrivate &&
+                    space != kAddrSpaceGeneric) {
+                    out.front()->cast_space = space;
+                }
+                [[fallthrough]];
+            case InstOp::Freeze:
+            case InstOp::Gep:
+                link(out, frame.fields(args.front()));
+                break;
+            case InstOp::Select:
+            case InstOp::Phi:
+                for (size_t i = inst.op == InstOp::Select ? 1u : 0u; i < args.size(); ++i)
+                    link(out, frame.fields(args[i]));
+                break;
+            case InstOp::InsertVal:
+            case InstOp::ExtractVal:
+                frame.aggregate(inst, out);
+                break;
+            default:
+                link(out, {});
+                break;
+            }
+        }
+        if (result && !has_return)
+            link(*result, {});
+        active.erase(&fn);
+    }
+
+    void solve(AirToNirConverter &ctx) {
+        Frame frame {*this, ctx};
+        connect(frame);
+        if (exceeded) {
+            ctx.fatal_status = NVAIR_ERR_UNSUPPORTED_IR;
+            ctx.err = "pointer provenance exceeds compiler limits";
+            return;
+        }
+        std::vector<Node *> pending;
+        for (auto &n : nodes)
+            if (n.fact.space != kInvalidId || n.fact.declared_readonly)
+                pending.push_back(&n);
+        auto drain = [&] {
+            while (!pending.empty()) {
+                auto *n = pending.back();
+                pending.pop_back();
+                for (auto *user : n->users)
+                    if (user->merge(n->fact))
+                        pending.push_back(user);
+            }
+        };
+        drain();
+        // A slot with no tracked writer must also invalidate any downstream merge.
+        for (auto &n : nodes) {
+            if (n.fact.space == kInvalidId) {
+                n.fact.space = kAddrSpaceGeneric;
+                pending.push_back(&n);
+            }
+        }
+        drain();
+        for (const auto &[id, slots] : frame.slots) {
+            if (auto path = ctx.scratch_paths.find(id); path != ctx.scratch_paths.end()) {
+                auto &spill = ctx.pointer_spills[id];
+                spill.type = path->second.cur_air_ty;
+                spill.fields.resize(slots.size());
+                for (size_t i = 0; i < slots.size(); ++i)
+                    spill.fields[i] = slots[i]->fact;
+            }
+        }
+        for (const auto &[id, fields] : frame.values) {
+            if (fields.empty())
+                continue;
+            const auto *v = get_value(ctx.mod, &ctx.fn, id);
+            if (is_aggregate_type(ctx.mod, v->type_id)) {
+                auto &facts = ctx.aggregate_pointers[id];
+                facts.resize(fields.size());
+                for (size_t i = 0; i < fields.size(); ++i)
+                    facts[i] = fields[i]->fact;
+            } else {
+                const auto &fact = fields.front()->fact;
+                ctx.ptr_addrspace[id] = fact.space;
+                if (fact.declared_readonly)
+                    ctx.write_protected_ptrs.insert(id);
+            }
+        }
+    }
+};
+
 void AirToNirConverter::propagate_pointer_provenance() {
     def_inst_map.clear();
     def_inst_map.reserve(fn.insts.size());
@@ -1970,9 +2525,11 @@ void AirToNirConverter::propagate_pointer_provenance() {
     }
     if (!is_inlined && ep.stage == NVAIR_STAGE_COMPUTE)
         analyze_disjoint_buffers();
+    PointerFlow {}.solve(*this);
+    if (fatal_status != NVAIR_OK)
+        return;
     for (const auto &inst : fn.insts) {
         if (inst.op == InstOp::Alloca) {
-            ptr_addrspace[inst.result_val] = kAddrSpacePrivate;
             if (!promotable_alloca_types.count(inst.result_val)) {
                 const uint64_t raw_align = std::max<uint64_t>(
                     {4ULL, mod.type_align_bytes(inst.explicit_type_id), static_cast<uint64_t>(inst.align)});
@@ -1993,12 +2550,6 @@ void AirToNirConverter::propagate_pointer_provenance() {
         bool changed = false;
         for (const auto &inst : fn.insts) {
             if (inst.op == InstOp::Gep && !inst.operands.empty()) {
-                const uint32_t sp = get_ptr_space(inst.operands[0]);
-                auto spit = ptr_addrspace.find(inst.result_val);
-                if (spit == ptr_addrspace.end() || spit->second != sp) {
-                    ptr_addrspace[inst.result_val] = sp;
-                    changed = true;
-                }
                 if (readonly_ptrs.count(inst.operands[0]) && readonly_ptrs.insert(inst.result_val).second) {
                     changed = true;
                 }
@@ -2036,19 +2587,6 @@ void AirToNirConverter::propagate_pointer_provenance() {
                         static_cast<CastKind>(inst.subop) == CastKind::IntToPtr)) {
                 const auto ck = static_cast<CastKind>(inst.subop);
                 if (ck == CastKind::IntToPtr) {
-                    uint32_t sp = kAddrSpaceDevice;
-                    if (inst.type_id < mod.types.size()) {
-                        const AirType &dt = mod.types[inst.type_id];
-                        if ((dt.kind == TypeKind::Pointer || dt.kind == TypeKind::OpaquePointer) &&
-                            dt.addrspace != 0u) {
-                            sp = dt.addrspace;
-                        }
-                    }
-                    auto spit = ptr_addrspace.find(inst.result_val);
-                    if (spit == ptr_addrspace.end() || spit->second != sp) {
-                        ptr_addrspace[inst.result_val] = sp;
-                        changed = true;
-                    }
                     const uint32_t ka = compute_int_align(inst.operands[0]);
                     if (ka > 0u) {
                         auto kait = ptr_known_align.find(inst.result_val);
@@ -2065,18 +2603,6 @@ void AirToNirConverter::propagate_pointer_provenance() {
                         }
                     }
                     continue;
-                }
-                uint32_t sp = get_ptr_space(inst.operands[0]);
-                if (ck == CastKind::AddrSpaceCast && inst.type_id < mod.types.size()) {
-                    const AirType &dt = mod.types[inst.type_id];
-                    if ((dt.kind == TypeKind::Pointer || dt.kind == TypeKind::OpaquePointer) && dt.addrspace != 0u) {
-                        sp = dt.addrspace;
-                    }
-                }
-                auto spit = ptr_addrspace.find(inst.result_val);
-                if (spit == ptr_addrspace.end() || spit->second != sp) {
-                    ptr_addrspace[inst.result_val] = sp;
-                    changed = true;
                 }
                 if (readonly_ptrs.count(inst.operands[0]) && readonly_ptrs.insert(inst.result_val).second) {
                     changed = true;
@@ -2107,32 +2633,10 @@ void AirToNirConverter::propagate_pointer_provenance() {
                         changed = true;
                     }
                 }
+            } else if (inst.op == InstOp::Freeze && !inst.operands.empty()) {
+                if (readonly_ptrs.count(inst.operands[0]))
+                    changed |= readonly_ptrs.insert(inst.result_val).second;
             } else if (inst.op == InstOp::Select && inst.operands.size() >= 3) {
-                auto is_null_or_undef = [&](uint32_t vid) -> bool {
-                    const AirValue *ov = get_value(mod, &fn, vid);
-                    return ov && (ov->kind == ValueKind::ConstNull || ov->kind == ValueKind::ConstUndef);
-                };
-                const bool n1 = is_null_or_undef(inst.operands[1]);
-                const bool n2 = is_null_or_undef(inst.operands[2]);
-                const bool h1 = !n1 && ptr_addrspace.count(inst.operands[1]) > 0;
-                const bool h2 = !n2 && ptr_addrspace.count(inst.operands[2]) > 0;
-                if (h1 || h2) {
-                    uint32_t sp = kAddrSpaceDevice;
-                    if (h1 && !h2) {
-                        sp = ptr_addrspace[inst.operands[1]];
-                    } else if (h2 && !h1) {
-                        sp = ptr_addrspace[inst.operands[2]];
-                    } else {
-                        const uint32_t s1 = ptr_addrspace[inst.operands[1]];
-                        const uint32_t s2 = ptr_addrspace[inst.operands[2]];
-                        sp = (s1 == s2) ? s1 : kAddrSpaceDevice;
-                    }
-                    auto spit = ptr_addrspace.find(inst.result_val);
-                    if (spit == ptr_addrspace.end() || spit->second != sp) {
-                        ptr_addrspace[inst.result_val] = sp;
-                        changed = true;
-                    }
-                }
                 if ((readonly_ptrs.count(inst.operands[1]) || readonly_ptrs.count(inst.operands[2])) &&
                     readonly_ptrs.insert(inst.result_val).second) {
                     changed = true;
@@ -2168,25 +2672,11 @@ void AirToNirConverter::propagate_pointer_provenance() {
                 bool any_ro = false;
                 bool all_ka = true;
                 bool all_hc = true;
-                bool has_phi_sp = false;
-                uint32_t phi_sp = kAddrSpaceDevice;
                 uint32_t phi_ka = 16u;
                 uint32_t phi_ma = 16u;
                 HwCbufPtr phi_hc {};
                 for (size_t oi = 0; oi < inst.operands.size(); ++oi) {
                     const uint32_t opv = inst.operands[oi];
-                    const AirValue *ov = get_value(mod, &fn, opv);
-                    const bool is_null_op =
-                        ov && (ov->kind == ValueKind::ConstNull || ov->kind == ValueKind::ConstUndef);
-                    auto pit = ptr_addrspace.find(opv);
-                    if (!is_null_op && pit != ptr_addrspace.end()) {
-                        if (!has_phi_sp) {
-                            phi_sp = pit->second;
-                            has_phi_sp = true;
-                        } else if (phi_sp != pit->second) {
-                            phi_sp = kAddrSpaceDevice;
-                        }
-                    }
                     if (readonly_ptrs.count(opv)) {
                         any_ro = true;
                     }
@@ -2205,13 +2695,6 @@ void AirToNirConverter::propagate_pointer_provenance() {
                         phi_ka = std::min(phi_ka, oka);
                     }
                     phi_ma = std::min(phi_ma, get_ptr_max_align(opv));
-                }
-                if (has_phi_sp) {
-                    auto spit = ptr_addrspace.find(inst.result_val);
-                    if (spit == ptr_addrspace.end() || spit->second != phi_sp) {
-                        ptr_addrspace[inst.result_val] = phi_sp;
-                        changed = true;
-                    }
                 }
                 if (any_ro && readonly_ptrs.insert(inst.result_val).second) {
                     changed = true;
@@ -2247,7 +2730,7 @@ void AirToNirConverter::propagate_pointer_provenance() {
             if (!readonly_ptrs.count(inst.result_val)) {
                 continue;
             }
-            if ((inst.op == InstOp::Gep || inst.op == InstOp::Cast) &&
+            if ((inst.op == InstOp::Gep || inst.op == InstOp::Cast || inst.op == InstOp::Freeze) &&
                 !inst.operands.empty() &&
                 !readonly_ptrs.count(inst.operands[0])) {
                 readonly_ptrs.erase(inst.result_val);
@@ -2288,8 +2771,9 @@ void AirToNirConverter::propagate_pointer_provenance() {
                 if (cv->name.find(".cmpxchg.") != std::string::npos && inst.operands.size() >= 3) {
                     written_worklist.push_back(inst.operands[2]);
                 }
-            } else if (cv &&
-                       (cv->name.find("air.store.") == 0 || cv->name.find("air.simdgroup_matrix_8x8_store") == 0)) {
+            } else if (cv && (is_sincos(cv->name) ||
+                              cv->name.find("air.store.") == 0 ||
+                              cv->name.find("air.simdgroup_matrix_8x8_store") == 0)) {
                 if (inst.operands.size() >= 3) {
                     written_worklist.push_back(inst.operands[2]);
                 }
@@ -2330,7 +2814,7 @@ void AirToNirConverter::propagate_pointer_provenance() {
             continue;
         }
         const AirInst *di = dit->second;
-        if ((di->op == InstOp::Gep || di->op == InstOp::Cast) && !di->operands.empty()) {
+        if ((di->op == InstOp::Gep || di->op == InstOp::Cast || di->op == InstOp::Freeze) && !di->operands.empty()) {
             written_worklist.push_back(di->operands[0]);
         } else if (di->op == InstOp::Select && di->operands.size() >= 3) {
             written_worklist.push_back(di->operands[1]);
@@ -2345,7 +2829,7 @@ void AirToNirConverter::propagate_pointer_provenance() {
         for (int pass = 0; pass < 32; ++pass) {
             bool changed = false;
             for (const auto &inst : fn.insts) {
-                if ((inst.op == InstOp::Gep || inst.op == InstOp::Cast) &&
+                if ((inst.op == InstOp::Gep || inst.op == InstOp::Cast || inst.op == InstOp::Freeze) &&
                     !inst.operands.empty() &&
                     !readonly_ptrs.count(inst.operands[0])) {
                     if (readonly_ptrs.erase(inst.result_val) > 0) {

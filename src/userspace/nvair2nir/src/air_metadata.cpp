@@ -450,6 +450,7 @@ static bool parse_arg_tuple(const AirModule &mod, const AirMetadata &tup, AirArg
                 ++i;
             }
         } else if (tag == "air.read") {
+            desc.declared_read = true;
             desc.access = NVAIR_ACCESS_READ;
         } else if (tag == "air.write") {
             desc.access = NVAIR_ACCESS_WRITE;
@@ -860,18 +861,18 @@ static NVAirStatus parse_stage_entries(const AirModule &mod,
                 std::string domain, key;
                 uint64_t points = 0;
                 if (stage != NVAIR_STAGE_VERTEX ||
-                    ep.patch_points ||
+                    ep.patch_enabled ||
                     extra->operands.size() != 4 ||
                     !md_as_string(mod, extra->operands[1], domain) ||
                     (domain != "quad" && domain != "triangle") ||
                     !md_as_string(mod, extra->operands[2], key) ||
                     key != "air.patch_control_point" ||
                     !md_as_u64(mod, extra->operands[3], points) ||
-                    !points ||
                     points > NVAIR_MAX_PATCH_POINTS) {
                     out_err = "Invalid AIR patch declaration";
                     return NVAIR_ERR_UNSUPPORTED_IR;
                 }
+                ep.patch_enabled = true;
                 ep.patch_quad = domain == "quad";
                 ep.patch_points = static_cast<uint8_t>(points);
             } else if (stage == NVAIR_STAGE_OBJECT && tag == "air.max_mesh_work_groups") {

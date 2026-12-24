@@ -413,9 +413,10 @@ nir_def *AirToNirConverter::fetch_attribute(const AirArgDesc &field, uint32_t ty
 
 void AirToNirConverter::populate_entry_args() {
     refl.stage = ep.stage;
+    refl.patch_enabled = ep.patch_enabled;
     refl.patch_points = ep.patch_points;
     refl.patch_quad = ep.patch_quad;
-    if (ep.patch_points) {
+    if (ep.patch_enabled) {
         auto *ids = nir_variable_create(nir, nir_var_shader_in, glsl_uvec2_type(), "patch_ids");
         ids->data.location = VARYING_SLOT_PATCH0;
         ids->data.patch = true;
@@ -510,6 +511,9 @@ void AirToNirConverter::populate_entry_args() {
             err = "AIR reflection capacity exceeded";
             return;
         }
+        const AirParamAttr pa = mod.get_param_attr(fn.param_attr_id, i + 1u);
+        if (pa.is_readonly || (ad && ad->declared_read))
+            write_protected_ptrs.insert(vid);
         nir_def *arg_def = nullptr;
         switch (sem) {
         case ArgSemantic::Buffer:
@@ -527,7 +531,6 @@ void AirToNirConverter::populate_entry_args() {
             if (hw_cbuf_ptrs.count(vid)) {
                 ptr_known_align[vid] = 16u;
             }
-            const AirParamAttr pa = mod.get_param_attr(fn.param_attr_id, i + 1u);
             if (pa.align > 0u) {
                 const uint32_t clamped = std::min<uint32_t>(pa.align, 16u);
                 ptr_known_align[vid] = std::max(ptr_known_align[vid], clamped);
@@ -1411,6 +1414,7 @@ bool AirToNirConverter::lower_graphics_call(const AirInst &inst, const std::stri
 
     if (cname.ends_with(".MTL_CONTROL_POINT_FN")) {
         if (!patch_ids ||
+            !ep.patch_points ||
             !opts ||
             !opts->stage_input ||
             inst.operands.size() != 3 ||

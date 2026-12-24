@@ -8,7 +8,7 @@
 #ifndef NVAIR2NIR_NVAIR2NIR_H
 #define NVAIR2NIR_NVAIR2NIR_H
 
-#define NVAIR_CODEGEN_REVISION 100u
+#define NVAIR_CODEGEN_REVISION 104u
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -517,6 +517,7 @@ typedef struct NVAirObjectStorage {
 typedef struct NVAirReflection {
     NVAirStage stage;
     uint8_t patch_points;
+    bool patch_enabled;
     bool patch_quad;
     uint16_t air_version[3];
     uint16_t metal_version[3];

@@ -51,7 +51,7 @@ void AirToNirConverter::emit_phi_edge_copies(uint32_t from_bb, uint32_t to_bb) {
                 }
                 if (!c.src_agg.meta.empty()) {
                     auto &meta = cross_agg_meta[c.phi_val];
-                    meta = c.src_agg.meta;
+                    merge_aggregate_meta(meta, c.src_agg.meta);
                     // A single incoming edge cannot prove the binding of an opaque phi field.
                     if (auto inputs = stage_aggregate_fields.find(c.phi_val); inputs != stage_aggregate_fields.end()) {
                         for (size_t i = 0; i < meta.size() && i < kMaxAggLeaves; ++i)

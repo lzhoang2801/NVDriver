@@ -162,7 +162,7 @@ void flatten_agg_leaves(const AirModule &mod,
     if (out_tys.size() >= kMaxAggLeaves) {
         return;
     }
-    if (depth > 16 || ty_id >= mod.types.size()) {
+    if (depth > kMaxAggregateDepth || ty_id >= mod.types.size()) {
         out_tys.push_back(ty_id);
         if (out_offs) {
             out_offs->push_back(base_off);
@@ -193,7 +193,8 @@ void flatten_agg_leaves(const AirModule &mod,
 }
 
 size_t agg_leaf_count(const AirModule &mod, uint32_t ty_id, int depth) {
-    if (depth > 16 || ty_id >= mod.types.size()) {
+    constexpr size_t overflow = kMaxAggLeaves + 1u;
+    if (depth > kMaxAggregateDepth || ty_id >= mod.types.size()) {
         return 1u;
     }
     const AirType &t = mod.types[ty_id];
@@ -201,17 +202,17 @@ size_t agg_leaf_count(const AirModule &mod, uint32_t ty_id, int depth) {
         size_t total = 0u;
         for (uint32_t fty : t.fields) {
             total += agg_leaf_count(mod, fty, depth + 1);
-            if (total >= kMaxAggLeaves) {
-                return kMaxAggLeaves;
+            if (total >= overflow) {
+                return overflow;
             }
         }
         return total;
     }
     if (t.kind == TypeKind::Array) {
-        const uint64_t n = std::min<uint64_t>(t.num_elems, kMaxAggLeaves);
+        const uint64_t n = std::min<uint64_t>(t.num_elems, overflow);
         const size_t ec = agg_leaf_count(mod, t.elem_type, depth + 1);
         const size_t total = static_cast<size_t>(n) * ec;
-        return total > kMaxAggLeaves ? kMaxAggLeaves : total;
+        return total > overflow ? overflow : total;
     }
     return 1u;
 }
@@ -850,17 +851,17 @@ void AirToNirConverter::emit_mem_copy_loop(uint32_t dst_aspace,
             nir_push_if(&b, nir_uge_imm(&b, off32, main_bytes));
             nir_jump(&b, nir_jump_break);
             nir_pop_if(&b, nullptr);
-            nir_def *sa = nir_iadd(&b, src_base, src_is_32 ? off32 : nir_u2u64(&b, off32));
+            nir_def *sa = src_base ? nir_iadd(&b, src_base, src_is_32 ? off32 : nir_u2u64(&b, off32)) : nullptr;
             nir_def *da = nir_iadd(&b, dst_base, dst_is_32 ? off32 : nir_u2u64(&b, off32));
-            do_store(do_load(sa, bits, step), da, step);
+            do_store(sa ? do_load(sa, bits, step) : nir_imm_intN_t(&b, 0, bits), da, step);
             nir_store_var(&b, iv, nir_iadd_imm(&b, off32, static_cast<int64_t>(step)), 1);
         }
         nir_pop_loop(&b, nullptr);
     }
     for (uint32_t rem = main_bytes; rem < total_bytes; ++rem) {
-        nir_def *sa = nir_iadd_imm(&b, src_base, static_cast<int64_t>(rem));
+        nir_def *sa = src_base ? nir_iadd_imm(&b, src_base, static_cast<int64_t>(rem)) : nullptr;
         nir_def *da = nir_iadd_imm(&b, dst_base, static_cast<int64_t>(rem));
-        do_store(do_load(sa, 8u, 1u), da, 1u);
+        do_store(sa ? do_load(sa, 8u, 1u) : nir_imm_intN_t(&b, 0, 8u), da, 1u);
     }
 }
 
@@ -1412,6 +1413,16 @@ uint32_t AirToNirConverter::get_ptr_space(uint32_t vid) const {
     return v->addrspace;
 }
 
+bool AirToNirConverter::check_memory_access(uint32_t vid, bool write) {
+    const uint32_t space = get_ptr_space(vid);
+    if (space == kAddrSpaceGeneric || (write && (space == kAddrSpaceConstant || write_protected_ptrs.count(vid)))) {
+        fatal_status = NVAIR_ERR_UNSUPPORTED_IR;
+        err = write ? "store to unresolved or read-only pointer" : "load from unresolved pointer";
+        return false;
+    }
+    return true;
+}
+
 SharedRange AirToNirConverter::shared_global(uint32_t gid) {
     if (auto it = shared_globals.find(gid); it != shared_globals.end())
         return it->second;
@@ -1584,11 +1595,6 @@ AggLeafMeta AirToNirConverter::capture_leaf_meta(uint32_t vid) {
     AggLeafMeta m;
     if (get_ptr_space(vid) == kAddrSpaceThreadgroup)
         m.shared = shared_range(vid);
-    auto asit = ptr_addrspace.find(vid);
-    if (asit != ptr_addrspace.end()) {
-        m.addrspace = asit->second;
-        m.has_addrspace = true;
-    }
     auto alit = ptr_known_align.find(vid);
     if (alit != ptr_known_align.end()) {
         m.known_align = alit->second;
@@ -1617,7 +1623,7 @@ void AirToNirConverter::materialize_const_agg(const AirValue *v, uint32_t ty_id,
     if (out.fields.size() >= kMaxAggLeaves) {
         return;
     }
-    if (depth > 16 || ty_id >= mod.types.size()) {
+    if (depth > kMaxAggregateDepth || ty_id >= mod.types.size()) {
         out.fields.push_back(make_zero_def(&b, mod, ty_id));
         out.meta.emplace_back();
         return;
@@ -1678,7 +1684,45 @@ void AirToNirConverter::materialize_const_agg(const AirValue *v, uint32_t ty_id,
     out.meta.emplace_back();
 }
 
+AirToNirConverter::OversizedAggSlot AirToNirConverter::allocate_scratch_agg(uint32_t type) {
+    const uint64_t bytes = mod.type_size_bytes(type);
+    constexpr uint64_t align = alignof(uint32_t);
+    const auto offset = (uint64_t {scratch_cursor} + align - 1u) & ~(align - 1u);
+    if (bytes > UINT32_MAX || offset + std::max(bytes, align) > UINT32_MAX) {
+        fatal_status = NVAIR_ERR_UNSUPPORTED_IR;
+        err = "aggregate exceeds scratch address space";
+        return {};
+    }
+    const auto size = static_cast<uint32_t>(bytes);
+    return {alloc_scratch_temp(size, align), size, type};
+}
+
+AggValue AirToNirConverter::load_scratch_agg(uint32_t type, uint32_t offset) {
+    if (agg_leaf_count(mod, type) > kMaxAggLeaves) {
+        fatal_status = NVAIR_ERR_UNSUPPORTED_IR;
+        err = "aggregate exceeds the dense SSA limit";
+        return {};
+    }
+    std::vector<uint32_t> types;
+    std::vector<uint64_t> offsets;
+    flatten_agg_leaves(mod, type, types, &offsets);
+    AggValue result;
+    result.fields.reserve(types.size());
+    result.meta.resize(types.size());
+    for (size_t i = 0; i < types.size(); ++i) {
+        const auto address = offset + static_cast<uint32_t>(offsets[i]);
+        result.fields.push_back(emit_load_scratch(&b,
+                                                  value_num_components(mod, types[i]),
+                                                  scalar_bit_size(mod, types[i]),
+                                                  nir_imm_int(&b, static_cast<int>(address)),
+                                                  align_for_byte_offset(4u, address)));
+    }
+    return result;
+}
+
 AggValue AirToNirConverter::get_agg_val(uint32_t vid) {
+    if (auto it = oversized_agg_slots.find(vid); it != oversized_agg_slots.end())
+        return load_scratch_agg(it->second.type_id, it->second.scratch_off);
     auto it = agg_map.find(vid);
     if (it != agg_map.end()) {
         return it->second;
@@ -2096,7 +2140,6 @@ nir_def *AirToNirConverter::end_shared(nir_if *guard, nir_def *value) {
 nir_def *AirToNirConverter::lower_gep(const AirInst &inst) {
     const uint32_t base_vid = inst.operands[0];
     const uint32_t aspace = get_ptr_space(base_vid);
-    ptr_addrspace[inst.result_val] = aspace;
     auto smit = scratch_ptr_mask.find(base_vid);
     const uint64_t smask = (smit != scratch_ptr_mask.end()) ? smit->second : 0ULL;
     bool gep_has_dynamic_idx = false;
@@ -2518,9 +2561,7 @@ void AirToNirConverter::lower_instruction(const AirInst &inst) {
     case InstOp::Br:
     case InstOp::Switch:
     case InstOp::Unreachable:
-        break;
     case InstOp::Phi:
-        // PHI values are pre-populated into cross_vars by predecessor edge copies.
         break;
     case InstOp::BinOp: {
         const auto bk = static_cast<BinOpKind>(inst.subop);
@@ -2554,26 +2595,16 @@ void AirToNirConverter::lower_instruction(const AirInst &inst) {
     }
     case InstOp::Cast: {
         if (alloca_paths.count(inst.result_val)) {
-            ptr_addrspace[inst.result_val] = kAddrSpacePrivate;
             bind_val(inst.result_val, nir_imm_int(&b, 0));
             break;
         }
         const uint32_t src_vid = inst.operands[0];
         if (lifetime_only_casts.count(inst.result_val)) {
-            ptr_addrspace[inst.result_val] = get_ptr_space(src_vid);
             bind_val(inst.result_val, nir_imm_int(&b, 0));
             break;
         }
         const auto ck = static_cast<CastKind>(inst.subop);
         if (ck == CastKind::BitCast || ck == CastKind::AddrSpaceCast) {
-            uint32_t sp = get_ptr_space(src_vid);
-            if (ck == CastKind::AddrSpaceCast && inst.type_id < mod.types.size()) {
-                const AirType &dt = mod.types[inst.type_id];
-                if ((dt.kind == TypeKind::Pointer || dt.kind == TypeKind::OpaquePointer) && dt.addrspace != 0u) {
-                    sp = dt.addrspace;
-                }
-            }
-            ptr_addrspace[inst.result_val] = sp;
             const uint32_t ka = get_known_ptr_align(src_vid);
             if (ka > 0u) {
                 ptr_known_align[inst.result_val] = ka;
@@ -2598,14 +2629,6 @@ void AirToNirConverter::lower_instruction(const AirInst &inst) {
                 hw_cbuf_ptrs[inst.result_val] = hcit->second;
             }
         } else if (ck == CastKind::IntToPtr) {
-            uint32_t dst_as = kAddrSpaceDevice;
-            if (inst.type_id < mod.types.size()) {
-                const AirType &dt = mod.types[inst.type_id];
-                if ((dt.kind == TypeKind::Pointer || dt.kind == TypeKind::OpaquePointer) && dt.addrspace != 0u) {
-                    dst_as = dt.addrspace;
-                }
-            }
-            ptr_addrspace[inst.result_val] = dst_as;
             const uint32_t ka = compute_int_align(src_vid);
             if (ka > 0u) {
                 ptr_known_align[inst.result_val] = ka;
@@ -2630,7 +2653,6 @@ void AirToNirConverter::lower_instruction(const AirInst &inst) {
             break;
         }
         if (alloca_paths.count(inst.result_val)) {
-            ptr_addrspace[inst.result_val] = kAddrSpacePrivate;
             bind_val(inst.result_val, nir_imm_int(&b, 0));
             break;
         }
@@ -2676,6 +2698,29 @@ void AirToNirConverter::lower_instruction(const AirInst &inst) {
             }
         }
         if (is_aggregate_type(mod, inst.type_id)) {
+            auto lhs = oversized_agg_slots.find(inst.operands[1]);
+            auto rhs = oversized_agg_slots.find(inst.operands[2]);
+            if (lhs != oversized_agg_slots.end() && rhs != oversized_agg_slots.end()) {
+                const auto slot = allocate_scratch_agg(inst.type_id);
+                if (fatal_status != NVAIR_OK)
+                    return;
+                auto *src = nir_bcsel(&b,
+                                      cond,
+                                      nir_imm_int(&b, static_cast<int>(lhs->second.scratch_off)),
+                                      nir_imm_int(&b, static_cast<int>(rhs->second.scratch_off)));
+                emit_mem_copy_loop(kAddrSpacePrivate,
+                                   nir_imm_int(&b, static_cast<int>(slot.scratch_off)),
+                                   4u,
+                                   kAddrSpacePrivate,
+                                   src,
+                                   4u,
+                                   false,
+                                   false,
+                                   0u,
+                                   slot.byte_size);
+                oversized_agg_slots[inst.result_val] = slot;
+                break;
+            }
             AggValue tav = get_agg_val(inst.operands[1]);
             AggValue fav = get_agg_val(inst.operands[2]);
             std::vector<uint32_t> leaf_tys;
@@ -2814,7 +2859,6 @@ void AirToNirConverter::lower_instruction(const AirInst &inst) {
         break;
     }
     case InstOp::Alloca: {
-        ptr_addrspace[inst.result_val] = kAddrSpacePrivate;
         const uint32_t elem_ty = inst.explicit_type_id;
         uint64_t count = 1;
         if (!inst.operands.empty()) {
@@ -2881,6 +2925,8 @@ void AirToNirConverter::lower_instruction(const AirInst &inst) {
             bind_val(inst.result_val, value);
             break;
         }
+        if (!check_memory_access(ptr_vid, false))
+            return;
         if (is_aggregate_type(mod, inst.type_id)) {
             if (is_atomic_ld) {
                 fatal_status = NVAIR_ERR_UNSUPPORTED_IR;
@@ -2914,10 +2960,11 @@ void AirToNirConverter::lower_instruction(const AirInst &inst) {
                     ? shared_condition(ptr_vid, base, nir_imm_int64(&b, mod.type_size_bytes(inst.type_id)), true)
                     : nullptr;
             if (agg_leaf_count(mod, inst.type_id) >= kMaxAggLeaves) {
-                const uint32_t sz = static_cast<uint32_t>(mod.type_size_bytes(inst.type_id));
-                const uint32_t soff = alloc_scratch_temp(sz, 4u);
+                const auto slot = allocate_scratch_agg(inst.type_id);
+                if (fatal_status != NVAIR_OK)
+                    return;
                 emit_mem_copy_loop(kAddrSpacePrivate,
-                                   nir_imm_int(&b, static_cast<int>(soff)),
+                                   nir_imm_int(&b, static_cast<int>(slot.scratch_off)),
                                    4u,
                                    aspace,
                                    base,
@@ -2925,11 +2972,11 @@ void AirToNirConverter::lower_instruction(const AirInst &inst) {
                                    is_ro,
                                    is_hw_cbuf,
                                    is_hw_cbuf ? hcit->second.bank : 0u,
-                                   sz,
+                                   slot.byte_size,
                                    is_vol,
                                    false,
                                    readable);
-                oversized_agg_slots[inst.result_val] = OversizedAggSlot {soff, sz, inst.type_id};
+                oversized_agg_slots[inst.result_val] = slot;
                 break;
             }
             auto *guard = readable ? nir_push_if(&b, readable) : nullptr;
@@ -3071,6 +3118,8 @@ void AirToNirConverter::lower_instruction(const AirInst &inst) {
         if (stage_in_vars.count(inst.operands[1]))
             break;
         const uint32_t ptr_vid = inst.operands[0];
+        if (!check_memory_access(ptr_vid, true))
+            return;
         const bool is_vol = inst.is_volatile;
         const bool is_atomic_st = (inst.atomic_ordering != 0u);
         if (scratch_ptr_mask.count(inst.operands[1])) {
@@ -3171,21 +3220,7 @@ void AirToNirConverter::lower_instruction(const AirInst &inst) {
                     oversized_agg_slots[inst.result_val] =
                         OversizedAggSlot {soff, static_cast<uint32_t>(mod.type_size_bytes(inst.type_id)), inst.type_id};
                 } else {
-                    std::vector<uint32_t> ltys;
-                    std::vector<uint64_t> loffs;
-                    flatten_agg_leaves(mod, inst.type_id, ltys, &loffs);
-                    AggValue sub_av;
-                    sub_av.fields.reserve(ltys.size());
-                    sub_av.meta.resize(ltys.size());
-                    for (size_t i = 0; i < ltys.size(); ++i) {
-                        const uint32_t eo = soff + static_cast<uint32_t>(loffs[i]);
-                        sub_av.fields.push_back(emit_load_scratch(&b,
-                                                                  value_num_components(mod, ltys[i]),
-                                                                  scalar_bit_size(mod, ltys[i]),
-                                                                  nir_imm_int(&b, static_cast<int>(eo)),
-                                                                  align_for_byte_offset(4u, eo)));
-                    }
-                    bind_agg(inst.result_val, sub_av);
+                    bind_agg(inst.result_val, load_scratch_agg(inst.type_id, soff));
                 }
             } else {
                 bind_val(inst.result_val,
@@ -3222,19 +3257,33 @@ void AirToNirConverter::lower_instruction(const AirInst &inst) {
         break;
     }
     case InstOp::InsertVal: {
-        auto oit = oversized_agg_slots.find(inst.operands[0]);
-        if (oit != oversized_agg_slots.end()) {
-            const uint32_t dst_off = alloc_scratch_temp(oit->second.byte_size, 4u);
-            emit_mem_copy_loop(kAddrSpacePrivate,
-                               nir_imm_int(&b, static_cast<int>(dst_off)),
-                               4u,
-                               kAddrSpacePrivate,
-                               nir_imm_int(&b, static_cast<int>(oit->second.scratch_off)),
-                               4u,
-                               false,
-                               false,
-                               0u,
-                               oit->second.byte_size);
+        const auto base_id = inst.operands[0];
+        const auto oit = oversized_agg_slots.find(base_id);
+        const auto *base = get_value(mod, &fn, base_id);
+        const bool empty = base && (base->kind == ValueKind::ConstUndef || base->kind == ValueKind::ConstNull);
+        // Dense leaf counts saturate, so distinct fields beyond the limit need byte addressing.
+        if (oit != oversized_agg_slots.end() || agg_leaf_count(mod, inst.type_id) > kMaxAggLeaves) {
+            if (oit == oversized_agg_slots.end() && !empty) {
+                fatal_status = NVAIR_ERR_UNSUPPORTED_IR;
+                err = "unsupported oversized aggregate source";
+                return;
+            }
+            const auto slot = allocate_scratch_agg(inst.type_id);
+            if (fatal_status != NVAIR_OK)
+                return;
+            if (!empty || base->kind == ValueKind::ConstNull) {
+                auto *src = empty ? nullptr : nir_imm_int(&b, static_cast<int>(oit->second.scratch_off));
+                emit_mem_copy_loop(kAddrSpacePrivate,
+                                   nir_imm_int(&b, static_cast<int>(slot.scratch_off)),
+                                   4u,
+                                   kAddrSpacePrivate,
+                                   src,
+                                   4u,
+                                   false,
+                                   false,
+                                   0u,
+                                   slot.byte_size);
+            }
             uint64_t boff = 0ULL;
             uint32_t cur_ty = inst.type_id;
             for (uint32_t idx : inst.indices) {
@@ -3250,7 +3299,7 @@ void AirToNirConverter::lower_instruction(const AirInst &inst) {
                 }
             }
             const uint32_t elt_vid = inst.operands[1];
-            const uint32_t target_off = dst_off + static_cast<uint32_t>(boff);
+            const uint32_t target_off = slot.scratch_off + static_cast<uint32_t>(boff);
             auto eoit = oversized_agg_slots.find(elt_vid);
             if (eoit != oversized_agg_slots.end()) {
                 emit_mem_copy_loop(kAddrSpacePrivate,
@@ -3284,7 +3333,7 @@ void AirToNirConverter::lower_instruction(const AirInst &inst) {
                                        align_for_byte_offset(4u, target_off));
                 }
             }
-            oversized_agg_slots[inst.result_val] = OversizedAggSlot {dst_off, oit->second.byte_size, inst.type_id};
+            oversized_agg_slots[inst.result_val] = slot;
             break;
         }
         AggValue av = get_agg_val(inst.operands[0]);
@@ -3340,6 +3389,8 @@ void AirToNirConverter::lower_instruction(const AirInst &inst) {
         break;
     case InstOp::AtomicRmw: {
         const uint32_t ptr_vid = inst.operands[0];
+        if (!check_memory_access(ptr_vid, true))
+            return;
         auto smit = scratch_ptr_mask.find(ptr_vid);
         if (smit != scratch_ptr_mask.end()) {
             mark_scratch_regions_dynamic(smit->second);
@@ -3413,6 +3464,8 @@ void AirToNirConverter::lower_instruction(const AirInst &inst) {
     }
     case InstOp::CmpXchg: {
         const uint32_t ptr_vid = inst.operands[0];
+        if (!check_memory_access(ptr_vid, true))
+            return;
         auto smit = scratch_ptr_mask.find(ptr_vid);
         if (smit != scratch_ptr_mask.end()) {
             mark_scratch_regions_dynamic(smit->second);
@@ -3438,10 +3491,14 @@ void AirToNirConverter::lower_instruction(const AirInst &inst) {
             &b, SCOPE_NONE, SCOPE_DEVICE, static_cast<nir_variable_mode>(nir_var_mem_shared | nir_var_mem_global));
         break;
     case InstOp::Freeze:
-        if (is_aggregate_type(mod, inst.type_id))
+        if (auto it = oversized_agg_slots.find(inst.operands[0]); it != oversized_agg_slots.end())
+            oversized_agg_slots[inst.result_val] = it->second;
+        else if (is_aggregate_type(mod, inst.type_id))
             bind_agg(inst.result_val, get_agg_val(inst.operands[0]));
-        else
+        else {
+            apply_leaf_meta(inst.result_val, capture_leaf_meta(inst.operands[0]));
             bind_val(inst.result_val, get_val(inst.operands[0]));
+        }
         break;
     }
 }
@@ -3484,6 +3541,8 @@ void AirToNirConverter::run_body() {
         }
     }
     propagate_pointer_provenance();
+    if (fatal_status != NVAIR_OK)
+        return;
     if (!propagate_stage_inputs()) {
         reject_stage_input();
         return;
@@ -3752,14 +3811,14 @@ NVAirStatus translate_air_to_nir(const AirModule &mod,
         return NVAIR_ERR_ENTRY_NOT_FOUND;
     }
 
-    const mesa_shader_stage stage = ep.patch_points ? MESA_SHADER_TESS_EVAL : map_stage(ep.stage);
+    const mesa_shader_stage stage = ep.patch_enabled ? MESA_SHADER_TESS_EVAL : map_stage(ep.stage);
     nir_shader *nir = nir_shader_create(nullptr, stage, nak_nir_options(nak));
     if (!nir) {
         out_err = "failed to allocate nir_shader";
         return NVAIR_ERR_OUT_OF_MEMORY;
     }
 
-    if (ep.patch_points) {
+    if (ep.patch_enabled) {
         nir->info.tess._primitive_mode = ep.patch_quad ? TESS_PRIMITIVE_QUADS : TESS_PRIMITIVE_TRIANGLES;
     }
     nir->info.name = ralloc_strdup(nir, ep.name.c_str());

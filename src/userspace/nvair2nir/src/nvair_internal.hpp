@@ -407,6 +407,7 @@ struct AirArgDesc {
     uint32_t arg_index = 0;
     ArgSemantic semantic = ArgSemantic::Unknown;
     NVAirAccess access = NVAIR_ACCESS_READ;
+    bool declared_read = false;
     NVAirInterpMode interp = NVAIR_INTERP_SMOOTH;
     InterpLoc interp_loc = InterpLoc::Center;
     uint32_t location_index = 0;
@@ -453,6 +454,7 @@ struct AirEntryPoint {
     uint32_t max_mesh_workgroups = 0;
     NVAirObjectStorage object_storage {};
     uint8_t patch_points = 0;
+    bool patch_enabled = false;
     bool patch_quad = false;
     std::vector<AirArgDesc> control_point_fields;
     bool metal_instance_id = false;

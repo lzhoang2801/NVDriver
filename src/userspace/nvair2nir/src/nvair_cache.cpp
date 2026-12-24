@@ -26,7 +26,7 @@
 namespace nvair {
 
 static constexpr uint32_t kCacheMagic = 0x4E565343u;
-static constexpr uint32_t kCacheFormatVersion = 47u;
+static constexpr uint32_t kCacheFormatVersion = 48u;
 static constexpr uint32_t kDiskCacheVersion = NVAIR_CODEGEN_REVISION;
 
 using Sha256Ctx = CC_SHA256_CTX;
@@ -125,8 +125,8 @@ static bool valid_cache_header(const DiskHeader &hdr, bool disk, size_t bytes, c
         hdr.stage > NVAIR_STAGE_OBJECT ||
         r.stage != hdr.stage ||
         r.patch_points > NVAIR_MAX_PATCH_POINTS ||
-        (r.patch_points && r.stage != NVAIR_STAGE_VERTEX) ||
-        (r.patch_quad && !r.patch_points) ||
+        (r.patch_enabled && r.stage != NVAIR_STAGE_VERTEX) ||
+        (!r.patch_enabled && (r.patch_points || r.patch_quad)) ||
         (r.stage_input_buffer_mask &&
          (r.stage != NVAIR_STAGE_COMPUTE || (r.stage_input_buffer_mask >> NV_ROOT_CBUF_MAX_BUFFERS))) ||
         !hdr.code_size ||
