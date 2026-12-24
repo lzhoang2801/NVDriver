@@ -544,8 +544,7 @@ static uint64_t addressAtOffset(uint64_t base, NSUInteger offset) {
     }
     if (_isDualBackedManaged && bytes != nullptr) {
         if (!noCopy && alignedLen > length) {
-            // Kernel-allocated sysmem is zero-padded to alignedLen; mark the full page-aligned range
-            // so zeroVidMemory() skips a redundant VRAM zero-fill before pageon().
+            // Include the zero-padded tail so pageon() can skip a redundant VRAM clear.
             [device notifyDirtyBufferRangeForResource:self offset:0ull length:static_cast<uint64_t>(alignedLen)];
         } else {
             [self markDirtyRange:NSMakeRange(0u, length)];

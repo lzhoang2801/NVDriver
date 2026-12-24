@@ -666,16 +666,8 @@ struct NVMTLSealedSegment {
     uint32_t slmBytesPerLane;
     uint32_t crsBytesPerWarp;
     NVMTLSlmAllocation scratch;
-    NVMTLRenderTemplateSnapshot frontier;
-    NVMTLGpuSlabAlloc admitted;
+    NVMTLRenderTemplateFrontier frontier;
     std::vector<NVAirIcbRenderPrepParams *> templateDemand;
-
-    void mergeRequirements(const NVMTLRenderTemplateSnapshot &snapshot) {
-        for (const auto &record : snapshot.records) {
-            slmBytesPerLane = std::max(slmBytesPerLane, record.slmBytesPerLane);
-            crsBytesPerWarp = std::max(crsBytesPerWarp, record.crsBytesPerWarp);
-        }
-    }
 };
 
 static bool coversBacking(NSArray<NVMTLBuffer *> *registered, NSArray<NVMTLBuffer *> *required) {
@@ -763,8 +755,8 @@ struct NVMTLCommandGeneration {
     std::vector<NVMTLSealedSegment> sealedSegments;
     __weak id liveEncoder;
     BOOL hasEncodedWork;
-    BOOL usedNonCopyEngine;
     BOOL usedGraphicsEngine;
+    BOOL usedComputeEngine;
     BOOL needSysmemRead;
     BOOL needSysmemWrite;
     BOOL pbOverflowError;
@@ -790,6 +782,7 @@ struct NVMTLCommandGeneration {
     size_t curSlabCap;
     size_t curSlabCursor;
     NVMTLGpuSlabAlloc pushSlab;
+    NVMTLGpuSlabAlloc admittedTemplates;
     std::vector<NVMTLPendingPacket> packets;
     std::vector<NVMTLFenceOp> fenceOps;
     bool requiresPteAdmission;
@@ -812,6 +805,8 @@ struct NVMTLCommandGeneration {
     bool collectTimestamp;
     bool pendingPurge;
     NSError *failure;
+
+    bool usedNonCopyEngine() const { return usedGraphicsEngine || usedComputeEngine; }
 };
 
 @implementation NVMTLCommandBuffer {
@@ -994,12 +989,11 @@ struct NVMTLCommandGeneration {
         }
     }
 }
-- (void)markUsedNonCopyEngine {
-    _generation->usedNonCopyEngine = YES;
+- (void)markUsedComputeEngine {
+    _generation->usedComputeEngine = YES;
 }
 - (void)markUsedGraphicsEngine {
     _generation->usedGraphicsEngine = YES;
-    _generation->usedNonCopyEngine = YES;
 }
 - (NVMTLComputeHazardState *)computeHazardState {
     return &_generation->computeHazardState;
@@ -1149,6 +1143,7 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
     _generation->curSlabGpu = _generation->curSlabCap = _generation->curSlabCursor = 0;
     _generation->pb = NVMTLPushBuf {};
     _generation->pushSlab = NVMTLGpuSlabAlloc {};
+    _generation->admittedTemplates = NVMTLGpuSlabAlloc {};
     _generation->segment = NVMTLSegmentState {};
     return YES;
 }
@@ -1655,8 +1650,9 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
     if (!descriptors.isBar1Vram)
         _generation->needSysmemRead = YES;
     if (!record.templateDemand.empty()) {
-        record.frontier = [_nvDevice renderTemplateSnapshot];
-        record.mergeRequirements(record.frontier);
+        record.frontier = [_nvDevice renderTemplateFrontier];
+        record.slmBytesPerLane = std::max(record.slmBytesPerLane, record.frontier.slmBytesPerLane);
+        record.crsBytesPerWarp = std::max(record.crsBytesPerWarp, record.frontier.crsBytesPerWarp);
         // Later publications can use the free space in already registered persistent slabs.
         size_t capacity = 0;
         for (NVMTLBuffer *buffer in record.frontier.templates) {
@@ -1665,11 +1661,13 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
                 return NO;
             capacity += slots;
         }
-        if (capacity < record.frontier.generation())
+        if (capacity < record.frontier.count)
             return NO;
-        if (capacity) {
-            record.admitted = [self allocTransientBytes:capacity * sizeof(uint64_t) align:alignof(uint64_t)];
-            if (!record.admitted.valid)
+        // Every later segment registers all prior transient slabs when it opens.
+        auto &table = _generation->admittedTemplates;
+        if (capacity && !table.valid) {
+            table = [self allocTransientBytes:capacity * sizeof(uint64_t) align:alignof(uint64_t)];
+            if (!table.valid)
                 return NO;
         }
         for (NVMTLBuffer *buffer in record.frontier.templates)
@@ -1958,7 +1956,7 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
     [self ensureSegmentBegunWithStorage:storage];
 
     NVMTLGpuSlabAlloc prologue {};
-    if (_generation->usedNonCopyEngine && !_nvQueue.isAsyncCopyQueue) {
+    if (_generation->usedNonCopyEngine() && !_nvQueue.isAsyncCopyQueue) {
         prologue = [self allocTransientBytes:kPrologueBytes align:kNVMTLSlabAlignment];
         if (!prologue.valid || _generation->pbOverflowError) {
             _generation->pbOverflowError = YES;
@@ -1996,13 +1994,15 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
 }
 
 - (BOOL)reconcileSegment:(NVMTLSealedSegment &)record withFrontier:(const NVMTLRenderTemplateSnapshot &)frontier {
-    if (frontier.generation() == record.frontier.generation())
+    if (frontier.generation() == record.frontier.count)
         return YES;
-    if (frontier.generation() < record.frontier.generation() ||
+    if (frontier.generation() < record.frontier.count ||
         !coversBacking(record.frontier.templates, frontier.templates) ||
         !coversBacking(record.frontier.shaders, frontier.shaders))
         return NO;
-    record.mergeRequirements(frontier);
+    const auto &peak = frontier.records.back();
+    record.slmBytesPerLane = std::max(record.slmBytesPerLane, peak.slmBytesPerLane);
+    record.crsBytesPerWarp = std::max(record.crsBytesPerWarp, peak.crsBytesPerWarp);
     uint64_t perWarp = 0, perTpc = 0, total = 0;
     auto &scratch = record.scratch;
     if (!scratch.buffer ||
@@ -2062,6 +2062,7 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
         size_t end = 0;
         NVMTLRenderTemplateSnapshot frontier {};
         std::vector<uint64_t> admitted;
+        const auto &table = _generation->admittedTemplates;
         bool captured = false;
         for (auto &record : _generation->sealedSegments) {
             if (record.firstPacket != end || record.endPacket < end || record.endPacket > _generation->packets.size())
@@ -2071,14 +2072,15 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
                 continue;
             if (!captured) {
                 frontier = [_nvDevice renderTemplateSnapshot];
+                if (frontier.generation() > table.size / sizeof(uint64_t))
+                    return NO;
                 admitted.reserve(frontier.generation());
                 for (const auto &published : frontier.records)
                     admitted.push_back(published.gpuVa);
                 std::sort(admitted.begin(), admitted.end());
                 captured = true;
             }
-            if (![self reconcileSegment:record withFrontier:frontier] ||
-                admitted.size() > record.admitted.size / sizeof(uint64_t))
+            if (![self reconcileSegment:record withFrontier:frontier])
                 return NO;
         }
         if (end != _generation->packets.size())
@@ -2136,27 +2138,27 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
         static constexpr uint64_t kInlineSmallBlitMaxBytes = 1ULL << 20;
         const auto &channel = candidate.usedGraphics ? candidate.graphics : candidate.compute;
         const BOOL inlineSmallBlit = !queue.isAsyncCopyQueue &&
-                                     !_generation->usedNonCopyEngine &&
+                                     !_generation->usedNonCopyEngine() &&
                                      _generation->hasEncodedWork &&
                                      channel.init.matches(_nvDevice.liveChannelResetGeneration) &&
                                      _generation->blitByteVolume < kInlineSmallBlitMaxBytes;
         if (queue.isAsyncCopyQueue ||
-            (!_generation->usedNonCopyEngine && _generation->hasEncodedWork && !inlineSmallBlit)) {
+            (!_generation->usedNonCopyEngine() && _generation->hasEncodedWork && !inlineSmallBlit)) {
             submitFlags |= NVMTL_SUBMIT_FLAG_ASYNC_COPY;
-        } else if (_generation->usedNonCopyEngine || inlineSmallBlit) {
+        } else if (_generation->usedNonCopyEngine() || inlineSmallBlit) {
             if (!candidate.usedGraphics)
                 submitFlags |= NVMTL_SUBMIT_FLAG_COMPUTE_ONLY;
+            else if (!inlineSmallBlit && _generation->usedGraphicsEngine && !_generation->usedComputeEngine)
+                submitFlags |= NVMTL_SUBMIT_FLAG_NO_COMPUTE;
             submitFlags |= inlineSmallBlit || channel.submittedSequence ? NVMTL_SUBMIT_FLAG_REUSE_CHANNEL
                                                                         : NVMTL_SUBMIT_FLAG_INIT_CHANNEL;
         }
 
+        if (!admitted.empty())
+            memcpy(table.cpuPtr, admitted.data(), admitted.size() * sizeof(uint64_t));
         for (const auto &record : _generation->sealedSegments) {
-            if (record.templateDemand.empty())
-                continue;
-            if (!admitted.empty())
-                memcpy(record.admitted.cpuPtr, admitted.data(), admitted.size() * sizeof(uint64_t));
             for (auto *params : record.templateDemand) {
-                params->admitted_templates_va = record.admitted.gpuVa;
+                params->admitted_templates_va = admitted.empty() ? 0u : table.gpuVa;
                 params->admitted_template_count = static_cast<uint32_t>(admitted.size());
             }
         }
@@ -2324,7 +2326,7 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
         const bool blit = _generation->lastEncoderKind == NVMTLEncoderKind::Blit;
         if (blit && !nvmtl_emit_copy_barrier(_nvDevice.hwInfo, pb))
             return NO;
-        const bool producer = blit ? !_generation->usedNonCopyEngine
+        const bool producer = blit ? !_generation->usedNonCopyEngine()
                                    : _generation->lastEncoderKind == NVMTLEncoderKind::Render && _generation->clearOnly;
         // The reserved pass header invalidates the GR texture cache before clears and any late-bound draw.
         const bool scoped = directClear &&
@@ -2344,7 +2346,6 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
     _generation->clearOnly = directClear;
     _generation->computeHazardState.resetAll();
     _generation->hasEncodedWork = YES;
-    _generation->usedNonCopyEngine = YES;
     _generation->usedGraphicsEngine = YES;
     _generation->lastEncoderKind = NVMTLEncoderKind::Render;
     return YES;
@@ -2376,7 +2377,7 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
             const bool invConst = hazards.dirtyConstUnknown || !hazards.dirtyConstBufRanges.empty();
             if (!nvmtl_emit_compute_barrier_scoped(_nvDevice.hwInfo, pb, true, true, invTex, invConst))
                 return NO;
-            hazards.resetAfterBarrier(invConst);
+            hazards.resetAfterBarrier(invConst, invTex);
         }
     } else if (_generation->hasEncodedWork) {
         if (_generation->lastEncoderKind == NVMTLEncoderKind::Blit) {
@@ -2389,7 +2390,7 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
         _generation->computeHazardState.resetAll();
     }
     _generation->hasEncodedWork = YES;
-    _generation->usedNonCopyEngine = YES;
+    [self markUsedComputeEngine];
     _generation->lastEncoderKind = NVMTLEncoderKind::Compute;
     return YES;
 }

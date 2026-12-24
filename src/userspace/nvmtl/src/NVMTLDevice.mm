@@ -464,8 +464,7 @@ struct NVMTLShaderUpload {
 
     const NVMTLDynamicABI *abi = nvmtl_get_abi();
     if (abi->ivarSegmentByteThreshold >= 0) {
-        // MTLIOAccelDevice::lazyInitialize zeroes _segmentByteThreshold; set a real working-set
-        // budget so IOAccelResourceListAddResource never underflows remainingBytes.
+        // lazyInitialize clears the budget, which would underflow remainingBytes on the first resource.
         uint64_t threshold = vramBytes;
         constexpr uint64_t kMinSegmentThreshold = 1024ull * 1024ull * 1024ull;
         if (threshold < kMinSegmentThreshold) {
@@ -1715,6 +1714,12 @@ static bool copySurfaceRows(IOSurfaceRef surface,
             record.gpuVa - base <= size - NV_ICB_RENDER_TMPL_BYTES) {
             if (_renderTemplates.size() == _renderTemplates.max_size())
                 return nil;
+            // Each published prefix carries the scratch requirements of every address it admits.
+            if (!_renderTemplates.empty()) {
+                const auto &prev = _renderTemplates.back();
+                record.slmBytesPerLane = std::max(record.slmBytesPerLane, prev.slmBytesPerLane);
+                record.crsBytesPerWarp = std::max(record.crsBytesPerWarp, prev.crsBytesPerWarp);
+            }
             try {
                 _renderTemplates.push_back(record);
             } catch (const std::bad_alloc &) {
@@ -1724,6 +1729,16 @@ static bool copySurfaceRows(IOSurfaceRef surface,
         }
     }
     return nil;
+}
+
+- (NVMTLRenderTemplateFrontier)renderTemplateFrontier {
+    std::lock_guard<std::mutex> lock(_poolLock);
+    const auto peak = _renderTemplates.empty() ? NVMTLRenderTemplateRecord {} : _renderTemplates.back();
+    return {_renderTemplates.size(),
+            peak.slmBytesPerLane,
+            peak.crsBytesPerWarp,
+            [_persistentSlabs copy],
+            [_shaderSlabs copy]};
 }
 
 - (NVMTLRenderTemplateSnapshot)renderTemplateSnapshot {

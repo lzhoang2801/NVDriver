@@ -588,6 +588,7 @@ struct NVMTLDispatchPlan {
     BOOL _detachedEnded;
     BOOL _detachedMerged;
     BOOL _detOverflowError;
+    BOOL _detUsedCompute;
     std::vector<DetachedResource> _detachedResources;
     std::vector<NVMTLFenceOp> _detachedFenceOps;
     NSMutableArray<NVMTLBuffer *> *_detachedSlabs;
@@ -1070,6 +1071,8 @@ struct NVMTLDispatchPlan {
     if (_detOverflowError) {
         [commandBuffer markPushBufferError];
     }
+    if (_detUsedCompute)
+        [commandBuffer markUsedComputeEngine];
     if (_detReqSlm > 0u || _detReqCrs > 0u) {
         [commandBuffer recordSlmForBytesPerLane:_detReqSlm crsBytesPerWarp:_detReqCrs];
     }
@@ -3438,6 +3441,11 @@ struct NVMTLDispatchPlan {
     if (icb.maxCrsBytesPerWarp > reqCrs)
         reqCrs = icb.maxCrsBytesPerWarp;
     [self requireSlm:std::max(reqSlm, icbPipe.maxSlmBytesPerLane) crs:std::max(reqCrs, icbPipe.maxCrsBytesPerWarp)];
+    // A render ICB prepares its indirect draws with a compute dispatch.
+    if (_isDetached)
+        _detUsedCompute = YES;
+    else
+        [_cmdBuf markUsedComputeEngine];
     pb = [self pushBufEnsureDwords:64u];
     if (!pb ||
         pb->overflowed ||
@@ -4166,6 +4174,11 @@ struct NVMTLStorageTextures {
     _tgMemLengths[index] = length;
 }
 
+static bool textureHasExternalBacking(NVMTLTexture *texture) {
+    auto *root = texture.rootTexture;
+    return root.surfaceRef || root.backingBuffer.hasExternalBacking;
+}
+
 - (BOOL)hasDisjointBuffers:(const NVAirReflection &)reflection {
     const uint32_t reads = reflection.disjoint_ro_buffer_mask;
     const uint32_t writes = reflection.writable_buffer_mask;
@@ -4298,8 +4311,11 @@ struct NVMTLStorageTextures {
         } else {
             needsVisibility |= buf.storageMode != MTLStorageModePrivate;
             NVMTLVaRange r {va, va + sz};
-            if (acc & kNVMTLResAccessWrite)
+            if (acc & kNVMTLResAccessWrite) {
+                thisUnknownWrite |=
+                    [buf isKindOfClass:[NVMTLBuffer class]] && static_cast<NVMTLBuffer *>(buf).hasExternalBacking;
                 curWriteBufs[nCurWriteBufs++] = r;
+            }
             if (acc & kNVMTLResAccessRead)
                 curReadBufs[nCurReadBufs++] = r;
         }
@@ -4328,6 +4344,8 @@ struct NVMTLStorageTextures {
                 } else {
                     NVMTLVaRange r {va, va + sz};
                     if (acc & kNVMTLResAccessWrite) {
+                        // Imported pages may also be bound as a constant buffer at an unrelated GPU address.
+                        thisUnknownWrite |= textureHasExternalBacking(nvTex);
                         curWriteTexs[nCurWriteTexs++] = r;
                         thisWroteTex = true;
                     }
@@ -4367,7 +4385,12 @@ struct NVMTLStorageTextures {
     NVMTLGpuSlabAlloc cbSlab = [_cmdBuf allocTransientBytes:NV_ROOT_CBUF_TOTAL_SIZE * count align:kNVMTLSlabAlignment];
     NVMTLGpuSlabAlloc qmdSlab = [_cmdBuf allocTransientBytes:stride * (count - 1u) + qmdBytes
                                                        align:kNVMTLSlabAlignment];
-    if (!cbSlab.valid || !cbSlab.cpuPtr || !cbSlab.gpuVa || !qmdSlab.valid || !qmdSlab.cpuPtr || !qmdSlab.gpuVa) {
+    if (!cbSlab.valid ||
+        !cbSlab.cpuPtr ||
+        !cbSlab.gpuVa ||
+        !qmdSlab.valid ||
+        !qmdSlab.cpuPtr ||
+        !nvmtl_qmd_range_valid(qmdSlab.gpuVa, qmdSlab.size)) {
         [_cmdBuf markComputePipelineError];
         return;
     }
@@ -4456,8 +4479,13 @@ struct NVMTLStorageTextures {
         invTex = flush && (texHazard || crossHazard || hz->wroteAnyTex || unknown);
         invConst |= unknown;
     }
+    invTex |= hz->pendingTextureInvalidation && (thisUnknownWrite ||
+                                                 nCurReadTexs ||
+                                                 nCurWriteTexs ||
+                                                 !_explicitReadTexRanges.empty() ||
+                                                 !_explicitWriteTexRanges.empty());
     if ((wait && !nvmtl_emit_compute_wfi(pb)) ||
-        ((flush || invConst) &&
+        ((flush || invConst || invTex) &&
          !nvmtl_emit_compute_barrier_scoped(_nvDevice.hwInfo, pb, flush, flush, invTex, invConst))) {
         [_cmdBuf markComputePipelineError];
         return;
@@ -4493,14 +4521,20 @@ struct NVMTLStorageTextures {
         }
     }
     if (flush) {
-        hz->resetAfterBarrier(invConst);
-    } else if (wait) {
-        // WFI retires readers, but earlier writes still require a visibility barrier.
-        hz->readBufRanges.clear();
-        hz->readTexRanges.clear();
-    } else if (invConst) {
-        hz->dirtyConstBufRanges.clear();
-        hz->dirtyConstUnknown = false;
+        hz->resetAfterBarrier(invConst, invTex);
+    } else {
+        if (wait) {
+            // WFI retires readers, but earlier writes still require a visibility barrier.
+            hz->readBufRanges.clear();
+            hz->readTexRanges.clear();
+        }
+        if (invConst) {
+            hz->dirtyConstBufRanges.clear();
+            hz->dirtyConstUnknown = false;
+            hz->pendingConstantInvalidation = false;
+        }
+        if (invTex)
+            hz->pendingTextureInvalidation = false;
     }
 #ifdef DEBUG
     if (hz->captureBarriers) {
@@ -4684,6 +4718,7 @@ struct NVMTLStorageTextures {
         !targetCbSlab.cpuPtr ||
         !targetQmdSlab.valid ||
         !targetQmdSlab.cpuPtr ||
+        !nvmtl_qmd_range_valid(targetQmdSlab.gpuVa, qmdBytes) ||
         !prepCbSlab.valid ||
         !prepCbSlab.cpuPtr ||
         !prepQmdSlab.valid ||
@@ -4706,7 +4741,7 @@ struct NVMTLStorageTextures {
     NVMTLComputeHazardState *hz = [_cmdBuf computeHazardState];
     [_cmdBuf recordSlmForBytesPerLane:reqSlm crsBytesPerWarp:reqCrs];
     NVMTLPushBuf *pb = [_cmdBuf ensurePushSpaceDwords:(res->reflection.num_hw_cbufs > 0u) ? 192u : 64u];
-    const bool flush = hz->hasDispatched && _dispatchType == MTLDispatchTypeSerial;
+    const bool flush = (hz->hasDispatched && _dispatchType == MTLDispatchTypeSerial) || hz->needsIndirectBarrier();
     if (!pb || (flush && !nvmtl_emit_compute_barrier(_nvDevice.hwInfo, pb))) {
         [_cmdBuf markComputePipelineError];
         return;
@@ -4744,7 +4779,7 @@ struct NVMTLStorageTextures {
     prepCb.tg_threads[0] = _cbuf.tg_threads[0];
     prepCb.tg_threads[1] = _cbuf.tg_threads[1];
     prepCb.tg_threads[2] = _cbuf.tg_threads[2];
-    prepCb.tg_threads[3] = static_cast<uint32_t>(targetQmdSlab.gpuVa >> 8);
+    prepCb.tg_threads[3] = static_cast<uint32_t>(targetQmdSlab.gpuVa / NVMTL_QMD_ALIGNMENT);
     prepCb.base_draw[1] = hwWords.hw_nop;
     prepCb.base_draw[2] = hwWords.hw_pcas_a_hdr;
     prepCb.base_draw[3] = hwWords.hw_pcas_b_immd;
@@ -4915,6 +4950,7 @@ struct NVMTLStorageTextures {
     if (!defCbSlab.valid ||
         !outPushSlab.valid ||
         !outQmdPool.valid ||
+        !nvmtl_qmd_range_valid(outQmdPool.gpuVa, totalQmdBytes) ||
         !outCbPool.valid ||
         !paramsSlab.valid ||
         !prepCbSlab.valid ||
@@ -4981,7 +5017,7 @@ struct NVMTLStorageTextures {
     NVMTLComputeHazardState *hz = [_cmdBuf computeHazardState];
     [_cmdBuf recordSlmForBytesPerLane:prepRes->slm_size crsBytesPerWarp:prepRes->crs_size];
     NVMTLPushBuf *pb = [_cmdBuf ensurePushSpaceDwords:40u];
-    const bool flush = hz->hasDispatched && _dispatchType == MTLDispatchTypeSerial;
+    const bool flush = (hz->hasDispatched && _dispatchType == MTLDispatchTypeSerial) || hz->needsIndirectBarrier();
     if (!pb || (flush && !nvmtl_emit_compute_barrier(_nvDevice.hwInfo, pb))) {
         [_cmdBuf markComputePipelineError];
         return;
@@ -5019,7 +5055,8 @@ struct NVMTLStorageTextures {
         NVMTLBuffer *buf = static_cast<NVMTLBuffer *>(resource);
         uint64_t va = [buf gpuAddress];
         uint64_t sz = static_cast<uint64_t>([buf length]);
-        if (va != 0u && sz > 0u) {
+        if (va && sz && sz <= UINT64_MAX - va) {
+            _explicitUnknownWrite |= isWrite && buf.hasExternalBacking;
             NVMTLVaRange r {va, va + sz};
             if (isRead && !_explicitReadBufRanges.appendUnique(&r, 1u)) {
                 _explicitUnknownWrite = true;
@@ -5034,7 +5071,8 @@ struct NVMTLStorageTextures {
         NVMTLTexture *tex = static_cast<NVMTLTexture *>(resource);
         uint64_t va = tex.textureGpuVa;
         uint64_t sz = (tex.hwLayout && tex.hwLayout->size_bytes > 0u) ? tex.hwLayout->size_bytes : kNVMTLPageBytes;
-        if (va != 0u) {
+        if (va && sz <= UINT64_MAX - va) {
+            _explicitUnknownWrite |= isWrite && textureHasExternalBacking(tex);
             NVMTLVaRange r {va, va + sz};
             if (isRead && !_explicitReadTexRanges.appendUnique(&r, 1u)) {
                 _explicitUnknownWrite = true;
@@ -5074,9 +5112,12 @@ struct NVMTLStorageTextures {
         NVMTLHeap *nvHeap = static_cast<NVMTLHeap *>(heap);
         uint64_t va = [nvHeap gpuAddress];
         uint64_t sz = static_cast<uint64_t>([nvHeap size]);
-        if (va != 0u && sz > 0u) {
-            NVMTLVaRange r {va, va + sz};
-            if (!_explicitReadBufRanges.appendUnique(&r, 1u) || !_explicitWriteBufRanges.appendUnique(&r, 1u)) {
+        if (va && sz && sz <= UINT64_MAX - va) {
+            const NVMTLVaRange r {va, va + sz};
+            if (!_explicitReadBufRanges.appendUnique(&r, 1u) ||
+                !_explicitWriteBufRanges.appendUnique(&r, 1u) ||
+                !_explicitReadTexRanges.appendUnique(&r, 1u) ||
+                !_explicitWriteTexRanges.appendUnique(&r, 1u)) {
                 _explicitUnknownWrite = true;
             }
             _hasExplicitRanges = true;
@@ -5099,18 +5140,75 @@ struct NVMTLStorageTextures {
 }
 
 - (void)memoryBarrierWithScope:(MTLBarrierScope)scope {
-    (void)scope;
-    if (!nvmtl_emit_compute_barrier(_nvDevice.hwInfo, [_cmdBuf ensurePushSpaceDwords:16u])) {
+    auto &hz = *[_cmdBuf computeHazardState];
+    const bool unknown = _explicitUnknownWrite || hz.anyUnknownWrite || hz.dirtyConstUnknown;
+    const bool alias = hz.writtenBufRanges.overlapsSet(hz.readTexRanges) ||
+                       hz.writtenTexRanges.overlapsSet(hz.readBufRanges) ||
+                       hz.writtenTexRanges.overlapsSet(hz.writtenBufRanges);
+    const bool invTex = scope != MTLBarrierScopeBuffers || unknown || alias;
+    const bool invConst = scope != MTLBarrierScopeTextures || unknown || alias;
+    if (!nvmtl_emit_compute_barrier_scoped(
+            _nvDevice.hwInfo, [_cmdBuf ensurePushSpaceDwords:16u], true, true, invTex, invConst)) {
         [_cmdBuf markPushBufferError];
         return;
     }
-    [_cmdBuf resetComputeHazardState];
+    hz.resetAfterBarrier(invConst, invTex);
 }
 
 - (void)memoryBarrierWithResources:(const id<MTLResource> _Nonnull *_Nonnull)resources count:(NSUInteger)count {
-    (void)resources;
-    (void)count;
-    [self memoryBarrierWithScope:MTLBarrierScopeTextures | MTLBarrierScopeBuffers];
+    if (!resources || count == 0u)
+        return;
+    constexpr auto full = MTLBarrierScopeTextures | MTLBarrierScopeBuffers;
+    MTLBarrierScope scope = MTLBarrierScope {};
+    const auto &hz = *[_cmdBuf computeHazardState];
+    auto overlapsAny = [](uint64_t va,
+                          uint64_t size,
+                          const NVMTLRangeSet &reads,
+                          const NVMTLRangeSet &writes,
+                          const NVMTLRangeSet &explicitReads,
+                          const NVMTLRangeSet &explicitWrites) {
+        if (!va || !size || size > UINT64_MAX - va)
+            return true;
+        const NVMTLVaRange range {va, va + size};
+        return reads.overlapsSpan(&range, 1) ||
+               writes.overlapsSpan(&range, 1) ||
+               explicitReads.overlapsSpan(&range, 1) ||
+               explicitWrites.overlapsSpan(&range, 1);
+    };
+    for (NSUInteger i = 0; i < count && scope != full; ++i) {
+        id<MTLResource> resource = resources[i];
+        if ([resource isKindOfClass:[NVMTLBuffer class]]) {
+            auto *buffer = static_cast<NVMTLBuffer *>(resource);
+            if (buffer.hasExternalBacking ||
+                buffer.parentHeap ||
+                overlapsAny(buffer.gpuAddress,
+                            buffer.length,
+                            hz.readTexRanges,
+                            hz.writtenTexRanges,
+                            _explicitReadTexRanges,
+                            _explicitWriteTexRanges))
+                scope = full;
+            else
+                scope |= MTLBarrierScopeBuffers;
+        } else if ([resource isKindOfClass:[NVMTLTexture class]]) {
+            auto *root = static_cast<NVMTLTexture *>(resource).rootTexture;
+            if (root.backingBuffer ||
+                root.surfaceRef ||
+                root.parentHeap ||
+                overlapsAny(root.textureGpuVa,
+                            root.hwLayout ? root.hwLayout->size_bytes : 0,
+                            hz.readBufRanges,
+                            hz.writtenBufRanges,
+                            _explicitReadBufRanges,
+                            _explicitWriteBufRanges))
+                scope = full;
+            else
+                scope |= MTLBarrierScopeTextures;
+        } else {
+            scope = full;
+        }
+    }
+    [self memoryBarrierWithScope:scope];
 }
 
 - (void)sampleCountersInBuffer:(id<MTLCounterSampleBuffer>)sampleBuffer
@@ -5124,9 +5222,10 @@ struct NVMTLStorageTextures {
         return;
     }
     [_cmdBuf trackResource:csb];
-    uint64_t reportVa = csb.backingGpuVa + static_cast<uint64_t>(sampleIndex) * 16ull;
-    nvmtl_emit_timestamp_compute(
-        _nvDevice.hwInfo, [_cmdBuf ensurePushSpaceDwords:16u], reportVa, barrier ? true : false);
+    const uint64_t reportVa = csb.backingGpuVa + static_cast<uint64_t>(sampleIndex) * kNVMTLCounterReportBytes;
+    if (!nvmtl_emit_timestamp_compute(
+            _nvDevice.hwInfo, [_cmdBuf ensurePushSpaceDwords:kNVMTLTimestampDwords], reportVa, barrier))
+        [_cmdBuf markPushBufferError];
 }
 
 - (void)updateFence:(id<MTLFence>)fence {
@@ -5240,15 +5339,14 @@ enum class NVMTLBlitLastEngine : uint8_t {
     return true;
 }
 
-- (void)prepareForComputeOpOnPushBuf:(NVMTLPushBuf *)pb {
-    if (_lastEngine == NVMTLBlitLastEngine::Compute) {
-        nvmtl_emit_compute_barrier(_nvDevice.hwInfo, pb);
-    } else if (_lastEngine == NVMTLBlitLastEngine::Copy) {
-        nvmtl_emit_copy_barrier(_nvDevice.hwInfo, pb);
-        nvmtl_emit_compute_barrier(_nvDevice.hwInfo, pb);
-    } else if (_lastEngine == NVMTLBlitLastEngine::Graphics) {
-        nvmtl_emit_barrier(_nvDevice.hwInfo, pb);
-    }
+- (bool)prepareForComputeOpOnPushBuf:(NVMTLPushBuf *)pb {
+    if (_lastEngine == NVMTLBlitLastEngine::Compute)
+        return nvmtl_emit_compute_barrier(_nvDevice.hwInfo, pb);
+    if (_lastEngine == NVMTLBlitLastEngine::Copy)
+        return nvmtl_emit_copy_barrier(_nvDevice.hwInfo, pb) && nvmtl_emit_compute_barrier(_nvDevice.hwInfo, pb);
+    if (_lastEngine == NVMTLBlitLastEngine::Graphics)
+        return nvmtl_emit_barrier(_nvDevice.hwInfo, pb);
+    return true;
 }
 
 - (BOOL)emitComputeBufferCopySrcVa:(uint64_t)srcVa dstVa:(uint64_t)dstVa bytes:(uint64_t)bytes {
@@ -5258,7 +5356,7 @@ enum class NVMTLBlitLastEngine : uint8_t {
     if (!res || !slice.valid || qmdBytes == 0u) {
         return NO;
     }
-    [_cmdBuf markUsedNonCopyEngine];
+    [_cmdBuf markUsedComputeEngine];
     [_cmdBuf trackResource:slice.backingBuffer access:kNVMTLResAccessRead];
     [_cmdBuf recordSlmForBytesPerLane:res->slm_size crsBytesPerWarp:res->crs_size];
 
@@ -5306,11 +5404,10 @@ enum class NVMTLBlitLastEngine : uint8_t {
         }
 
         NVMTLPushBuf *pb = [_cmdBuf ensurePushSpaceDwords:48u];
-        if (firstChunk) {
-            [self prepareForComputeOpOnPushBuf:pb];
-            firstChunk = NO;
-        }
-        nvmtl_emit_compute_dispatch(_nvDevice.hwInfo, pb, qmdSlab.gpuVa);
+        if ((firstChunk && ![self prepareForComputeOpOnPushBuf:pb]) ||
+            !nvmtl_emit_compute_dispatch(_nvDevice.hwInfo, pb, qmdSlab.gpuVa))
+            return NO;
+        firstChunk = NO;
         _lastEngine = NVMTLBlitLastEngine::Compute;
 
         srcVa += chunk;
@@ -5327,7 +5424,7 @@ enum class NVMTLBlitLastEngine : uint8_t {
     if (!res || !slice.valid || qmdBytes == 0u) {
         return NO;
     }
-    [_cmdBuf markUsedNonCopyEngine];
+    [_cmdBuf markUsedComputeEngine];
     [_cmdBuf trackResource:slice.backingBuffer access:kNVMTLResAccessRead];
     [_cmdBuf recordSlmForBytesPerLane:res->slm_size crsBytesPerWarp:res->crs_size];
 
@@ -5375,17 +5472,34 @@ enum class NVMTLBlitLastEngine : uint8_t {
         }
 
         NVMTLPushBuf *pb = [_cmdBuf ensurePushSpaceDwords:48u];
-        if (firstChunk) {
-            [self prepareForComputeOpOnPushBuf:pb];
-            firstChunk = NO;
-        }
-        nvmtl_emit_compute_dispatch(_nvDevice.hwInfo, pb, qmdSlab.gpuVa);
+        if ((firstChunk && ![self prepareForComputeOpOnPushBuf:pb]) ||
+            !nvmtl_emit_compute_dispatch(_nvDevice.hwInfo, pb, qmdSlab.gpuVa))
+            return NO;
+        firstChunk = NO;
         _lastEngine = NVMTLBlitLastEngine::Compute;
 
         dstVa += chunk;
         rem -= chunk;
     }
     return YES;
+}
+
+- (void)emitBufferCopySrcVa:(uint64_t)srcVa dstVa:(uint64_t)dstVa bytes:(uint64_t)bytes {
+    NVMTLPushBuf *pb = [_cmdBuf ensurePushSpaceDwords:64u];
+    if (![self prepareForCopyOpOnPushBuf:pb] || !nvmtl_emit_copy_buffer(_nvDevice.hwInfo, pb, srcVa, dstVa, bytes)) {
+        [_cmdBuf markPushBufferError];
+        return;
+    }
+    _lastEngine = NVMTLBlitLastEngine::Copy;
+}
+
+- (void)emitBufferFillDstVa:(uint64_t)dstVa bytes:(uint64_t)bytes value:(uint8_t)value {
+    NVMTLPushBuf *pb = [_cmdBuf ensurePushSpaceDwords:96u];
+    if (![self prepareForCopyOpOnPushBuf:pb] || !nvmtl_emit_fill_buffer(_nvDevice.hwInfo, pb, dstVa, bytes, value)) {
+        [_cmdBuf markPushBufferError];
+        return;
+    }
+    _lastEngine = NVMTLBlitLastEngine::Copy;
 }
 
 - (void)copyFromBuffer:(id<MTLBuffer>)sourceBuffer
@@ -5404,7 +5518,7 @@ enum class NVMTLBlitLastEngine : uint8_t {
         return;
     }
 
-    // Saturate VRAM bandwidth on large VRAM-to-VRAM copies via compute; single-PCE copy engine bottlenecks VRAM.
+    // Saturate VRAM bandwidth on large VRAM-to-VRAM copies via compute. Single-PCE copy engine bottlenecks VRAM.
     const uint64_t sz64 = static_cast<uint64_t>(size);
     [_cmdBuf addBlitBytes:sz64];
     const BOOL srcInVram =
@@ -5422,21 +5536,15 @@ enum class NVMTLBlitLastEngine : uint8_t {
         nonOverlapping) {
         const uint64_t vecBytes = sz64 & ~15ull;
         const uint64_t tailBytes = sz64 & 15ull;
-        if ([self emitComputeBufferCopySrcVa:srcVa dstVa:dstVa bytes:vecBytes]) {
-            if (tailBytes > 0ull) {
-                NVMTLPushBuf *pb = [_cmdBuf ensurePushSpaceDwords:64u];
-                [self prepareForCopyOpOnPushBuf:pb];
-                nvmtl_emit_copy_buffer(_nvDevice.hwInfo, pb, srcVa + vecBytes, dstVa + vecBytes, tailBytes);
-                _lastEngine = NVMTLBlitLastEngine::Copy;
-            }
+        if (![self emitComputeBufferCopySrcVa:srcVa dstVa:dstVa bytes:vecBytes]) {
+            [_cmdBuf markPushBufferError];
             return;
         }
+        if (tailBytes)
+            [self emitBufferCopySrcVa:srcVa + vecBytes dstVa:dstVa + vecBytes bytes:tailBytes];
+    } else {
+        [self emitBufferCopySrcVa:srcVa dstVa:dstVa bytes:sz64];
     }
-
-    NVMTLPushBuf *pb = [_cmdBuf ensurePushSpaceDwords:64u];
-    [self prepareForCopyOpOnPushBuf:pb];
-    nvmtl_emit_copy_buffer(_nvDevice.hwInfo, pb, srcVa, dstVa, sz64);
-    _lastEngine = NVMTLBlitLastEngine::Copy;
 }
 
 - (void)fillBuffer:(id<MTLBuffer>)buffer range:(NSRange)range value:(uint8_t)value {
@@ -5458,21 +5566,15 @@ enum class NVMTLBlitLastEngine : uint8_t {
         const uint32_t fill32 = static_cast<uint32_t>(value) * (UINT32_MAX / UINT8_MAX);
         const uint64_t vecBytes = sz64 & ~15ull;
         const uint64_t tailBytes = sz64 & 15ull;
-        if ([self emitComputeBufferFillDstVa:dstVa bytes:vecBytes fill32:fill32]) {
-            if (tailBytes > 0ull) {
-                NVMTLPushBuf *pb = [_cmdBuf ensurePushSpaceDwords:96u];
-                [self prepareForCopyOpOnPushBuf:pb];
-                nvmtl_emit_fill_buffer(_nvDevice.hwInfo, pb, dstVa + vecBytes, tailBytes, value);
-                _lastEngine = NVMTLBlitLastEngine::Copy;
-            }
+        if (![self emitComputeBufferFillDstVa:dstVa bytes:vecBytes fill32:fill32]) {
+            [_cmdBuf markPushBufferError];
             return;
         }
+        if (tailBytes)
+            [self emitBufferFillDstVa:dstVa + vecBytes bytes:tailBytes value:value];
+    } else {
+        [self emitBufferFillDstVa:dstVa bytes:sz64 value:value];
     }
-
-    NVMTLPushBuf *pb = [_cmdBuf ensurePushSpaceDwords:96u];
-    [self prepareForCopyOpOnPushBuf:pb];
-    nvmtl_emit_fill_buffer(_nvDevice.hwInfo, pb, dstVa, sz64, value);
-    _lastEngine = NVMTLBlitLastEngine::Copy;
 }
 
 static bool validBlitRange(
@@ -5919,10 +6021,7 @@ static bool initBlitTexture(NVMTLCopySurface &surface,
     }
     uint64_t dstVa = icb.backingGpuVa + NV_ICB_HEADER_BYTES + static_cast<uint64_t>(range.location) * NV_ICB_SLOT_BYTES;
     uint64_t bytes = static_cast<uint64_t>(count) * NV_ICB_SLOT_BYTES;
-    NVMTLPushBuf *pb = [_cmdBuf ensurePushSpaceDwords:64u];
-    [self prepareForCopyOpOnPushBuf:pb];
-    nvmtl_emit_fill_buffer(_nvDevice.hwInfo, pb, dstVa, bytes, 0u);
-    _lastEngine = NVMTLBlitLastEngine::Copy;
+    [self emitBufferFillDstVa:dstVa bytes:bytes value:0u];
 }
 
 - (void)copyIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)source
@@ -5960,10 +6059,7 @@ static bool initBlitTexture(NVMTLCopySurface &surface,
     uint64_t dstVa =
         dstIcb.backingGpuVa + NV_ICB_HEADER_BYTES + static_cast<uint64_t>(destinationIndex) * NV_ICB_SLOT_BYTES;
     uint64_t bytes = static_cast<uint64_t>(count) * NV_ICB_SLOT_BYTES;
-    NVMTLPushBuf *pb = [_cmdBuf ensurePushSpaceDwords:64u];
-    [self prepareForCopyOpOnPushBuf:pb];
-    nvmtl_emit_copy_buffer(_nvDevice.hwInfo, pb, srcVa, dstVa, bytes);
-    _lastEngine = NVMTLBlitLastEngine::Copy;
+    [self emitBufferCopySrcVa:srcVa dstVa:dstVa bytes:bytes];
 }
 
 - (void)optimizeIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandBuffer withRange:(NSRange)range {
@@ -6048,7 +6144,8 @@ static bool initBlitTexture(NVMTLCopySurface &surface,
     [_cmdBuf trackResource:resource access:kNVMTLResAccessRead];
     [_cmdBuf markNeedsSysmemWrite];
     NVMTLPushBuf *pb = [_cmdBuf ensurePushSpaceDwords:32u];
-    [self prepareForCopyOpOnPushBuf:pb];
+    if (![self prepareForCopyOpOnPushBuf:pb])
+        [_cmdBuf markPushBufferError];
 }
 
 - (void)synchronizeTexture:(id<MTLTexture>)texture slice:(NSUInteger)slice level:(NSUInteger)level {
@@ -6148,7 +6245,8 @@ static bool initBlitTexture(NVMTLCopySurface &surface,
     }
     [_cmdBuf trackResource:csb];
     uint64_t reportVa = csb.backingGpuVa + static_cast<uint64_t>(sampleIndex) * 16ull;
-    nvmtl_emit_timestamp_copy(_nvDevice.hwInfo, [_cmdBuf ensurePushSpaceDwords:16u], reportVa, barrier ? true : false);
+    if (!nvmtl_emit_timestamp_copy(_nvDevice.hwInfo, [_cmdBuf ensurePushSpaceDwords:16u], reportVa, barrier))
+        [_cmdBuf markPushBufferError];
 }
 
 - (void)resolveCounters:(id<MTLCounterSampleBuffer>)sampleBuffer
@@ -6174,8 +6272,11 @@ static bool initBlitTexture(NVMTLCopySurface &surface,
     [_cmdBuf trackResource:destinationBuffer access:kNVMTLResAccessWrite];
     uint64_t srcVa = csb.backingGpuVa + static_cast<uint64_t>(range.location) * 16ull;
     NVMTLPushBuf *pb = [_cmdBuf ensurePushSpaceDwords:32u];
-    nvmtl_emit_barrier(_nvDevice.hwInfo, pb);
-    nvmtl_emit_resolve_timestamps(_nvDevice.hwInfo, pb, srcVa, dstVa, static_cast<uint32_t>(range.length));
+    if (!nvmtl_emit_barrier(_nvDevice.hwInfo, pb) ||
+        !nvmtl_emit_resolve_timestamps(_nvDevice.hwInfo, pb, srcVa, dstVa, static_cast<uint32_t>(range.length))) {
+        [_cmdBuf markPushBufferError];
+        return;
+    }
     _lastEngine = NVMTLBlitLastEngine::Copy;
 }
 
@@ -6188,20 +6289,16 @@ static bool initBlitTexture(NVMTLCopySurface &surface,
         [_cmdBuf markPushBufferError];
         return;
     }
-    if (_lastEngine == NVMTLBlitLastEngine::Compute) {
-        nvmtl_emit_compute_barrier(_nvDevice.hwInfo, pb);
-    } else if (_lastEngine == NVMTLBlitLastEngine::Graphics) {
-        nvmtl_emit_barrier(_nvDevice.hwInfo, pb);
-    } else {
-        nvmtl_emit_copy_barrier(_nvDevice.hwInfo, pb);
-    }
+    if (eng == NVMTL_FENCE_ENGINE_COPY ? !nvmtl_emit_copy_barrier(_nvDevice.hwInfo, pb)
+                                       : ![self prepareForCopyOpOnPushBuf:pb])
+        [_cmdBuf markPushBufferError];
 }
 
 - (void)waitForFence:(id<MTLFence>)fence {
     // The producer is unknown until admission. Dedicated copy channels cannot issue shader methods.
     const bool copyOnly = _cmdBuf.nvQueue.isAsyncCopyQueue;
     if (!copyOnly)
-        [_cmdBuf markUsedNonCopyEngine];
+        [_cmdBuf markUsedComputeEngine];
     NVMTLPushBuf *pb = [_cmdBuf ensurePushSpaceDwords:32u];
     if (!emitFencePacket(_cmdBuf, _nvDevice.hwInfo, pb, fence, NVMTL_FENCE_ENGINE_COPY, 0u) ||
         (!copyOnly && !nvmtl_emit_compute_barrier_scoped(_nvDevice.hwInfo, pb, true, true, false, false)) ||
@@ -6210,11 +6307,9 @@ static bool initBlitTexture(NVMTLCopySurface &surface,
 }
 
 - (void)endEncoding {
-    if (_lastEngine == NVMTLBlitLastEngine::Compute) {
-        nvmtl_emit_compute_barrier(_nvDevice.hwInfo, [_cmdBuf ensurePushSpaceDwords:16u]);
-    } else if (_lastEngine == NVMTLBlitLastEngine::Graphics) {
-        nvmtl_emit_barrier(_nvDevice.hwInfo, [_cmdBuf ensurePushSpaceDwords:16u]);
-    }
+    if ((_lastEngine == NVMTLBlitLastEngine::Compute || _lastEngine == NVMTLBlitLastEngine::Graphics) &&
+        ![self prepareForCopyOpOnPushBuf:[_cmdBuf ensurePushSpaceDwords:16u]])
+        [_cmdBuf markPushBufferError];
     if (!emitEncoderSamples(_cmdBuf, _samples, false, nvmtl_emit_timestamp_copy))
         [_cmdBuf markPushBufferError];
     [_cmdBuf finishVendorEncoder:self];

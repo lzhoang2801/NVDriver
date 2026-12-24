@@ -154,6 +154,8 @@ struct NVMTLComputeHazardState {
     bool hasDispatched = false;
     bool anyUnknownWrite = false;
     bool wroteAnyTex = false;
+    bool pendingTextureInvalidation = false;
+    bool pendingConstantInvalidation = false;
     bool dirtyConstUnknown = false;
     bool needsVisibility = false;
 #ifdef DEBUG
@@ -164,7 +166,14 @@ struct NVMTLComputeHazardState {
     uint32_t constantInvalidations = 0;
 #endif
 
-    void resetAfterBarrier(bool invalidatedConst) {
+    bool needsIndirectBarrier() const { return pendingTextureInvalidation || pendingConstantInvalidation; }
+
+    void resetAfterBarrier(bool invalidatedConst, bool invalidatedTex) {
+        // A later texture view may alias a buffer written before a data-only flush.
+        pendingTextureInvalidation =
+            !invalidatedTex &&
+            (pendingTextureInvalidation || !writtenBufRanges.empty() || wroteAnyTex || anyUnknownWrite);
+        pendingConstantInvalidation = !invalidatedConst && (dirtyConstUnknown || !dirtyConstBufRanges.empty());
         writtenBufRanges.clear();
         readBufRanges.clear();
         writtenTexRanges.clear();
@@ -179,7 +188,7 @@ struct NVMTLComputeHazardState {
         }
     }
 
-    void resetAll() { resetAfterBarrier(true); }
+    void resetAll() { resetAfterBarrier(true, true); }
 };
 
 struct NVMTLShaderCodeSlice {
@@ -205,6 +214,14 @@ struct NVMTLRenderTemplateRecord {
     uint64_t gpuVa;
     uint32_t slmBytesPerLane;
     uint32_t crsBytesPerWarp;
+};
+
+struct NVMTLRenderTemplateFrontier {
+    size_t count;
+    uint32_t slmBytesPerLane;
+    uint32_t crsBytesPerWarp;
+    NSArray<NVMTLBuffer *> *templates;
+    NSArray<NVMTLBuffer *> *shaders;
 };
 
 struct NVMTLRenderTemplateSnapshot {
@@ -282,6 +299,7 @@ struct NVMTLFenceOrder {
 - (uint64_t)publishComputeTemplate:(const NVAirIcbComputeTemplate *)data shader:(const NVAirShaderResult *)shader;
 - (void)trackComputeTemplates:(NVMTLCommandBuffer *)commandBuffer;
 - (nullable NVMTLBuffer *)publishRenderTemplate:(NVMTLRenderTemplateRecord)record NS_RETURNS_RETAINED;
+- (NVMTLRenderTemplateFrontier)renderTemplateFrontier;
 - (NVMTLRenderTemplateSnapshot)renderTemplateSnapshot;
 
 - (nullable NVMTLBuffer *)acquireTransientSlabMinBytes:(size_t)minBytes NS_RETURNS_RETAINED;
@@ -1071,7 +1089,7 @@ template <class T> static bool appendCommandRecord(std::vector<T> &records, T va
 - (void)trackRawResource:(nullable id)resource access:(uint32_t)access;
 - (void)trackHeap:(nullable id<MTLHeap>)heap access:(uint32_t)access;
 - (void)markNeedsSysmemWrite;
-- (void)markUsedNonCopyEngine;
+- (void)markUsedComputeEngine;
 - (void)markUsedGraphicsEngine;
 - (void)recordRenderTemplateDemand:(NVAirIcbRenderPrepParams *)params;
 - (NVMTLComputeHazardState *)computeHazardState;
