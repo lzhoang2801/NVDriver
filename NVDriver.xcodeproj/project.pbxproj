@@ -485,6 +485,7 @@
 			inputFileListPaths = (
 			);
 			inputPaths = (
+				"$(ARCHIVE_INPUT)",
 			);
 			name = Archive;
 			outputFileListPaths = (
@@ -493,7 +494,7 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/bash;
-			shellScript = "set -euo pipefail\ncd \"${TARGET_BUILD_DIR}\"\n\ndist=(\"$FULL_PRODUCT_NAME\")\nif [ -d \"$DWARF_DSYM_FILE_NAME\" ]; then dist+=(\"$DWARF_DSYM_FILE_NAME\"); fi\n\narchive=\"${TARGET_NAME}-${MODULE_VERSION}-$(echo $CONFIGURATION | tr /a-z/ /A-Z/).zip\"\nout_dir=\"${PROJECT_DIR}/build/${CONFIGURATION}\"\nmkdir -p \"${out_dir}\"\nrm -f \"${out_dir}/${archive}\"\nif [ \"$CONFIGURATION\" == \"Release\" ]; then\n  strip -x \"${EXECUTABLE_PATH}\"\nfi\nif [ -n \"${SIGNING_IDENTITY:-}\" ]; then\n  /usr/bin/codesign -f -s \"${SIGNING_IDENTITY}\" --timestamp=none \"${FULL_PRODUCT_NAME}\"\n  /usr/bin/codesign --verify --deep --strict --verbose=1 \"${FULL_PRODUCT_NAME}\"\nfi\nzip -qry -FS \"${out_dir}/${archive}\" \"${dist[@]}\"\n";
+			shellScript = "set -euo pipefail\ncd \"${TARGET_BUILD_DIR}\"\n\narchive=\"${TARGET_NAME}-${MODULE_VERSION}-$(echo $CONFIGURATION | tr /a-z/ /A-Z/).zip\"\nout_dir=\"${PROJECT_DIR}/build/${CONFIGURATION}\"\nmkdir -p \"${out_dir}\"\nrm -f \"${out_dir}/${archive}\"\ndsym_dir=\"${DWARF_DSYM_FOLDER_PATH:-$TARGET_BUILD_DIR}\"\nif [ \"$CONFIGURATION\" == \"Release\" ]; then\n  test -s \"$dsym_dir/$DWARF_DSYM_FILE_NAME/Contents/Resources/DWARF/$EXECUTABLE_NAME\"\n  strip -x \"${EXECUTABLE_PATH}\"\nfi\nif [ -n \"${SIGNING_IDENTITY:-}\" ]; then\n  /usr/bin/codesign -f -s \"${SIGNING_IDENTITY}\" --timestamp=none \"${FULL_PRODUCT_NAME}\"\n  /usr/bin/codesign --verify --deep --strict --verbose=1 \"${FULL_PRODUCT_NAME}\"\nfi\nzip -qry \"${out_dir}/${archive}\" \"$FULL_PRODUCT_NAME\"\nif [ \"$CONFIGURATION\" == \"Release\" ]; then\n  cd \"$dsym_dir\"\n  zip -qry \"${out_dir}/${archive}\" \"$DWARF_DSYM_FILE_NAME\"\nfi\n";
 		};
 		CC6641DD30C67DF00031E87D /* Build Mesa NAK */ = {
 			isa = PBXShellScriptBuildPhase;
@@ -526,13 +527,14 @@
 			files = (
 			);
 			inputPaths = (
+				"$(ARCHIVE_INPUT)",
 			);
 			name = Archive;
 			outputPaths = (
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/bash;
-			shellScript = "set -euo pipefail\ncd \"${TARGET_BUILD_DIR}\"\n\ndist=(\"$FULL_PRODUCT_NAME\")\nif [ -d \"$DWARF_DSYM_FILE_NAME\" ]; then dist+=(\"$DWARF_DSYM_FILE_NAME\"); fi\n\narchive=\"${TARGET_NAME}-${MODULE_VERSION}-$(echo $CONFIGURATION | tr /a-z/ /A-Z/).zip\"\nout_dir=\"${PROJECT_DIR}/build/${CONFIGURATION}\"\nmkdir -p \"${out_dir}\"\nrm -f \"${out_dir}/${archive}\"\nif [ \"$CONFIGURATION\" == \"Release\" ]; then\n  strip -x \"${EXECUTABLE_PATH}\"\nfi\nif [ -n \"${SIGNING_IDENTITY:-}\" ]; then\n  /usr/bin/codesign -f -s \"${SIGNING_IDENTITY}\" --timestamp=none \"${FULL_PRODUCT_NAME}\"\n  /usr/bin/codesign --verify --strict --verbose=1 \"${FULL_PRODUCT_NAME}\"\nfi\nzip -qry -FS \"${out_dir}/${archive}\" \"${dist[@]}\"\n";
+			shellScript = "set -euo pipefail\ncd \"${TARGET_BUILD_DIR}\"\n\narchive=\"${TARGET_NAME}-${MODULE_VERSION}-$(echo $CONFIGURATION | tr /a-z/ /A-Z/).zip\"\nout_dir=\"${PROJECT_DIR}/build/${CONFIGURATION}\"\nmkdir -p \"${out_dir}\"\nrm -f \"${out_dir}/${archive}\"\ndsym_dir=\"${DWARF_DSYM_FOLDER_PATH:-$TARGET_BUILD_DIR}\"\nif [ \"$CONFIGURATION\" == \"Release\" ]; then\n  test -s \"$dsym_dir/$DWARF_DSYM_FILE_NAME/Contents/Resources/DWARF/$EXECUTABLE_NAME\"\n  strip -x \"${EXECUTABLE_PATH}\"\nfi\nif [ -n \"${SIGNING_IDENTITY:-}\" ]; then\n  /usr/bin/codesign -f -s \"${SIGNING_IDENTITY}\" --timestamp=none \"${FULL_PRODUCT_NAME}\"\n  /usr/bin/codesign --verify --strict --verbose=1 \"${FULL_PRODUCT_NAME}\"\nfi\nzip -qry \"${out_dir}/${archive}\" \"$FULL_PRODUCT_NAME\"\nif [ \"$CONFIGURATION\" == \"Release\" ]; then\n  cd \"$dsym_dir\"\n  zip -qry \"${out_dir}/${archive}\" \"$DWARF_DSYM_FILE_NAME\"\nfi\n";
 		};
 		CC83081130C690A3002A95C0 /* Embed NVAir2Nak */ = {
 			isa = PBXShellScriptBuildPhase;
@@ -558,13 +560,14 @@
 			files = (
 			);
 			inputPaths = (
+				"$(ARCHIVE_INPUT)",
 			);
 			name = Archive;
 			outputPaths = (
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/bash;
-			shellScript = "set -euo pipefail\ncd \"${TARGET_BUILD_DIR}\"\n\ndist=(\"$FULL_PRODUCT_NAME\")\nif [ -d \"$DWARF_DSYM_FILE_NAME\" ]; then dist+=(\"$DWARF_DSYM_FILE_NAME\"); fi\n\narchive=\"${TARGET_NAME}-${MODULE_VERSION}-$(echo $CONFIGURATION | tr /a-z/ /A-Z/).zip\"\nout_dir=\"${PROJECT_DIR}/build/${CONFIGURATION}\"\nmkdir -p \"${out_dir}\"\nrm -f \"${out_dir}/${archive}\"\nEMBEDDED_DYLIB=\"${FULL_PRODUCT_NAME}/Contents/Frameworks/libnvair2nak.dylib\"\nif [ \"$CONFIGURATION\" == \"Release\" ]; then\n  strip -x \"${EXECUTABLE_PATH}\"\n  if [ -f \"${EMBEDDED_DYLIB}\" ]; then strip -x \"${EMBEDDED_DYLIB}\"; fi\nfi\nif [ -n \"${SIGNING_IDENTITY:-}\" ]; then\n  if [ -f \"${EMBEDDED_DYLIB}\" ]; then\n    /usr/bin/codesign -f -s \"${SIGNING_IDENTITY}\" --timestamp=none \"${EMBEDDED_DYLIB}\"\n  fi\n  /usr/bin/codesign -f -s \"${SIGNING_IDENTITY}\" --timestamp=none \"${FULL_PRODUCT_NAME}\"\n  /usr/bin/codesign --verify --deep --strict --verbose=1 \"${FULL_PRODUCT_NAME}\"\nfi\nzip -qry -FS \"${out_dir}/${archive}\" \"${dist[@]}\"\n";
+			shellScript = "set -euo pipefail\ncd \"${TARGET_BUILD_DIR}\"\n\narchive=\"${TARGET_NAME}-${MODULE_VERSION}-$(echo $CONFIGURATION | tr /a-z/ /A-Z/).zip\"\nout_dir=\"${PROJECT_DIR}/build/${CONFIGURATION}\"\nmkdir -p \"${out_dir}\"\nrm -f \"${out_dir}/${archive}\"\nEMBEDDED_DYLIB=\"${FULL_PRODUCT_NAME}/Contents/Frameworks/libnvair2nak.dylib\"\ndsym_dir=\"${DWARF_DSYM_FOLDER_PATH:-$TARGET_BUILD_DIR}\"\nif [ \"$CONFIGURATION\" == \"Release\" ]; then\n  test -s \"$dsym_dir/$DWARF_DSYM_FILE_NAME/Contents/Resources/DWARF/$EXECUTABLE_NAME\"\n  strip -x \"${EXECUTABLE_PATH}\"\n  if [ -f \"${EMBEDDED_DYLIB}\" ]; then strip -x \"${EMBEDDED_DYLIB}\"; fi\nfi\nif [ -n \"${SIGNING_IDENTITY:-}\" ]; then\n  if [ -f \"${EMBEDDED_DYLIB}\" ]; then\n    /usr/bin/codesign -f -s \"${SIGNING_IDENTITY}\" --timestamp=none \"${EMBEDDED_DYLIB}\"\n  fi\n  /usr/bin/codesign -f -s \"${SIGNING_IDENTITY}\" --timestamp=none \"${FULL_PRODUCT_NAME}\"\n  /usr/bin/codesign --verify --deep --strict --verbose=1 \"${FULL_PRODUCT_NAME}\"\nfi\nzip -qry \"${out_dir}/${archive}\" \"$FULL_PRODUCT_NAME\"\nif [ \"$CONFIGURATION\" == \"Release\" ]; then\n  cd \"$dsym_dir\"\n  zip -qry \"${out_dir}/${archive}\" \"$DWARF_DSYM_FILE_NAME\"\nfi\n";
 		};
 		CCF435D630C6459900B7FB76 /* Build OGKM Core */ = {
 			isa = PBXShellScriptBuildPhase;
@@ -611,13 +614,14 @@
 			files = (
 			);
 			inputPaths = (
+				"$(ARCHIVE_INPUT)",
 			);
 			name = Archive;
 			outputPaths = (
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/bash;
-			shellScript = "set -euo pipefail\ncd \"${TARGET_BUILD_DIR}\"\n\ndist=(\"$FULL_PRODUCT_NAME\")\nif [ -d \"$DWARF_DSYM_FILE_NAME\" ]; then dist+=(\"$DWARF_DSYM_FILE_NAME\"); fi\n\narchive=\"${TARGET_NAME}-${MODULE_VERSION}-$(echo $CONFIGURATION | tr /a-z/ /A-Z/).zip\"\nout_dir=\"${PROJECT_DIR}/build/${CONFIGURATION}\"\nmkdir -p \"${out_dir}\"\nrm -f \"${out_dir}/${archive}\"\nif [ \"$CONFIGURATION\" == \"Release\" ]; then\n  strip -x -T \"${EXECUTABLE_PATH}\" &>/dev/null || strip -x \"${EXECUTABLE_PATH}\"\nfi\nif [ -n \"${SIGNING_IDENTITY:-}\" ]; then\n  /usr/bin/codesign -f -s \"${SIGNING_IDENTITY}\" --timestamp=none \"${FULL_PRODUCT_NAME}\"\n  /usr/bin/codesign --verify --deep --strict --verbose=1 \"${FULL_PRODUCT_NAME}\"\nfi\nzip -qry -FS \"${out_dir}/${archive}\" \"${dist[@]}\"\n";
+			shellScript = "set -euo pipefail\ncd \"${TARGET_BUILD_DIR}\"\n\narchive=\"${TARGET_NAME}-${MODULE_VERSION}-$(echo $CONFIGURATION | tr /a-z/ /A-Z/).zip\"\nout_dir=\"${PROJECT_DIR}/build/${CONFIGURATION}\"\nmkdir -p \"${out_dir}\"\nrm -f \"${out_dir}/${archive}\"\ndsym_dir=\"${DWARF_DSYM_FOLDER_PATH:-$TARGET_BUILD_DIR}\"\nif [ \"$CONFIGURATION\" == \"Release\" ]; then\n  test -s \"$dsym_dir/$DWARF_DSYM_FILE_NAME/Contents/Resources/DWARF/$EXECUTABLE_NAME\"\n  strip -x -T \"${EXECUTABLE_PATH}\" &>/dev/null || strip -x \"${EXECUTABLE_PATH}\"\nfi\nif [ -n \"${SIGNING_IDENTITY:-}\" ]; then\n  /usr/bin/codesign -f -s \"${SIGNING_IDENTITY}\" --timestamp=none \"${FULL_PRODUCT_NAME}\"\n  /usr/bin/codesign --verify --deep --strict --verbose=1 \"${FULL_PRODUCT_NAME}\"\nfi\nzip -qry \"${out_dir}/${archive}\" \"$FULL_PRODUCT_NAME\"\nif [ \"$CONFIGURATION\" == \"Release\" ]; then\n  cd \"$dsym_dir\"\n  zip -qry \"${out_dir}/${archive}\" \"$DWARF_DSYM_FILE_NAME\"\nfi\n";
 		};
 		CCF435E930C6459900B7FB76 /* Archive */ = {
 			isa = PBXShellScriptBuildPhase;
@@ -626,13 +630,14 @@
 			files = (
 			);
 			inputPaths = (
+				"$(ARCHIVE_INPUT)",
 			);
 			name = Archive;
 			outputPaths = (
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/bash;
-			shellScript = "set -euo pipefail\ncd \"${TARGET_BUILD_DIR}\"\n\ndist=(\"$FULL_PRODUCT_NAME\")\nif [ -d \"$DWARF_DSYM_FILE_NAME\" ]; then dist+=(\"$DWARF_DSYM_FILE_NAME\"); fi\n\narchive=\"${TARGET_NAME}-${MODULE_VERSION}-$(echo $CONFIGURATION | tr /a-z/ /A-Z/).zip\"\nout_dir=\"${PROJECT_DIR}/build/${CONFIGURATION}\"\nmkdir -p \"${out_dir}\"\nrm -f \"${out_dir}/${archive}\"\nif [ \"$CONFIGURATION\" == \"Release\" ]; then\n  strip -x -T \"${EXECUTABLE_PATH}\" &>/dev/null || strip -x \"${EXECUTABLE_PATH}\"\nfi\nif [ -n \"${SIGNING_IDENTITY:-}\" ]; then\n  /usr/bin/codesign -f -s \"${SIGNING_IDENTITY}\" --timestamp=none \"${FULL_PRODUCT_NAME}\"\n  /usr/bin/codesign --verify --deep --strict --verbose=1 \"${FULL_PRODUCT_NAME}\"\nfi\nzip -qry -FS \"${out_dir}/${archive}\" \"${dist[@]}\"\n";
+			shellScript = "set -euo pipefail\ncd \"${TARGET_BUILD_DIR}\"\n\narchive=\"${TARGET_NAME}-${MODULE_VERSION}-$(echo $CONFIGURATION | tr /a-z/ /A-Z/).zip\"\nout_dir=\"${PROJECT_DIR}/build/${CONFIGURATION}\"\nmkdir -p \"${out_dir}\"\nrm -f \"${out_dir}/${archive}\"\ndsym_dir=\"${DWARF_DSYM_FOLDER_PATH:-$TARGET_BUILD_DIR}\"\nif [ \"$CONFIGURATION\" == \"Release\" ]; then\n  test -s \"$dsym_dir/$DWARF_DSYM_FILE_NAME/Contents/Resources/DWARF/$EXECUTABLE_NAME\"\n  strip -x -T \"${EXECUTABLE_PATH}\" &>/dev/null || strip -x \"${EXECUTABLE_PATH}\"\nfi\nif [ -n \"${SIGNING_IDENTITY:-}\" ]; then\n  /usr/bin/codesign -f -s \"${SIGNING_IDENTITY}\" --timestamp=none \"${FULL_PRODUCT_NAME}\"\n  /usr/bin/codesign --verify --deep --strict --verbose=1 \"${FULL_PRODUCT_NAME}\"\nfi\nzip -qry \"${out_dir}/${archive}\" \"$FULL_PRODUCT_NAME\"\nif [ \"$CONFIGURATION\" == \"Release\" ]; then\n  cd \"$dsym_dir\"\n  zip -qry \"${out_dir}/${archive}\" \"$DWARF_DSYM_FILE_NAME\"\nfi\n";
 		};
 /* End PBXShellScriptBuildPhase section */
 
@@ -1329,6 +1334,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ALWAYS_SEARCH_USER_PATHS = NO;
+				ARCHIVE_INPUT = "$(TARGET_BUILD_DIR)/$(EXECUTABLE_PATH)";
 				ARCHS = x86_64;
 				CLANG_CXX_LANGUAGE_STANDARD = "gnu++17";
 				CLANG_CXX_LIBRARY = "libc++";
@@ -1384,6 +1390,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ALWAYS_SEARCH_USER_PATHS = NO;
+				ARCHIVE_INPUT = "$(DWARF_DSYM_FOLDER_PATH)/$(DWARF_DSYM_FILE_NAME)/Contents/Resources/DWARF/$(EXECUTABLE_NAME)";
 				ARCHS = x86_64;
 				CLANG_CXX_LANGUAGE_STANDARD = "gnu++17";
 				CLANG_CXX_LIBRARY = "libc++";
