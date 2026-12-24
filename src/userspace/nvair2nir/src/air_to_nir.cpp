@@ -2444,6 +2444,54 @@ static bool extend_load_guard(nir_builder &b, nir_if *guard, nir_def *aligned) {
     return true;
 }
 
+void AirToNirConverter::store_value(
+    uint32_t ptr_vid, nir_def *val, uint32_t alignment, uint32_t ordering, bool is_vol) {
+    const bool is_atomic_st = ordering != 0u;
+    auto ap = alloca_paths.find(ptr_vid);
+    if (ap != alloca_paths.end()) {
+        nir_deref_instr *deref = materialize_alloca_deref(ap->second);
+        if (deref) {
+            if (ap->second.is_counted_array && (glsl_type_is_array_or_matrix(deref->type) ||
+                                                (glsl_type_is_vector(deref->type) && val->num_components == 1u))) {
+                deref = nir_build_deref_array_imm(&b, deref, 0);
+            }
+            const unsigned dst_comps = glsl_get_vector_elements(deref->type);
+            const unsigned dst_bits = glsl_get_bit_size(deref->type);
+            nir_def *sv_def = resize_vec(&b, val, dst_comps);
+            if (sv_def->bit_size != dst_bits) {
+                sv_def = glsl_type_is_float(deref->type) ? nir_f2fN(&b, sv_def, dst_bits)
+                                                         : coerce_bits(&b, sv_def, dst_bits, false);
+            }
+            nir_store_deref(&b, deref, sv_def, (1u << dst_comps) - 1u);
+            return;
+        }
+    }
+    const uint32_t aspace = get_ptr_space(ptr_vid);
+    if (is_atomic_st) {
+        emit_atomic_ordering_pre_barrier(ordering, aspace);
+    }
+    const uint32_t known_align = get_known_ptr_align(ptr_vid);
+    const uint32_t max_align = get_ptr_max_align(ptr_vid);
+    const uint32_t align = alignment ? std::min<uint32_t>(alignment, max_align)
+                                     : (known_align ? std::min<uint32_t>(known_align, max_align) : 1u);
+    nir_def *addr = get_val(ptr_vid);
+    if (aspace == kAddrSpaceObjectPayload) {
+        emit_store_task_payload(&b, val, coerce_bits(&b, addr, 32, false), align);
+    } else if (aspace == kAddrSpaceThreadgroup) {
+        addr = coerce_bits(&b, addr, 32, false);
+        auto *guard = begin_shared(ptr_vid, addr, val->num_components * std::max(1u, val->bit_size / 8u));
+        emit_store_shared(&b, val, addr, align, is_vol || is_atomic_st);
+        end_shared(guard);
+    } else if (aspace == kAddrSpacePrivate) {
+        emit_store_scratch(&b, val, coerce_bits(&b, addr, 32, false), align);
+    } else {
+        emit_store_global(&b, val, coerce_bits(&b, addr, 64, false), align, is_atomic_st, is_vol);
+    }
+    if (ordering == kSequentiallyConsistent) {
+        emit_atomic_ordering_post_barrier(ordering, aspace);
+    }
+}
+
 void AirToNirConverter::lower_instruction(const AirInst &inst) {
     if (auto it = stage_in_vars.find(inst.result_val);
         it != stage_in_vars.end() && !is_aggregate_type(mod, inst.type_id)) {
@@ -3094,50 +3142,7 @@ void AirToNirConverter::lower_instruction(const AirInst &inst) {
             end_shared(guard);
             break;
         }
-        nir_def *val = get_val(inst.operands[1]);
-        auto ap = alloca_paths.find(ptr_vid);
-        if (ap != alloca_paths.end()) {
-            nir_deref_instr *deref = materialize_alloca_deref(ap->second);
-            if (deref) {
-                if (ap->second.is_counted_array && (glsl_type_is_array_or_matrix(deref->type) ||
-                                                    (glsl_type_is_vector(deref->type) && val->num_components == 1u))) {
-                    deref = nir_build_deref_array_imm(&b, deref, 0);
-                }
-                const unsigned dst_comps = glsl_get_vector_elements(deref->type);
-                const unsigned dst_bits = glsl_get_bit_size(deref->type);
-                nir_def *sv_def = resize_vec(&b, val, dst_comps);
-                if (sv_def->bit_size != dst_bits) {
-                    sv_def = glsl_type_is_float(deref->type) ? nir_f2fN(&b, sv_def, dst_bits)
-                                                             : coerce_bits(&b, sv_def, dst_bits, false);
-                }
-                nir_store_deref(&b, deref, sv_def, (1u << dst_comps) - 1u);
-                break;
-            }
-        }
-        const uint32_t aspace = get_ptr_space(ptr_vid);
-        if (is_atomic_st) {
-            emit_atomic_ordering_pre_barrier(inst.atomic_ordering, aspace);
-        }
-        const uint32_t known_align = get_known_ptr_align(ptr_vid);
-        const uint32_t max_align = get_ptr_max_align(ptr_vid);
-        const uint32_t align = inst.align ? std::min<uint32_t>(inst.align, max_align)
-                                          : (known_align ? std::min<uint32_t>(known_align, max_align) : 1u);
-        nir_def *addr = get_val(ptr_vid);
-        if (aspace == kAddrSpaceObjectPayload) {
-            emit_store_task_payload(&b, val, coerce_bits(&b, addr, 32, false), align);
-        } else if (aspace == kAddrSpaceThreadgroup) {
-            addr = coerce_bits(&b, addr, 32, false);
-            auto *guard = begin_shared(ptr_vid, addr, val->num_components * std::max(1u, val->bit_size / 8u));
-            emit_store_shared(&b, val, addr, align, is_vol || is_atomic_st);
-            end_shared(guard);
-        } else if (aspace == kAddrSpacePrivate) {
-            emit_store_scratch(&b, val, coerce_bits(&b, addr, 32, false), align);
-        } else {
-            emit_store_global(&b, val, coerce_bits(&b, addr, 64, false), align, is_atomic_st, is_vol);
-        }
-        if (inst.atomic_ordering == kSequentiallyConsistent) {
-            emit_atomic_ordering_post_barrier(inst.atomic_ordering, aspace);
-        }
+        store_value(ptr_vid, get_val(inst.operands[1]), inst.align, inst.atomic_ordering, is_vol);
         break;
     }
     case InstOp::ExtractVal: {

@@ -33,6 +33,7 @@ constexpr uint32_t kAddrSpacePrivate = 0;
 constexpr uint32_t kAddrSpaceDevice = NVAIR_ADDRESS_SPACE_DEVICE;
 constexpr uint32_t kAddrSpaceConstant = NVAIR_ADDRESS_SPACE_CONSTANT;
 constexpr uint32_t kAddrSpaceThreadgroup = NVAIR_ADDRESS_SPACE_THREADGROUP;
+constexpr uint32_t kAddrSpaceGeneric = 4;
 constexpr uint32_t kAddrSpaceObjectPayload = 6;
 constexpr uint32_t kAddrSpaceMesh = 7;
 static inline bool is_32bit_addrspace(uint32_t as) {
@@ -760,6 +761,8 @@ struct AirToNirConverter {
     bool lower_integer_call(const AirInst &inst, const std::string &name);
     bool lower_opencl_call(const AirInst &inst, const std::string &name);
     void lower_call(const AirInst &inst);
+    void store_value(
+        uint32_t ptr_vid, nir_def *val, uint32_t alignment = 0, uint32_t ordering = 0, bool is_vol = false);
     void lower_instruction(const AirInst &inst);
     void emit_phi_edge_copies(uint32_t from_bb, uint32_t to_bb);
     void emit_block_body(uint32_t bi, nir_variable *pc_var, nir_variable *done_var);

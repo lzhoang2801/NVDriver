@@ -2293,6 +2293,38 @@ void AirToNirConverter::lower_call(const AirInst &inst) {
             res = nir_frsq(&b, arg(0));
         } else if (m.find("sqrt.") == 0) {
             res = nir_fsqrt(&b, arg(0));
+        } else if (m.starts_with("sincos.") || m.starts_with("sincospi.")) {
+            const bool pi = m.starts_with("sincospi.");
+            const unsigned bits = scalar_bit_size(mod, inst.type_id);
+            const unsigned lanes = value_num_components(mod, inst.type_id);
+            const auto *input = inst.operands.size() == 3u ? get_value(mod, &fn, inst.operands[1]) : nullptr;
+            const auto *out = input ? get_value(mod, &fn, inst.operands[2]) : nullptr;
+            const auto *ptr = out && out->type_id < mod.types.size() ? &mod.types[out->type_id] : nullptr;
+            const std::string suffix = (lanes > 1 ? "v" + std::to_string(lanes) : "") + "f" + std::to_string(bits);
+            if (ptr &&
+                (ptr->kind == TypeKind::OpaquePointer ||
+                 (ptr->kind == TypeKind::Pointer && ptr->elem_type == inst.type_id)) &&
+                input->type_id == inst.type_id &&
+                is_float_type(mod, inst.type_id) &&
+                (bits == 16u || bits == 32u) &&
+                lanes >= 1u &&
+                lanes <= 4u &&
+                m == (pi ? "sincospi." : "sincos.") + suffix) {
+                const uint32_t dst = inst.operands[2];
+                const uint32_t space = get_ptr_space(dst);
+                if ((space == kAddrSpacePrivate ||
+                     space == kAddrSpaceDevice ||
+                     space == kAddrSpaceThreadgroup ||
+                     space == kAddrSpaceGeneric) &&
+                    !readonly_ptrs.count(dst) &&
+                    !hw_cbuf_ptrs.count(dst)) {
+                    nir_def *x = nir_f2f32(&b, arg(0));
+                    if (pi)
+                        x = nir_fmul_imm(&b, x, 3.14159265358979323846);
+                    res = nir_f2fN(&b, nir_fsin(&b, x), bits);
+                    store_value(dst, nir_f2fN(&b, nir_fcos(&b, x), bits));
+                }
+            }
         } else if (m.find("sinpi.") == 0) {
             res = nir_fsin(&b, nir_fmul_imm(&b, arg(0), 3.14159265358979323846));
         } else if (m.find("cospi.") == 0) {
