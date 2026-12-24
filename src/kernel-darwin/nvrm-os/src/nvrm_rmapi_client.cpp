@@ -141,7 +141,7 @@ struct NVRMMemoryHandle {
     uint32_t pteKind;
     volatile SInt32 refCount;
     bool cpuMapped;
-    bool uncachedImport;
+    bool imported;
     bool smallPages;
 };
 
@@ -190,6 +190,7 @@ static constexpr uint32_t kErrorNotifierBytes = 4096U;
 static constexpr uint64_t kExtendedBaseAlign = 1ULL << 29;
 static constexpr uint64_t kSmallPageSizeBytes = 4ULL << 10;
 static constexpr uint64_t kBigPageSizeBytes = NV_VASPACE_BIG_PAGE_SIZE_64K;
+static constexpr uint64_t kBigPageMask = kBigPageSizeBytes - 1u;
 static constexpr uint64_t kHugePageSizeBytes = 2ULL << 20;
 static constexpr uint64_t kHugePageMask = kHugePageSizeBytes - 1ULL;
 
@@ -387,10 +388,10 @@ static bool queryDynamicBar1(NVRMOpenAdapter *adapter, uint64_t &available, uint
 #ifdef DEBUG
 bool rmGetBar1Usage(
     NVRMOpenAdapter *adapter, uint64_t *reserved, uint64_t *total, uint64_t *available, uint64_t *largest) {
-    if (!adapter || !adapter->rmTelemetryLock || !reserved || !total || !available) {
+    TelemetryReader guard(adapter);
+    if (!guard || !reserved || !total || !available) {
         return false;
     }
-    NVScopedLock guard(adapter->rmTelemetryLock);
     *reserved = __atomic_load_n(&adapter->bar1WcAllocatedBytes, __ATOMIC_ACQUIRE);
     if (largest &&
         gDebugLogging &&
@@ -507,34 +508,23 @@ IOReturn rmQueryTelemetry(NVRMOpenAdapter *adapter, NVRMGpuTelemetry *outTelemet
         return kIOReturnBadArgument;
     }
     memset(outTelemetry, 0, sizeof(*outTelemetry));
-    if (!__atomic_load_n(&adapter->rmClientReady, __ATOMIC_ACQUIRE) ||
+    TelemetryReader guard(adapter);
+    if (!guard ||
+        !__atomic_load_n(&adapter->rmClientReady, __ATOMIC_ACQUIRE) ||
         adapter->rmSubDevice == 0 ||
         __atomic_load_n(&adapter->suspended, __ATOMIC_ACQUIRE)) {
         return kIOReturnNotReady;
     }
 
+    // Shutdown detaches this mapping under the same lock, including for passive PMA readers.
+    auto *rusd = static_cast<NV00DE_SHARED_DATA *>(__atomic_load_n(&adapter->rmRusdMap, __ATOMIC_ACQUIRE));
     if (!queryLive) {
-        // Lock-free fast path reads only event-driven non-polling RUSD fields.
-        auto *rusd = static_cast<NV00DE_SHARED_DATA *>(__atomic_load_n(&adapter->rmRusdMap, __ATOMIC_ACQUIRE));
         readRusdNonPolling(rusd, outTelemetry);
         return kIOReturnSuccess;
     }
-
-    if (adapter->rmTelemetryLock == nullptr) {
-        return kIOReturnNotReady;
-    }
-
-    NVScopedLock guard(adapter->rmTelemetryLock);
-    if (!__atomic_load_n(&adapter->rmClientReady, __ATOMIC_ACQUIRE) ||
-        adapter->rmSubDevice == 0 ||
-        __atomic_load_n(&adapter->suspended, __ATOMIC_ACQUIRE)) {
-        return kIOReturnNotReady;
-    }
-
     if (adapter->rusdDisablePending && !disableRusdPollingLocked(adapter))
         return kIOReturnIOError;
 
-    auto *rusd = static_cast<NV00DE_SHARED_DATA *>(__atomic_load_n(&adapter->rmRusdMap, __ATOMIC_ACQUIRE));
     const uint64_t nowNs = monotonicNowNs();
     // Coalesce back-to-back statistics reads within 100 ms to avoid duplicate on-demand RPCs.
     if (adapter->rmLiveTelemetryNs != 0 &&
@@ -759,7 +749,7 @@ void rmSetUploadBudget(NVRMOpenAdapter *adapter) {
             return;
         }
         const uint64_t usable = available < capacity ? available : capacity;
-        budget = (largest < usable ? largest : usable) & ~65535ULL;
+        budget = (largest < usable ? largest : usable) & ~kBigPageMask;
     }
     // Even a system-memory GPFIFO can reference descriptors and shaders written through BAR1.
     if (budget) {
@@ -1603,12 +1593,18 @@ static bool chargeBar1(volatile uint64_t *counter, uint64_t bytes, uint64_t limi
     return false;
 }
 
-static bool reserveBar1WcBudget(NVRMOpenAdapter *adapter, uint64_t bytes, uint32_t flags) {
+static bool reserveBar1WcBudget(NVRMOpenAdapter *adapter, uint64_t bytes, uint32_t flags, uint64_t reserved = 0) {
     // The offline framebuffer is required before display discovery and cannot consume the optional upload allowance.
     if (flags & NVRM_MEM_FLAG_CONTIGUOUS) {
-        return bytes <= kOfflineRangeBytes;
+        return !reserved && bytes <= kOfflineRangeBytes;
     }
-    return bytes && chargeBar1(&adapter->bar1WcAllocatedBytes, bytes, adapter->info.bar1WcBudgetBytes);
+    // Across clients, leave half the aperture for multi-page command and descriptor slabs.
+    uint64_t limit = adapter->info.bar1WcBudgetBytes;
+    const uint64_t request = reserved ? reserved : bytes;
+    if ((flags & NVRM_MEM_FLAG_GPU_CACHED) && request == kBigPageSizeBytes) {
+        limit /= 2u;
+    }
+    return bytes > reserved && chargeBar1(&adapter->bar1WcAllocatedBytes, bytes - reserved, limit);
 }
 
 static void releaseBar1WcBudget(NVRMOpenAdapter *adapter, uint64_t bytes, uint32_t flags) {
@@ -1759,7 +1755,7 @@ IOReturn rmMemoryAlloc(NVRMOpenAdapter *adapter,
 
         uint64_t reservedBar1 = 0;
         if (wantBar1Cpu) {
-            const uint64_t bar1Reserve = (alignedSize + 65535ULL) & ~65535ULL;
+            const uint64_t bar1Reserve = (alignedSize + kBigPageMask) & ~kBigPageMask;
             if (!bar1Reserve || !reserveBar1WcBudget(adapter, bar1Reserve, flags)) {
                 IOFree(handle, sizeof(NVRMMemoryHandle));
                 return kIOReturnNoMemory;
@@ -1813,7 +1809,7 @@ IOReturn rmMemoryAlloc(NVRMOpenAdapter *adapter,
         }
 
         if (wantBar1Cpu) {
-            const uint64_t charge = (memParams.size + 65535ULL) & ~65535ULL;
+            const uint64_t charge = (memParams.size + kBigPageMask) & ~kBigPageMask;
             if (charge < memParams.size || memParams.size < alignedSize) {
                 rmFreeObj(adapter->rmClient, adapter->rmDevice, hMem);
                 releaseBar1WcBudget(adapter, reservedBar1, flags);
@@ -1821,7 +1817,7 @@ IOReturn rmMemoryAlloc(NVRMOpenAdapter *adapter,
                 return kIOReturnNoMemory;
             }
             if (charge > reservedBar1) {
-                if ((flags & NVRM_MEM_FLAG_CONTIGUOUS) || !reserveBar1WcBudget(adapter, charge - reservedBar1, flags)) {
+                if (!reserveBar1WcBudget(adapter, charge, flags, reservedBar1)) {
                     rmFreeObj(adapter->rmClient, adapter->rmDevice, hMem);
                     releaseBar1WcBudget(adapter, reservedBar1, flags);
                     IOFree(handle, sizeof(NVRMMemoryHandle));
@@ -2026,7 +2022,7 @@ static IOReturn rmMemoryImportPhysInternal(NVRMOpenAdapter *adapter,
     }
     handle->hMemory = hMem;
     handle->physOrDmaAddr = firstPagePhys;
-    handle->uncachedImport = (flags & NVRM_MEM_FLAG_GPU_CACHED) == 0;
+    handle->imported = true;
     handle->sizeBytes = sizeBytes;
     handle->flags = flags;
     handle->pageCount = pageCount;
@@ -2183,9 +2179,10 @@ IOReturn rmMemoryMapGpuVa(NVRMOpenAdapter *adapter,
     }
 
     NvU32 dmaFlags = DRF_DEF(OS46, _FLAGS, _CACHE_SNOOP, _ENABLE);
-    // Both contiguous and scattered host imports use the same explicit GPU policy on every bind.
-    if (memory->uncachedImport) {
-        dmaFlags = FLD_SET_DRF(OS46, _FLAGS, _GPU_CACHEABLE, _NO, dmaFlags);
+    // PHYS descriptors default to uncached even when the import requested GPU caching.
+    if (memory->imported) {
+        dmaFlags |= (memory->flags & NVRM_MEM_FLAG_GPU_CACHED) ? DRF_DEF(OS46, _FLAGS, _GPU_CACHEABLE, _YES)
+                                                               : DRF_DEF(OS46, _FLAGS, _GPU_CACHEABLE, _NO);
     }
     const uint64_t geometry = offsetBytes | fixedGpuVa | mapLen;
     const bool allowBigMap =

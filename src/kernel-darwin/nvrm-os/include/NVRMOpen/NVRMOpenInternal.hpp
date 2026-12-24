@@ -819,6 +819,7 @@ struct NVRMOpenAdapter {
     NvHandle rmRusd;
     void *rmRusdMap;
     IOLock *rmTelemetryLock;
+    uint32_t rmTelemetryReaders;
     NVRMGpuTelemetry rmLiveTelemetryCache;
     IOLock *backlightLock;
     bool backlightBusy;
@@ -893,6 +894,18 @@ void drainScanoutBackings(NVRMOpenAdapter *adapter, struct NvKmsKapiDevice *dev,
 os_work_queue *allocWorkQueue();
 void closeWorkQueue(os_work_queue *queue);
 void freeWorkQueue(os_work_queue *queue);
+
+class TelemetryReader {
+public:
+    explicit TelemetryReader(NVRMOpenAdapter *adapter);
+    ~TelemetryReader();
+    explicit operator bool() const { return _adapter != nullptr; }
+    TelemetryReader(const TelemetryReader &) = delete;
+    TelemetryReader &operator=(const TelemetryReader &) = delete;
+
+private:
+    NVRMOpenAdapter *_adapter = nullptr;
+};
 
 bool registerAdapter(NVRMOpenAdapter *adapter);
 void unregisterAdapter(NVRMOpenAdapter *adapter);

@@ -367,6 +367,31 @@ bool registerAdapter(NVRMOpenAdapter *adapter) {
     return false;
 }
 
+TelemetryReader::TelemetryReader(NVRMOpenAdapter *adapter) {
+    if (!gRegistryLock || !adapter)
+        return;
+    // Pin the registered adapter before dereferencing the per-adapter lock.
+    NVScopedLock guard(gRegistryLock);
+    for (auto *registered : gAdapters) {
+        if (registered == adapter) {
+            ++adapter->rmTelemetryReaders;
+            _adapter = adapter;
+            guard.unlock();
+            IOLockLock(adapter->rmTelemetryLock);
+            return;
+        }
+    }
+}
+
+TelemetryReader::~TelemetryReader() {
+    if (!_adapter)
+        return;
+    IOLockUnlock(_adapter->rmTelemetryLock);
+    NVScopedLock guard(gRegistryLock);
+    if (!--_adapter->rmTelemetryReaders && gAdapters[_adapter->info.gpuIndex] != _adapter)
+        IOLockWakeup(gRegistryLock, &_adapter->rmTelemetryReaders, true);
+}
+
 void unregisterAdapter(NVRMOpenAdapter *adapter) {
     if (!gRegistryLock || !adapter) {
         return;
@@ -375,6 +400,8 @@ void unregisterAdapter(NVRMOpenAdapter *adapter) {
     for (uint32_t i = 0; i < kNVRMMaxAdapters; ++i) {
         if (gAdapters[i] == adapter) {
             gAdapters[i] = nullptr;
+            while (adapter->rmTelemetryReaders)
+                IOLockSleep(gRegistryLock, &adapter->rmTelemetryReaders, THREAD_UNINT);
             break;
         }
     }
