@@ -953,7 +953,7 @@ struct AirToNirConverter {
             b.cursor = nir_before_impl(b.impl);
             nir_store_var(&b, shared_capacity, nir_imm_int(&b, nir->info.shared_size), 1);
         }
-        if (nir->info.stage == MESA_SHADER_FRAGMENT || (opts && opts->opencl_mode)) {
+        if (nir->info.stage == MESA_SHADER_FRAGMENT || nir->info.stage == MESA_SHADER_COMPUTE) {
             nir_lower_returns(nir);
         }
         nir_split_struct_vars(nir, nir_var_function_temp);

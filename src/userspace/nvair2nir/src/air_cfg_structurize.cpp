@@ -157,7 +157,7 @@ bool AirToNirConverter::is_inlineable_terminal_block(uint32_t bb) const {
 
 void AirToNirConverter::emit_terminal_jump(InstOp op) {
     // Keep early exits in the control flow seen by work-group divergence analysis.
-    if (op == InstOp::Ret && (nir->info.stage == MESA_SHADER_FRAGMENT || (opts && opts->opencl_mode))) {
+    if (op == InstOp::Ret && (nir->info.stage == MESA_SHADER_FRAGMENT || nir->info.stage == MESA_SHADER_COMPUTE)) {
         nir_jump(&b, nir_jump_return);
     } else {
         nir_jump(&b, nir_jump_halt);
