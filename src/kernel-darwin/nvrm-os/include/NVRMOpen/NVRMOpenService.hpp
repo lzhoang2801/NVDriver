@@ -36,6 +36,7 @@ private:
     bool _rmGlobalRef = false;
     bool _nvkmsRef = false;
     bool _pmInitialized = false;
+    bool _bar1Resized = false;
 
     void teardown();
     void setupPowerSourceMonitoring();

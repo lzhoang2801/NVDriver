@@ -257,15 +257,16 @@ struct NVHeadTeardownHandles {
     struct Scanout {
         IODeviceMemory *range;
         NvKmsKapiMemory *memory;
+        void *cpu;
         NvKmsKapiSurface *views[2];
 
         // Packed 8- and 10-bit views share the same pitch and lifetime. FP16 has its own allocation.
         NvKmsKapiSurface *view(uint32_t depth) const { return views[depth == 1]; }
 
-        void release(const NvKmsKapiFunctionsTable &kapi, NvKmsKapiDevice *dev) const {
+        void release(const NvKmsKapiFunctionsTable &kapi, NvKmsKapiDevice *device) const {
             for (auto *surface : views) {
                 if (surface) {
-                    kapi.destroySurface(dev, surface);
+                    kapi.destroySurface(device, surface);
                 }
             }
             if (range) {
@@ -347,6 +348,7 @@ public:
         NVHeadTeardownHandles::Scanout scanout;
         uint32_t scanoutPitch;
         uint32_t scanoutDepth;
+        uint32_t apertureDepth; // A retained pipe primary can defer reinterpreting the backing.
         uint32_t activeScanoutWidth;
         uint32_t activeScanoutHeight;
         bool hdrEnabled;
@@ -678,6 +680,7 @@ public:
         }
         selectScanoutDepth(depth);
         if (!keepPrimary) {
+            _state.apertureDepth = depth;
             if (hc.flags.modeChanged) {
                 retireLayers(td);
             }
@@ -888,6 +891,7 @@ bool lookupKernelMappingPhys(const void *virtualAddr,
                              bool requireWC = false);
 void drainScanoutBackings(NVRMOpenAdapter *adapter, struct NvKmsKapiDevice *dev, bool stopped);
 os_work_queue *allocWorkQueue();
+void closeWorkQueue(os_work_queue *queue);
 void freeWorkQueue(os_work_queue *queue);
 
 bool registerAdapter(NVRMOpenAdapter *adapter);
@@ -904,6 +908,8 @@ bool adapterOwnsBootConsole(const NVRMOpenAdapter *adapter, PE_Video *outConsole
 void publishDisplayMask(NVRMOpenAdapter *adapter, uint32_t index, bool connected);
 #endif
 bool isBootConsoleHandedOff();
+bool disableBootConsoleForRm();
+void enableBootConsoleForRm();
 
 void notifyAdapterEvents(NVRMOpenAdapter *adapter, uint32_t engineMask);
 

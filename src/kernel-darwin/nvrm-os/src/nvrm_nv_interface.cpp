@@ -38,20 +38,6 @@ extern "C" {
 #include <../interface/acpidsmguids.h>
 }
 
-struct nv_nano_timer {
-    nv_state_t *nv;
-    void *pTmrEvent;
-    thread_call_t call;
-};
-
-static void nvrmNanoTimerTrampoline(thread_call_param_t p0, thread_call_param_t p1) {
-    (void)p1;
-    auto *timer = static_cast<nv_nano_timer *>(p0);
-    if (timer != nullptr && timer->nv != nullptr && timer->pTmrEvent != nullptr) {
-        rm_run_nano_timer_callback(nullptr, timer->nv, timer->pTmrEvent);
-    }
-}
-
 extern "C" {
 
 NvU32 NV_API_CALL nv_get_dev_minor(nv_state_t *nv) {
@@ -112,7 +98,7 @@ NV_STATUS NV_API_CALL nv_alloc_pages(nv_state_t *nv,
         return NV_ERR_INVALID_STATE;
     }
 
-    // OGKM passes page_count in os_page_size (4 KiB) units; page_size is the requested compound granularity.
+    // OGKM passes page_count in os_page_size (4 KiB) units. page_size is the requested compound granularity.
     const uint64_t totalBytes = static_cast<uint64_t>(page_count) * os_page_size;
     if (totalBytes / os_page_size != page_count) {
         return NV_ERR_INVALID_ARGUMENT;
@@ -395,57 +381,6 @@ NvS32 NV_API_CALL nv_stop_rc_timer(nv_state_t *nv) {
         adapter->rcTimer->cancelTimeout();
     }
     return 0;
-}
-
-void NV_API_CALL nv_create_nano_timer(nv_state_t *nv, void *pTmrEvent, nv_nano_timer_t **ppTimer) {
-    if (ppTimer == nullptr) {
-        return;
-    }
-    auto *timer = static_cast<nv_nano_timer_t *>(IOMalloc(sizeof(nv_nano_timer_t)));
-    if (timer == nullptr) {
-        *ppTimer = nullptr;
-        return;
-    }
-    timer->nv = nv;
-    timer->pTmrEvent = pTmrEvent;
-    timer->call = thread_call_allocate(nvrmNanoTimerTrampoline, timer);
-    if (timer->call == nullptr) {
-        IOFree(timer, sizeof(nv_nano_timer_t));
-        *ppTimer = nullptr;
-        return;
-    }
-    *ppTimer = timer;
-}
-
-void NV_API_CALL nv_start_nano_timer(nv_state_t *nv, nv_nano_timer_t *timer, NvU64 timens) {
-    (void)nv;
-    if (timer == nullptr || timer->call == nullptr) {
-        return;
-    }
-    uint64_t now = 0;
-    uint64_t deltaAbs = 0;
-    clock_get_uptime(&now);
-    nanoseconds_to_absolutetime(timens, &deltaAbs);
-    thread_call_enter_delayed(timer->call, now + deltaAbs);
-}
-
-void NV_API_CALL nv_cancel_nano_timer(nv_state_t *nv, nv_nano_timer_t *timer) {
-    (void)nv;
-    if (timer != nullptr && timer->call != nullptr) {
-        thread_call_cancel(timer->call);
-    }
-}
-
-void NV_API_CALL nv_destroy_nano_timer(nv_state_t *nv, nv_nano_timer_t *timer) {
-    (void)nv;
-    if (timer == nullptr) {
-        return;
-    }
-    if (timer->call != nullptr) {
-        thread_call_cancel(timer->call);
-        thread_call_free(timer->call);
-    }
-    IOFree(timer, sizeof(nv_nano_timer_t));
 }
 
 void NV_API_CALL nv_get_screen_info(nv_state_t *nv,
