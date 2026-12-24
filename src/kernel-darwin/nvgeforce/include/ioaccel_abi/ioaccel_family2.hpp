@@ -431,7 +431,9 @@ public:
     virtual void notifyClient() = 0;
 
 protected:
-    uint8_t _ioaccel_opaque_IOAccelEventFence[184];
+    alignas(uint64_t) uint8_t _ioaccel_opaque_IOAccelEventFence[176];
+    uint32_t _eventFenceError;
+    uint8_t _ioaccel_tail_IOAccelEventFence[4];
 };
 static_assert(sizeof(IOAccelEventFence) == 200, "ABI sizeof mismatch for IOAccelEventFence");
 

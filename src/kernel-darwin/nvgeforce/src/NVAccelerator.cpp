@@ -1615,7 +1615,7 @@ bool NVAccelerator::preparePagingSlot(IOAccelMemory *accelMem,
         }
     }
     accelMem->retain();
-    // Wire sysmem pages for the lifetime of the async paging transfer; complete() runs on retirement.
+    // Keep sysmem wired until the transfer retires.
     if (!accelMem->prepare()) {
         accelMem->release();
         return false;
@@ -2214,9 +2214,10 @@ bool NVAccelerator::submitPagingCopyLinear(IOAccelMemory *srcMem,
                                            uint64_t dstOff,
                                            uint64_t length,
                                            const IOAccelEvent *waitEv,
-                                           IOAccelEvent *outStampEv) {
+                                           IOAccelEvent *outStampEv,
+                                           NVBlockFence *fence) {
     NVPagingLinearCopyRange range {srcOff, dstOff, length};
-    return submitPagingCopyLinearMulti(srcMem, srcVidRm, dstMem, dstVidRm, &range, 1U, waitEv, outStampEv);
+    return submitPagingCopyLinearMulti(srcMem, srcVidRm, dstMem, dstVidRm, &range, 1U, waitEv, outStampEv, fence);
 }
 
 static IOMemoryMap *nvMapSysMdSubRange(IOMemoryDescriptor *md,
@@ -2292,7 +2293,8 @@ __attribute__((noinline)) NVAccelerator::StagedUpload NVAccelerator::trySubmitSt
     const NVPagingLinearCopyRange *ranges,
     uint32_t rangeCount,
     const IOAccelEvent *waitEv,
-    IOAccelEvent *outStampEv) {
+    IOAccelEvent *outStampEv,
+    NVBlockFence *fence) {
     IOMemoryDescriptor *srcMd = nvGetSysMemoryDescriptor(srcMem);
     if (srcMd == nullptr) {
         return StagedUpload::Fallback;
@@ -2410,7 +2412,8 @@ __attribute__((noinline)) NVAccelerator::StagedUpload NVAccelerator::trySubmitSt
                                                            true,
                                                            false,
                                                            &barrier,
-                                                           &stampRec);
+                                                           &stampRec,
+                                                           fence);
             if (rc == kIOReturnSuccess) {
                 _pagingStagePutTotal = stageEndTotal;
                 if (outStampEv != nullptr) {
@@ -2450,7 +2453,8 @@ __attribute__((noinline)) bool NVAccelerator::emitPagingLinearCopy(const NVPagin
                                                                    bool srcIsSysmem,
                                                                    bool dstIsSysmem,
                                                                    const IOAccelEvent *waitEv,
-                                                                   IOAccelEvent *outStampEv) {
+                                                                   IOAccelEvent *outStampEv,
+                                                                   NVBlockFence *fence) {
     static constexpr uint32_t kSmallAdjRanges = 4U;
     NVPagingLinearCopyRange inlineAdj[kSmallAdjRanges];
     NVPagingLinearCopyRange *adjRanges = nullptr;
@@ -2500,7 +2504,7 @@ __attribute__((noinline)) bool NVAccelerator::emitPagingLinearCopy(const NVPagin
         _pagingChannel->writeStampCommand(nullptr, &stampRec);
 
         rc = _pagingChannel->emitPagingCopyLinearMulti(
-            srcSlot.gpuVa, dstSlot.gpuVa, useRanges, rangeCount, srcIsSysmem, dstIsSysmem, &barrier, &stampRec);
+            srcSlot.gpuVa, dstSlot.gpuVa, useRanges, rangeCount, srcIsSysmem, dstIsSysmem, &barrier, &stampRec, fence);
         if (rc == kIOReturnSuccess) {
             if (outStampEv != nullptr) {
                 _pagingChannel->setEventStamp(outStampEv);
@@ -2535,7 +2539,8 @@ bool NVAccelerator::submitPagingCopyLinearMulti(IOAccelMemory *srcMem,
                                                 const NVPagingLinearCopyRange *ranges,
                                                 uint32_t rangeCount,
                                                 const IOAccelEvent *waitEv,
-                                                IOAccelEvent *outStampEv) {
+                                                IOAccelEvent *outStampEv,
+                                                NVBlockFence *fence) {
     if (_pagingChannel == nullptr ||
         _pagingLock == nullptr ||
         _rmAdapter == nullptr ||
@@ -2592,8 +2597,7 @@ bool NVAccelerator::submitPagingCopyLinearMulti(IOAccelMemory *srcMem,
         return false;
     }
 
-    // Fast path: stage one-shot small sysmem->VRAM uploads through the WC ring only when
-    // no prior GPU producer in waitEv is still in flight; otherwise route via GPU VA for HW acquire ordering.
+    // CPU staging must not read sysmem before the last GPU producer completes.
     const bool waitEvCompleted =
         (waitEv == nullptr || _eventMachine == nullptr || _eventMachine->testEvent(const_cast<IOAccelEvent *>(waitEv)));
     bool useStagingRing = (waitEvCompleted &&
@@ -2617,8 +2621,17 @@ bool NVAccelerator::submitPagingCopyLinearMulti(IOAccelMemory *srcMem,
         }
     }
     if (useStagingRing) {
-        const auto result = trySubmitStagedLinearUpload(
-            srcMem, dstMem, dstVidRm, dstTotalBytes, minSrcOff, maxSrcEnd, ranges, rangeCount, waitEv, outStampEv);
+        const auto result = trySubmitStagedLinearUpload(srcMem,
+                                                        dstMem,
+                                                        dstVidRm,
+                                                        dstTotalBytes,
+                                                        minSrcOff,
+                                                        maxSrcEnd,
+                                                        ranges,
+                                                        rangeCount,
+                                                        waitEv,
+                                                        outStampEv,
+                                                        fence);
         if (result != StagedUpload::Fallback) {
             return result == StagedUpload::Submitted;
         }
@@ -2636,7 +2649,7 @@ bool NVAccelerator::submitPagingCopyLinearMulti(IOAccelMemory *srcMem,
     }
     const bool submitted =
         preparePagingSlot(dstMem, dstVidRm, dstIsSysmem, dstMapStart, dstMapLen, &dstSlot) &&
-        emitPagingLinearCopy(srcSlot, dstSlot, ranges, rangeCount, srcIsSysmem, dstIsSysmem, waitEv, outStampEv);
+        emitPagingLinearCopy(srcSlot, dstSlot, ranges, rangeCount, srcIsSysmem, dstIsSysmem, waitEv, outStampEv, fence);
     return finishPagingCopy(srcSlot, dstSlot, submitted);
 }
 
@@ -2650,7 +2663,8 @@ __attribute__((noinline)) NVAccelerator::StagedUpload NVAccelerator::trySubmitSt
     const NVPagingTexBlitDesc *blits,
     uint32_t blitCount,
     const IOAccelEvent *waitEv,
-    IOAccelEvent *outStampEv) {
+    IOAccelEvent *outStampEv,
+    NVBlockFence *fence) {
     IOMemoryDescriptor *srcMd = nvGetSysMemoryDescriptor(linearMem);
     if (srcMd == nullptr) {
         return StagedUpload::Fallback;
@@ -2811,7 +2825,8 @@ __attribute__((noinline)) NVAccelerator::StagedUpload NVAccelerator::trySubmitSt
                                                        true,
                                                        false,
                                                        &barrier,
-                                                       &stampRec);
+                                                       &stampRec,
+                                                       fence);
             if (rc == kIOReturnSuccess) {
                 _pagingStagePutTotal = stageEndTotal;
                 if (outStampEv != nullptr) {
@@ -2852,7 +2867,8 @@ __attribute__((noinline)) bool NVAccelerator::emitPagingTextureCopy(const NVPagi
                                                                     bool linearIsSysmem,
                                                                     bool tiledIsSysmem,
                                                                     const IOAccelEvent *waitEv,
-                                                                    IOAccelEvent *outStampEv) {
+                                                                    IOAccelEvent *outStampEv,
+                                                                    NVBlockFence *fence) {
     static constexpr uint32_t kSmallAdjBlits = 4U;
     NVPagingTexBlitDesc inlineAdjBlits[kSmallAdjBlits];
     NVPagingTexBlitDesc *adjBlits = nullptr;
@@ -2904,8 +2920,15 @@ __attribute__((noinline)) bool NVAccelerator::emitPagingTextureCopy(const NVPagi
 
         const bool srcIsSysmem = linearToTiled ? linearIsSysmem : tiledIsSysmem;
         const bool dstIsSysmem = linearToTiled ? tiledIsSysmem : linearIsSysmem;
-        rc = _pagingChannel->emitPagingCopyTexture(
-            linearSlot.gpuVa, tiledSlot.gpuVa, useBlits, blitCount, srcIsSysmem, dstIsSysmem, &barrier, &stampRec);
+        rc = _pagingChannel->emitPagingCopyTexture(linearSlot.gpuVa,
+                                                   tiledSlot.gpuVa,
+                                                   useBlits,
+                                                   blitCount,
+                                                   srcIsSysmem,
+                                                   dstIsSysmem,
+                                                   &barrier,
+                                                   &stampRec,
+                                                   fence);
         if (rc == kIOReturnSuccess) {
             if (outStampEv != nullptr) {
                 _pagingChannel->setEventStamp(outStampEv);
@@ -2941,7 +2964,8 @@ bool NVAccelerator::submitPagingCopyTexture(IOAccelMemory *linearMem,
                                             bool linearToTiled,
                                             const IOAccelEvent *waitEv,
                                             IOAccelEvent *outStampEv,
-                                            NVRMMemoryHandle *linearVidRm) {
+                                            NVRMMemoryHandle *linearVidRm,
+                                            NVBlockFence *fence) {
     if (_pagingChannel == nullptr ||
         _pagingLock == nullptr ||
         _rmAdapter == nullptr ||
@@ -3017,8 +3041,17 @@ bool NVAccelerator::submitPagingCopyTexture(IOAccelMemory *linearMem,
         }
     }
     if (useTexStagingRing) {
-        const auto result = trySubmitStagedTextureUpload(
-            linearMem, tiledMem, tiledVidRm, tiledBytes, minLinOff, maxLinEnd, blits, blitCount, waitEv, outStampEv);
+        const auto result = trySubmitStagedTextureUpload(linearMem,
+                                                         tiledMem,
+                                                         tiledVidRm,
+                                                         tiledBytes,
+                                                         minLinOff,
+                                                         maxLinEnd,
+                                                         blits,
+                                                         blitCount,
+                                                         waitEv,
+                                                         outStampEv,
+                                                         fence);
         if (result != StagedUpload::Fallback) {
             return result == StagedUpload::Submitted;
         }
@@ -3032,10 +3065,17 @@ bool NVAccelerator::submitPagingCopyTexture(IOAccelMemory *linearMem,
     if (!preparePagingSlot(linearMem, linearVidRm, linearIsSysmem, linMapStart, linMapLen, &linearSlot)) {
         return false;
     }
-    const bool submitted =
-        preparePagingSlot(tiledMem, tiledVidRm, tiledIsSysmem, 0ULL, tiledBytes, &tiledSlot) &&
-        emitPagingTextureCopy(
-            linearSlot, tiledSlot, blits, blitCount, linearToTiled, linearIsSysmem, tiledIsSysmem, waitEv, outStampEv);
+    const bool submitted = preparePagingSlot(tiledMem, tiledVidRm, tiledIsSysmem, 0ULL, tiledBytes, &tiledSlot) &&
+                           emitPagingTextureCopy(linearSlot,
+                                                 tiledSlot,
+                                                 blits,
+                                                 blitCount,
+                                                 linearToTiled,
+                                                 linearIsSysmem,
+                                                 tiledIsSysmem,
+                                                 waitEv,
+                                                 outStampEv,
+                                                 fence);
     return finishPagingCopy(linearSlot, tiledSlot, submitted);
 }
 
@@ -3329,7 +3369,7 @@ void NVAccelerator::populateAccelConfig(IOAccelConfig *config) {
     if (config == nullptr) {
         return;
     }
-    // Preserve IOGraphicsAccelerator2 defaults; only populate verified capability/limit fields.
+    // Preserve IOGraphicsAccelerator2 defaults outside the verified fields.
     auto *raw = reinterpret_cast<uint8_t *>(config);
     *reinterpret_cast<const char **>(raw + 0x00) = _gpuInfo.chipName;
     constexpr uint32_t kHeadless = 1U << 11;
@@ -3438,7 +3478,7 @@ void NVAccelerator::calibratePtimerLocked() {
     uint64_t bestGpuNs = 0;
     bool gotSample = false;
 
-    // Bracket GPU PTIMER with mach_absolute_time(); pick the tightest sample to bound jitter.
+    // The shortest host interval gives the tightest bound on GPU timestamp error.
     for (uint32_t i = 0; i < 3U; ++i) {
         const uint64_t t0 = mach_absolute_time();
         uint64_t gpuNs = 0;

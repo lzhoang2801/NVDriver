@@ -18,6 +18,7 @@
 
 class NVAccelerator;
 class NVChannel;
+class NVBlockFence;
 
 class NVDisplayMachine : public IOAccelDisplayMachine {
     OSDeclareDefaultStructors(NVDisplayMachine);
@@ -410,7 +411,8 @@ public:
                                  uint64_t offset,
                                  uint64_t length,
                                  const IOAccelEvent *waitEv,
-                                 IOAccelEvent *outEv);
+                                 IOAccelEvent *outEv,
+                                 NVBlockFence *fence);
 
     virtual void free() APPLE_KEXT_OVERRIDE;
     virtual bool initSurfaceBuffer(IOAccelSurface *surface,

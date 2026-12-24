@@ -17,11 +17,10 @@
 class NVAccelerator;
 class NVChannel;
 class NVCommandQueue;
+class NVScopedLock;
 
-IOAccelResource2 *nvMergeResourceEventsIntoBarrier(NVChannel *channel,
-                                                   IOAccelResource2 *res,
-                                                   IOAccelEvent *merged,
-                                                   bool isWrite);
+IOAccelResource2 *nvMergeResourceEventsIntoBarrier(
+    NVChannel *channel, IOAccelResource2 *res, IOAccelEvent *merged, bool isWrite, bool *foreign = nullptr);
 
 // Vendor-private IOAccelKernelCommand types start at 0x10000.
 static constexpr uint32_t kNVKernelCmdGpfifoSubmit = 0x00010000U;
@@ -54,6 +53,7 @@ static constexpr uint32_t kNVSubmitFlagAsyncCopy = (1U << 3);
 static constexpr uint32_t kNVSubmitFlagComputeOnly = (1U << 4);
 static constexpr uint32_t kNVSubmitFlagReuseChannel = (1U << 5);
 static constexpr uint32_t kNVSubmitFlagInitChannel = (1U << 6);
+static constexpr uint32_t kNVSubmitFlagNoCompute = (1U << 7);
 
 class NVBlockFence : public IOAccelBlockFence {
     OSDeclareDefaultStructors(NVBlockFence);
@@ -61,6 +61,26 @@ class NVBlockFence : public IOAccelBlockFence {
 
 private:
     NVAccelerator *_accel = nullptr;
+    friend class NVChannel;
+    friend class NVCommandQueue;
+
+    // Paging has its own stamp even when it uses the same engine class as the queue.
+    struct Submission {
+        enum Slot { Graphics, Compute, Copy, Paging, Count };
+        NVBlockFence *fence;
+        NVChannel *channel;
+        Submission **previous;
+        Submission *next;
+        uint32_t stamp;
+        bool stamped;
+        void unlink();
+    };
+    Submission _submissions[Submission::Count] {};
+    NVCommandQueue *_submitter = nullptr;
+    uint32_t _resetError = 0;
+    uint32_t resetError() const { return __atomic_load_n(&_resetError, __ATOMIC_ACQUIRE); }
+    void retireSubmissions();
+
     NVChannel *_startChannel = nullptr;
     NVChannel *_endChannel = nullptr;
     int32_t _startSlot = -1;
@@ -76,6 +96,7 @@ public:
     void recordEndSlot(NVChannel *channel, int32_t slot, uint32_t tag);
 
     virtual void free() APPLE_KEXT_OVERRIDE;
+    virtual void notifyClient() APPLE_KEXT_OVERRIDE;
     virtual void getHostTime(unsigned long long *outStart, unsigned long long *outEnd) APPLE_KEXT_OVERRIDE;
 };
 
@@ -191,6 +212,17 @@ private:
     IOLock *_ringLock = nullptr;
     IOLock *_sharedSubmitLock = nullptr;
     NVCommandQueue *_ownerQueue = nullptr;
+    friend class NVBlockFence;
+    NVBlockFence::Submission *_submissions = nullptr;
+    bool _recovering = false;
+    bool _computeCachesStale = false;
+    struct SubmitContext {
+        const NVBlockFence *fence;
+        const vendevtCommandRec *stamp;
+    };
+    bool canSubmitLocked(const SubmitContext &submit, bool allowWhileSleeping = false) const;
+    void trackSubmissionLocked(NVBlockFence *fence, const vendevtCommandRec *stamp = nullptr);
+    void failSubmissionsLocked(uint32_t error);
     uint64_t _stampBaseVa = 0;
     uint32_t _engineType = 0;
     uint32_t _usablePushbufDwords = 0;
@@ -219,25 +251,42 @@ private:
     bool _unfenced = false;
     bool _stopUnconfirmed = false;
     bool _offline = false;
-    bool resetLocked();
-    enum Shutdown : uint32_t { Active, Draining, Stopped };
+    bool resetLocked(uint32_t error);
+    void restartLocked(NVScopedLock &guard, uint32_t error);
+    void finishShutdown();
+    enum Shutdown : uint32_t { Active, Draining, Deferred, Stopped };
     uint32_t _shutdownState = Shutdown::Active;
     IOAccelEvent _pendingEvent {};
 
     void sweepRetiredPushbufLocked();
     bool hasHardwareGpGet() const;
-    IOReturn waitForGpfifoSpaceLocked(uint32_t neededSlots);
-    IOReturn waitForSemaphoreLocked(volatile uint32_t *word, uint32_t target, bool allowWhileSleeping);
-    IOReturn drainGpfifoLocked();
-    IOReturn writeGpfifoLocked(uint64_t gpuVa, uint32_t dwordCount, bool sync);
-    IOReturn waitForStampValueLocked(uint32_t targetStamp, bool allowWhileSleeping = false);
+    IOReturn waitForGpfifoSpaceLocked(uint32_t neededSlots, const SubmitContext &submit);
+    IOReturn waitForSemaphoreLocked(volatile uint32_t *word,
+                                    uint32_t target,
+                                    bool allowWhileSleeping,
+                                    const SubmitContext &submit);
+    IOReturn drainGpfifoLocked(const SubmitContext &submit);
+    IOReturn writeGpfifoLocked(uint64_t gpuVa, uint32_t dwordCount, bool sync, const SubmitContext &submit);
+    IOReturn waitForStampValueLocked(uint32_t targetStamp, bool allowWhileSleeping, const SubmitContext &submit);
     IOReturn waitForLastStampLocked(bool allowWhileSleeping = false);
-    IOReturn reservePushbufSpaceLocked(uint32_t dwords, uint32_t *outStartDword, uint64_t *outBaseTotal);
+    IOReturn reservePushbufSpaceLocked(uint32_t dwords,
+                                       uint32_t *outStartDword,
+                                       uint64_t *outBaseTotal,
+                                       const SubmitContext &submit);
     IOReturn appendEntriesLocked(const NVGpfifoWireEntry *entries,
                                  uint32_t count,
                                  uint32_t generation,
-                                 uint32_t &submitted);
-    IOReturn appendGpfifoLocked(uint64_t gpuVa, uint32_t dwordCount, bool sync);
+                                 uint32_t &submitted,
+                                 const SubmitContext &submit);
+    IOReturn appendGpfifoLocked(uint64_t gpuVa, uint32_t dwordCount, bool sync, const SubmitContext &submit);
+    IOReturn emitPrologueAndBarrierLocked(const vendevtBarrierRec *barrier,
+                                          bool needSysmemRead,
+                                          bool needInterSegmentWfi,
+                                          bool forceCacheInval,
+                                          uint32_t submitFlags,
+                                          int32_t startTsSlot,
+                                          uint32_t startTsTag,
+                                          const SubmitContext &submit);
     void recordOwnStampFenceLocked(uint32_t stampValue);
     bool validBarrier(const vendevtBarrierRec *barrier) const;
     uint64_t resolveStampGpuVa(int stampIndex) const;
@@ -257,6 +306,7 @@ public:
     void lockSharedSubmit();
     void unlockSharedSubmit();
 
+    void mergeDependency(IOAccelEvent *source, IOAccelEvent *merged, bool *foreign);
     int getStampIndex() const { return _stampIndex; }
     uint32_t getEngineType() const { return _engineType; }
     uint32_t getCompletedStamp() const;
@@ -267,12 +317,6 @@ public:
     void detachOwnerQueue(NVCommandQueue *queue);
     IOReturn waitForStampValue(uint32_t targetStamp);
     bool stampCompletedByHardware(uint32_t stamp) const;
-    IOReturn emitPrologueAndBarrierLocked(const vendevtBarrierRec *barrier,
-                                          bool needSysmemRead,
-                                          bool needInterSegmentWfi,
-                                          bool forceCacheInval,
-                                          int32_t startTsSlot,
-                                          uint32_t startTsTag);
     IOReturn submitGpfifoEntries(const NVGpfifoWireEntry *entries, uint32_t count, bool kickDoorbell = true);
     IOReturn submitGpfifoWithPrologue(const NVGpfifoWireEntry *entries,
                                       uint32_t count,
@@ -285,13 +329,15 @@ public:
                                       uint32_t startTsTag,
                                       bool kickDoorbell = false,
                                       bool *outEmitted = nullptr,
-                                      uint32_t submitFlags = 0);
+                                      uint32_t submitFlags = 0,
+                                      NVBlockFence *fence = nullptr);
     void flushDoorbell();
     IOReturn emitBarrierAndStamp(const vendevtBarrierRec *barrier,
                                  const vendevtCommandRec *stamp,
                                  bool needSysmemWrite = true,
                                  int32_t endTsSlot = -1,
-                                 uint32_t endTsTag = 0);
+                                 uint32_t endTsTag = 0,
+                                 NVBlockFence *fence = nullptr);
     IOReturn emitPagingZero(uint64_t dstGpuVa,
                             uint64_t sizeBytes,
                             const vendevtBarrierRec *barrier,
@@ -315,7 +361,8 @@ public:
                                        bool srcIsSysmem,
                                        bool dstIsSysmem,
                                        const vendevtBarrierRec *barrier,
-                                       const vendevtCommandRec *stamp);
+                                       const vendevtCommandRec *stamp,
+                                       NVBlockFence *fence = nullptr);
     IOReturn emitPagingCopyTexture(uint64_t linearBaseVa,
                                    uint64_t tiledBaseVa,
                                    const NVPagingTexBlitDesc *blits,
@@ -323,14 +370,16 @@ public:
                                    bool srcIsSysmem,
                                    bool dstIsSysmem,
                                    const vendevtBarrierRec *barrier,
-                                   const vendevtCommandRec *stamp);
+                                   const vendevtCommandRec *stamp,
+                                   NVBlockFence *fence = nullptr);
     void abortUnsentStamp(uint32_t stampValue);
-    void recoverIfFaulted();
+    void recoverIfFaulted(bool timedOut = false);
     void quiesceForSleep();
     void resumeFromSleep();
     void setPriority(uint32_t priorityLevel);
     bool hasPendingStamp() const;
     bool metalReady(bool computeOnly) const { return __atomic_load_n(&_metalReady[computeOnly], __ATOMIC_ACQUIRE); }
+    bool needsComputeInvalidate() const { return __atomic_load_n(&_computeCachesStale, __ATOMIC_ACQUIRE); }
     bool needsSubchBind() const { return __atomic_load_n(&_needSubchBind, __ATOMIC_ACQUIRE); }
 
     virtual void free() APPLE_KEXT_OVERRIDE;
@@ -362,6 +411,8 @@ private:
     bool _segNeedSysmemRead = true;
     bool _segNeedSysmemWrite = true;
     bool _segNeedInterSegWfi = false;
+    bool _segForeign = false;
+    bool _segNoCompute = false;
     bool _inCoalescedBatch = false;
     NVChannel *_coalescedChannel = nullptr;
     bool _coalescedSubmitted = false;

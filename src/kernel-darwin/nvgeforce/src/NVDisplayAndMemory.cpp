@@ -222,7 +222,7 @@ bool nvClassifyIOSurfaceForVram(const IOSurface *surface,
     if (surface == nullptr || surface->isSysMemOnly()) {
         return false;
     }
-    // Single-plane IOSurfaces report planeCount 0 or 1; multi-planar YUV reports >= 2.
+    // Single-plane IOSurfaces report planeCount 0 or 1. Multi-planar YUV reports >= 2.
     if (surface->getPlaneCount() > 1U) {
         return false;
     }
@@ -1332,7 +1332,7 @@ IOReturn NVDisplayPipe::executeTransaction(IOAccelDisplayPipeTransaction2 *txn, 
     }
 
     const uint32_t opts = txn->getTransactionOptions();
-    // Bit 0 is VSync; bit 5 is HSync. Allow tearing only when neither sync option is set.
+    // Bit 0 is VSync. Bit 5 is HSync. Allow tearing only when neither sync option is set.
     const bool tearing = ((opts & 0x1U) == 0U) && ((opts & 0x20U) == 0U);
     const bool hasColorDirty = ((dirtyBits & kDirtyColorMask) != 0ULL);
 
@@ -1818,14 +1818,14 @@ void NVResource::free() {
 }
 
 static void mergeResourceEvents(
-    NVChannel *channel, IOAccelResource2 *res, uint8_t type, IOAccelEvent *merged, bool isWrite) {
+    NVChannel *channel, IOAccelResource2 *res, uint8_t type, IOAccelEvent *merged, bool isWrite, bool *foreign) {
     if ((accelResFlags0(res) & 0x10U) != 0) {
         if (auto *ev = accelResSharedEvent(res)) {
-            channel->mergeEventExcluding(ev, merged);
+            channel->mergeDependency(ev, merged, foreign);
         }
     } else if (auto *map = accelResPrimaryMap(res)) {
         if ((accelMemMapFlagsByte(map) & 0x04U) != 0) {
-            channel->mergeEventExcluding(accelMemMapEvent(map), merged);
+            channel->mergeDependency(accelMemMapEvent(map), merged, foreign);
         }
     }
 
@@ -1840,22 +1840,20 @@ static void mergeResourceEvents(
     const uint8_t reader = alt ? 0U : accelField<uint8_t>(res, 0x15);
     const uint8_t writer = alt ? 1U : accelField<uint8_t>(res, 0x16);
     if (isWrite && reader < 4U) {
-        channel->mergeEventExcluding(&events[reader], merged);
+        channel->mergeDependency(&events[reader], merged, foreign);
     }
     if (writer < 4U && (!isWrite || writer != reader)) {
-        channel->mergeEventExcluding(&events[writer], merged);
+        channel->mergeDependency(&events[writer], merged, foreign);
     }
 }
 
-IOAccelResource2 *nvMergeResourceEventsIntoBarrier(NVChannel *channel,
-                                                   IOAccelResource2 *res,
-                                                   IOAccelEvent *merged,
-                                                   bool isWrite) {
+IOAccelResource2 *nvMergeResourceEventsIntoBarrier(
+    NVChannel *channel, IOAccelResource2 *res, IOAccelEvent *merged, bool isWrite, bool *foreign) {
     // The three backing links have four event owners, including the storage itself.
     for (uint32_t depth = 0; res; ++depth) {
         const uint8_t type = accelResType(res);
         if (channel && merged) {
-            mergeResourceEvents(channel, res, type, merged, isWrite);
+            mergeResourceEvents(channel, res, type, merged, isWrite, foreign);
         }
         if (depth == 3U) {
             break;
@@ -1970,10 +1968,10 @@ bool NVResource::initialize(IOAccelNewResourceArgs *args, unsigned long long arg
         }
     }
     if ((_nvResFlags & kNVResFlagBar1CpuVisible) != 0) {
-        // BAR1 CPU-visible buffers are populated via MMIO before first prepare(); never zero-fill them.
+        // BAR1 CPU-visible buffers are populated via MMIO before first prepare(). Never zero-fill them.
         accelResFlags1(this) &= static_cast<uint8_t>(~0x08U);
     } else if ((accelResType(this) & 0x40U) != 0 && accelDevCacheSurface(this) == nullptr) {
-        // Preserve IOSurface displayable non-evictable flags; allow other VRAM resources to fall back under pressure.
+        // Preserve IOSurface displayable non-evictable flags. Allow other VRAM resources to fall back under pressure.
         accelResFlags0(this) |= 0x01U;
     }
     return true;
@@ -3316,7 +3314,8 @@ NVResource::SyncResult NVResource::syncResourceAsync(uint32_t op,
                                                      uint64_t offset,
                                                      uint64_t length,
                                                      const IOAccelEvent *waitEv,
-                                                     IOAccelEvent *outEv) {
+                                                     IOAccelEvent *outEv,
+                                                     NVBlockFence *fence) {
     if (!_accel || !outEv || (op != kNVSyncOpSysToVid && op != kNVSyncOpVidToSys) || (flags & ~kNVSyncFlagSliceLevel)) {
         return SyncResult::Failed;
     }
@@ -3354,7 +3353,8 @@ NVResource::SyncResult NVResource::syncResourceAsync(uint32_t op,
         NVPagingTexBlitDesc *blits = nullptr;
         uint32_t blitCount = 0;
         if (buildLinearShadowBlits(toVid, single, slice, level, subX, subY, subW, subH, zDepth, &blits, &blitCount)) {
-            ok = _accel->submitPagingCopyTexture(sysMem, gpuMem, gpuVidRm, blits, blitCount, toVid, waitEv, outEv);
+            ok = _accel->submitPagingCopyTexture(
+                sysMem, gpuMem, gpuVidRm, blits, blitCount, toVid, waitEv, outEv, nullptr, fence);
             IOFree(blits, sizeof(NVPagingTexBlitDesc) * blitCount);
         }
     } else {
@@ -3373,10 +3373,10 @@ NVResource::SyncResult NVResource::syncResourceAsync(uint32_t op,
         if (copyLen > 0) {
             if (toVid) {
                 ok = _accel->submitPagingCopyLinear(
-                    sysMem, nullptr, offset, gpuMem, gpuVidRm, offset, copyLen, waitEv, outEv);
+                    sysMem, nullptr, offset, gpuMem, gpuVidRm, offset, copyLen, waitEv, outEv, fence);
             } else {
                 ok = _accel->submitPagingCopyLinear(
-                    gpuMem, gpuVidRm, offset, sysMem, nullptr, offset, copyLen, waitEv, outEv);
+                    gpuMem, gpuVidRm, offset, sysMem, nullptr, offset, copyLen, waitEv, outEv, fence);
             }
         }
     }

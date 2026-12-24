@@ -261,7 +261,8 @@ private:
                                                                        const NVPagingLinearCopyRange *ranges,
                                                                        uint32_t rangeCount,
                                                                        const IOAccelEvent *waitEv,
-                                                                       IOAccelEvent *outStampEv);
+                                                                       IOAccelEvent *outStampEv,
+                                                                       NVBlockFence *fence);
     __attribute__((noinline)) bool emitPagingLinearCopy(const NVPagingSlot &srcSlot,
                                                         const NVPagingSlot &dstSlot,
                                                         const NVPagingLinearCopyRange *ranges,
@@ -269,7 +270,8 @@ private:
                                                         bool srcIsSysmem,
                                                         bool dstIsSysmem,
                                                         const IOAccelEvent *waitEv,
-                                                        IOAccelEvent *outStampEv);
+                                                        IOAccelEvent *outStampEv,
+                                                        NVBlockFence *fence);
     __attribute__((noinline)) StagedUpload trySubmitStagedTextureUpload(IOAccelMemory *linearMem,
                                                                         IOAccelMemory *tiledMem,
                                                                         NVRMMemoryHandle *tiledVidRm,
@@ -279,7 +281,8 @@ private:
                                                                         const NVPagingTexBlitDesc *blits,
                                                                         uint32_t blitCount,
                                                                         const IOAccelEvent *waitEv,
-                                                                        IOAccelEvent *outStampEv);
+                                                                        IOAccelEvent *outStampEv,
+                                                                        NVBlockFence *fence);
     __attribute__((noinline)) bool emitPagingTextureCopy(const NVPagingSlot &linearSlot,
                                                          const NVPagingSlot &tiledSlot,
                                                          const NVPagingTexBlitDesc *blits,
@@ -288,7 +291,8 @@ private:
                                                          bool linearIsSysmem,
                                                          bool tiledIsSysmem,
                                                          const IOAccelEvent *waitEv,
-                                                         IOAccelEvent *outStampEv);
+                                                         IOAccelEvent *outStampEv,
+                                                         NVBlockFence *fence);
     void linkSysPagingLocked(NVSysMemory *sysMem, bool reused);
     void unlinkSysPagingLocked(NVSysMemory *sysMem);
     bool isSysPagingCached(NVSysMemory *sysMem);
@@ -377,7 +381,8 @@ public:
                                 uint64_t dstOff,
                                 uint64_t length,
                                 const IOAccelEvent *waitEv,
-                                IOAccelEvent *outStampEv);
+                                IOAccelEvent *outStampEv,
+                                NVBlockFence *fence = nullptr);
     bool submitPagingCopyLinearMulti(IOAccelMemory *srcMem,
                                      NVRMMemoryHandle *srcVidRm,
                                      IOAccelMemory *dstMem,
@@ -385,7 +390,8 @@ public:
                                      const NVPagingLinearCopyRange *ranges,
                                      uint32_t rangeCount,
                                      const IOAccelEvent *waitEv,
-                                     IOAccelEvent *outStampEv);
+                                     IOAccelEvent *outStampEv,
+                                     NVBlockFence *fence = nullptr);
     bool submitPagingCopyTexture(IOAccelMemory *linearMem,
                                  IOAccelMemory *tiledMem,
                                  NVRMMemoryHandle *tiledVidRm,
@@ -394,7 +400,8 @@ public:
                                  bool linearToTiled,
                                  const IOAccelEvent *waitEv,
                                  IOAccelEvent *outStampEv,
-                                 NVRMMemoryHandle *linearVidRm = nullptr);
+                                 NVRMMemoryHandle *linearVidRm = nullptr,
+                                 NVBlockFence *fence = nullptr);
     uint64_t allocatePagingTag() { return __atomic_add_fetch(&_lastPagingTag, 1ULL, __ATOMIC_RELAXED); }
     bool drainPagingForTag(uint64_t tag, NVRMMemoryHandle *rmMem);
     bool drainPagingForRmMemory(NVRMMemoryHandle *rmMem) { return rmMem && drainPagingForTag(0, rmMem); }
