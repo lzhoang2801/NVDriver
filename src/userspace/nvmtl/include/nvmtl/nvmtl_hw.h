@@ -273,6 +273,7 @@ typedef struct NVMTLFormatInfo {
     bool is_srgb;
     bool is_compressed;
     bool is_integer;
+    bool supports_storage;
     uint32_t rt_format;
     uint32_t zs_format;
 } NVMTLFormatInfo;

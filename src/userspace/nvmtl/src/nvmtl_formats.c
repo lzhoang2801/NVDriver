@@ -285,6 +285,7 @@ bool nvmtl_format_lookup_for_device(const NVMTLDeviceInfo *dev, uint64_t mtl_pix
     out->is_srgb = util_format_is_srgb(pf);
     out->is_compressed = util_format_is_compressed(pf);
     out->is_integer = util_format_is_pure_integer(pf);
+    out->supports_storage = !out->is_srgb && nil_format_supports_storage(nvdev, pf);
 
     if (out->is_depth || out->is_stencil) {
         if (nil_format_supports_depth_stencil(nvdev, pf)) {

@@ -502,7 +502,9 @@ static uint64_t addressAtOffset(uint64_t base, NSUInteger offset) {
     }
     BOOL isPrivate = (sm == MTLStorageModePrivate);
     BOOL isManaged = (sm == MTLStorageModeManaged);
-    BOOL useVidMem = (isPrivate || isManaged);
+    // Streaming constants can be rewritten between draws without dirtying each subrange.
+    // Keep a single CPU-visible mapping when the whole allocation fits one hardware constant buffer.
+    BOOL useVidMem = isPrivate || (isManaged && length > NV_HW_CBUF_MAX_BYTES);
 
     const NSUInteger alignedLen = isPrivate && !noCopy ? privateVramSize(length, false) : pageAlign4K(length);
     if (!alignedLen)
@@ -859,7 +861,7 @@ static bool validLinearRegion(const NVMTLTextureLayout &layout,
     return [self textureHandleForSlot:_ticSlot];
 }
 - (uint32_t)storageTextureHandle {
-    return [self textureHandleForSlot:_storageTicSlot ? _storageTicSlot : _ticSlot];
+    return [self textureHandleForSlot:_storageTicSlot];
 }
 - (uint32_t)ticBaseLevel {
     return _ticBaseLevel;
@@ -1102,9 +1104,10 @@ static MTLTextureSwizzleChannels composeSwizzleChannels(MTLTextureSwizzleChannel
     _ticSwizzle = swizzle;
 
     const MTLTextureUsage usage = self.usage;
-    bool writable = (usage & MTLTextureUsageShaderWrite) != 0;
+    bool atomic = false;
     if (@available(macOS 14.0, *))
-        writable |= (usage & MTLTextureUsageShaderAtomic) != 0;
+        atomic = (usage & MTLTextureUsageShaderAtomic) != 0;
+    const bool writable = atomic || (usage & MTLTextureUsageShaderWrite);
     const bool shaderAccess = usage == MTLTextureUsageUnknown || writable || (usage & MTLTextureUsageShaderRead);
 
     NVMTLTicDesc tic {};
@@ -1148,14 +1151,16 @@ static MTLTextureSwizzleChannels composeSwizzleChannels(MTLTextureSwizzleChannel
     if (!_ticSlot)
         return !shaderAccess;
     if (_layout.sample_count > 1u && _layout.dim == NVMTL_TEX_DIM_2D && (writable || usage == MTLTextureUsageUnknown)) {
+        // Metal permits ShaderWrite on MSAA render targets without a storage view.
+        if (!format.supports_storage)
+            return !atomic && (!writable || (usage & MTLTextureUsageRenderTarget));
         NVMTLTextureViewDesc stView = view;
         stView.storage_access = true;
         stView.base_level = 0u;
         stView.num_levels = 1u;
         NVMTLTicDesc stTic {};
-        // Unknown usage includes read-only formats that NIL cannot expose as storage.
         if (!nvmtl_texture_pack_tic(device.hwInfo, &_layout, &stView, _baseGpuVa, &stTic))
-            return !writable;
+            return false;
         _storageTicSlot = [device allocTicSlotWithDescriptor:&stTic cubeFaces:nullptr];
         return _storageTicSlot != 0u;
     }

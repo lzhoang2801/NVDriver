@@ -4136,6 +4136,10 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
                 const uint32_t i = (word << 6) + static_cast<uint32_t>(__builtin_ctzll(mask));
                 mask &= mask - 1;
                 root.textures[i] = static_cast<NVMTLTexture *>(_csTexObjs[i]).storageTextureHandle;
+                if (!root.textures[i]) {
+                    [_cmdBuf markComputePipelineError];
+                    return;
+                }
             }
         }
     }
