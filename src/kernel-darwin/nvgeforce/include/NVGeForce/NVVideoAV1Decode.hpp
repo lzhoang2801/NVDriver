@@ -235,6 +235,7 @@ struct NVAV1Frame {
     // Global motion
     uint8_t gmType[7];
     int32_t gmParams[7][6];
+    int32_t gmCoded[7][6]; // as parsed: what later frames predict from, even if the warp is not usable
     int16_t gmShear[7][4]; // alpha, beta, gamma, delta
 
     // Film grain
@@ -264,7 +265,7 @@ struct NVAV1RefSlot {
 
 struct NVAV1Plan {
     uint8_t slot;           // 0..8 physical DPB surface written (or shown for showExisting)
-    uint8_t outputSlot;     // slot to copy to IOSurface (slot, or kNVAV1DisplaySlot if applyGrain)
+    uint8_t outputSlot;     // slot to copy to IOSurface (slot, or a display slot if applyGrain)
     uint8_t showExisting;   // 1 if show_existing_frame (no NVDEC execution needed!)
     uint8_t applyGrain;     // 1 if film grain enabled and active on this frame
     uint8_t prevSegValid;   // 1 if previous segment map from primary_ref_frame is valid
@@ -296,7 +297,7 @@ struct NVAV1Admit {
     uint32_t sessionWidth;
     uint32_t sessionHeight;
     uint32_t bitDepth;
-    uint8_t allowFilmGrain;
+    uint8_t displaySlots; // 0: decode without film grain
 };
 
 class NVAV1Bits {
@@ -420,6 +421,7 @@ struct NVAV1TrackerState {
     uint8_t lastSlot = 0;
     uint8_t havePrevFrame = 0;
     uint8_t prevFrameShow = 0;
+    uint8_t displayTurn = 0;
 };
 
 class NVAV1Tracker {
@@ -448,7 +450,7 @@ public:
 static inline uint64_t nvAV1Align(uint64_t n, uint64_t a) { return (n + a - 1) & ~(a - 1); }
 
 struct NVAV1Layout {
-    uint32_t alignedW, alignedH, bps, pitch;
+    uint32_t alignedW, alignedH, bps, pitch, displaySlots;
     uint64_t lumaBytes, chromaBytes, stride, dpbBytes;
     uint64_t cdfOffset[kNVAV1DpbSlots];
     uint64_t segOffset[kNVAV1DpbSlots];
@@ -460,8 +462,9 @@ struct NVAV1Layout {
     uint64_t intraTopOffset, intraTopBytes;
     uint64_t bytes;
 
-    bool derive(uint32_t w, uint32_t h, uint32_t depth) {
-        if (!w || !h || w > kNVAV1MaxDimension || h > kNVAV1MaxDimension || (depth != 8 && depth != 10))
+    bool derive(uint32_t w, uint32_t h, uint32_t depth, uint32_t wantDisplaySlots = 1U) {
+        if (!w || !h || w > kNVAV1MaxDimension || h > kNVAV1MaxDimension || (depth != 8 && depth != 10) ||
+            wantDisplaySlots > kNVAV1MaxDisplaySlots)
             return false;
         alignedW = static_cast<uint32_t>(nvAV1Align(w, 128));
         alignedH = static_cast<uint32_t>(nvAV1Align(h, 128));
@@ -470,7 +473,8 @@ struct NVAV1Layout {
         lumaBytes = nvAV1Align(static_cast<uint64_t>(pitch) * alignedH + 65536, 4096);
         chromaBytes = nvAV1Align(static_cast<uint64_t>(pitch) * (alignedH / 2) + 65536, 4096);
         stride = lumaBytes + chromaBytes;
-        dpbBytes = stride * kNVAV1TotalSlots;
+        displaySlots = wantDisplaySlots;
+        dpbBytes = stride * (kNVAV1DpbSlots + displaySlots);
 
         uint64_t cursor = dpbBytes;
         for (unsigned i = 0; i < kNVAV1DpbSlots; ++i) {

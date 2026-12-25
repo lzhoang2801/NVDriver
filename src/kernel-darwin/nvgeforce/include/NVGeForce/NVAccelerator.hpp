@@ -399,6 +399,8 @@ public:
                                  NVRMMemoryHandle *linearVidRm = nullptr);
     uint64_t allocatePagingTag() { return __atomic_add_fetch(&_lastPagingTag, 1ULL, __ATOMIC_RELAXED); }
     bool drainPagingForTag(uint64_t tag, NVRMMemoryHandle *rmMem);
+    // Blocks a client thread while the GPU is quiesced for sleep. False if it did not come back.
+    bool waitForWake();
     bool drainPagingForRmMemory(NVRMMemoryHandle *rmMem) { return rmMem && drainPagingForTag(0, rmMem); }
     bool drainPagingForAccelMem(IOAccelMemory *mem);
     bool drainAllPagingOps();

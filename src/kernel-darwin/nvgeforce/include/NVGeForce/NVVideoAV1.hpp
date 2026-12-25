@@ -17,7 +17,8 @@ static constexpr uint32_t kNVAV1MinDimension = 16;
 static constexpr uint32_t kNVAV1Refs = 8;
 static constexpr uint32_t kNVAV1DpbSlots = 9;
 static constexpr uint32_t kNVAV1DisplaySlot = 9;
-static constexpr uint32_t kNVAV1TotalSlots = 10;
+// Film grain output rotates over the display slots, so a copy still reading one does not hold back the next frame.
+static constexpr uint32_t kNVAV1MaxDisplaySlots = 2;
 static constexpr uint32_t kNVAV1MaxTileCols = 64;
 static constexpr uint32_t kNVAV1MaxTileRows = 64;
 static constexpr uint32_t kNVAV1MaxTiles = 256;

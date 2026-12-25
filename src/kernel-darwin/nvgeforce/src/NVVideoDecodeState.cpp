@@ -358,7 +358,7 @@ bool NVAv1DecodeState::parse(uint8_t *stream, uint32_t bytes, uint32_t padded, b
         return false;
     }
     const NVAV1Admit session {
-        width, height, depth, static_cast<uint8_t>((picture.flags & kNVAV1FlagApplyFilmGrain) ? 1 : 0)};
+        width, height, depth, static_cast<uint8_t>((picture.flags & kNVAV1FlagApplyFilmGrain) ? layout.displaySlots : 0U)};
     uint32_t tileBytes = 0;
     if (!next.admit(picture, stream, bytes, tracker, session, frame, plan, tileBytes))
         return false;

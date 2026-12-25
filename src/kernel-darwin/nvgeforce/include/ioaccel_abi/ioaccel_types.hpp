@@ -45,6 +45,8 @@ public:
     bool isDisplayable() const;
     uint32_t getSurfaceID() const;
     IOMemoryDescriptor *getMemoryDescriptor() const;
+    IOReturn lockSurface(unsigned int options, unsigned int *seed);
+    IOReturn unlockSurface(unsigned int options, unsigned int *seed);
 };
 
 class IOSurfaceRoot : public IOService {

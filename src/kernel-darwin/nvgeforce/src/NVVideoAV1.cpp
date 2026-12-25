@@ -247,12 +247,20 @@ void NVVideoAv1Upload::pack(const NVAV1Frame &f,
         s.fgs_cfg.num_cr_points_b = fg.numCrPoints ? 1 : 0;
         s.fgs_cfg.scaling_shift = static_cast<unsigned short>(fg.grainScalingMinus8 + 8U);
         s.fgs_cfg.sw_random_seed = fg.grainSeed;
-        s.fgs_cfg.cb_offset = static_cast<short>(fg.cbOffset);
-        s.fgs_cfg.cr_offset = static_cast<short>(fg.crOffset);
-        s.fgs_cfg.cb_mult = static_cast<char>(fg.cbMult);
-        s.fgs_cfg.cb_luma_mult = static_cast<char>(fg.cbLumaMult);
-        s.fgs_cfg.cr_mult = static_cast<char>(fg.crMult);
-        s.fgs_cfg.cr_luma_mult = static_cast<char>(fg.crLumaMult);
+        // NVDEC takes the chroma multipliers and offsets signed, not biased by
+        // 128 and 256 as the bitstream codes them. With chroma scaled from
+        // luma the index is the average luma alone (7.18.3.5).
+        if (fg.chromaScalingFromLuma) {
+            s.fgs_cfg.cb_luma_mult = 64;
+            s.fgs_cfg.cr_luma_mult = 64;
+        } else {
+            s.fgs_cfg.cb_offset = static_cast<short>(static_cast<int>(fg.cbOffset) - 256);
+            s.fgs_cfg.cr_offset = static_cast<short>(static_cast<int>(fg.crOffset) - 256);
+            s.fgs_cfg.cb_mult = static_cast<char>(static_cast<int>(fg.cbMult) - 128);
+            s.fgs_cfg.cb_luma_mult = static_cast<char>(static_cast<int>(fg.cbLumaMult) - 128);
+            s.fgs_cfg.cr_mult = static_cast<char>(static_cast<int>(fg.crMult) - 128);
+            s.fgs_cfg.cr_luma_mult = static_cast<char>(static_cast<int>(fg.crLumaMult) - 128);
+        }
         nvAV1GenerateFilmGrain(fg, seq.bitDepth, filmGrain, grainScratch);
     }
 }
@@ -274,7 +282,7 @@ uint32_t NVVideoAv1Upload::encode(const NVAV1Plan &plan,
     push.write(NVC9B0_SET_COLOC_DATA_OFFSET, NVDecPush::address(area + l.mvOffset[plan.slot]));
     push.write(NVC9B0_SET_NVDEC_STATUS_OFFSET, NVDecPush::address(upload + offsetof(NVVideoAv1Upload, status)));
     if (plan.applyGrain) {
-        const uint64_t dispBase = area + static_cast<uint64_t>(kNVAV1DisplaySlot) * l.stride;
+        const uint64_t dispBase = area + static_cast<uint64_t>(plan.outputSlot) * l.stride;
         push.write(NVC9B0_SET_DISPLAY_BUF_SIZE, static_cast<uint32_t>(l.stride >> 8));
         push.write(NVC9B0_SET_DISPLAY_BUF_LUMA_OFFSET, NVDecPush::address(dispBase));
         push.write(NVC9B0_SET_DISPLAY_BUF_CHROMA_OFFSET, NVDecPush::address(dispBase + l.lumaBytes));

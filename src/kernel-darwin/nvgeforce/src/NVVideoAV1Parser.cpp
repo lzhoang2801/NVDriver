@@ -654,6 +654,9 @@ bool NVAV1Tracker::parseFrameHeader(const uint8_t *buf, size_t n, NVAV1Frame &f,
             if (!r.ok())
                 return false;
             setFrameRefs(seq, st.refs, f, lastIdx, goldIdx);
+            // delta_frame_id_minus_1 is coded for every reference, with or without short signaling.
+            if (seq.frameIdNumbersPresent)
+                r.skipBits(7U * (seq.deltaFrameIdLenMinus2 + 2U));
         } else {
             for (unsigned i = 0; i < 7; ++i) {
                 f.refFrameIdx[i] = static_cast<uint8_t>(r.read(3));
@@ -893,7 +896,8 @@ bool NVAV1Tracker::parseFrameHeader(const uint8_t *buf, size_t n, NVAV1Frame &f,
     f.allLossless = (f.codedLossless && f.width == f.upscaledWidth) ? 1 : 0;
 
     // 5.9.11 loop_filter_params()
-    if (f.primaryRefFrame == 7) {
+    // Lossless and intra block copy frames restore the default deltas, which later frames inherit.
+    if (f.primaryRefFrame == 7 || f.codedLossless || f.allowIntrabc) {
         initDefaultLoopFilter(f.lfRefDeltas, f.lfModeDeltas);
     } else {
         const uint8_t pIdx = f.refFrameIdx[f.primaryRefFrame];
@@ -1021,6 +1025,7 @@ bool NVAV1Tracker::parseFrameHeader(const uint8_t *buf, size_t n, NVAV1Frame &f,
 
     // 5.9.24 global_motion_params()
     initDefaultGlobalMotion(f.gmType, f.gmParams, f.gmShear);
+    memcpy(f.gmCoded, f.gmParams, sizeof(f.gmCoded));
     if (!f.frameIsIntra) {
         int32_t prevGm[7][6];
         if (f.primaryRefFrame == 7) {
@@ -1055,9 +1060,10 @@ bool NVAV1Tracker::parseFrameHeader(const uint8_t *buf, size_t n, NVAV1Frame &f,
                 f.gmParams[ref][0] = readGlobalParam(r, type, static_cast<uint8_t>(ref), 0, prevGm, f.allowHighPrecisionMv != 0);
                 f.gmParams[ref][1] = readGlobalParam(r, type, static_cast<uint8_t>(ref), 1, prevGm, f.allowHighPrecisionMv != 0);
             }
+            memcpy(f.gmCoded[ref], f.gmParams[ref], sizeof(f.gmCoded[ref]));
             if (type >= kNVAV1GmRotZoom) {
                 if (!setupShearParams(f.gmParams[ref], f.gmShear[ref])) {
-                    // Invalid warpable global motion degrades to identity per spec.
+                    // NVDEC has no flag for a model that cannot be warped: hand it identity.
                     f.gmType[ref] = kNVAV1GmIdentity;
                     f.gmParams[ref][0] = 0;
                     f.gmParams[ref][1] = 0;
@@ -1177,8 +1183,9 @@ bool NVAV1Tracker::planFrame(const NVAV1Frame &f, const NVAV1Admit &session, NVA
         return false;
 
     plan.slot = chosen;
-    plan.applyGrain = (session.allowFilmGrain && f.filmGrain.applyGrain) ? 1 : 0;
-    plan.outputSlot = plan.applyGrain ? static_cast<uint8_t>(kNVAV1DisplaySlot) : chosen;
+    plan.applyGrain = (session.displaySlots && f.filmGrain.applyGrain) ? 1 : 0;
+    plan.outputSlot =
+        plan.applyGrain ? static_cast<uint8_t>(kNVAV1DisplaySlot + st.displayTurn % session.displaySlots) : chosen;
     plan.outputWidth = f.upscaledWidth;
     plan.outputHeight = f.height;
     plan.probWriteSlot = chosen;
@@ -1332,7 +1339,7 @@ void NVAV1Tracker::commit(const NVAV1Frame &f, const NVAV1Plan &plan) {
     memcpy(entry.lfRefDeltas, f.lfRefDeltas, sizeof(entry.lfRefDeltas));
     memcpy(entry.lfModeDeltas, f.lfModeDeltas, sizeof(entry.lfModeDeltas));
     memcpy(entry.gmType, f.gmType, sizeof(entry.gmType));
-    memcpy(entry.gmParams, f.gmParams, sizeof(entry.gmParams));
+    memcpy(entry.gmParams, f.gmCoded, sizeof(entry.gmParams));
     entry.filmGrain = f.filmGrain;
 
     for (unsigned i = 0; i < kNVAV1Refs; ++i) {
@@ -1340,6 +1347,8 @@ void NVAV1Tracker::commit(const NVAV1Frame &f, const NVAV1Plan &plan) {
             st.refs[i] = entry;
     }
     st.lastSlot = plan.slot;
+    if (plan.applyGrain)
+        st.displayTurn ^= 1U;
     st.havePrevFrame = 1;
     st.prevFrameShow = f.showFrame;
     if (f.frameIsIntra)
