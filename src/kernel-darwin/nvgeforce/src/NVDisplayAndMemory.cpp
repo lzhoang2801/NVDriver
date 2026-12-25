@@ -549,6 +549,14 @@ static uint16_t f32BitsToUnorm16(uint32_t bits) {
     return (rounded >= 65535ULL) ? 65535U : static_cast<uint16_t>(rounded);
 }
 
+bool NVResource::isLinearSwapBuffer() const {
+    if (hasLinearShadow()) {
+        return false;
+    }
+    const auto *surface = accelDevCacheSurface(this);
+    return surface ? surface->getPlaneCount() <= 1U && surface->getPlaneOffset(0U) == 0U : isFramebuffer();
+}
+
 static bool translateIOSurfacePixelFormat(uint32_t fourcc, uint32_t *outFmt) {
     if (outFmt == nullptr) {
         return false;
@@ -692,78 +700,98 @@ static bool configureInputTransfer(const IOAccelDisplayPipePreCSCLinearizationVI
     }
 }
 
-__attribute__((noinline)) static bool unpackDisplayPipeGammaTable(IOAccelDisplayPipeGammaTable2 *gt,
-                                                                  NVRMDisplayLutUpdate *outLut,
-                                                                  uint16_t **outBuf,
-                                                                  size_t *outBufBytes,
-                                                                  bool preGamma) {
-    if (outLut == nullptr || outBuf == nullptr || outBufBytes == nullptr) {
-        return false;
+static constexpr uint64_t kDirtyPlane0 = 1ULL;
+static constexpr uint64_t kDirtyPlane0Gamma = 0x04ULL;
+static constexpr uint64_t kDirtyPlane1Gamma = 0x08ULL;
+static constexpr uint64_t kDirtyPipePreGamma = 0x20ULL;
+static constexpr uint64_t kDirtyPipeCsc = 0x40ULL;
+static constexpr uint64_t kDirtyPipePostGamma = 0x80ULL;
+static constexpr uint64_t kDirtyTimestamp = 0x100ULL;
+static constexpr uint64_t kDirtyPreCscVid = 0x200ULL;
+static constexpr uint64_t kDirtyPostCscVid = 0x400ULL;
+static constexpr uint64_t kDirtyVerticalBlanking = 0x10000ULL;
+static constexpr uint32_t kOptionVSync = 0x01U;
+static constexpr uint32_t kOptionHSync = 0x20U;
+
+struct DisplayLutBuffer {
+    uint16_t *samples = nullptr;
+    size_t bytes = 0;
+
+    ~DisplayLutBuffer() {
+        if (samples) {
+            IOFree(samples, bytes);
+        }
     }
-    memset(outLut, 0, sizeof(*outLut));
-    *outBuf = nullptr;
-    *outBufBytes = 0;
-    if (gt == nullptr) {
-        outLut->enabled = 0U;
-        return true;
+};
+
+static IOReturn prepareGammaTable(IOAccelDisplayPipeGammaTable2 *table,
+                                  bool input,
+                                  NVRMDisplayLutUpdate *lut,
+                                  DisplayLutBuffer *upload) {
+    static constexpr uint32_t kMaxGammaEntries = 0x20000U;
+    static constexpr uint32_t kExponentMask = 0x7f800000U;
+    static constexpr uint32_t kOne = 0x3f800000U;
+    static constexpr uint32_t kNegativeZero = 0x80000000U;
+    if (!table) {
+        return kIOReturnBadArgument;
     }
-    const uint32_t count = gt->getTableCount();
-    if (count == 0U) {
-        outLut->enabled = 0U;
-        return true;
+    const uint32_t count = table->getTableCount();
+    if (!count) {
+        return kIOReturnSuccess;
     }
-    if (count > 0x20000U) {
-        return false;
+    if (count > kMaxGammaEntries) {
+        return kIOReturnBadArgument;
     }
-    bool encodeFp16 = false;
-    // Extended linear values need a signed table. Keep normalized SDR and all output ramps unchanged.
-    if (preGamma) {
-        for (uint32_t i = 0; i < count && !encodeFp16; ++i) {
+
+    const bool encode = lut && upload;
+    bool fp16 = false;
+    if (encode) {
+        // Extended input values require one signed encoding for the whole table.
+        for (uint32_t i = 0; input && i < count && !fp16; ++i) {
             uint32_t rgb[3];
-            if (!gt->readEntryBits(i, &rgb[0], &rgb[1], &rgb[2])) {
-                return false;
+            if (!table->readEntryBits(i, &rgb[0], &rgb[1], &rgb[2])) {
+                return kIOReturnBadArgument;
             }
             for (uint32_t bits : rgb) {
-                if (bits > 0x3f800000U && bits != 0x80000000U) {
-                    encodeFp16 = true;
-                    break;
+                if (bits > kOne && bits != kNegativeZero) {
+                    fp16 = true;
                 }
             }
         }
-    }
-    const size_t bytes = sizeof(uint16_t) * 3U * static_cast<size_t>(count);
-    auto *buf = static_cast<uint16_t *>(IOMalloc(bytes));
-    if (buf == nullptr) {
-        return false;
-    }
-    uint16_t *r = buf;
-    uint16_t *g = buf + count;
-    uint16_t *b = buf + (static_cast<size_t>(count) * 2U);
-    for (uint32_t i = 0; i < count; ++i) {
-        uint32_t rb = 0U;
-        uint32_t gb = 0U;
-        uint32_t bb = 0U;
-        if (!gt->readEntryBits(i, &rb, &gb, &bb) ||
-            (rb & 0x7f800000U) == 0x7f800000U ||
-            (gb & 0x7f800000U) == 0x7f800000U ||
-            (bb & 0x7f800000U) == 0x7f800000U) {
-            IOFree(buf, bytes);
-            return false;
+        upload->bytes = sizeof(uint16_t) * 3U * count;
+        upload->samples = static_cast<uint16_t *>(IOMalloc(upload->bytes));
+        if (!upload->samples) {
+            return kIOReturnNoMemory;
         }
-        r[i] = encodeFp16 ? f32BitsToFp16(rb) : f32BitsToUnorm16(rb);
-        g[i] = encodeFp16 ? f32BitsToFp16(gb) : f32BitsToUnorm16(gb);
-        b[i] = encodeFp16 ? f32BitsToFp16(bb) : f32BitsToUnorm16(bb);
     }
-    outLut->red = r;
-    outLut->green = g;
-    outLut->blue = b;
-    outLut->entryCount = count;
-    outLut->bitWidth = 16U;
-    outLut->enabled = 1U;
-    outLut->isFp16 = encodeFp16;
-    *outBuf = buf;
-    *outBufBytes = bytes;
-    return true;
+    for (uint32_t i = 0; i < count; ++i) {
+        uint32_t rgb[3];
+        if (!table->readEntryBits(i, &rgb[0], &rgb[1], &rgb[2])) {
+            return kIOReturnBadArgument;
+        }
+        for (uint32_t channel = 0; channel < 3U; ++channel) {
+            const auto bits = rgb[channel];
+            if ((bits & kExponentMask) == kExponentMask) {
+                return kIOReturnBadArgument;
+            }
+            if (encode) {
+                upload->samples[channel * count + i] = fp16 ? f32BitsToFp16(bits) : f32BitsToUnorm16(bits);
+            }
+        }
+    }
+    if (lut) {
+        lut->enabled = 1U;
+    }
+    if (!encode) {
+        return kIOReturnSuccess;
+    }
+    lut->entryCount = count;
+    lut->bitWidth = 16U;
+    lut->isFp16 = fp16;
+    lut->red = upload->samples;
+    lut->green = lut->red + count;
+    lut->blue = lut->green + count;
+    return kIOReturnSuccess;
 }
 
 __attribute__((noinline)) static void unpackDisplayPipeCscMatrix(IOAccelDisplayPipeTransaction2 *txn,
@@ -779,29 +807,57 @@ __attribute__((noinline)) static void unpackDisplayPipeCscMatrix(IOAccelDisplayP
     }
 }
 
+static IOReturn prepareDisplayColor(IOAccelDisplayPipeTransaction2 *txn,
+                                    uint64_t dirty,
+                                    NVRMDisplayFlipRequestEx &req,
+                                    DisplayLutBuffer &pre,
+                                    DisplayLutBuffer &post) {
+    const bool vid = dirty & kDirtyPreCscVid;
+    if (vid && !configureInputTransfer(txn->getPipePreCSCLinearizationVID(), req.preLut)) {
+        return kIOReturnUnsupported;
+    }
+    req.hasPreLut = vid || (dirty & (kDirtyPlane0Gamma | kDirtyPipePreGamma));
+    // A plane clear can coincide with installing the pipe table. Validate every dirty table.
+    auto *plane = (dirty & kDirtyPlane0Gamma) ? txn->getPlaneGammaTable(0U) : nullptr;
+    const bool usePlane = !vid && plane && plane->getTableCount();
+    if (dirty & kDirtyPlane0Gamma) {
+        const auto rc = prepareGammaTable(plane, true, usePlane ? &req.preLut : nullptr, req.commit ? &pre : nullptr);
+        if (rc != kIOReturnSuccess) {
+            return rc;
+        }
+    }
+    if (dirty & kDirtyPipePreGamma) {
+        auto *lut = (vid || usePlane) ? nullptr : &req.preLut;
+        const auto rc = prepareGammaTable(txn->getPipePreGammaTable(), true, lut, req.commit ? &pre : nullptr);
+        if (rc != kIOReturnSuccess) {
+            return rc;
+        }
+    }
+    if (dirty & kDirtyPipeCsc) {
+        unpackDisplayPipeCscMatrix(txn, &req);
+    }
+    if (dirty & kDirtyPipePostGamma) {
+        req.hasPostLut = 1U;
+        return prepareGammaTable(txn->getPipePostGammaTable(), false, &req.postLut, req.commit ? &post : nullptr);
+    }
+    return kIOReturnSuccess;
+}
+
 static inline int32_t clampInt(int32_t value, int32_t low, int32_t high) {
     return value < low ? low : (value > high ? high : value);
 }
 
-__attribute__((noinline)) static IOReturn prepareDisplayLayerFlip(NVRMOpenAdapter *adapter,
-                                                                  IOAccelDisplayPipeTransaction2 *txn,
-                                                                  uint32_t planeIdx,
-                                                                  IOAccelResource2 *planeRes,
-                                                                  IOSurface *ioSurf,
-                                                                  bool commit,
-                                                                  bool tearing,
-                                                                  bool inputLut,
-                                                                  const NVRMDisplayHeadInfo &headInfo,
-                                                                  NVRMDisplayLayerFlip *outLayer,
-                                                                  NVResource **outPinRes,
-                                                                  NVRMDisplaySurfaceHandle **outPinSurf,
-                                                                  NVVidMemory **outPrepared,
-                                                                  bool *outUnwired) {
-    *outPinRes = nullptr;
-    *outPinSurf = nullptr;
-    *outPrepared = nullptr;
-    *outUnwired = false;
-
+__attribute__((noinline)) IOReturn NVDisplayPipe::prepareLayer(NVRMOpenAdapter *adapter,
+                                                               IOAccelDisplayPipeTransaction2 *txn,
+                                                               uint32_t planeIdx,
+                                                               IOAccelResource2 *planeRes,
+                                                               const NVRMDisplayHeadInfo &headInfo,
+                                                               NVRMDisplayFlipRequestEx &req,
+                                                               NVDisplayScanoutPin &pin) {
+    auto *ioSurf = txn->getPlaneIOSurface(planeIdx, 0U);
+    const bool commit = req.commit;
+    const bool tearing = !(txn->getTransactionOptions() & (kOptionVSync | kOptionHSync));
+    const bool inputLut = planeIdx == 0U && req.preLut.enabled;
     auto *nvRes = OSDynamicCast(NVResource, planeRes);
     if (nvRes == nullptr ||
         NVResource::resolveStorageResource(planeRes) != planeRes ||
@@ -869,8 +925,7 @@ __attribute__((noinline)) static IOReturn prepareDisplayLayerFlip(NVRMOpenAdapte
         return kIOReturnUnsupported;
     }
 
-    NVRMDisplayLayerFlip &layer = *outLayer;
-    memset(&layer, 0, sizeof(layer));
+    auto &layer = req.layers[req.layerCount];
     layer.enabled = 1U;
     layer.layerIndex = static_cast<uint8_t>(planeIdx);
     layer.blendMode = (planeIdx == 0U) ? NVRM_DISPLAY_BLEND_OPAQUE : NVRM_DISPLAY_BLEND_PREMULT_ALPHA;
@@ -929,7 +984,6 @@ __attribute__((noinline)) static IOReturn prepareDisplayLayerFlip(NVRMOpenAdapte
     }
     if (!commit && vidMem->getRmMemory() == nullptr) {
         // Validation may precede the native transaction's prepare and page-in.
-        *outUnwired = true;
         return kIOReturnSuccess;
     }
     if (commit && !nvRes->pinForDisplay(vidMem)) {
@@ -943,9 +997,7 @@ __attribute__((noinline)) static IOReturn prepareDisplayLayerFlip(NVRMOpenAdapte
         return kIOReturnUnsupported;
     }
     nvRes->retain();
-    *outPrepared = commit ? vidMem : nullptr;
-    *outPinRes = nvRes;
-    *outPinSurf = surf;
+    pin = NVDisplayScanoutPin {nvRes, surf, commit ? vidMem : nullptr};
     layer.surface = surf;
     return kIOReturnSuccess;
 }
@@ -990,8 +1042,14 @@ bool NVDisplayPipe::init(IOGraphicsAccelerator2 *accel,
 
 #ifdef DEBUG
 static bool displayDebugEnabled() {
-    int flag = 0;
-    return PE_parse_boot_argn("-nvrmdbg", &flag, sizeof(flag));
+    static int cached = -1;
+    int enabled = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+    if (enabled < 0) {
+        int flag = 0;
+        enabled = PE_parse_boot_argn("-nvrmdbg", &flag, sizeof(flag));
+        __atomic_store_n(&cached, enabled, __ATOMIC_RELAXED);
+    }
+    return enabled;
 }
 #endif
 
@@ -1078,8 +1136,7 @@ void NVDisplayPipe::free() {
 
 OSObject *NVDisplayPipe::copyCapabilities() {
     // CoreDisplay caches pipe capabilities before an offline connector can be hotplugged.
-    const bool supported =
-        _accel && _displayStampIndex >= 0 && __atomic_load_n(&_callbackRegistered, __ATOMIC_ACQUIRE) && _headIndex < 8U;
+    const bool supported = _accel && _displayStampIndex >= 0 && __atomic_load_n(&_callbackRegistered, __ATOMIC_ACQUIRE);
     auto *caps = OSDictionary::withCapacity(2);
     auto *value = supported ? kOSBooleanTrue : kOSBooleanFalse;
     if (caps && (!caps->setObject("DisplayPipeSupported", value) || !caps->setObject("TransactionsSupported", value))) {
@@ -1137,11 +1194,6 @@ IOAccelMemory *NVDisplayPipe::initFramebufferResource(unsigned int bufferIndex, 
         return nullptr;
     }
     return vidMem;
-}
-
-void NVDisplayPipe::destroyFramebufferResource(unsigned int bufferIndex, IOAccelResource2 *res) {
-    (void)bufferIndex;
-    (void)res;
 }
 
 void NVDisplayPipe::displayModeWillChange() {
@@ -1283,177 +1335,76 @@ IOReturn NVDisplayPipe::executeTransaction(IOAccelDisplayPipeTransaction2 *txn, 
         return commit ? kIOReturnAborted : kIOReturnNotReady;
     }
 
-    static constexpr uint64_t kDirtyTimestamp = 0x100ULL;
-    uint64_t dirtyBits = txn->getTransactionDirtyBits();
     // Per-frame blanking bounds carry no surface update. VRR enablement comes from the selected timing.
-    static constexpr uint64_t kDirtyVerticalBlanking = 0x10000ULL;
-    dirtyBits &= ~kDirtyVerticalBlanking;
-    if (dirtyBits == kDirtyTimestamp) {
-        if (!txn->getPlaneResource(0U, 0U) || !txn->getPlaneIOSurface(0U, 0U)) {
+    uint64_t dirty = txn->getTransactionDirtyBits() & ~kDirtyVerticalBlanking;
+    if (dirty == kDirtyTimestamp) {
+        if (!txn->getPlaneIOSurface(0U, 0U)) {
             return kIOReturnUnsupported;
         }
-        dirtyBits |= 1ULL;
+        dirty |= kDirtyPlane0;
     }
-
-    static constexpr uint64_t kDirtyPlane1Gamma = 0x08ULL;
-    static constexpr uint64_t kDirtyPreCscVid = 0x200ULL;
-    static constexpr uint64_t kDirtyPostCscVid = 0x400ULL;
-    if (dirtyBits & (kDirtyPlane1Gamma | kDirtyPostCscVid)) {
+    if (dirty & (kDirtyPlane1Gamma | kDirtyPostCscVid)) {
         return kIOReturnUnsupported;
     }
 
     auto *req = static_cast<NVRMDisplayFlipRequestEx *>(IOMallocZero(sizeof(NVRMDisplayFlipRequestEx)));
-    if (req == nullptr) {
+    if (!req) {
         return kIOReturnNoMemory;
     }
+    uint64_t flipSeq = 0;
+    req->headIndex = _headIndex;
+    req->commit = commit;
+    req->outFlipSeq = &flipSeq;
+    req->readerOwner = static_cast<OSObject *>(this);
 
-    static constexpr uint64_t kDirtyPlane0Gamma = 0x04ULL;
-    static constexpr uint64_t kDirtyPipePreGamma = 0x20ULL;
-    static constexpr uint64_t kDirtyPipeCsc = 0x40ULL;
-    static constexpr uint64_t kDirtyPipePostGamma = 0x80ULL;
-    static constexpr uint64_t kDirtyColorMask =
-        kDirtyPlane0Gamma | kDirtyPipePreGamma | kDirtyPipeCsc | kDirtyPipePostGamma | kDirtyPreCscVid;
-
-    IOAccelDisplayPipeGammaTable2 *preTable = nullptr;
-    if (dirtyBits & kDirtyPreCscVid) {
-        if (!configureInputTransfer(txn->getPipePreCSCLinearizationVID(), req->preLut)) {
-            IOFree(req, sizeof(*req));
-            return kIOReturnUnsupported;
-        }
-        req->hasPreLut = 1U;
-    } else if (dirtyBits & (kDirtyPipePreGamma | kDirtyPlane0Gamma)) {
-        // A plane table clear can coincide with installing the pipe table.
-        preTable = (dirtyBits & kDirtyPlane0Gamma) ? txn->getPlaneGammaTable(0U) : nullptr;
-        if ((!preTable || !preTable->getTableCount()) && (dirtyBits & kDirtyPipePreGamma)) {
-            preTable = txn->getPipePreGammaTable();
-        }
-        req->hasPreLut = 1U;
-        req->preLut.enabled = preTable && preTable->getTableCount();
-    }
-
-    const uint32_t opts = txn->getTransactionOptions();
-    // Bit 0 is VSync. Bit 5 is HSync. Allow tearing only when neither sync option is set.
-    const bool tearing = ((opts & 0x1U) == 0U) && ((opts & 0x20U) == 0U);
-    const bool hasColorDirty = ((dirtyBits & kDirtyColorMask) != 0ULL);
-
+    DisplayLutBuffer pre, post;
+    IOReturn rc = prepareDisplayColor(txn, dirty, *req, pre, post);
     NVDisplayScanoutPin newPins[NVRM_DISPLAY_MAX_FLIP_LAYERS] {};
-    bool layerUpdated[NVRM_DISPLAY_MAX_FLIP_LAYERS] {};
-    bool hasUnwiredLayer = false;
-    IOReturn prepRc = kIOReturnSuccess;
-    for (uint32_t p = 0; p < NVRM_DISPLAY_MAX_FLIP_LAYERS; ++p) {
-        // Unchanged planes may still reference the previous transaction's resources.
-        if ((dirtyBits & (1ULL << p)) == 0ULL) {
+    bool unwired = false;
+    for (uint32_t p = 0; rc == kIOReturnSuccess && p < NVRM_DISPLAY_MAX_FLIP_LAYERS; ++p) {
+        if (!(dirty & (kDirtyPlane0 << p))) {
             continue;
         }
-        IOAccelResource2 *planeRes = txn->getPlaneResource(p, 0);
-        IOSurface *ioSurf = txn->getPlaneIOSurface(p, 0);
-        if (planeRes == nullptr) {
-            if (p == 1U) {
-                NVScopedLock guard(_flipLock);
-                if (_activePins[1].surf) {
-                    const uint32_t idx = req->layerCount++;
-                    NVRMDisplayLayerFlip &layer = req->layers[idx];
-                    layer.enabled = 0U;
-                    layer.layerIndex = 1U;
-                    layer.surface = nullptr;
-                    layerUpdated[1] = true;
-                }
-                continue;
+        auto *res = txn->getPlaneResource(p, 0U);
+        if (!res) {
+            if (p == 0U) {
+                rc = kIOReturnUnsupported;
+                break;
+            }
+            NVScopedLock guard(_flipLock);
+            if (_activePins[p].surf) {
+                req->layers[req->layerCount++].layerIndex = static_cast<uint8_t>(p);
             }
             continue;
         }
-        bool layerUnwired = false;
-        prepRc = prepareDisplayLayerFlip(adapter,
-                                         txn,
-                                         p,
-                                         planeRes,
-                                         ioSurf,
-                                         commit,
-                                         tearing,
-                                         p == 0U && req->preLut.enabled,
-                                         headInfo,
-                                         &req->layers[req->layerCount],
-                                         &newPins[p].res,
-                                         &newPins[p].surf,
-                                         &newPins[p].prepared,
-                                         &layerUnwired);
-        if (prepRc != kIOReturnSuccess) {
-            break;
-        }
-        if (layerUnwired) {
-            memset(&req->layers[req->layerCount], 0, sizeof(req->layers[req->layerCount]));
-            hasUnwiredLayer = true;
-        } else {
-            layerUpdated[p] = true;
+        rc = prepareLayer(adapter, txn, p, res, headInfo, *req, newPins[p]);
+        if (newPins[p].surf) {
             ++req->layerCount;
-        }
-    }
-
-    if (prepRc != kIOReturnSuccess || (!commit && hasUnwiredLayer) || (req->layerCount == 0U && !hasColorDirty)) {
-        for (uint32_t i = 0; i < NVRM_DISPLAY_MAX_FLIP_LAYERS; ++i) {
-            releaseScanoutPin(newPins[i]);
-        }
-        IOFree(req, sizeof(NVRMDisplayFlipRequestEx));
-        return prepRc;
-    }
-
-    if ((dirtyBits & kDirtyPipeCsc) != 0ULL) {
-        unpackDisplayPipeCscMatrix(txn, req);
-    }
-
-    uint16_t *preLutBuf = nullptr;
-    size_t preLutBytes = 0;
-    uint16_t *postLutBuf = nullptr;
-    size_t postLutBytes = 0;
-    if (commit && preTable && !unpackDisplayPipeGammaTable(preTable, &req->preLut, &preLutBuf, &preLutBytes, true)) {
-        prepRc = kIOReturnIOError;
-    }
-    if (commit && prepRc == kIOReturnSuccess && (dirtyBits & kDirtyPipePostGamma)) {
-        if (unpackDisplayPipeGammaTable(
-                txn->getPipePostGammaTable(), &req->postLut, &postLutBuf, &postLutBytes, false)) {
-            req->hasPostLut = 1U;
         } else {
-            prepRc = kIOReturnIOError;
+            unwired = true;
         }
     }
-    if (!commit && req->layerCount == 0U && !req->hasCscMatrix && !req->hasPreLut) {
-        IOFree(req, sizeof(NVRMDisplayFlipRequestEx));
-        return kIOReturnSuccess;
-    }
-
-    uint64_t flipSeq = 0ULL;
-    req->headIndex = _headIndex;
-    req->commit = commit ? 1U : 0U;
-    req->outFlipSeq = &flipSeq;
-
-    req->readerOwner = static_cast<OSObject *>(this);
-    IOReturn rc = prepRc;
-    if (commit && rc == kIOReturnSuccess) {
-        NVEventMachine *events = _accel->getEventMachine();
-        const auto *waitEvent =
-            reinterpret_cast<const IOAccelEvent *>(reinterpret_cast<const uint8_t *>(txn) + kAccelTxnWaitEventOff);
-        if (!events || !events->isEventHardwareComplete(waitEvent)) {
-            rc = kIOReturnAborted;
+    const bool hasWork = req->layerCount || req->hasCscMatrix || req->hasPreLut || req->hasPostLut;
+    if (rc == kIOReturnSuccess && hasWork && !unwired) {
+        if (commit) {
+            NVEventMachine *events = _accel->getEventMachine();
+            const auto *waitEvent =
+                reinterpret_cast<const IOAccelEvent *>(reinterpret_cast<const uint8_t *>(txn) + kAccelTxnWaitEventOff);
+            if (!events || !events->isEventHardwareComplete(waitEvent)) {
+                rc = kIOReturnAborted;
+            }
+        }
+        if (rc == kIOReturnSuccess) {
+            rc = nvrm_kpi_display_flip_ex(adapter, req);
         }
     }
-    if (rc == kIOReturnSuccess) {
-        rc = nvrm_kpi_display_flip_ex(adapter, req);
-    }
-    if (postLutBuf != nullptr) {
-        IOFree(postLutBuf, postLutBytes);
-    }
-    if (preLutBuf != nullptr) {
-        IOFree(preLutBuf, preLutBytes);
-    }
-
     if (commit && rc == kIOReturnSuccess) {
         {
             NVScopedLock guard(_flipLock);
-            for (uint32_t i = 0; i < NVRM_DISPLAY_MAX_FLIP_LAYERS; ++i) {
-                if (layerUpdated[i]) {
-                    _retirePins[i] = _activePins[i];
-                    _activePins[i] = newPins[i];
-                }
+            for (uint32_t i = 0; i < req->layerCount; ++i) {
+                const auto p = req->layers[i].layerIndex;
+                _retirePins[p] = _activePins[p];
+                _activePins[p] = newPins[p];
             }
             if (flipSeq != 0ULL) {
                 _activeTxnSeq = flipSeq;

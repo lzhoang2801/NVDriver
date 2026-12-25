@@ -121,9 +121,10 @@ void NVDADisplayFramebuffer::stopControllers() {
         auto refreshGuard = _topology.serializeRefresh();
         NVScopedLock fbGuard(_fbLock);
         _stopping = true;
+        refreshGuard.unlock();
+        _topology.stopInterrupts(_fbLock);
         _panel.disable();
         _vblank.stopAndDrain();
-        _topology.stopInterrupts();
         _head.disable(td);
     }
     _head.releaseTeardown(td);
@@ -153,12 +154,12 @@ void NVDADisplayFramebuffer::prepareDisplay() {
     refreshDisplayState(0, false);
 }
 
-void NVDADisplayFramebuffer::finishTransition(const NVHeadTeardownHandles &td) {
+bool NVDADisplayFramebuffer::finishTransition(const NVHeadTeardownHandles &td) {
     if (td.syncRouting) {
         (void)_vblank.syncRouting(_head.dpmsOff());
     }
     const bool ready = _powerState >= 2 && !_head.dpmsOff() && _head.current();
-    _panel.setOutput(ready ? _topology.displayHandle() : 0, td.restorePanel);
+    return _panel.setOutput(ready ? _topology.displayHandle() : 0, td.restorePanel);
 }
 
 bool NVDADisplayFramebuffer::refreshDisplayState(NvKmsKapiDisplay filterDisplay,
@@ -202,7 +203,7 @@ bool NVDADisplayFramebuffer::refreshDisplayState(NvKmsKapiDisplay filterDisplay,
     if (notifyListeners && !connected) {
         _head.disable(td);
     }
-    finishTransition(td);
+    const bool restore = finishTransition(td);
     fbGuard.unlock();
 
     if (delta.changed) {
@@ -234,35 +235,38 @@ bool NVDADisplayFramebuffer::refreshDisplayState(NvKmsKapiDisplay filterDisplay,
     refreshGuard.unlock();
     IOFree(snap, sizeof(NVDisplayTopologySnapshot));
     _head.releaseTeardown(td);
+    if (restore) {
+        _panel.restore();
+    }
     if (retired || (notifyListeners && changed)) {
         _panel.publishHandler(this, retired);
     }
 
     if (notifyListeners && (changed || forceNotify)) {
-        fbGuard.lock();
-        const auto callback = _topology.snapshotConnectInterrupt();
-        fbGuard.unlock();
-        if (callback.proc) {
-            callback.proc(callback.target, callback.ref);
-        }
+        _topology.notifyConnectInterrupt(_fbLock);
     }
     return true;
+}
+
+static void retainFramebuffers(NVRMOpenAdapter *adapter, NVDADisplayFramebuffer *(&heads)[NVKMS_KAPI_MAX_HEADS]) {
+    NVScopedLock guard(adapter->displayTopologyLock);
+    // A sibling may already be scanning out while the remaining framebuffers are starting.
+    for (uint32_t h = 0; h < NVKMS_KAPI_MAX_HEADS; ++h) {
+        heads[h] = __atomic_load_n(&adapter->heads[h].framebuffer, __ATOMIC_ACQUIRE);
+        if (heads[h]) {
+            heads[h]->retain();
+        }
+    }
 }
 
 void NVDADisplayFramebuffer::refreshDisplays(NVRMOpenAdapter *adapter,
                                              NvKmsKapiDisplay changedDisplay,
                                              NVDADisplayFramebuffer *probe) {
-    NVDADisplayFramebuffer *heads[NVKMS_KAPI_MAX_HEADS] {};
-    {
-        NVScopedLock guard(adapter->displayTopologyLock);
-        const uint32_t count = __atomic_load_n(&adapter->numHeads, __ATOMIC_ACQUIRE);
-        for (uint32_t h = 0; h < count && h < NVKMS_KAPI_MAX_HEADS; ++h) {
-            heads[h] = __atomic_load_n(&adapter->heads[h].framebuffer, __ATOMIC_ACQUIRE);
-            if (heads[h]) {
-                heads[h]->retain();
-            }
-        }
+    if (!__atomic_load_n(&adapter->numHeads, __ATOMIC_ACQUIRE)) {
+        return;
     }
+    NVDADisplayFramebuffer *heads[NVKMS_KAPI_MAX_HEADS] {};
+    retainFramebuffers(adapter, heads);
     // Release stale assignments before any head can claim a sibling on the same socket.
     for (auto *fb : heads) {
         if (fb) {
@@ -281,6 +285,24 @@ void NVDADisplayFramebuffer::refreshDisplays(NVRMOpenAdapter *adapter,
 }
 
 void NVDADisplayFramebuffer::clearTopologyAssignment() { _topology.clearAssignment(_adapter, _headIndex); }
+
+void NVDADisplayFramebuffer::syncPeerVblanks(NVRMOpenAdapter *adapter, uint32_t changedHead) {
+    NVDADisplayFramebuffer *heads[NVKMS_KAPI_MAX_HEADS] {};
+    retainFramebuffers(adapter, heads);
+    for (auto *fb : heads) {
+        if (!fb) {
+            continue;
+        }
+        if (fb->_headIndex != changedHead) {
+            NVScopedLock guard(fb->_fbLock);
+            if (!fb->_stopping && !fb->_head.dpmsOff() && fb->_head.current()) {
+                (void)fb->_vblank.syncRouting(false);
+            }
+        }
+        fb->release();
+    }
+}
+
 void NVDADisplayFramebuffer::handleSystemWake() {
     refreshDisplayState(0, true, true);
     replayHead();
@@ -300,13 +322,19 @@ NVDisplayLinkState NVDADisplayFramebuffer::copyAgdcLinkInfo() const {
     NVScopedLock guard(_fbLock);
     auto link = _head.copyLinkState(_topology.displayHandle());
     link.portId = _topology.portId();
+    link.stream = _topology.stream();
     link.isDp = _topology.signalFormat() == NVKMS_CONNECTOR_SIGNAL_FORMAT_DP;
     return link;
 }
 
-bool NVDADisplayFramebuffer::copyEdidBlock(uint32_t blockIndex, uint8_t outBlock[128]) {
+bool NVDADisplayFramebuffer::copyEdidBlock(uint32_t blockIndex,
+                                           uint8_t outBlock[128],
+                                           const NVRMDisplayBinding *expected) {
     NVScopedLock guard(_fbLock);
-    return _topology.copyEdidBlock(blockIndex, outBlock);
+    constexpr uint32_t kBlockBytes = 128U;
+    return (!expected || _topology.matches(*expected)) &&
+           blockIndex < _topology.edidLength() / kBlockBytes &&
+           _topology.copyEdid(blockIndex * kBlockBytes, kBlockBytes, outBlock);
 }
 
 // IOGraphics attaches the framebuffer property only after enableController returns.
@@ -463,7 +491,7 @@ IOReturn NVDADisplayFramebuffer::getTimingInfoForDisplayMode(IODisplayModeID id,
     if (ref.mode && !ref.timing) {
         _head.describeOutput(_topology.displayHandle(), *ref.mode, encoding, bpc);
     }
-    return _catalog.buildTimingInfo(id, ref, encoding, bpc, ref.mode && _head.hdrEnabled(*ref.mode), info);
+    return _catalog.buildTimingInfo(id, ref, encoding, bpc, info);
 }
 
 IOReturn NVDADisplayFramebuffer::validateDetailedTiming(void *description, IOByteCount size) {
@@ -484,13 +512,13 @@ IOReturn NVDADisplayFramebuffer::setDetailedTimings(OSArray *array) {
     if (result != kIOReturnSuccess) {
         return result;
     }
-    {
-        NVNvkmsDeviceRef dev(_adapter);
-        guard.unlock();
-        if (dev.get()) {
-            NVRMOpenRegistry::flushNvkmsPreflightStats(dev.get());
-        }
+    guard.unlock();
+#ifdef DEBUG
+    NVNvkmsDeviceRef dev(_adapter);
+    if (dev.get()) {
+        NVRMOpenRegistry::flushNvkmsPreflightStats(dev.get());
     }
+#endif
     if (array) {
         setProperty(kIOFBDetailedTimingsKey, array);
     } else {
@@ -529,11 +557,7 @@ IOReturn NVDADisplayFramebuffer::doI2CRequest(UInt32 bus, IOI2CBusTiming *, IOI2
     if (bus || !request) {
         return kIOReturnBadArgument;
     }
-    NVScopedLock guard(_fbLock);
-    const auto display = _topology.displayHandle();
-    const auto signal = _topology.signalFormat();
-    guard.unlock();
-    return _topology.transfer(_adapter, display, signal, request);
+    return transferI2C(request);
 }
 
 IOReturn NVDADisplayFramebuffer::setGammaTable(UInt32 channelCount, UInt32 dataCount, UInt32 dataWidth, void *data) {
@@ -546,6 +570,10 @@ IOReturn NVDADisplayFramebuffer::setGammaTable(UInt32 channels, UInt32 count, UI
 }
 
 IOReturn NVDADisplayFramebuffer::setCursorImage(void *cursorImage) {
+    NVScopedLock guard(_fbLock);
+    if (_stopping) {
+        return kIOReturnNotReady;
+    }
     const uint32_t cursorDim = _head.cursorDimension();
     if (!cursorDim) {
         return kIOReturnUnsupported;
@@ -565,27 +593,15 @@ IOReturn NVDADisplayFramebuffer::setCursorImage(void *cursorImage) {
     info.minorVersion = kHardwareCursorInfoMinorVersion;
 
     // IOFramebuffer also passes a null image for frame zero. The converter distinguishes the probe.
-    const size_t stagingBytes = static_cast<size_t>(cursorDim) * static_cast<size_t>(cursorDim) * 4U;
-    auto *staging = static_cast<uint8_t *>(IOMallocZero(stagingBytes));
-    if (staging == nullptr) {
+    info.hardwareCursorData = _head.cursorStaging();
+    if (!info.hardwareCursorData) {
         return kIOReturnNoMemory;
     }
-
-    info.hardwareCursorData = staging;
     if (!convertCursorImage(cursorImage, &desc, &info)) {
-        IOFree(staging, stagingBytes);
         return kIOReturnUnsupported;
     }
-
-    NVScopedLock guard(_fbLock);
-    const auto rc =
-        _stopping
-            ? kIOReturnNotReady
-            : _head.setCursorImage(
-                  cursorDim, staging, info.cursorWidth, info.cursorHeight, info.cursorHotSpotX, info.cursorHotSpotY);
-    guard.unlock();
-    IOFree(staging, stagingBytes);
-    return rc;
+    return _head.setCursorImage(
+        cursorDim, info.cursorWidth, info.cursorHeight, info.cursorHotSpotX, info.cursorHotSpotY);
 }
 
 IOReturn NVDADisplayFramebuffer::setCursorState(SInt32 x, SInt32 y, bool visible) {
@@ -607,15 +623,14 @@ IOReturn NVDADisplayFramebuffer::registerForInterruptType(
         return _vblank.registerSubscriber(proc, target, ref, interruptRef, _head.dpmsOff());
     }
     if (interruptType == kIOFBConnectInterruptType) {
-        _topology.registerConnectInterrupt(proc, target, ref, interruptRef);
-        return kIOReturnSuccess;
+        return _topology.registerConnectInterrupt(proc, target, ref, interruptRef);
     }
     return kIOReturnUnsupported;
 }
 
 IOReturn NVDADisplayFramebuffer::unregisterInterrupt(void *interruptRef) {
     NVScopedLock guard(_fbLock);
-    if (_topology.unregisterConnectInterrupt(interruptRef)) {
+    if (_topology.unregisterConnectInterrupt(interruptRef, _fbLock)) {
         return kIOReturnSuccess;
     }
     return _vblank.unregisterSubscriber(interruptRef, _head.dpmsOff());

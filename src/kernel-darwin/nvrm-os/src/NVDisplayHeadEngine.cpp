@@ -14,6 +14,10 @@
 
 #include "NVRMOpen/NVDisplayFramebuffer.hpp"
 
+extern "C" {
+#include <os-interface.h>
+}
+
 static __attribute__((noinline)) void initHeadLayerCscDefaults(struct NvKmsKapiHeadRequestedConfig &hc,
                                                                const NVRMHeadDisplayState *preserveHead) {
     for (uint32_t l = 0U; l < NVKMS_KAPI_LAYER_MAX; ++l) {
@@ -305,7 +309,7 @@ void NVDisplayHeadController::prepareOfflineRange() {
 bool NVDisplayHeadController::init(NVRMOpenAdapter *adapter, uint32_t headIndex) {
     _adapter = adapter;
     _headIndex = headIndex;
-    _gammaCache = static_cast<uint16_t *>(IOMallocZero(sizeof(uint16_t) * 3U * kMaxGammaEntries));
+    _gammaCache = static_cast<GammaTable *>(IOMallocZero(2U * sizeof(GammaTable)));
     return _gammaCache != nullptr;
 }
 
@@ -315,8 +319,12 @@ void NVDisplayHeadController::destroy() {
         OSSafeReleaseNULL(_offlineRange);
         NVRMOpenRegistry::drainScanoutBackings(_adapter, nullptr, false);
     }
+    if (_cursorStaging) {
+        IOFree(_cursorStaging, kCursorBytes);
+        _cursorStaging = nullptr;
+    }
     if (_gammaCache) {
-        IOFree(_gammaCache, sizeof(uint16_t) * 3U * kMaxGammaEntries);
+        IOFree(_gammaCache, 2U * sizeof(GammaTable));
         _gammaCache = nullptr;
     }
 }
@@ -352,7 +360,6 @@ void NVDisplayHeadController::probeBootConsole() {
 
 void NVDisplayHeadController::onSinkReset() {
     _gammaDirty = false;
-    _gammaCount = 0;
     _selected.mode.modeId = NVDisplayModeCatalog::kOfflineModeId;
     _detailed = false;
     _depth = 0;
@@ -449,6 +456,9 @@ bool NVDisplayHeadController::disable(NVHeadTeardownHandles &td, bool blank) {
 void NVDisplayHeadController::releaseTeardown(const NVHeadTeardownHandles &td) {
     if (!_adapter) {
         return;
+    }
+    if (td.syncRouting) {
+        NVDADisplayFramebuffer::syncPeerVblanks(_adapter, _headIndex);
     }
     if (td.notify) {
         NVRMOpenRegistry::nvkmsNotifyHeadEvent(_adapter, _headIndex, NVRM_DISPLAY_EVENT_MODESET, td.sequence);
@@ -585,7 +595,7 @@ IOReturn NVDisplayHeadController::applyHeadUpdate(NvKmsKapiDevice *dev,
                                           !hc.flags.colorFormatChanged &&
                                           !hc.flags.colorBpcChanged &&
                                           NVRMOpenRegistry::nvkmsSupportsFlipSynchronizedInfoframes(dev));
-    cfg.vrrEnabled = head.vrrSupported() && (head.vrrAttribute() || entry.variableRefresh);
+    cfg.vrrEnabled = head.vrrSupported() && (head.vrrAttribute() || entry.vrrMaxStretch);
     if (flipOnly) {
         hc.flags.vrrEnabledChanged = cfg.vrrEnabled != head.committed().vrrEnabled;
     } else {
@@ -665,7 +675,7 @@ IOReturn NVDisplayHeadController::reconcile(
     const auto &old = head.committed();
     const bool keepAperture = head.canReuseScanout(sink.display, entry.scanoutWidth(), entry.scanoutHeight(), depth) &&
                               old.scanout.range->getLength() >= apertureBytes(entry, depth);
-    const auto color = chooseOutput(dev, sink.display, entry);
+    const auto color = _output.choose(dev, sink.display, entry.kapiMode.timings, hdrEnabled(entry));
     const bool formatChanged = !old.modeActive || color.format != old.colorFormat || color.limited != old.limitedRgb;
     const bool bpcChanged = !old.modeActive || color.bpc != old.colorBpc;
     if (!color.bpc && color.format != NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_UNKNOWN) {
@@ -694,8 +704,8 @@ IOReturn NVDisplayHeadController::reconcile(
         head.cacheScanoutView(depth, view);
     }
     if (transition == Transition::NoOp) {
-        const bool previous = head.modeVrr();
-        head.setModeVrr(entry.variableRefresh);
+        const auto previous = head.vrrMaxStretch();
+        head.setModeVrr(entry.vrrMaxStretch);
         if (head.vrrPending()) {
             const auto rc = NVRMOpenRegistry::nvkmsCommitAuxLocked(_adapter, _headIndex, dev);
             if (rc != kIOReturnSuccess) {
@@ -743,7 +753,7 @@ IOReturn NVDisplayHeadController::reconcile(
     scratch->cfg.headsMask = _adapter->firstModesetCommitted ? (1U << _headIndex) : (1U << _adapter->numHwHeads) - 1U;
 
     struct NvKmsKapiHeadRequestedConfig &hc = scratch->cfg.headRequestedConfig[_headIndex];
-    // KmsSetMode loads every CSC11 matrix. Identity prevents black scanout.
+    // KmsSetMode loads every CSC11 matrix, including unchanged layers.
     initHeadLayerCscDefaults(hc, transition == Transition::FullModeset ? nullptr : &head);
     hc.modeSetConfig.bActive = NV_TRUE;
     hc.modeSetConfig.numDisplays = 1;
@@ -772,9 +782,15 @@ IOReturn NVDisplayHeadController::reconcile(
     }
     _adapter->firstModesetCommitted = true;
     const bool needDisableConsole = !__atomic_exchange_n(&_adapter->consoleDisabled, true, __ATOMIC_ACQ_REL);
-    head.setModeVrr(entry.variableRefresh);
+    head.setModeVrr(entry.vrrMaxStretch);
     head.acceptMode(hc, entry.scanoutWidth(), entry.scanoutHeight(), depth, td, pitch, keepPrimary, color.limited);
-    if (!hc.flags.modeChanged) {
+    if (hc.flags.modeChanged) {
+        int64_t minimum = 0;
+        const bool queried =
+            head.vrrSupported() && NVRMOpenRegistry::nvkmsQueryDpyAttribute(
+                                       _adapter, sink.display, NV_KMS_DPY_ATTRIBUTE_VRR_MIN_REFRESH_RATE, &minimum);
+        head.vrrMinHz = queried && minimum > 0 && minimum <= UINT32_MAX ? static_cast<uint32_t>(minimum) : 0U;
+    } else {
         head.flip.accept(1U << NVKMS_KAPI_LAYER_PRIMARY_IDX);
     }
     td.syncRouting = hc.flags.modeChanged;
@@ -824,28 +840,20 @@ void NVDisplayHeadController::refreshLinkColor(NvKmsKapiDisplay display) {
              _output.depths());
 }
 
-NVDisplayOutput::Choice NVDisplayHeadController::chooseOutput(NvKmsKapiDevice *dev,
-                                                              NvKmsKapiDisplay display,
-                                                              const NVDisplayModeEntry &entry) const {
-    const auto &wire = entry.kapiMode.timings;
-    return _output.choose(
-        wire.pixelClockHz, hdrEnabled(entry), _output.hdmi() && NVRMOpenRegistry::nvkmsNeeds420(dev, display, wire));
-}
-
 void NVDisplayHeadController::describeOutput(NvKmsKapiDisplay display,
                                              const NVDisplayModeEntry &mode,
                                              uint16_t &encoding,
                                              uint32_t &bpc) const {
     const auto &timing = mode.kapiMode.timings;
     if (current() &&
-        hdrEnabled(mode) == hdrEnabled(*current()) &&
+        !hdrEnabled(*current()) &&
         NVDisplayModeCatalog::sameSignalTimings(current()->kapiMode.timings, timing)) {
         encoding = _pixelEncoding;
         bpc = _colorBpc;
         return;
     }
     NVNvkmsDeviceRef dev(_adapter);
-    const auto choice = chooseOutput(dev.get(), display, mode);
+    const auto choice = _output.choose(dev.get(), display, timing, false);
     const bool packed = _output.hdmi() && choice.format == NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_UNKNOWN;
     encoding = packed                                                                  ? kIOPixelEncodingYCbCr420
                : choice.format == NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_YCbCr422 ? kIOPixelEncodingYCbCr422
@@ -856,10 +864,11 @@ void NVDisplayHeadController::describeOutput(NvKmsKapiDisplay display,
 
 bool NVDisplayHeadController::uploadCachedOlut(decltype(NvKmsKapiHeadModeSetConfig::olut) &lut) {
     NVRMDisplayLutUpdate gamma {};
-    gamma.red = _gammaCache;
-    gamma.green = _gammaCache + kMaxGammaEntries;
-    gamma.blue = _gammaCache + 2U * kMaxGammaEntries;
-    gamma.entryCount = _gammaCount;
+    const auto &table = _gammaCache[_gammaSlot];
+    gamma.red = table.samples[0];
+    gamma.green = table.samples[1];
+    gamma.blue = table.samples[2];
+    gamma.entryCount = table.count;
     gamma.bitWidth = 16U;
     gamma.enabled = 1U;
     if (!NVRMOpenRegistry::nvkmsUploadLutSurface(
@@ -891,9 +900,15 @@ IOReturn NVDisplayHeadController::commitOlutUpdate() {
     if (!uploadCachedOlut(lut)) {
         return kIOReturnUnsupported;
     }
-    head.requestOlut(lut);
-    _gammaDirty = false;
-    return NVRMOpenRegistry::nvkmsCommitAuxLocked(_adapter, _headIndex, dev);
+    const auto previous = head.pendingOlut;
+    head.pendingOlut = lut;
+    const auto rc = NVRMOpenRegistry::nvkmsCommitAuxLocked(_adapter, _headIndex, dev);
+    if (rc == kIOReturnSuccess) {
+        _gammaDirty = false;
+    } else {
+        head.pendingOlut = previous;
+    }
+    return rc;
 }
 
 IOReturn NVDisplayHeadController::selectMode(NVDisplaySink sink,
@@ -1027,12 +1042,14 @@ bool NVDisplayHeadController::hasAcceleratorBacking(NvKmsKapiDisplay display) co
 }
 
 IODeviceMemory *NVDisplayHeadController::copyVRAMRange(NvKmsKapiDisplay display) const {
-    // Only the offline accelerator match uses a placeholder. Active VRAM and aperture share the same base.
-    if (_selected.mode.modeId == NVDisplayModeCatalog::kOfflineModeId && !display && _offlineRange) {
-        _offlineRange->retain();
-        return _offlineRange;
+    if (auto *range = copyActiveScanout(display)) {
+        return range;
     }
-    return copyActiveScanout(display);
+    // Matching can race the first hotplug before the selected mode has a scanout.
+    if (_offlineRange) {
+        _offlineRange->retain();
+    }
+    return _offlineRange;
 }
 
 void NVDisplayHeadController::applyScanoutPitch(NvKmsKapiDisplay display,
@@ -1099,11 +1116,11 @@ NVDisplayLinkState NVDisplayHeadController::copyLinkState(NvKmsKapiDisplay displ
     const auto &head = _adapter->heads[_headIndex];
     link.active = head.drives(display);
     link.hdrEnabled = link.active && head.committed().hdrEnabled;
-    if (link.active && _detailed && mode->variableRefresh && head.vrrSupported()) {
+    if (link.active && _detailed && mode->vrrMaxStretch && head.vrrSupported()) {
         const auto &timing = _selected.timing;
         link.verticalBlankingExtension = timing.verticalBlankingExtension;
         const auto vbe = static_cast<uint16_t>(timing.verticalBlankingExtension);
-        link.vrrMaxStretch = timing.__reservedB[0] ? timing.__reservedB[0] : vbe;
+        link.vrrMaxStretch = mode->vrrMaxStretch;
         link.vrrMaxShrink = timing.__reservedB[1] ? timing.__reservedB[1] : vbe;
     }
     link.timings = link.active ? head.committed().activeMode.timings : mode->kapiMode.timings;
@@ -1121,8 +1138,9 @@ IOReturn NVDisplayHeadController::setGamma(UInt32 channelCount, UInt32 dataCount
     }
     const uint32_t maxRaw = (1U << dataWidth) - 1U;
     const auto *bytes = static_cast<const uint8_t *>(data);
+    auto &next = _gammaCache[_gammaSlot ^ 1U];
     for (unsigned c = 0; c < 3; ++c) {
-        auto *dst = _gammaCache + c * kMaxGammaEntries;
+        auto *dst = next.samples[c];
         const uint32_t offset = channelCount == 1 ? 0 : c * dataCount;
         for (uint32_t i = 0; i < dataCount; ++i) {
             uint16_t sample = 0;
@@ -1135,9 +1153,16 @@ IOReturn NVDisplayHeadController::setGamma(UInt32 channelCount, UInt32 dataCount
             dst[i] = static_cast<uint16_t>((raw * 65535U + (maxRaw >> 1)) / maxRaw);
         }
     }
-    _gammaCount = dataCount;
+    next.count = dataCount;
+    const bool wasDirty = _gammaDirty;
+    _gammaSlot ^= 1U;
     _gammaDirty = true;
-    return commitOlutUpdate();
+    const auto rc = commitOlutUpdate();
+    if (rc != kIOReturnSuccess) {
+        _gammaSlot ^= 1U;
+        _gammaDirty = wasDirty;
+    }
+    return rc;
 }
 
 static inline NvS16 clampToS16(int64_t v) {
@@ -1160,11 +1185,33 @@ uint32_t NVDisplayHeadController::cursorDimension() const {
     }
     const uint32_t cursorDim = _adapter->nvkmsResInfo->caps.maxCursorSizeInPixels;
 
-    return cursorDim == 256U ? cursorDim : 0U;
+    static constexpr uint32_t kMinCursorWidth = 64U;
+    if (cursorDim < kMinCursorWidth || (cursorDim & (cursorDim - 1U))) {
+        return 0;
+    }
+    return cursorDim > kIOFBMaxCursorWidth ? kIOFBMaxCursorWidth : cursorDim;
+}
+
+uint8_t *NVDisplayHeadController::cursorStaging() {
+    if (!_cursorStaging) {
+        _cursorStaging = static_cast<uint8_t *>(IOMalloc(kCursorBytes));
+    }
+    return _cursorStaging;
+}
+
+IOReturn NVDisplayHeadController::commitCursor(NvKmsKapiDevice *dev, const NVRMHeadDisplayState::Cursor &next) {
+    auto &requested = _adapter->heads[_headIndex].requestedCursor;
+    const auto previous = requested;
+    requested = next;
+    const auto rc = NVRMOpenRegistry::nvkmsCommitAuxLocked(_adapter, _headIndex, dev);
+    if (rc != kIOReturnSuccess) {
+        requested = previous;
+    }
+    return rc;
 }
 
 IOReturn NVDisplayHeadController::setCursorImage(
-    uint32_t cursorDim, const uint8_t *staging, uint32_t srcW, uint32_t srcH, uint16_t hotX, uint16_t hotY) {
+    uint32_t cursorDim, uint32_t srcW, uint32_t srcH, uint16_t hotX, uint16_t hotY) {
     if (!srcW || srcW > cursorDim || !srcH || srcH > cursorDim) {
         return kIOReturnBadArgument;
     }
@@ -1182,7 +1229,10 @@ IOReturn NVDisplayHeadController::setCursorImage(
         __atomic_load_n(&_adapter->suspended, __ATOMIC_ACQUIRE)) {
         return kIOReturnNotReady;
     }
-    const uint32_t nextSlot = head.nextCursorSlot();
+    const uint32_t nextSlot = head.nextCursorSlot(os_get_monotonic_time_ns());
+    if (nextSlot == NVRMHeadDisplayState::kCursorSlots) {
+        return kIOReturnBusy;
+    }
     if (!head.cursorSurf[nextSlot]) {
         const auto rc = allocMappedPitchSurface(_adapter,
                                                 dev,
@@ -1204,7 +1254,7 @@ IOReturn NVDisplayHeadController::setCursorImage(
     memset(dst, 0, static_cast<size_t>(pitchBytes) * cursorDim);
     const auto rotation = current() ? current()->rotation : 0U;
     for (uint32_t y = 0; y < srcH; ++y) {
-        const auto *row = staging + static_cast<size_t>(y) * srcW * 4U;
+        const auto *row = _cursorStaging + static_cast<size_t>(y) * srcW * 4U;
         if (!rotation) {
             memcpy(dst + static_cast<size_t>(y) * pitchBytes, row, srcW * 4U);
             continue;
@@ -1217,8 +1267,12 @@ IOReturn NVDisplayHeadController::setCursorImage(
         }
     }
     __asm__ __volatile__("sfence" ::: "memory");
-    head.requestCursorImage(nextSlot, hotX, hotY);
-    return NVRMOpenRegistry::nvkmsCommitAuxLocked(_adapter, _headIndex, dev);
+    auto next = head.requestedCursor;
+    next.slot = nextSlot;
+    next.hotX = hotX;
+    next.hotY = hotY;
+    next.valid = true;
+    return commitCursor(dev, next);
 }
 
 IOReturn NVDisplayHeadController::setCursorState(SInt32 x, SInt32 y, bool visible) {
@@ -1230,7 +1284,7 @@ IOReturn NVDisplayHeadController::setCursorState(SInt32 x, SInt32 y, bool visibl
     if (!devRef.get() || !_adapter->nvkmsKapiReady || __atomic_load_n(&_adapter->suspended, __ATOMIC_ACQUIRE)) {
         return kIOReturnNotReady;
     }
-    auto &head = _adapter->heads[_headIndex];
+    auto next = _adapter->heads[_headIndex].requestedCursor;
     int64_t u = x, v = y;
     if (const auto *mode = current(); mode && mode->compositorBacked() && mode->width > 0U && mode->height > 0U) {
         // IOFramebuffer supplies the image origin. Invert the whole padded cursor before swapping axes.
@@ -1238,9 +1292,8 @@ IOReturn NVDisplayHeadController::setCursorState(SInt32 x, SInt32 y, bool visibl
         const bool swap = mode->rotation & kIOScaleSwapAxes;
         const auto width = swap ? mode->scanoutHeight() : mode->scanoutWidth();
         const auto height = swap ? mode->scanoutWidth() : mode->scanoutHeight();
-        const auto &cursor = head.cursorIntent();
-        u = (u + cursor.hotX) * width / mode->width - cursor.hotX;
-        v = (v + cursor.hotY) * height / mode->height - cursor.hotY;
+        u = (u + next.hotX) * width / mode->width - next.hotX;
+        v = (v + next.hotY) * height / mode->height - next.hotY;
         if (mode->rotation & kIOScaleInvertX) {
             u = static_cast<int64_t>(width) - u - dim;
         }
@@ -1253,6 +1306,8 @@ IOReturn NVDisplayHeadController::setCursorState(SInt32 x, SInt32 y, bool visibl
             v = tmp;
         }
     }
-    head.requestCursorPosition(clampToS16(u), clampToS16(v), visible);
-    return NVRMOpenRegistry::nvkmsCommitAuxLocked(_adapter, _headIndex, devRef.get());
+    next.x = clampToS16(u);
+    next.y = clampToS16(v);
+    next.visible = visible;
+    return commitCursor(devRef.get(), next);
 }

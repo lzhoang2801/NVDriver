@@ -29,7 +29,6 @@ enum class Bar1Result { Skipped, Resized, ConsoleMoved, Failed };
 static Bar1Result bar1Resize(NVRMOpenAdapter *adapter);
 static void bar1Reapply(IOPCIDevice *gpu);
 static void bar1RestoreFirmware(IOPCIDevice *gpu, bool forShutdown, bool handedOff);
-static void bar1ReleaseAll();
 
 static IOLock *gBar1Lock = nullptr;
 static IOLock *gConsoleAccessLock = nullptr;
@@ -70,6 +69,7 @@ static NVRMOpenAdapter *gAdapters[kNVRMMaxAdapters] {};
 static nv_state_t gControlState {};
 static uint32_t gRmRefCount = 0;
 static uint32_t gNvkmsRefCount = 0;
+static bool gNvkmsStopping = false;
 static bool gInitialized = false;
 static volatile SInt32 gPowerStateBits = 1; // bit 0: AC plugged (default 1), bit 1: battery present, bit 2: probed
 
@@ -181,43 +181,12 @@ bool initialize() {
     memset(&gControlState, 0, sizeof(gControlState));
     gControlState.flags = NV_FLAG_CONTROL;
 
-    initKernelKapiCopyin();
 #ifdef DEBUG
     int dbgFlag = 0;
     gDebugLogging = PE_parse_boot_argn("-nvrmdbg", &dbgFlag, sizeof(dbgFlag));
 #endif
     __atomic_store_n(&gInitialized, true, __ATOMIC_RELEASE);
     return true;
-}
-
-void shutdown() {
-    if (__atomic_load_n(&gInitialized, __ATOMIC_ACQUIRE)) {
-        shutdownKernelKapiCopyin();
-    }
-    bar1ReleaseAll();
-    gRmConsoleDisableDepth = 0;
-    gBootConsoleHeld = false;
-    if (gConsoleAccessLock != nullptr) {
-        IOLockFree(gConsoleAccessLock);
-        gConsoleAccessLock = nullptr;
-    }
-    if (gBar1Lock != nullptr) {
-        IOLockFree(gBar1Lock);
-        gBar1Lock = nullptr;
-    }
-    if (gNvkmsLock != nullptr) {
-        IOLockFree(gNvkmsLock);
-        gNvkmsLock = nullptr;
-    }
-    if (gKernelMapLock != nullptr) {
-        IOLockFree(gKernelMapLock);
-        gKernelMapLock = nullptr;
-    }
-    if (gRegistryLock != nullptr) {
-        IOLockFree(gRegistryLock);
-        gRegistryLock = nullptr;
-    }
-    __atomic_store_n(&gInitialized, false, __ATOMIC_RELEASE);
 }
 
 bool retainGlobalRm() {
@@ -260,28 +229,36 @@ bool retainGlobalNvkms() {
     if (!initialize()) {
         return false;
     }
-    NVScopedLock guard(gRegistryLock);
-    bool ok = true;
-    if (gNvkmsRefCount == 0) {
-        ok = (nvKmsModuleLoad() != NV_FALSE);
+    NVScopedLock guard(gNvkmsLock);
+    while (gNvkmsStopping) {
+        IOLockSleep(gNvkmsLock, &gNvkmsStopping, THREAD_UNINT);
     }
-    if (ok) {
-        gNvkmsRefCount++;
+    if (!gNvkmsRefCount) {
+        if (!nvKmsModuleLoad()) {
+            return false;
+        }
+        if (!startNvkmsDispatch()) {
+            nvKmsModuleUnload();
+            return false;
+        }
     }
-    return ok;
+    ++gNvkmsRefCount;
+    return true;
 }
 
 void releaseGlobalNvkms() {
-    if (!gRegistryLock) {
+    NVScopedLock guard(gNvkmsLock);
+    if (!gNvkmsRefCount || --gNvkmsRefCount) {
         return;
     }
-    NVScopedLock guard(gRegistryLock);
-    if (gNvkmsRefCount > 0) {
-        gNvkmsRefCount--;
-        if (gNvkmsRefCount == 0) {
-            nvKmsModuleUnload();
-        }
-    }
+    // Workers need the modeset lock to retire their references.
+    gNvkmsStopping = true;
+    guard.unlock();
+    stopNvkmsDispatch();
+    guard.lock();
+    nvKmsModuleUnload();
+    gNvkmsStopping = false;
+    IOLockWakeup(gNvkmsLock, &gNvkmsStopping, false);
 }
 
 IOLock *getKernelMapLock() { return gKernelMapLock; }
@@ -1711,18 +1688,6 @@ static void bar1ReleaseState(Bar1State &s) {
     memset(&s, 0, sizeof(s));
 }
 
-static void bar1ReleaseAll() {
-    if (!gBar1Lock) {
-        return;
-    }
-    NVScopedLock guard(gBar1Lock);
-    for (uint32_t i = 0; i < kNVRMMaxAdapters; ++i) {
-        if (gBar1States[i].gpu) {
-            bar1ReleaseState(gBar1States[i]);
-        }
-    }
-}
-
 static Bar1State *bar1StateForLocked(IOPCIDevice *gpu, bool create) {
     for (uint32_t i = 0; i < kNVRMMaxAdapters; ++i) {
         if (gBar1States[i].gpu == gpu) {
@@ -2592,6 +2557,7 @@ void NVRMOpen::nvkmsEventCallback(const struct NvKmsKapiEvent *event) {
         const uint64_t attempt = __atomic_load_n(&head.flip.attempt, __ATOMIC_ACQUIRE);
         NVRMDisplaySurfaceHandle *retired[NVRM_DISPLAY_MAX_FLIP_LAYERS] {};
         uint64_t completed = 0;
+        bool pending = false;
         {
             // KAPI dispatches on the event worker, outside kmsLock. Wait for the submit reply before retiring.
             NVScopedLock guard(adapter->displayFlipLock);
@@ -2603,11 +2569,12 @@ void NVRMOpen::nvkmsEventCallback(const struct NvKmsKapiEvent *event) {
             }
             completed = head.flip.submitted;
             head.takeRetiredLayers(retired);
+            head.retireCursorFlip();
+            // Leave the primary available to the pipe. Its next flip can carry any interlocked update.
             if (head.hasPendingUpdates() && !__atomic_load_n(&adapter->suspended, __ATOMIC_ACQUIRE)) {
-                const IOReturn rc = NVRMOpenRegistry::nvkmsCommitAuxLocked(adapter, headIdx, adapter->nvkmsKapiDevice);
-                if (rc != kIOReturnSuccess) {
-                    NVRM_DBG("head[%u] deferred color/cursor update failed: 0x%x", headIdx, rc);
-                }
+                const auto rc =
+                    NVRMOpenRegistry::nvkmsCommitAuxLocked(adapter, headIdx, adapter->nvkmsKapiDevice, false);
+                pending = rc == kIOReturnSuccess && head.hasPendingUpdates();
             }
         }
         for (auto *surf : retired) {
@@ -2616,6 +2583,18 @@ void NVRMOpen::nvkmsEventCallback(const struct NvKmsKapiEvent *event) {
             }
         }
         NVRMOpenRegistry::nvkmsNotifyHeadEvent(adapter, headIdx, NVRM_DISPLAY_EVENT_FLIP_OCCURRED, completed);
+        if (pending) {
+            NVScopedLock guard(adapter->displayFlipLock);
+            if (adapter->flipEventsEnabled &&
+                event->device == adapter->nvkmsKapiDevice &&
+                !head.flip.busy() &&
+                !__atomic_load_n(&adapter->suspended, __ATOMIC_ACQUIRE)) {
+                const IOReturn rc = NVRMOpenRegistry::nvkmsCommitAuxLocked(adapter, headIdx, adapter->nvkmsKapiDevice);
+                if (rc != kIOReturnSuccess) {
+                    NVRM_DBG("head[%u] deferred color/cursor update failed: 0x%x", headIdx, rc);
+                }
+            }
+        }
         return;
     }
 
@@ -2684,7 +2663,6 @@ void NVRMOpen::populateConnectorTopology() {
             port = &_adapter->physicalPorts[_adapter->physicalPortCount++];
             port->portId = _adapter->physicalPortCount;
             port->physicalIndex = ci.physicalIndex;
-            port->boundHead = -1;
         }
         if (port != nullptr) {
             ce.portId = port->portId;
@@ -2716,7 +2694,7 @@ bool NVRMOpen::bringupNvkmsAndDisplay() {
         _nvkmsRef = true;
         memset(&_adapter->nvkmsKapiTable, 0, sizeof(_adapter->nvkmsKapiTable));
         _adapter->nvkmsKapiTable.versionString = "";
-        // The statically linked modeset library supplies its version on the first mismatch.
+        // A version mismatch returns the linked NVKMS version for the second call.
         NvBool kapiOk = nvKmsKapiGetFunctionsTableInternal(&_adapter->nvkmsKapiTable);
         if (!kapiOk && _adapter->nvkmsKapiTable.versionString != nullptr) {
             kapiOk = nvKmsKapiGetFunctionsTableInternal(&_adapter->nvkmsKapiTable);
@@ -2812,8 +2790,11 @@ void NVRMOpen::startDisplayClients(bool initial) {
 #endif
                 continue;
             }
-            __atomic_store_n(
-                &_adapter->heads[h].framebuffer, static_cast<NVDADisplayFramebuffer *>(nullptr), __ATOMIC_RELEASE);
+            {
+                NVScopedLock topologyGuard(_adapter->displayTopologyLock);
+                __atomic_store_n(
+                    &_adapter->heads[h].framebuffer, static_cast<NVDADisplayFramebuffer *>(nullptr), __ATOMIC_RELEASE);
+            }
             fb->detach(this);
         }
         NVRMOpenRegistry::nvkmsResetBacklight(_adapter, h);
@@ -2865,7 +2846,7 @@ void NVRMOpen::stopDisplayClients() {
     }
 
     if (_adapter != nullptr) {
-        NVScopedLock guard(_adapter->displayTopologyLock);
+        NVScopedLock topologyGuard(_adapter->displayTopologyLock);
         for (uint32_t h = 0; h < NVKMS_KAPI_MAX_HEADS; ++h) {
             __atomic_store_n(
                 &_adapter->heads[h].framebuffer, static_cast<NVDADisplayFramebuffer *>(nullptr), __ATOMIC_RELEASE);

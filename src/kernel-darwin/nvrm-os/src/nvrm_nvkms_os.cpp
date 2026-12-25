@@ -14,6 +14,7 @@
 #include <libkern/OSDebug.h>
 #include <libkern/copyio.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/graphics/IOGraphicsTypes.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/acpi/IOACPIPlatformDevice.h>
 #include <libkern/c++/OSArray.h>
@@ -31,6 +32,8 @@ extern "C" {
 #include <nv-modeset-interface.h>
 #include <../modeset/timing/nvtiming.h>
 #include <class/clc570.h>
+#include <class/clc670.h>
+#include <class/clc770.h>
 void NVT_TIMINGtoNvModeTimings(const NVT_TIMING *, NvModeTimingsPtr);
 }
 
@@ -44,9 +47,7 @@ struct nvkms_timer_t {
     thread_call_t call;
     nvkms_timer_proc_t *proc;
     void *dataPtr;
-    struct nvkms_ref_ptr *refPtr;
     NvU32 dataU32;
-    bool selfFree;
     bool canceled;
     bool complete;
     bool ownerFreed;
@@ -93,6 +94,7 @@ struct NVOutputMode {
 
 struct NVOutputProfile {
     NvKmsDpyOutputColorFormatInfo formats;
+    uint32_t maxPixelClockKHz;
     bool supportsHDR;
     NvKmsDeviceHandle device;
     NvKmsDispHandle disp;
@@ -175,19 +177,21 @@ struct NVModePreflight {
         return ok;
     }
 
-    void flushStats() {
 #ifdef DEBUG
+    void flushStats() {
         if (checks || hits) {
             NVRM_DBG("Timing preflight: reused=%u validated=%u validation_us=%llu", hits, checks, elapsed);
             hits = checks = 0;
             elapsed = 0;
         }
-#endif
     }
+#endif
 
     void finish() {
         invalidate();
+#ifdef DEBUG
         flushStats();
+#endif
     }
 };
 
@@ -266,42 +270,18 @@ static void nvkmsTimerTrampoline(thread_call_param_t p0, thread_call_param_t p1)
         return;
     }
 
-    IOLock *kmsLock = NVRMOpenRegistry::getNvkmsLock();
-    if (kmsLock != nullptr) {
-        IOLockLock(kmsLock);
-        const IOInterruptState s0 = IOSimpleLockLockDisableInterrupt(timer->stateLock);
-        const bool canceled = timer->canceled;
-        nvkms_timer_proc_t *proc = timer->proc;
-        void *dataPtr = timer->dataPtr;
-        struct nvkms_ref_ptr *refPtr = timer->refPtr;
-        const NvU32 dataU32 = timer->dataU32;
-        IOSimpleLockUnlockEnableInterrupt(timer->stateLock, s0);
-
-        if (!canceled && proc != nullptr) {
-            if (refPtr != nullptr) {
-                void *livePtr = nvkms_dec_ref(refPtr);
-                if (livePtr != nullptr) {
-                    proc(livePtr, dataU32);
-                }
-            } else {
-                proc(dataPtr, dataU32);
-            }
-        } else if (refPtr != nullptr) {
-            (void)nvkms_dec_ref(refPtr);
-        }
-        IOLockUnlock(kmsLock);
-    } else {
-        const IOInterruptState s0 = IOSimpleLockLockDisableInterrupt(timer->stateLock);
-        struct nvkms_ref_ptr *refPtr = timer->refPtr;
-        IOSimpleLockUnlockEnableInterrupt(timer->stateLock, s0);
-        if (refPtr != nullptr) {
-            (void)nvkms_dec_ref(refPtr);
-        }
+    NVScopedLock guard(NVRMOpenRegistry::getNvkmsLock());
+    const IOInterruptState s0 = IOSimpleLockLockDisableInterrupt(timer->stateLock);
+    const bool canceled = timer->canceled;
+    IOSimpleLockUnlockEnableInterrupt(timer->stateLock, s0);
+    if (!canceled && timer->proc) {
+        timer->proc(timer->dataPtr, timer->dataU32);
     }
+    guard.unlock();
 
     const IOInterruptState s1 = IOSimpleLockLockDisableInterrupt(timer->stateLock);
     timer->complete = true;
-    const bool doFree = timer->selfFree || timer->ownerFreed;
+    const bool doFree = timer->ownerFreed;
     IOSimpleLockUnlockEnableInterrupt(timer->stateLock, s1);
 
     if (doFree) {
@@ -384,30 +364,75 @@ struct NVKMSDeferredTimerItem {
 
 static constexpr uint32_t kNVKMSDeferredQueueCap = 512U;
 static IOSimpleLock *gDeferredLock = nullptr;
-static thread_call_t gDeferredCall = nullptr;
+static IOWorkLoop *gDeferredLoop = nullptr;
+static IOInterruptEventSource *gDeferredInterrupt = nullptr;
+static IOTimerEventSource *gDeferredTimer = nullptr;
 static NVKMSDeferredTimerItem gDeferredRing[kNVKMSDeferredQueueCap] {};
 static uint32_t gDeferredHead = 0;
 static uint32_t gDeferredTail = 0;
 static uint32_t gDeferredCount = 0;
 static bool gDeferredDraining = false;
-static bool gDeferredClosing = false;
+// Pin the queue before taking its interrupt lock, which shutdown also frees.
+static constexpr uint32_t kDeferredClosed = 1U << 31;
+static uint32_t gDeferredUsers = kDeferredClosed;
 
-static nvkms_timer_handle_t *allocNvkmsTimerCommon(
-    nvkms_timer_proc_t *proc, void *dataPtr, struct nvkms_ref_ptr *refPtr, NvU32 dataU32, NvU64 usec, bool selfFree);
-
-static void nvkmsDeferredTimerWorker(thread_call_param_t p0, thread_call_param_t p1) {
-    (void)p0;
-    (void)p1;
-    if (gDeferredLock == nullptr) {
-        return;
+static uint64_t timerDeadline(NvU64 usec) {
+    uint64_t now = 0;
+    uint64_t delta = 0;
+    clock_get_uptime(&now);
+    if (usec > UINT64_MAX / NSEC_PER_USEC) {
+        return UINT64_MAX;
     }
+    nanoseconds_to_absolutetime(usec * NSEC_PER_USEC, &delta);
+    return delta > UINT64_MAX - now ? UINT64_MAX : now + delta;
+}
 
+static void dispatchTimer(const NVKMSDeferredTimerItem &item, bool cancel) {
+    NVScopedLock guard(NVRMOpenRegistry::getNvkmsLock());
+    void *data = item.refPtr ? nvkms_dec_ref(item.refPtr) : nullptr;
+    if (!cancel && (!item.refPtr || data)) {
+        gDispatchEpoch = item.epoch;
+        item.proc(data, item.dataU32);
+        gDispatchEpoch = 0;
+    }
+}
+
+// The interrupt and timer actions share one work loop gate.
+struct NVKMSDelayedTimer {
+    NVKMSDeferredTimerItem item;
+    uint64_t deadline;
+    NVKMSDelayedTimer *next;
+};
+static NVKMSDelayedTimer *gDelayedTimers = nullptr;
+
+static void drainDelayedTimers(bool cancel) {
+    while (gDelayedTimers) {
+        auto *timer = gDelayedTimers;
+        if (!cancel) {
+            uint64_t now = 0;
+            clock_get_uptime(&now);
+            if (timer->deadline > now) {
+                gDeferredTimer->wakeAtTime(timer->deadline);
+                return;
+            }
+        }
+        gDelayedTimers = timer->next;
+        dispatchTimer(timer->item, cancel);
+        IOFree(timer, sizeof(*timer));
+    }
+}
+
+static void nvkmsDeferredTimerWorker(OSObject *, IOInterruptEventSource *, int) {
     for (;;) {
         NVKMSDeferredTimerItem item {};
         const IOInterruptState s = IOSimpleLockLockDisableInterrupt(gDeferredLock);
         if (gDeferredCount == 0U) {
             gDeferredDraining = false;
+            const bool closing = __atomic_load_n(&gDeferredUsers, __ATOMIC_RELAXED) & kDeferredClosed;
             IOSimpleLockUnlockEnableInterrupt(gDeferredLock, s);
+            if (closing) {
+                thread_wakeup(&gDeferredUsers);
+            }
             return;
         }
         item = gDeferredRing[gDeferredHead];
@@ -416,38 +441,25 @@ static void nvkmsDeferredTimerWorker(thread_call_param_t p0, thread_call_param_t
         gDeferredCount--;
         IOSimpleLockUnlockEnableInterrupt(gDeferredLock, s);
 
-        if (item.usec != 0ULL) {
-            nvkms_timer_handle_t *h =
-                allocNvkmsTimerCommon(item.proc, nullptr, item.refPtr, item.dataU32, item.usec, true);
-            if (h == nullptr && item.refPtr != nullptr) {
-                IOLock *kmsLock = NVRMOpenRegistry::getNvkmsLock();
-                if (kmsLock != nullptr) {
-                    IOLockLock(kmsLock);
-                    (void)nvkms_dec_ref(item.refPtr);
-                    IOLockUnlock(kmsLock);
-                } else {
-                    (void)nvkms_dec_ref(item.refPtr);
-                }
-            }
+        if (!item.usec) {
+            dispatchTimer(item, false);
             continue;
         }
-
-        IOLock *kmsLock = NVRMOpenRegistry::getNvkmsLock();
-        if (kmsLock != nullptr) {
-            IOLockLock(kmsLock);
-            gDispatchEpoch = item.epoch;
-            if (item.refPtr != nullptr) {
-                void *livePtr = nvkms_dec_ref(item.refPtr);
-                if (livePtr != nullptr && item.proc != nullptr) {
-                    item.proc(livePtr, item.dataU32);
-                }
-            } else if (item.proc != nullptr) {
-                item.proc(nullptr, item.dataU32);
-            }
-            gDispatchEpoch = 0;
-            IOLockUnlock(kmsLock);
-        } else if (item.refPtr != nullptr) {
-            (void)nvkms_dec_ref(item.refPtr);
+        auto *timer = static_cast<NVKMSDelayedTimer *>(IOMalloc(sizeof(NVKMSDelayedTimer)));
+        if (!timer) {
+            dispatchTimer(item, true);
+            continue;
+        }
+        timer->item = item;
+        timer->deadline = timerDeadline(item.usec);
+        auto **link = &gDelayedTimers;
+        while (*link && (*link)->deadline <= timer->deadline) {
+            link = &(*link)->next;
+        }
+        timer->next = *link;
+        *link = timer;
+        if (timer == gDelayedTimers) {
+            gDeferredTimer->wakeAtTime(timer->deadline);
         }
     }
 }
@@ -471,12 +483,14 @@ void finishNvkmsPreflight(NvKmsKapiDevice *device) {
     }
 }
 
+#ifdef DEBUG
 void flushNvkmsPreflightStats(NvKmsKapiDevice *device) {
     NVScopedLock guard(getNvkmsLock());
     if (auto *open = findKapiOpenLocked(device)) {
         open->preflight.flushStats();
     }
 }
+#endif
 
 uint32_t getNvkmsBootDisplays(struct NvKmsKapiDevice *device) {
     NVScopedLock guard(getNvkmsLock());
@@ -545,59 +559,56 @@ void stopNvkmsEvents(struct NvKmsKapiDevice *device) {
     }
 }
 
-void initKernelKapiCopyin() {
-    if (gCopyinLock == nullptr) {
-        gCopyinLock = IOSimpleLockAlloc();
-    }
-    memset(gCopyinSlots, 0, sizeof(gCopyinSlots));
-
-    if (gDeferredLock == nullptr) {
-        gDeferredLock = IOSimpleLockAlloc();
-    }
-    if (gDeferredCall == nullptr) {
-        gDeferredCall = thread_call_allocate(nvkmsDeferredTimerWorker, nullptr);
-    }
-    memset(gDeferredRing, 0, sizeof(gDeferredRing));
-    gDeferredHead = 0;
-    gDeferredTail = 0;
-    gDeferredCount = 0;
-    gDeferredDraining = false;
-    gDeferredClosing = false;
-}
-
-void shutdownKernelKapiCopyin() {
-    if (gDeferredLock != nullptr) {
-        const IOInterruptState s0 = IOSimpleLockLockDisableInterrupt(gDeferredLock);
-        gDeferredClosing = true;
-        IOSimpleLockUnlockEnableInterrupt(gDeferredLock, s0);
-
-        uint32_t waitedMs = 0;
-        while (waitedMs < 5000U) {
-            const IOInterruptState s = IOSimpleLockLockDisableInterrupt(gDeferredLock);
-            const bool busy = (gDeferredCount > 0U || gDeferredDraining);
-            IOSimpleLockUnlockEnableInterrupt(gDeferredLock, s);
-            if (!busy) {
-                break;
-            }
-            IOSleep(1);
-            waitedMs++;
+bool startNvkmsDispatch() {
+    gCopyinLock = IOSimpleLockAlloc();
+    gDeferredLock = IOSimpleLockAlloc();
+    gDeferredLoop = IOWorkLoop::workLoop();
+    if (gCopyinLock && gDeferredLock && gDeferredLoop) {
+        gDeferredInterrupt = IOInterruptEventSource::interruptEventSource(gDeferredLoop, nvkmsDeferredTimerWorker);
+        gDeferredTimer =
+            IOTimerEventSource::timerEventSource(kIOTimerEventSourceOptionsPriorityWorkLoop,
+                                                 gDeferredLoop,
+                                                 [](OSObject *, IOTimerEventSource *) { drainDelayedTimers(false); });
+        if (gDeferredInterrupt &&
+            gDeferredTimer &&
+            gDeferredLoop->addEventSource(gDeferredInterrupt) == kIOReturnSuccess &&
+            gDeferredLoop->addEventSource(gDeferredTimer) == kIOReturnSuccess) {
+            __atomic_store_n(&gDeferredUsers, 0U, __ATOMIC_RELEASE);
+            return true;
         }
     }
-    if (gDeferredCall != nullptr) {
-        thread_call_cancel(gDeferredCall);
-        thread_call_free(gDeferredCall);
-        gDeferredCall = nullptr;
+    stopNvkmsDispatch();
+    return false;
+}
+
+void stopNvkmsDispatch() {
+    if (gDeferredLock) {
+        auto state = IOSimpleLockLockDisableInterrupt(gDeferredLock);
+        __atomic_fetch_or(&gDeferredUsers, kDeferredClosed, __ATOMIC_ACQ_REL);
+        // Let the worker drain accepted entries, including their NVKMS references.
+        while (gDeferredDraining || __atomic_load_n(&gDeferredUsers, __ATOMIC_ACQUIRE) != kDeferredClosed) {
+            assert_wait(&gDeferredUsers, THREAD_UNINT);
+            IOSimpleLockUnlockEnableInterrupt(gDeferredLock, state);
+            thread_block(THREAD_CONTINUE_NULL);
+            state = IOSimpleLockLockDisableInterrupt(gDeferredLock);
+        }
+        IOSimpleLockUnlockEnableInterrupt(gDeferredLock, state);
     }
-    if (gDeferredLock != nullptr) {
+    // Removal takes the work loop gate, joining even an action past its last queue unlock.
+    if (gDeferredInterrupt) {
+        gDeferredLoop->removeEventSource(gDeferredInterrupt);
+        OSSafeReleaseNULL(gDeferredInterrupt);
+    }
+    if (gDeferredTimer) {
+        gDeferredLoop->removeEventSource(gDeferredTimer);
+        OSSafeReleaseNULL(gDeferredTimer);
+    }
+    OSSafeReleaseNULL(gDeferredLoop);
+    drainDelayedTimers(true);
+    if (gDeferredLock) {
         IOSimpleLockFree(gDeferredLock);
         gDeferredLock = nullptr;
     }
-    memset(gDeferredRing, 0, sizeof(gDeferredRing));
-    gDeferredHead = 0;
-    gDeferredTail = 0;
-    gDeferredCount = 0;
-    gDeferredDraining = false;
-    gDeferredClosing = false;
 
     if (gCopyinLock != nullptr) {
         IOSimpleLockFree(gCopyinLock);
@@ -651,21 +662,16 @@ void clearKernelKapiCopyinRange() {
 }
 
 bool nvkmsAllocQueryClient(NVRMOpenAdapter *adapter) {
-    if (adapter == nullptr || !adapter->nvkmsKapiReady || adapter->nvkmsQueryOpen != nullptr) {
+    if (adapter == nullptr || !adapter->nvkmsKapiReady) {
         return false;
     }
     IOLock *kmsLock = getNvkmsLock();
     if (kmsLock == nullptr) {
         return false;
     }
-    auto *popen = static_cast<nvkms_per_open *>(IOMallocZero(sizeof(nvkms_per_open)));
-    if (popen == nullptr) {
-        return false;
-    }
     auto *allocParams =
         static_cast<struct NvKmsAllocDeviceParams *>(IOMallocZero(sizeof(struct NvKmsAllocDeviceParams)));
     if (allocParams == nullptr) {
-        IOFree(popen, sizeof(nvkms_per_open));
         return false;
     }
 
@@ -677,61 +683,46 @@ bool nvkmsAllocQueryClient(NVRMOpenAdapter *adapter) {
     allocParams->request.no3d = NV_TRUE;
     allocParams->request.enableConsoleHotplugHandling = NV_FALSE;
 
-    bool ok = false;
-    IOLockLock(kmsLock);
-    popen->nvkmsData = nvKmsOpen(0, NVKMS_CLIENT_KERNEL_SPACE, popen);
-    if (popen->nvkmsData != nullptr) {
-        const NvBool ioctlOk = nvKmsIoctl(
-            popen->nvkmsData, NVKMS_IOCTL_ALLOC_DEVICE, reinterpret_cast<NvU64>(allocParams), sizeof(*allocParams));
-        if (ioctlOk &&
-            allocParams->reply.status == NVKMS_ALLOC_DEVICE_STATUS_SUCCESS &&
-            allocParams->reply.numDisps > 0) {
-            adapter->displayIsGpuL2Coherent = allocParams->reply.displayIsGpuL2Coherent != NV_FALSE;
-            adapter->nvkmsQueryOpen = popen;
-            adapter->nvkmsQueryDevHandle = allocParams->reply.deviceHandle;
-            adapter->nvkmsQueryDispHandle = allocParams->reply.dispHandles[0];
-            ok = true;
-        } else {
-            nvKmsClose(popen->nvkmsData);
-            popen->nvkmsData = nullptr;
-        }
+    NVScopedLock guard(kmsLock);
+    // Query clients never subscribe to events.
+    void *data = adapter->nvkmsQueryData ? nullptr : nvKmsOpen(0, NVKMS_CLIENT_KERNEL_SPACE, nullptr);
+    const bool ok =
+        data &&
+        nvKmsIoctl(data, NVKMS_IOCTL_ALLOC_DEVICE, reinterpret_cast<NvU64>(allocParams), sizeof(*allocParams)) &&
+        allocParams->reply.status == NVKMS_ALLOC_DEVICE_STATUS_SUCCESS &&
+        allocParams->reply.numDisps;
+    if (ok) {
+        adapter->displayIsGpuL2Coherent = allocParams->reply.displayIsGpuL2Coherent != NV_FALSE;
+        adapter->nvkmsQueryData = data;
+        adapter->nvkmsQueryDevHandle = allocParams->reply.deviceHandle;
+        adapter->nvkmsQueryDispHandle = allocParams->reply.dispHandles[0];
+    } else if (data) {
+        nvKmsClose(data);
     }
-    IOLockUnlock(kmsLock);
-
-    IOFree(allocParams, sizeof(struct NvKmsAllocDeviceParams));
-    if (!ok) {
-        IOFree(popen, sizeof(nvkms_per_open));
-    }
+    guard.unlock();
+    IOFree(allocParams, sizeof(*allocParams));
     return ok;
 }
 
 void nvkmsFreeQueryClient(NVRMOpenAdapter *adapter) {
-    if (adapter == nullptr || adapter->nvkmsQueryOpen == nullptr) {
+    NVScopedLock guard(getNvkmsLock());
+    if (!adapter || !adapter->nvkmsQueryData) {
         return;
     }
-    NVScopedLock guard(getNvkmsLock());
-    nvkms_per_open *popen = adapter->nvkmsQueryOpen;
-    const NvKmsDeviceHandle devHandle = adapter->nvkmsQueryDevHandle;
-    adapter->nvkmsQueryOpen = nullptr;
+    if (adapter->nvkmsQueryDevHandle) {
+        NvKmsFreeDeviceParams params {};
+        params.request.deviceHandle = adapter->nvkmsQueryDevHandle;
+        (void)nvKmsIoctl(
+            adapter->nvkmsQueryData, NVKMS_IOCTL_FREE_DEVICE, reinterpret_cast<NvU64>(&params), sizeof(params));
+    }
+    nvKmsClose(adapter->nvkmsQueryData);
+    adapter->nvkmsQueryData = nullptr;
     adapter->nvkmsQueryDevHandle = 0;
     adapter->nvkmsQueryDispHandle = 0;
-    if (popen->nvkmsData != nullptr) {
-        if (devHandle != 0) {
-            NvKmsFreeDeviceParams freeParams {};
-            freeParams.request.deviceHandle = devHandle;
-            (void)nvKmsIoctl(
-                popen->nvkmsData, NVKMS_IOCTL_FREE_DEVICE, reinterpret_cast<NvU64>(&freeParams), sizeof(freeParams));
-        }
-        nvKmsClose(popen->nvkmsData);
-    }
-    guard.unlock();
-    IOFree(popen, sizeof(nvkms_per_open));
 }
 
 template <typename Params> static bool displayIoctlLocked(NVRMOpenAdapter *adapter, NvU32 cmd, Params &params) {
-    auto *client = adapter->nvkmsQueryOpen;
-    if (!client ||
-        !client->nvkmsData ||
+    if (!adapter->nvkmsQueryData ||
         !adapter->nvkmsQueryDevHandle ||
         !adapter->nvkmsQueryDispHandle ||
         __atomic_load_n(&adapter->suspended, __ATOMIC_ACQUIRE)) {
@@ -739,8 +730,10 @@ template <typename Params> static bool displayIoctlLocked(NVRMOpenAdapter *adapt
     }
     params.request.deviceHandle = adapter->nvkmsQueryDevHandle;
     params.request.dispHandle = adapter->nvkmsQueryDispHandle;
-    return nvKmsIoctl(client->nvkmsData, cmd, reinterpret_cast<NvU64>(&params), sizeof(params));
+    return nvKmsIoctl(adapter->nvkmsQueryData, cmd, reinterpret_cast<NvU64>(&params), sizeof(params));
 }
+
+static constexpr uint32_t kDeepColor = kIOBitsPerColorComponent10 | kIOBitsPerColorComponent12;
 
 static uint32_t depthBits(uint32_t minimum, uint32_t maximum) {
     uint32_t bits = 0;
@@ -800,27 +793,50 @@ static bool configureHdmi(nvkms_per_open *open,
                           NVOutputProfile &output,
                           NvKmsKapiDisplay display,
                           const NVT_EDID_INFO &info,
+                          uint32_t displayClass,
+                          bool nativeHdmi,
                           NVRMOutputCaps &caps) {
     const auto &cea = info.ext861;
-    caps.selectableRange = cea.valid.VCDB && (cea.video_capability & NVT_CEA861_VCDB_QS_MASK);
-    const bool legacy = !info.hdmiForumInfo.max_TMDS_char_rate && !cea.valid.SCDB;
-    if (!info.hdmiForumInfo.max_FRL_Rate) {
-        caps.tmdsKHz = info.hdmiLlcInfo.effective_tmds_clock * 5000U;
+    const auto &cea2 = info.ext861_2;
+    caps.selectableRange = (cea.valid.VCDB && (cea.video_capability & NVT_CEA861_VCDB_QS_MASK)) ||
+                           (cea2.valid.VCDB && (cea2.video_capability & NVT_CEA861_VCDB_QS_MASK));
+    static constexpr uint32_t kMaxTmdsKHz = 600000U;
+    static constexpr uint32_t kHdmi20MinTmdsKHz = 340000U;
+    static constexpr uint32_t kEdidClockUnitKHz = 5000U;
+    const auto sinkKHz = info.hdmiLlcInfo.effective_tmds_clock * kEdidClockUnitKHz;
+    // NVKMS raises the reported clock above TMDS only after assessing the FRL link.
+    const bool frl = nativeHdmi &&
+                     displayClass != NVC570_DISPLAY &&
+                     info.hdmiForumInfo.max_FRL_Rate &&
+                     output.maxPixelClockKHz > kMaxTmdsKHz;
+    if (frl) {
+        caps.tmdsKHz = 0;
+        // C6 and C7 share the EVO3 restriction on 4:2:2 over FRL.
+        if (displayClass == NVC670_DISPLAY || displayClass == NVC770_DISPLAY) {
+            caps.tmds422KHz = NV_MIN(kMaxTmdsKHz, NV_MAX(sinkKHz, kHdmi20MinTmdsKHz));
+        }
+    } else {
+        // KAPI can report 340 MHz even when a legacy HDMI sink specifies a lower clock.
+        caps.tmdsKHz = NV_MIN(caps.tmdsKHz, kMaxTmdsKHz);
+        if (sinkKHz) {
+            caps.tmdsKHz = NV_MIN(caps.tmdsKHz, sinkKHz);
+        }
     }
-    const auto flags = cea.basic_caps | info.ext861_2.basic_caps;
+    const auto flags = cea.basic_caps | cea2.basic_caps;
     if (!info.hdmiLlcInfo.dc_30_bit) {
-        caps.depths &= ~0x0404U;
+        caps.depths &= ~NVRMOutputCaps::allDepths(kIOBitsPerColorComponent10);
     }
     if (!info.hdmiLlcInfo.dc_36_bit) {
-        caps.depths &= ~0x0808U;
+        constexpr uint32_t kDepth12 = kIOBitsPerColorComponent12;
+        caps.depths &= ~(kDepth12 | (kDepth12 << NVRMOutputCaps::k444));
     }
     if (!(flags & NVT_CEA861_CAP_YCbCr_444)) {
-        caps.depths &= ~0xff00U;
+        caps.depths &= ~(NVRMOutputCaps::kLaneMask << NVRMOutputCaps::k444);
     } else if (!info.hdmiLlcInfo.dc_y444) {
-        caps.depths &= ~0x0c00U;
+        caps.depths &= ~(kDeepColor << NVRMOutputCaps::k444);
     }
     if (!(flags & NVT_CEA861_CAP_YCbCr_422)) {
-        caps.depths &= ~0xff0000U;
+        caps.depths &= ~(NVRMOutputCaps::kLaneMask << NVRMOutputCaps::k422);
     }
     if (!info.total_timings || info.total_timings > NVT_EDID_MAX_TOTAL_TIMING) {
         return true;
@@ -838,18 +854,22 @@ static bool configureHdmi(nvkms_per_open *open,
         NVT_TIMINGtoNvModeTimings(&timing, &mode.timing);
         // Without selectable quantization the sink interprets the AVI default by CTA video code.
         mode.limited = !caps.selectableRange && NVT_GET_CEA_FORMAT(timing.etc.status) > 1;
-        if (!timing.etc.yuv420.bpcs) {
+        if (!IS_BPC_SUPPORTED_COLORFORMAT(timing.etc.yuv420.bpcs) ||
+            ((timing.HSyncWidth | timing.HFrontPorch | timing.HVisible | timing.HTotal | timing.VVisible) & 1U)) {
             continue;
         }
-        const bool rgb = timing.etc.rgb444.bpc.bpc8;
+        caps.yuv420 = true;
+        if (IS_BPC_SUPPORTED_COLORFORMAT(timing.etc.rgb444.bpcs) && info.hdmiForumInfo.max_TMDS_char_rate) {
+            continue;
+        }
         const bool fits = !caps.tmdsKHz || mode.timing.pixelClockHz <= 1000ULL * caps.tmdsKHz;
         mode.preferRgb =
-            legacy &&
-            rgb &&
+            !(cea.valid.SCDB || cea2.valid.SCDB) &&
+            timing.etc.rgb444.bpc.bpc8 &&
             fits &&
             validateOutput(
                 open, output, display, mode.timing, NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_RGB, 8U, true);
-        mode.needs420 = !rgb || (legacy && !mode.preferRgb);
+        mode.needs420 = !mode.preferRgb;
     }
     return true;
 }
@@ -895,7 +915,7 @@ static NvKmsHDRStaticMetadata desktopHdrMetadata(const NVT_HDR_STATIC_METADATA &
 bool nvkmsReadOutput(NVRMOpenAdapter *adapter,
                      NvKmsKapiDevice *device,
                      NvKmsKapiDynamicDisplayParams &display,
-                     NvKmsConnectorSignalFormat signal,
+                     const NVRMConnectorEntry *connector,
                      NVRMOutputCaps &caps) {
     NVScopedLock guard(getNvkmsLock());
     auto *open = findKapiOpenLocked(device);
@@ -905,14 +925,21 @@ bool nvkmsReadOutput(NVRMOpenAdapter *adapter,
     }
     open->preflight.invalidate();
     const auto &formats = output->formats;
+    const auto signal = connector ? connector->signalFormat : NVKMS_CONNECTOR_SIGNAL_FORMAT_UNKNOWN;
     caps = NVRMOutputCaps {};
     caps.depths = depthBits(formats.rgb444.minBpc, formats.rgb444.maxBpc) |
-                  (depthBits(formats.yuv444.minBpc, formats.yuv444.maxBpc) << 8) |
-                  (depthBits(formats.yuv422.minBpc, formats.yuv422.maxBpc) << 16);
+                  (depthBits(formats.yuv444.minBpc, formats.yuv444.maxBpc) << NVRMOutputCaps::k444) |
+                  (depthBits(formats.yuv422.minBpc, formats.yuv422.maxBpc) << NVRMOutputCaps::k422);
     caps.hdmi = signal == NVKMS_CONNECTOR_SIGNAL_FORMAT_TMDS && formats.yuv444.maxBpc;
-    // The HDMI depth check also applies to explicit 4:2:2 requests.
-    if (caps.hdmi && adapter->info.classes.clsDisplay == NVC570_DISPLAY) {
-        caps.depths &= ~0x040404U;
+    const auto displayClass = adapter->info.classes.clsDisplay;
+    if (caps.hdmi) {
+        caps.tmdsKHz = output->maxPixelClockKHz;
+        if (!caps.tmdsKHz) {
+            return false;
+        }
+        if (displayClass == NVC570_DISPLAY) {
+            caps.depths &= ~NVRMOutputCaps::allDepths(kIOBitsPerColorComponent10);
+        }
     }
     if (display.edid.bufferSize > sizeof(display.edid.buffer)) {
         return false;
@@ -935,16 +962,20 @@ bool nvkmsReadOutput(NVRMOpenAdapter *adapter,
     NVOutputProfile replacement = *output;
     replacement.modes = nullptr;
     replacement.count = 0;
-    const bool ready = !parsed || !caps.hdmi || configureHdmi(open, replacement, display.handle, *edid, caps);
+    const bool ready =
+        !parsed ||
+        !caps.hdmi ||
+        configureHdmi(
+            open, replacement, display.handle, *edid, displayClass, connector->type == NVKMS_CONNECTOR_TYPE_HDMI, caps);
     if (parsed && output->supportsHDR && hdr.supported_eotf.smpte_st_2084_eotf && hdr.static_metadata_type == 1) {
-        caps.hdrDepths = caps.depths & 0x0c0c0cU;
+        caps.hdrDepths = caps.depths & NVRMOutputCaps::allDepths(kDeepColor);
         if (caps.hdmi) {
             const auto colors = edid->ext861.colorimetry.byte1 | edid->ext861_2.colorimetry.byte1;
             if (!(colors & NVT_CEA861_COLORIMETRY_BT2020YCC)) {
-                caps.hdrDepths &= ~0xffff00U;
+                caps.hdrDepths &= NVRMOutputCaps::kLaneMask;
             }
             if (!(colors & NVT_CEA861_COLORIMETRY_BT2020RGB)) {
-                caps.hdrDepths &= ~0xffU;
+                caps.hdrDepths &= ~NVRMOutputCaps::kLaneMask;
             }
         }
         caps.hdrMetadata = desktopHdrMetadata(hdr);
@@ -1142,6 +1173,7 @@ void nvkmsResetBacklight(NVRMOpenAdapter *adapter, uint32_t head) {
 
 static bool panelAux(
     NVRMOpenAdapter *adapter, NvKmsKapiDisplay display, uint32_t address, bool write, uint8_t *data, uint32_t size) {
+    NVScopedLock bus(adapter->displayI2cLock);
     uint32_t length = size;
     return !__atomic_load_n(&adapter->suspended, __ATOMIC_ACQUIRE) &&
            rmDisplayDpAuxNative(adapter, display, address, write, data, &length) == kIOReturnSuccess &&
@@ -1563,8 +1595,7 @@ void *nvkms_dec_ref(struct nvkms_ref_ptr *ref_ptr) {
     return ptr;
 }
 
-static nvkms_timer_handle_t *allocNvkmsTimerCommon(
-    nvkms_timer_proc_t *proc, void *dataPtr, struct nvkms_ref_ptr *refPtr, NvU32 dataU32, NvU64 usec, bool selfFree) {
+nvkms_timer_handle_t *nvkms_alloc_timer(nvkms_timer_proc_t *proc, void *dataPtr, NvU32 dataU32, NvU64 usec) {
     auto *timer = static_cast<nvkms_timer_t *>(IOMallocZero(sizeof(nvkms_timer_t)));
     if (timer == nullptr) {
         return nullptr;
@@ -1572,9 +1603,7 @@ static nvkms_timer_handle_t *allocNvkmsTimerCommon(
     timer->stateLock = IOSimpleLockAlloc();
     timer->proc = proc;
     timer->dataPtr = dataPtr;
-    timer->refPtr = refPtr;
     timer->dataU32 = dataU32;
-    timer->selfFree = selfFree;
     timer->call = thread_call_allocate(nvkmsTimerTrampoline, timer);
     if (timer->stateLock == nullptr || timer->call == nullptr) {
         nvkmsDestroyTimerObj(timer);
@@ -1584,32 +1613,33 @@ static nvkms_timer_handle_t *allocNvkmsTimerCommon(
     if (usec == 0) {
         thread_call_enter(timer->call);
     } else {
-        uint64_t now = 0;
-        uint64_t deltaAbs = 0;
-        clock_get_uptime(&now);
-        nanoseconds_to_absolutetime(usec * 1000ULL, &deltaAbs);
-        thread_call_enter_delayed(timer->call, now + deltaAbs);
+        thread_call_enter_delayed(timer->call, timerDeadline(usec));
     }
     return timer;
-}
-
-nvkms_timer_handle_t *nvkms_alloc_timer(nvkms_timer_proc_t *proc, void *dataPtr, NvU32 dataU32, NvU64 usec) {
-    return allocNvkmsTimerCommon(proc, dataPtr, nullptr, dataU32, usec, false);
 }
 
 NvBool nvkms_alloc_timer_with_ref_ptr(nvkms_timer_proc_t *proc,
                                       struct nvkms_ref_ptr *ref_ptr,
                                       NvU32 dataU32,
                                       NvU64 usec) {
-    // Invoked from primary hard ISR; enqueue into preallocated ring without heap or lock allocation.
-    if (proc == nullptr || gDeferredLock == nullptr || gDeferredCall == nullptr) {
+    if (!proc) {
         return NV_FALSE;
     }
+    auto users = __atomic_load_n(&gDeferredUsers, __ATOMIC_ACQUIRE);
+    do {
+        if (users & kDeferredClosed) {
+            return NV_FALSE;
+        }
+    } while (
+        !__atomic_compare_exchange_n(&gDeferredUsers, &users, users + 1U, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED));
 
-    bool needKick = false;
     const IOInterruptState s = IOSimpleLockLockDisableInterrupt(gDeferredLock);
-    if (gDeferredClosing) {
+    users = __atomic_sub_fetch(&gDeferredUsers, 1U, __ATOMIC_RELEASE);
+    if (users & kDeferredClosed) {
         IOSimpleLockUnlockEnableInterrupt(gDeferredLock, s);
+        if (users == kDeferredClosed) {
+            thread_wakeup(&gDeferredUsers);
+        }
         return NV_FALSE;
     }
     const uint64_t epoch = __atomic_load_n(&gDeferredEpoch, __ATOMIC_ACQUIRE);
@@ -1630,13 +1660,9 @@ NvBool nvkms_alloc_timer_with_ref_ptr(nvkms_timer_proc_t *proc,
     gDeferredCount++;
     if (!gDeferredDraining) {
         gDeferredDraining = true;
-        needKick = true;
+        gDeferredInterrupt->interruptOccurred(nullptr, nullptr, 0);
     }
     IOSimpleLockUnlockEnableInterrupt(gDeferredLock, s);
-
-    if (needKick) {
-        thread_call_enter(gDeferredCall);
-    }
     return NV_TRUE;
 }
 
@@ -1799,6 +1825,7 @@ static void recordNvkmsOutput(nvkms_per_open *popen, const NvKmsQueryDpyDynamicD
         output->device = query.request.deviceHandle;
         output->disp = query.request.dispHandle;
         output->formats = query.reply.supportedOutputColorFormats;
+        output->maxPixelClockKHz = query.reply.maxPixelClockKHz;
         output->supportsHDR = query.reply.connected && query.reply.supportsHDR;
         if (!query.reply.connected) {
             output->clear();

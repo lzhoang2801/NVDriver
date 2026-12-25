@@ -6,6 +6,7 @@
 //
 
 #include <string.h>
+#include <kern/thread.h>
 #include <IOKit/IOLib.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSArray.h>
@@ -19,24 +20,18 @@ struct NVProbeTopologyScratch {
     struct NvKmsKapiDynamicDisplayParams dyn;
     struct NvKmsKapiStaticDisplayInfo si;
     NvKmsKapiDisplay displays[NV_DPY_ID_MAX_DPYS_IN_LIST];
-    NvKmsKapiConnector otherConnectors[NVKMS_KAPI_MAX_HEADS];
 };
 
-static uint32_t findConnectorInfo(const NVRMOpenAdapter *adapter,
-                                  NvKmsKapiConnector handle,
-                                  const NVRMConnectorEntry **outEntry) {
-    if (adapter == nullptr || handle == 0) {
-        return 0U;
+static const NVRMConnectorEntry *findConnectorInfo(const NVRMOpenAdapter *adapter, NvKmsKapiConnector handle) {
+    if (!handle) {
+        return nullptr;
     }
     for (uint32_t i = 0; i < adapter->connectorCount; ++i) {
         if (adapter->connectors[i].handle == handle) {
-            if (outEntry != nullptr) {
-                *outEntry = &adapter->connectors[i];
-            }
-            return adapter->connectors[i].portId;
+            return &adapter->connectors[i];
         }
     }
-    return 0U;
+    return nullptr;
 }
 
 static uint32_t avSignalType(const NVRMConnectorEntry &connector) {
@@ -62,6 +57,34 @@ static bool isInternalPanel(const NvKmsKapiStaticDisplayInfo &info, const NVRMCo
            connector->signalFormat == NVKMS_CONNECTOR_SIGNAL_FORMAT_LVDS;
 }
 
+// NVKMS spells the DP relative address in decimal. AGDC packs one nibble per downstream port.
+static uint32_t mstStream(const NvKmsKapiStaticDisplayInfo &info) {
+    constexpr unsigned kPortBits = 4U;
+    uint32_t stream = 0;
+    uint32_t port = 0;
+    bool digit = false;
+    for (char c : info.dpAddress) {
+        if (c >= '0' && c <= '9') {
+            port = port * 10U + static_cast<uint32_t>(c - '0');
+            if (port >= (1U << kPortBits)) {
+                return 0;
+            }
+            digit = true;
+            continue;
+        }
+        if (!digit || (c && c != '.') || stream > (UINT32_MAX >> kPortBits)) {
+            return 0;
+        }
+        stream = (stream << kPortBits) | port;
+        if (!c) {
+            return stream;
+        }
+        port = 0;
+        digit = false;
+    }
+    return 0;
+}
+
 static bool connectorsIncompatible(const NVRMOpenAdapter *adapter, NvKmsKapiConnector a, NvKmsKapiConnector b) {
     if (adapter == nullptr || a == 0 || b == 0) {
         return false;
@@ -69,10 +92,8 @@ static bool connectorsIncompatible(const NVRMOpenAdapter *adapter, NvKmsKapiConn
     if (a == b) {
         return true;
     }
-    const NVRMConnectorEntry *ea = nullptr;
-    const NVRMConnectorEntry *eb = nullptr;
-    (void)findConnectorInfo(adapter, a, &ea);
-    (void)findConnectorInfo(adapter, b, &eb);
+    const auto *ea = findConnectorInfo(adapter, a);
+    const auto *eb = findConnectorInfo(adapter, b);
     if (ea != nullptr && eb != nullptr) {
         if (ea->physicalIndex == eb->physicalIndex) {
             return true;
@@ -112,6 +133,7 @@ bool NVDisplayTopologyController::probe(NVRMOpenAdapter *adapter,
     if (adapter == nullptr ||
         outSnap == nullptr ||
         headIndex >= adapter->numHwHeads ||
+        headIndex >= NVKMS_KAPI_MAX_HEADS ||
         adapter->displayTopologyLock == nullptr) {
         return false;
     }
@@ -121,6 +143,7 @@ bool NVDisplayTopologyController::probe(NVRMOpenAdapter *adapter,
         return false;
     }
     memset(outSnap, 0, sizeof(*outSnap));
+    outSnap->signalFormat = NVKMS_CONNECTOR_SIGNAL_FORMAT_UNKNOWN;
 
     const struct NvKmsKapiFunctionsTable &kapi = adapter->nvkmsKapiTable;
     if (!kapi.getDisplays || !kapi.getStaticDisplayInfo || !kapi.getDynamicDisplayInfo) {
@@ -138,7 +161,8 @@ bool NVDisplayTopologyController::probe(NVRMOpenAdapter *adapter,
         if (!adapter->nvkmsKapiReady || __atomic_load_n(&adapter->suspended, __ATOMIC_ACQUIRE)) {
             break;
         }
-        const NvKmsKapiDisplay prevAssigned = adapter->headAssignedDisplay[headIndex];
+        const auto &binding = adapter->bindings[headIndex];
+        const auto prevAssigned = binding.display;
 
         if ((scan == Scan::Retain && !prevAssigned) || (scan == Scan::Assign && prevAssigned)) {
             break;
@@ -148,12 +172,10 @@ bool NVDisplayTopologyController::probe(NVRMOpenAdapter *adapter,
         if (filterDisplay &&
             prevAssigned &&
             prevAssigned != filterDisplay &&
-            kapi.getStaticDisplayInfo(dev, prevAssigned, &scratch->si)) {
-            const auto previous = scratch->si.connectorHandle;
-            if (kapi.getStaticDisplayInfo(dev, filterDisplay, &scratch->si) &&
-                !connectorsIncompatible(adapter, previous, scratch->si.connectorHandle)) {
-                break;
-            }
+            (!binding.stream || kapi.getStaticDisplayInfo(dev, prevAssigned, &scratch->si)) &&
+            kapi.getStaticDisplayInfo(dev, filterDisplay, &scratch->si) &&
+            !connectorsIncompatible(adapter, binding.connector, scratch->si.connectorHandle)) {
+            break;
         }
 
         // A growing list can return success with only a new count. Fetch the entire ID space in one call.
@@ -162,20 +184,8 @@ bool NVDisplayTopologyController::probe(NVRMOpenAdapter *adapter,
             break;
         }
 
-        // Check which connector handles are currently claimed by other heads to avoid DP++ / resource conflicts.
-        for (uint32_t h = 0; h < adapter->numHwHeads && h < NVKMS_KAPI_MAX_HEADS; ++h) {
-            if (h == headIndex) {
-                continue;
-            }
-            const NvKmsKapiDisplay otherDpy = adapter->headAssignedDisplay[h];
-            if (otherDpy != 0) {
-                if (kapi.getStaticDisplayInfo(dev, otherDpy, &scratch->si)) {
-                    scratch->otherConnectors[h] = scratch->si.connectorHandle;
-                }
-            }
-        }
-
         // The first modeset takes every head, so prefer the live firmware output on the console framebuffer.
+        const NVRMConnectorEntry *connector = nullptr;
         const NvKmsKapiDisplay preferredDisplay = prevAssigned ? prevAssigned : _displayHandle;
         const uint32_t bootDisplays =
             ownsBootConsole && !preferredDisplay && !__atomic_load_n(&adapter->consoleDisabled, __ATOMIC_ACQUIRE)
@@ -196,7 +206,7 @@ bool NVDisplayTopologyController::probe(NVRMOpenAdapter *adapter,
                 // Skip displays already bound to another head.
                 bool claimedByOther = false;
                 for (uint32_t h = 0; h < adapter->numHwHeads && h < NVKMS_KAPI_MAX_HEADS; ++h) {
-                    if (h != headIndex && adapter->headAssignedDisplay[h] == dpy) {
+                    if (h != headIndex && adapter->bindings[h].display == dpy) {
                         claimedByOther = true;
                         break;
                     }
@@ -206,7 +216,7 @@ bool NVDisplayTopologyController::probe(NVRMOpenAdapter *adapter,
                 }
 
                 if (!kapi.getStaticDisplayInfo(dev, dpy, &scratch->si)) {
-                    if (scan == Scan::Retain) {
+                    if (scan == Scan::Retain && !binding.stream) {
                         IOFree(scratch, sizeof(*scratch));
                         return false;
                     }
@@ -215,8 +225,7 @@ bool NVDisplayTopologyController::probe(NVRMOpenAdapter *adapter,
                 if (!(scratch->si.headMask & (1U << headIndex))) {
                     continue;
                 }
-                const NVRMConnectorEntry *connector = nullptr;
-                const auto port = findConnectorInfo(adapter, scratch->si.connectorHandle, &connector);
+                connector = findConnectorInfo(adapter, scratch->si.connectorHandle);
                 const bool panel = isInternalPanel(scratch->si, connector);
                 const bool analog = connector && connector->signalFormat == NVKMS_CONNECTOR_SIGNAL_FORMAT_VGA;
                 if (pass && pass != (panel ? 1U : analog ? 3U : 2U)) {
@@ -225,10 +234,24 @@ bool NVDisplayTopologyController::probe(NVRMOpenAdapter *adapter,
                 if (scratch->si.internal && (!panel || !NVRMOpenRegistry::nvkmsOwnsPanel(adapter, dpy))) {
                     continue;
                 }
+                const auto stream = scratch->si.isDpMST ? mstStream(scratch->si) : 0U;
+                if (scratch->si.isDpMST &&
+                    (!stream || !connector || connector->signalFormat != NVKMS_CONNECTOR_SIGNAL_FORMAT_DP)) {
+                    continue;
+                }
                 bool conflict = false;
                 for (uint32_t h = 0; h < adapter->numHwHeads && h < NVKMS_KAPI_MAX_HEADS; ++h) {
-                    if (scratch->otherConnectors[h] &&
-                        connectorsIncompatible(adapter, scratch->si.connectorHandle, scratch->otherConnectors[h])) {
+                    const auto &other = adapter->bindings[h];
+                    if (h == headIndex || !other.display) {
+                        continue;
+                    }
+                    if (stream &&
+                        other.stream &&
+                        stream != other.stream &&
+                        other.connector == scratch->si.connectorHandle) {
+                        continue;
+                    }
+                    if (connectorsIncompatible(adapter, scratch->si.connectorHandle, other.connector)) {
                         conflict = true;
                         break;
                     }
@@ -240,7 +263,7 @@ bool NVDisplayTopologyController::probe(NVRMOpenAdapter *adapter,
                 memset(&scratch->dyn, 0, sizeof(scratch->dyn));
                 scratch->dyn.handle = dpy;
                 if (!kapi.getDynamicDisplayInfo(dev, &scratch->dyn)) {
-                    if (scan == Scan::Retain) {
+                    if (scan == Scan::Retain && !binding.stream) {
                         IOFree(scratch, sizeof(*scratch));
                         return false;
                     }
@@ -254,8 +277,9 @@ bool NVDisplayTopologyController::probe(NVRMOpenAdapter *adapter,
                 outSnap->connected = true;
                 outSnap->displayHandle = dpy;
                 outSnap->connectorHandle = scratch->si.connectorHandle;
-                outSnap->portId = port;
+                outSnap->stream = stream;
                 if (connector) {
+                    outSnap->portId = connector->portId;
                     outSnap->signalFormat = connector->signalFormat;
                     outSnap->avSignalType = avSignalType(*connector);
                 }
@@ -272,8 +296,7 @@ bool NVDisplayTopologyController::probe(NVRMOpenAdapter *adapter,
                 memcpy(outSnap->edidData, scratch->dyn.edid.buffer, outSnap->edidLength);
             }
 
-            if (!NVRMOpenRegistry::nvkmsReadOutput(
-                    adapter, dev, scratch->dyn, outSnap->signalFormat, outSnap->output)) {
+            if (!NVRMOpenRegistry::nvkmsReadOutput(adapter, dev, scratch->dyn, connector, outSnap->output)) {
                 break;
             }
             outSnap->modeCount =
@@ -293,6 +316,7 @@ NVDisplayTopologyController::Delta NVDisplayTopologyController::applySnapshot(co
         snap.edidLength <= sizeof(_edidData) ? snap.edidLength : static_cast<uint32_t>(sizeof(_edidData));
     const bool newSink = _displayHandle != snap.displayHandle ||
                          _connectorHandle != snap.connectorHandle ||
+                         _stream != snap.stream ||
                          _signalFormat != snap.signalFormat ||
                          _edidLength != length ||
                          memcmp(_edidData, snap.edidData, length) ||
@@ -302,6 +326,7 @@ NVDisplayTopologyController::Delta NVDisplayTopologyController::applySnapshot(co
     _displayHandle = snap.displayHandle;
     _connectorHandle = snap.connectorHandle;
     _portId = snap.portId;
+    _stream = snap.stream;
     _signalFormat = snap.signalFormat;
     _edidLength = length;
     if (_edidLength > 0) {
@@ -322,21 +347,15 @@ void NVDisplayTopologyController::clearAssignment(NVRMOpenAdapter *adapter, uint
 void NVDisplayTopologyController::setAssignmentLocked(NVRMOpenAdapter *adapter,
                                                       uint32_t headIndex,
                                                       const NVDisplayTopologySnapshot *sink) {
-    adapter->headAssignedDisplay[headIndex] = sink ? sink->displayHandle : 0;
-    for (uint32_t p = 0; p < adapter->physicalPortCount; ++p) {
-        auto &port = adapter->physicalPorts[p];
-        if (sink && port.portId == sink->portId) {
-            port.boundHead = static_cast<int32_t>(headIndex);
-            port.internal = sink->internal;
-            port.connected = true;
-            port.connectedDisplay = sink->displayHandle;
-            port.activeSignalFormat = sink->signalFormat;
-        } else if (port.boundHead == static_cast<int32_t>(headIndex)) {
-            port.boundHead = -1;
-            port.connected = false;
-            port.connectedDisplay = 0;
-            port.activeSignalFormat = NVKMS_CONNECTOR_SIGNAL_FORMAT_UNKNOWN;
-        }
+    auto &binding = adapter->bindings[headIndex];
+    if (!sink) {
+        binding = NVRMDisplayBinding {};
+        return;
+    }
+    binding = NVRMDisplayBinding {
+        sink->displayHandle, sink->connectorHandle, sink->portId, sink->stream, sink->output.yuv420};
+    if (sink->portId && sink->portId <= adapter->physicalPortCount) {
+        adapter->physicalPorts[sink->portId - 1U].internal = sink->internal;
     }
 }
 
@@ -382,10 +401,14 @@ const OSSymbol *NVDisplayTopologyController::copyPreferenceKey(IOPCIDevice *pci)
     const OSSymbol *key = nullptr;
     int length = capacity;
     if (pci->getPath(path, &length, gIOServicePlane) && length > 0 && length < capacity) {
-        const unsigned vendor = (_edidData[8] << 8) | _edidData[9];
-        const unsigned product = (_edidData[11] << 8) | _edidData[10];
-        const int used = snprintf(
-            path + length, capacity - length, "-%x-%x-%llx", vendor, product, edidHash(_edidData, _edidLength));
+        const unsigned vendor = (static_cast<unsigned>(_edidData[8]) << 8) | _edidData[9];
+        const unsigned product = (static_cast<unsigned>(_edidData[11]) << 8) | _edidData[10];
+        const int used = snprintf(path + length,
+                                  static_cast<size_t>(capacity - length),
+                                  "-%x-%x-%llx",
+                                  vendor,
+                                  product,
+                                  edidHash(_edidData, _edidLength));
         if (used > 0 && used < capacity - length) {
             key = OSSymbol::withCString(path);
         }
@@ -394,54 +417,80 @@ const OSSymbol *NVDisplayTopologyController::copyPreferenceKey(IOPCIDevice *pci)
     return key;
 }
 
-bool NVDisplayTopologyController::copyEdidBlock(uint32_t blockIndex, uint8_t outBlock[128]) const {
-    if (!_connected || !outBlock || blockIndex >= _edidLength / 128U) {
+bool NVDisplayTopologyController::copyEdid(uint32_t offset, uint32_t length, uint8_t *data) const {
+    if (!_connected || !data || offset > _edidLength || length > _edidLength - offset) {
         return false;
     }
-    memcpy(outBlock, _edidData + blockIndex * 128U, 128U);
+    memcpy(data, _edidData + offset, length);
     return true;
 }
 
-void NVDisplayTopologyController::registerConnectInterrupt(IOFBInterruptProc proc,
-                                                           OSObject *target,
-                                                           void *ref,
-                                                           void **interruptRef) {
+IOReturn NVDisplayTopologyController::registerConnectInterrupt(IOFBInterruptProc proc,
+                                                               OSObject *target,
+                                                               void *ref,
+                                                               void **interruptRef) {
+    if (_connectIntr.proc || _connectIntr.inFlight) {
+        return kIOReturnBusy;
+    }
     _connectIntr = NVDisplayInterruptSlot {proc, target, ref, true, 0};
     *interruptRef = &_connectIntr;
+    return kIOReturnSuccess;
 }
 
-bool NVDisplayTopologyController::unregisterConnectInterrupt(void *interruptRef) {
+bool NVDisplayTopologyController::unregisterConnectInterrupt(void *interruptRef, IOLock *gate) {
     if (interruptRef != &_connectIntr) {
         return false;
     }
-    stopInterrupts();
+    stopInterrupts(gate);
     return true;
 }
 
-void NVDisplayTopologyController::stopInterrupts() { _connectIntr = NVDisplayInterruptSlot {}; }
+void NVDisplayTopologyController::stopInterrupts(IOLock *gate) {
+    _connectIntr.proc = nullptr;
+    _connectIntr.target = nullptr;
+    _connectIntr.ref = nullptr;
+    _connectIntr.enabled = false;
+    while (_connectIntr.inFlight && !_connectIntr.proc) {
+        IOLockSleep(gate, &_connectIntr, THREAD_UNINT);
+    }
+}
+
 bool NVDisplayTopologyController::setConnectInterruptEnabled(void *interruptRef, bool enabled) {
-    if (interruptRef != &_connectIntr) {
+    if (interruptRef != &_connectIntr || !_connectIntr.proc) {
         return false;
     }
     _connectIntr.enabled = enabled;
     return true;
 }
 
-NVDisplayInterruptSlot NVDisplayTopologyController::snapshotConnectInterrupt() const {
-    return _connectIntr.enabled ? _connectIntr : NVDisplayInterruptSlot {};
+void NVDisplayTopologyController::notifyConnectInterrupt(IOLock *gate) {
+    NVScopedLock guard(gate);
+    if (!_connectIntr.enabled) {
+        return;
+    }
+    const auto callback = _connectIntr;
+    ++_connectIntr.inFlight;
+    guard.unlock();
+    callback.proc(callback.target, callback.ref);
+    guard.lock();
+    if (!--_connectIntr.inFlight && !_connectIntr.proc) {
+        IOLockWakeup(gate, &_connectIntr, false);
+    }
 }
 
 void NVDisplayTopologyController::publishBus(IOService *provider, NvKmsConnectorSignalFormat signal) {
     // Publish IOFBI2CInterfaceInfo before IOFramebuffer::open() instantiates IOFramebufferI2CInterface.
     if (OSArray *busArray = OSArray::withCapacity(1)) {
         if (OSDictionary *busDict = OSDictionary::withCapacity(4)) {
-            const uint32_t busType =
-                (signal == NVKMS_CONNECTOR_SIGNAL_FORMAT_DP) ? kIOI2CBusTypeDisplayPort : kIOI2CBusTypeI2C;
-            const uint32_t supportedTypes = (1U << kIOI2CNoTransactionType) |
-                                            (1U << kIOI2CSimpleTransactionType) |
-                                            (1U << kIOI2CDDCciReplyTransactionType) |
-                                            (1U << kIOI2CCombinedTransactionType) |
-                                            (1U << kIOI2CDisplayPortNativeTransactionType);
+            const bool dp =
+                signal == NVKMS_CONNECTOR_SIGNAL_FORMAT_DP || signal == NVKMS_CONNECTOR_SIGNAL_FORMAT_UNKNOWN;
+            const uint32_t busType = dp ? kIOI2CBusTypeDisplayPort : kIOI2CBusTypeI2C;
+            // IOFramebuffer caches this mask at open. The active route gates native AUX on each request.
+            constexpr uint32_t supportedTypes = (1U << kIOI2CNoTransactionType) |
+                                                (1U << kIOI2CSimpleTransactionType) |
+                                                (1U << kIOI2CDDCciReplyTransactionType) |
+                                                (1U << kIOI2CCombinedTransactionType) |
+                                                (1U << kIOI2CDisplayPortNativeTransactionType);
             if (OSNumber *nId = OSNumber::withNumber(0ULL, 32)) {
                 busDict->setObject(kIOI2CInterfaceIDKey, nId);
                 nId->release();
@@ -469,11 +518,89 @@ void NVDisplayTopologyController::publishBus(IOService *provider, NvKmsConnector
 static void sleepMinReplyDelay(uint64_t delay) {
     uint64_t ns = 0;
     absolutetime_to_nanoseconds(delay, &ns);
-    if (ns >= 1000000ULL) {
-        IOSleep(static_cast<unsigned int>(ns / 1000000ULL));
-    } else if (ns >= 1000ULL) {
-        IODelay(static_cast<unsigned int>(ns / 1000ULL));
+    // The caller supplies this delay while the graphics work loop and bus are gated.
+    if (ns > NSEC_PER_SEC) {
+        ns = NSEC_PER_SEC;
     }
+    if (ns >= NSEC_PER_MSEC) {
+        IOSleep(static_cast<unsigned>((ns - 1U) / NSEC_PER_MSEC + 1U));
+    } else if (ns) {
+        IODelay(static_cast<unsigned>((ns - 1U) / NSEC_PER_USEC + 1U));
+    }
+}
+
+static IOReturn transferDpAuxNative(NVRMOpenAdapter *adapter, NvKmsKapiDisplay dpy, IOI2CRequest &r) {
+    const bool send = r.sendTransactionType == kIOI2CDisplayPortNativeTransactionType && r.sendBytes;
+    const bool reply = r.replyTransactionType == kIOI2CDisplayPortNativeTransactionType && r.replyBytes;
+    constexpr uint32_t kDpcdSize = 1U << 20;
+    if ((r.sendTransactionType && r.sendTransactionType != kIOI2CDisplayPortNativeTransactionType) ||
+        (r.replyTransactionType && r.replyTransactionType != kIOI2CDisplayPortNativeTransactionType) ||
+        (send && (r.sendAddress >= kDpcdSize || r.sendBytes > kDpcdSize - r.sendAddress)) ||
+        (reply && (r.replyAddress >= kDpcdSize || r.replyBytes > kDpcdSize - r.replyAddress))) {
+        return kIOReturnBadArgument;
+    }
+    if (send) {
+        const auto rc = NVRMOpenRegistry::rmDisplayDpAuxNative(
+            adapter, dpy, r.sendAddress, true, reinterpret_cast<uint8_t *>(r.sendBuffer), &r.sendBytes);
+        if (rc != kIOReturnSuccess || !reply) {
+            return rc;
+        }
+        sleepMinReplyDelay(r.minReplyDelay);
+    }
+    return reply ? NVRMOpenRegistry::rmDisplayDpAuxNative(
+                       adapter, dpy, r.replyAddress, false, reinterpret_cast<uint8_t *>(r.replyBuffer), &r.replyBytes)
+                 : kIOReturnSuccess;
+}
+
+static IOReturn transferDpAuxI2c(
+    NVRMOpenAdapter *adapter, NvKmsKapiDisplay dpy, IOI2CRequest &r, uint8_t *data, bool combined, bool useSubAddr) {
+    const bool reply = r.replyTransactionType != kIOI2CNoTransactionType;
+    const uint32_t addr = r.replyAddress >> 1;
+    if (r.sendTransactionType != kIOI2CNoTransactionType) {
+        const uint32_t prefix = useSubAddr ? 1U : 0U;
+        uint32_t len = r.sendBytes + prefix;
+        const auto rc =
+            NVRMOpenRegistry::rmDisplayDpAuxI2c(adapter, dpy, r.sendAddress >> 1, true, combined && reply, data, &len);
+        r.sendBytes = len >= prefix ? len - prefix : 0U;
+        if (rc != kIOReturnSuccess || !reply) {
+            return rc;
+        }
+        sleepMinReplyDelay(r.minReplyDelay);
+    } else if (reply && useSubAddr) {
+        uint32_t one = 1;
+        const auto rc = NVRMOpenRegistry::rmDisplayDpAuxI2c(adapter, dpy, addr, true, true, &r.replySubAddress, &one);
+        if (rc != kIOReturnSuccess) {
+            return rc;
+        }
+    }
+    return reply ? NVRMOpenRegistry::rmDisplayDpAuxI2c(
+                       adapter, dpy, addr, false, false, reinterpret_cast<uint8_t *>(r.replyBuffer), &r.replyBytes)
+                 : kIOReturnSuccess;
+}
+
+static IOReturn transferTmdsI2c(
+    NVRMOpenAdapter *adapter, NvKmsKapiDisplay dpy, IOI2CRequest &r, uint8_t *data, bool combined, bool useSubAddr) {
+    constexpr uint32_t kAddressMask = UINT8_MAX & ~1U;
+    const auto writeAddr = static_cast<uint8_t>(r.sendAddress & kAddressMask);
+    const auto readAddr = static_cast<uint8_t>(r.replyAddress & kAddressMask);
+    auto *buffer = reinterpret_cast<uint8_t *>(r.replyBuffer);
+    const bool send = r.sendTransactionType != kIOI2CNoTransactionType;
+    const bool reply = r.replyTransactionType != kIOI2CNoTransactionType;
+    if (send) {
+        if (combined && reply && !useSubAddr && !r.minReplyDelay && r.sendBytes == 1U && writeAddr == readAddr) {
+            return NVRMOpenRegistry::rmDisplayI2cTransfer(
+                adapter, dpy, readAddr, true, data[0], false, buffer, r.replyBytes);
+        }
+        const auto rc = NVRMOpenRegistry::rmDisplayI2cTransfer(
+            adapter, dpy, writeAddr, useSubAddr, r.sendSubAddress, true, data, r.sendBytes);
+        if (rc != kIOReturnSuccess || !reply) {
+            return rc;
+        }
+        sleepMinReplyDelay(r.minReplyDelay);
+    }
+    return reply ? NVRMOpenRegistry::rmDisplayI2cTransfer(
+                       adapter, dpy, readAddr, useSubAddr && !send, r.replySubAddress, false, buffer, r.replyBytes)
+                 : kIOReturnSuccess;
 }
 
 static IOReturn transferLocked(NVRMOpenAdapter *adapter,
@@ -483,42 +610,23 @@ static IOReturn transferLocked(NVRMOpenAdapter *adapter,
     if (!dpy) {
         return kIOReturnNoDevice;
     }
-    const bool isDp = (sigFmt == NVKMS_CONNECTOR_SIGNAL_FORMAT_DP);
-    const bool useSubAddr = ((request->commFlags & kIOI2CUseSubAddressCommFlag) != 0U);
-    auto *sendPtr = reinterpret_cast<uint8_t *>(request->sendBuffer);
-    auto *replyPtr = reinterpret_cast<uint8_t *>(request->replyBuffer);
-    IOReturn rc = kIOReturnSuccess;
-
-    // Native DisplayPort AUX (DPCD 20-bit address).
-    if (request->sendTransactionType == kIOI2CDisplayPortNativeTransactionType ||
-        request->replyTransactionType == kIOI2CDisplayPortNativeTransactionType) {
-        if (!isDp) {
-            return kIOReturnUnsupportedMode;
-        }
-        if (request->sendTransactionType == kIOI2CDisplayPortNativeTransactionType && request->sendBytes > 0U) {
-            uint32_t len = request->sendBytes;
-            rc = NVRMOpenRegistry::rmDisplayDpAuxNative(adapter, dpy, request->sendAddress, true, sendPtr, &len);
-            request->sendBytes = len;
-        }
-        if (rc == kIOReturnSuccess &&
-            request->replyTransactionType == kIOI2CDisplayPortNativeTransactionType &&
-            request->replyBytes > 0U) {
-            uint32_t len = request->replyBytes;
-            rc = NVRMOpenRegistry::rmDisplayDpAuxNative(adapter, dpy, request->replyAddress, false, replyPtr, &len);
-            request->replyBytes = len;
-        }
-        return rc;
-    }
-
+    const bool isDp = sigFmt == NVKMS_CONNECTOR_SIGNAL_FORMAT_DP;
     const bool send = request->sendTransactionType != kIOI2CNoTransactionType;
     const bool reply = request->replyTransactionType != kIOI2CNoTransactionType;
-    const uint32_t prefix = isDp && useSubAddr && send ? 1U : 0U;
+    auto *sendPtr = reinterpret_cast<uint8_t *>(request->sendBuffer);
+    auto *replyPtr = reinterpret_cast<uint8_t *>(request->replyBuffer);
     if ((send && request->sendBytes && !sendPtr) || (reply && request->replyBytes && !replyPtr)) {
         return kIOReturnBadArgument;
     }
+    if (request->sendTransactionType == kIOI2CDisplayPortNativeTransactionType ||
+        request->replyTransactionType == kIOI2CDisplayPortNativeTransactionType) {
+        return isDp ? transferDpAuxNative(adapter, dpy, *request) : kIOReturnUnsupportedMode;
+    }
+    const bool useSubAddr = (request->commFlags & kIOI2CUseSubAddressCommFlag) != 0U;
+    const uint32_t prefix = isDp && useSubAddr && send ? 1U : 0U;
     const uint32_t limit = isDp ? NV0073_CTRL_DP_AUXCH_I2C_TRANSFER_MAX_DATA_SIZE : NV402C_CTRL_I2C_MESSAGE_LENGTH_MAX;
-    if ((send && (request->sendAddress > 0xFFU || request->sendBytes > limit - prefix)) ||
-        (reply && (request->replyAddress > 0xFFU || request->replyBytes > limit))) {
+    if ((send && (request->sendAddress > UINT8_MAX || request->sendBytes > limit - prefix)) ||
+        (reply && (request->replyAddress > UINT8_MAX || request->replyBytes > limit))) {
         return kIOReturnBadArgument;
     }
 
@@ -549,69 +657,9 @@ static IOReturn transferLocked(NVRMOpenAdapter *adapter,
     const bool combined = (request->sendTransactionType == kIOI2CCombinedTransactionType) ||
                           (request->replyTransactionType == kIOI2CCombinedTransactionType);
 
-    if (isDp) {
-        if (send) {
-            uint32_t len = request->sendBytes + prefix;
-            rc = NVRMOpenRegistry::rmDisplayDpAuxI2c(
-                adapter, dpy, request->sendAddress >> 1, true, combined && reply, sendStage, &len);
-            request->sendBytes = len >= prefix ? len - prefix : 0U;
-        }
-        if (rc == kIOReturnSuccess && reply) {
-            sleepMinReplyDelay(request->minReplyDelay);
-            const uint32_t addr7 = request->replyAddress >> 1;
-            if (useSubAddr && !send) {
-                uint8_t sub = request->replySubAddress;
-                uint32_t one = 1U;
-                rc = NVRMOpenRegistry::rmDisplayDpAuxI2c(adapter, dpy, addr7, true, true, &sub, &one);
-            }
-            if (rc == kIOReturnSuccess) {
-                uint32_t len = request->replyBytes;
-                rc = NVRMOpenRegistry::rmDisplayDpAuxI2c(adapter, dpy, addr7, false, false, replyPtr, &len);
-                request->replyBytes = len;
-            }
-        }
-    } else {
-        // Native HDMI/TMDS I2C via NV40_I2C.
-        if (combined &&
-            send &&
-            reply &&
-            request->sendBytes == 1U &&
-            sendStage != nullptr &&
-            (request->sendAddress & 0xFEU) == (request->replyAddress & 0xFEU)) {
-            rc = NVRMOpenRegistry::rmDisplayI2cTransfer(adapter,
-                                                        dpy,
-                                                        static_cast<uint8_t>(request->replyAddress & 0xFEU),
-                                                        true,
-                                                        sendStage[0],
-                                                        false,
-                                                        replyPtr,
-                                                        request->replyBytes);
-        } else {
-            if (send) {
-                rc = NVRMOpenRegistry::rmDisplayI2cTransfer(adapter,
-                                                            dpy,
-                                                            static_cast<uint8_t>(request->sendAddress & 0xFEU),
-                                                            useSubAddr,
-                                                            request->sendSubAddress,
-                                                            true,
-                                                            sendStage,
-                                                            request->sendBytes);
-            }
-            if (rc == kIOReturnSuccess && reply) {
-                sleepMinReplyDelay(request->minReplyDelay);
-                rc = NVRMOpenRegistry::rmDisplayI2cTransfer(adapter,
-                                                            dpy,
-                                                            static_cast<uint8_t>(request->replyAddress & 0xFEU),
-                                                            useSubAddr && !send,
-                                                            request->replySubAddress,
-                                                            false,
-                                                            replyPtr,
-                                                            request->replyBytes);
-            }
-        }
-    }
-
-    if (sendStageSize > 0U && sendStage != nullptr) {
+    const auto rc = isDp ? transferDpAuxI2c(adapter, dpy, *request, sendStage, combined, useSubAddr)
+                         : transferTmdsI2c(adapter, dpy, *request, sendStage, combined, useSubAddr);
+    if (sendStageSize) {
         IOFree(sendStage, sendStageSize);
     }
 
@@ -628,16 +676,44 @@ static IOReturn transferLocked(NVRMOpenAdapter *adapter,
     return rc;
 }
 
-IOReturn NVDisplayTopologyController::transfer(NVRMOpenAdapter *adapter,
-                                               NvKmsKapiDisplay dpy,
-                                               NvKmsConnectorSignalFormat sigFmt,
-                                               IOI2CRequest *request) {
-    NVScopedLock bus(adapter->displayI2cLock);
+IOReturn NVDADisplayFramebuffer::transferI2C(IOI2CRequest *request, const NVRMDisplayBinding *expected) {
+    NVScopedLock guard(_fbLock);
     IOReturn rc = kIOReturnNotReady;
-    if (!__atomic_load_n(&adapter->suspended, __ATOMIC_ACQUIRE)) {
-        rc = transferLocked(adapter, dpy, sigFmt, request);
+    if (_stopping || (expected && !_topology.matches(*expected))) {
+        rc = kIOReturnNoDevice;
+    } else if (_topology.stream()) {
+        // Dynamic MST IDs are not RM AUX addresses. NVKMS has already read the remote sink's EDID.
+        constexpr uint32_t kEdidAddress = 0xA0U;
+        const bool sub = (request->commFlags & kIOI2CUseSubAddressCommFlag) != 0;
+        const auto type = request->sendTransactionType;
+        const auto *offset = reinterpret_cast<const uint8_t *>(request->sendBuffer);
+        const bool writeOffset = (type == kIOI2CSimpleTransactionType || type == kIOI2CCombinedTransactionType) &&
+                                 !sub &&
+                                 request->sendAddress == kEdidAddress &&
+                                 request->sendBytes == 1 &&
+                                 offset;
+        rc = kIOReturnUnsupported;
+        if ((request->replyAddress & ~1U) == kEdidAddress &&
+            request->replyBytes &&
+            (request->replyTransactionType == kIOI2CSimpleTransactionType ||
+             request->replyTransactionType == kIOI2CCombinedTransactionType) &&
+            (writeOffset || (type == kIOI2CNoTransactionType && sub))) {
+            rc = _topology.copyEdid(writeOffset ? *offset : request->replySubAddress,
+                                    request->replyBytes,
+                                    reinterpret_cast<uint8_t *>(request->replyBuffer))
+                     ? kIOReturnSuccess
+                     : kIOReturnBadArgument;
+        }
+    } else {
+        const auto display = _topology.displayHandle();
+        const auto signal = _topology.signalFormat();
+        guard.unlock();
+        NVScopedLock bus(_adapter->displayI2cLock);
+        if (!__atomic_load_n(&_adapter->suspended, __ATOMIC_ACQUIRE)) {
+            rc = transferLocked(_adapter, display, signal, request);
+        }
     }
-    bus.unlock();
+    guard.unlock();
     request->result = rc;
     if (rc == kIOReturnSuccess && request->completion) {
         request->completion(request);

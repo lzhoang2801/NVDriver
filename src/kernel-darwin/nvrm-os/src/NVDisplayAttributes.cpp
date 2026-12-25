@@ -12,16 +12,18 @@
 #include "NVRMOpen/NVDisplayFramebuffer.hpp"
 
 static uintptr_t connectionDepthMask(uint16_t encoding, uint32_t bpc) {
-    const unsigned shift = encoding == kIOPixelEncodingYCbCr422 ? 16U : encoding == kIOPixelEncodingYCbCr444 ? 8U : 0U;
+    const unsigned shift = encoding == kIOPixelEncodingYCbCr422   ? NVRMOutputCaps::k422
+                           : encoding == kIOPixelEncodingYCbCr444 ? NVRMOutputCaps::k444
+                                                                  : 0U;
     return static_cast<uintptr_t>(colorBpcToMask(bpc)) << shift;
 }
 
 uint32_t NVDisplayOutput::modes() const {
-    uint32_t mask = (_caps.depths & 0xffU) ? RGB : 0U;
-    if (_caps.depths & 0xff00U) {
+    uint32_t mask = NVRMOutputCaps::lane(_caps.depths, 0) ? RGB : 0U;
+    if (NVRMOutputCaps::lane(_caps.depths, NVRMOutputCaps::k444)) {
         mask |= YCbCr444;
     }
-    if (_caps.depths & 0xff0000U) {
+    if (NVRMOutputCaps::lane(_caps.depths, NVRMOutputCaps::k422)) {
         mask |= YCbCr422;
     }
     return _caps.selectableRange ? mask | RGBLimited : mask;
@@ -51,21 +53,24 @@ IOReturn NVDisplayOutput::request(IOSelect attribute, uintptr_t value) {
     if (attribute == kConnectionColorDepthsSupported) {
         // IOGraphics forwards the sink mask immediately before its per-encoding depth ceilings.
         _controllerLimits = 0;
-        for (unsigned shift = 0; shift <= 16; shift += 8) {
-            const auto bits = mask & _caps.depths & (0xffU << shift);
+        for (unsigned shift = 0; shift <= NVRMOutputCaps::k422; shift += NVRMOutputCaps::k444) {
+            const auto bits = mask & _caps.depths & (NVRMOutputCaps::kLaneMask << shift);
             if (bits) {
-                _controllerLimits |= 1U << (31U - __builtin_clz(bits));
+                _controllerLimits |= 1U << (__builtin_clz(1U) - __builtin_clz(bits));
             }
         }
         return kIOReturnSuccess;
+    }
+    if (attribute != kConnectionControllerColorDepth) {
+        return kIOReturnUnsupported;
     }
     const bool limits = _controllerLimits && mask == _controllerLimits;
     _controllerLimits = 0;
     if (!mask || (mask & ~_caps.depths)) {
         return kIOReturnUnsupported;
     }
-    for (unsigned shift = 0; shift <= 16; shift += 8) {
-        const auto bits = mask & (0xffU << shift);
+    for (unsigned shift = 0; shift <= NVRMOutputCaps::k422; shift += NVRMOutputCaps::k444) {
+        const auto bits = NVRMOutputCaps::lane(mask, shift);
         if (bits & (bits - 1U)) {
             return kIOReturnBadArgument;
         }
@@ -74,42 +79,65 @@ IOReturn NVDisplayOutput::request(IOSelect attribute, uintptr_t value) {
     return kIOReturnSuccess;
 }
 
-NVDisplayOutput::Choice NVDisplayOutput::choose(uint64_t clockHz, bool hdr, bool needs420) const {
-    if (hdr && (!_caps.hdrDepths || needs420)) {
-        return {NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_RGB, 0U, false};
+NVDisplayOutput::Choice NVDisplayOutput::choose(NvKmsKapiDevice *dev,
+                                                NvKmsKapiDisplay display,
+                                                const NvKmsKapiDisplayModeTimings &wire,
+                                                bool hdr) const {
+    const Choice unsupported {NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_RGB, 0U, false};
+    if (hdr && !_caps.hdrDepths) {
+        return unsupported;
     }
-    if (needs420) {
-        return {NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_UNKNOWN, 8U, false};
+    if (_caps.hdmi && NVRMOpenRegistry::nvkmsNeeds420(dev, display, wire)) {
+        // NVKMS rejects BT.2100 with 4:2:0 even when timing validation accepts deep color.
+        return hdr ? unsupported : Choice {NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_UNKNOWN, 8U, false};
     }
-    if (!hdr && !_caps.hdmi && !(_depths & 0xffU) && _mode == Auto) {
-        return {NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_UNKNOWN, 0U, false};
+    if (!hdr && !_caps.hdmi && !NVRMOutputCaps::lane(_depths, 0) && _mode == Auto) {
+        const auto rgb = NVRMOutputCaps::lane(_caps.depths, 0);
+        // NVKMS can step down to 6 bpc on a constrained link only with automatic depth.
+        const bool only8 = rgb == kIOBitsPerColorComponent8;
+        return {NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_UNKNOWN, only8 ? 8U : 0U, false};
     }
     const auto depths = hdr ? _caps.hdrDepths : _caps.depths;
     auto select = [&](uint32_t mode) -> Choice {
         const bool y422 = mode == YCbCr422;
         const bool y444 = mode == YCbCr444;
-        const unsigned shift = y422 ? 16U : y444 ? 8U : 0U;
+        const unsigned shift = y422 ? NVRMOutputCaps::k422 : y444 ? NVRMOutputCaps::k444 : 0U;
         const auto format = y422   ? NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_YCbCr422
                             : y444 ? NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_YCbCr444
                                    : NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_RGB;
-        const uint32_t requested = (_depths >> shift) & 0xffU;
-        const uint32_t available = (depths >> shift) & 0xffU;
-        const uint32_t hdrBpc = (available & kIOBitsPerColorComponent10) ? 10U : 12U;
-        const uint32_t ceiling = requested ? requested : colorBpcToMask(hdr ? hdrBpc : 8U);
-        for (uint32_t bpc = 12; bpc >= 6; bpc -= 2) {
-            const uint32_t bit = colorBpcToMask(bpc);
-            if (bit > ceiling || !(available & bit)) {
-                continue;
+        const uint32_t requested = NVRMOutputCaps::lane(_depths, shift);
+        auto available = NVRMOutputCaps::lane(depths, shift);
+        if (_caps.tmdsKHz) {
+            static constexpr uint64_t kMaxTmds10Hz = 324000000ULL;
+            const auto limit = _caps.tmdsKHz * 1000ULL;
+            if (wire.pixelClockHz > limit) {
+                return unsupported;
             }
-            if (!_caps.tmdsKHz || clockHz <= static_cast<uint64_t>(_caps.tmdsKHz) * 8000U / (y422 ? 8U : bpc)) {
+            if (!y422) {
+                if (wire.pixelClockHz > kMaxTmds10Hz || wire.pixelClockHz * 10ULL > limit * 8U) {
+                    available &= ~uint32_t {kIOBitsPerColorComponent10};
+                }
+                if (wire.pixelClockHz * 12ULL > limit * 8U) {
+                    available &= ~uint32_t {kIOBitsPerColorComponent12};
+                }
+            }
+        } else if (y422 && _caps.tmds422KHz && wire.pixelClockHz > _caps.tmds422KHz * 1000ULL) {
+            return unsupported;
+        }
+        const auto hdrBpc = (available & kIOBitsPerColorComponent10) ? 10U : 12U;
+        const auto ceiling = requested ? requested : colorBpcToMask(hdr ? hdrBpc : 8U);
+        for (uint32_t bpc = 12; bpc >= 6; bpc -= 2) {
+            const auto bit = colorBpcToMask(bpc);
+            if (bit <= ceiling &&
+                (available & bit) &&
+                (!hdr || NVRMOpenRegistry::nvkmsValidateHdr(dev, display, wire, format, bpc))) {
                 return {format, bpc, mode == RGBLimited};
             }
         }
-        return {format, 0U, false};
+        return unsupported;
     };
     const auto choice = select(_mode);
-    // HDMI 4:2:2 transports deep color at the pixel clock without the RGB multiplier.
-    return !choice.bpc && hdr && _mode == Auto && _caps.hdmi ? select(YCbCr422) : choice;
+    return !choice.bpc && hdr && _mode == Auto ? select(YCbCr422) : choice;
 }
 
 IOReturn NVDADisplayFramebuffer::changePower(bool off, const unsigned long *powerState) {
