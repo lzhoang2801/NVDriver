@@ -370,9 +370,9 @@ NVChannel *NVChannel::withAccelerator(NVAccelerator *accel,
                                       uint64_t stampBaseGpuVa,
                                       bool allowReserveStamp,
                                       uint64_t tsPoolBaseGpuVa) {
-    if (accel == nullptr || accel->getRmAdapter() == nullptr) {
+    NVAccelerator::GpuUse use(accel);
+    if (!use || !accel->getRmAdapter())
         return nullptr;
-    }
     if (vaspace != nullptr && stampBaseGpuVa == 0) {
         NVGFX_LOG("NVChannel: missing per-task stamp GPU VA for user VASpace");
         return nullptr;
@@ -2358,6 +2358,7 @@ static uint32_t mapRcErrorToMetalError(uint32_t rcErrorCode) {
 void NVChannel::recoverIfFaulted(bool timedOut) {
     NVScopedLock guard(_ringLock);
     if (_recovering ||
+        (timedOut && (_sleeping || (!hasPendingStamp() && !_unfenced))) ||
         !_accel ||
         !_rmChannel ||
         __atomic_load_n(&_shutdownState, __ATOMIC_ACQUIRE) != Shutdown::Active) {
@@ -2374,18 +2375,18 @@ void NVChannel::recoverIfFaulted(bool timedOut) {
 }
 
 void NVChannel::quiesceForSleep() {
-    if (_ringLock == nullptr) {
+    NVScopedLock submit(_submitLock);
+    NVScopedLock ring(_ringLock);
+    if (_sleeping || __atomic_load_n(&_shutdownState, __ATOMIC_ACQUIRE) != Shutdown::Active)
         return;
+    _sleeping = true;
+    _accel->wakeAllChannels();
+    const uint32_t generation = _resetGeneration;
+    const auto rc = waitForLastStampLocked(true);
+    if (_resetGeneration == generation && (rc != kIOReturnSuccess || _unfenced || _stopUnconfirmed)) {
+        submit.unlock();
+        restartLocked(ring, rc == kIOReturnTimeout ? kMetalTimeout : kMetalInternal);
     }
-    IOLockLock(_ringLock);
-    if (!_sleeping) {
-        _sleeping = true;
-        if (_accel) {
-            _accel->wakeAllChannels();
-        }
-        (void)waitForLastStampLocked(true);
-    }
-    IOLockUnlock(_ringLock);
 }
 
 void NVChannel::resumeFromSleep() {
@@ -2727,6 +2728,9 @@ static uint32_t mapQueuePriorityToRm(eIOAccelCommandQueuePriority priority) {
 }
 
 IOReturn NVCommandQueue::setPriority(eIOAccelCommandQueuePriority priority) {
+    NVAccelerator::GpuUse use(_accel);
+    if (!use)
+        return kIOReturnNotReady;
     const IOReturn rc = super::setPriority(priority);
     _priorityLevel = mapQueuePriorityToRm(priority);
     if (_channel != nullptr && !_channelIsShared) {
@@ -2834,6 +2838,12 @@ void NVCommandQueue::processCommandBuffer(unsigned int segShmemId, unsigned int 
     auto *raw = reinterpret_cast<uint8_t *>(this);
     auto *rawFence = *reinterpret_cast<IOAccelBlockFence *const *>(raw + 0x608);
     _currentCbFence = OSDynamicCast(NVBlockFence, rawFence);
+    NVAccelerator::GpuUse use(_accel);
+    if (!use) {
+        failSubmission(kIOReturnNotReady);
+        _currentCbFence = nullptr;
+        return;
+    }
     if (_currentCbFence && !_currentCbFence->_submitter) {
         retain();
         _currentCbFence->_submitter = this;

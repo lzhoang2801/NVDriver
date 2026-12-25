@@ -68,6 +68,12 @@ void NVVideoContext::processSidebandToken(IOAccelCommandStreamInfo &info) {
         super::processSidebandToken(info);
         return;
     }
+    // Cover the entire frame, including the gap between the engine push and its trailing stamp.
+    NVAccelerator::GpuUse use(_accel);
+    if (!use) {
+        setContextError(static_cast<uint32_t>(kIOReturnNotReady));
+        return;
+    }
     NVVideoRequest request {};
     if (IOAccelVideoABI::dwords(&info) != kNVVideoRequestDwords || IOAccelVideoABI::flags(&info) != 0) {
         setContextError(static_cast<uint32_t>(kIOReturnBadArgument));

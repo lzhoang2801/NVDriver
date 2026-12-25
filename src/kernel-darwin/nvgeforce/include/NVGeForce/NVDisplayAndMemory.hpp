@@ -295,6 +295,10 @@ class NVResource : public IOAccelResource2 {
 private:
     NVAccelerator *_accel = nullptr;
     IOLock *_dirtyLock = nullptr;
+    friend class NVAccelerator;
+    NVResource *_bar1Next = nullptr;
+    NVResource **_bar1Prev = nullptr;
+    void setBar1Range(IOMemoryDescriptor *&range, IOMemoryDescriptor *desc);
     IOMemoryDescriptor *_apertureDesc = nullptr;
     NVVidMemory *_apertureVidMem = nullptr;
     IOMemoryDescriptor *_bar1UserDesc = nullptr;

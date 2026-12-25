@@ -54,8 +54,20 @@ bool NVVideoSession::dispose() {
 }
 
 void NVVideoSession::close() {
-    if (!dispose())
-        accel->deferVideoSession(this);
+    auto *owner = accel;
+    if (!owner) {
+        delete this;
+        return;
+    }
+    NVAccelerator::GpuUse use(owner);
+    if (!use || !dispose()) {
+        owner->deferVideoSession(this);
+        if (!use) {
+            NVAccelerator::GpuUse resumed(owner);
+            if (resumed)
+                owner->drainVideoSessions();
+        }
+    }
 }
 
 void NVAccelerator::deferVideoSession(NVVideoSession *session) {

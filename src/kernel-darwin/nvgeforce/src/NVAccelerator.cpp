@@ -645,32 +645,35 @@ void NVAccelerator::stop(IOService *provider) {
     OSSafeReleaseNULL(_rcWorkLoop);
 
     super::stop(provider);
-    endPagingUse();
+    endGpuUse();
 }
 
-NVAccelerator::PagingSubmission::PagingSubmission(NVAccelerator *accel) {
-    if (!accel || !accel->_pagingLock)
+NVAccelerator::GpuUse::GpuUse(NVAccelerator *accel) {
+    if (!accel || !accel->_stampAllocLock)
         return;
-    NVScopedLock guard(accel->_pagingLock);
-    if (!accel->_pagingUsers || __atomic_load_n(&accel->_pmQuiesced, __ATOMIC_ACQUIRE))
+    NVScopedLock guard(accel->_stampAllocLock);
+    if (!accel->_gpuUsers || __atomic_load_n(&accel->_pmQuiesced, __ATOMIC_ACQUIRE))
         return;
-    // Slots are invisible to the retirement FIFO until submission succeeds.
+    // PM must also join producers that have not published their last stamp yet.
     accel->retain();
-    ++accel->_pagingUsers;
+    ++accel->_gpuUsers;
     _accel = accel;
 }
 
-NVAccelerator::PagingSubmission::~PagingSubmission() {
+NVAccelerator::GpuUse::~GpuUse() {
     if (_accel) {
-        _accel->endPagingUse();
+        _accel->endGpuUse();
         _accel->release();
     }
 }
 
-void NVAccelerator::endPagingUse() {
-    NVScopedLock guard(_pagingLock);
-    if (--_pagingUsers)
+void NVAccelerator::endGpuUse() {
+    NVScopedLock guard(_stampAllocLock);
+    if (--_gpuUsers) {
+        if (_gpuUsers == 1 && __atomic_load_n(&_pmQuiesced, __ATOMIC_ACQUIRE))
+            IOLockWakeup(_stampAllocLock, &_gpuUsers, false);
         return;
+    }
     guard.unlock();
     releaseStoppedResources();
 }
@@ -680,6 +683,7 @@ void NVAccelerator::releaseStoppedResources() {
         NVGFX_LOG("NVAccelerator: cannot dismantle live DMA mappings");
         return;
     }
+    retryVramRetirements();
     if (!destroyVramSlabPool()) {
         NVGFX_LOG("NVAccelerator: retaining VRAM with outstanding mappings");
         return;
@@ -694,7 +698,6 @@ void NVAccelerator::releaseStoppedResources() {
     unmapStampMemoryFromGpu();
     drainStampChannelRegistry();
     freeLock(_sysPagingCacheLock);
-    freeLock(_stampAllocLock);
     setPtimerActive(false);
     freeLock(_pmLock);
     freeLock(_statusLock);
@@ -719,6 +722,7 @@ void NVAccelerator::releaseStoppedResources() {
 void NVAccelerator::free() {
     if (_vramSlabs)
         releaseStoppedResources();
+    freeLock(_stampAllocLock);
     freeLock(_pagingLock);
     freeLock(_vramSlabLock);
     if (_propertyLock) {
@@ -936,7 +940,8 @@ void NVAccelerator::notifyChannelReset() {
 }
 
 void NVAccelerator::writeTelemetryStats(OSDictionary *dict) {
-    if (dict == nullptr || _rmAdapter == nullptr) {
+    GpuUse use(this);
+    if (!use || dict == nullptr || _rmAdapter == nullptr) {
         return;
     }
     static_assert(sizeof(NVRMGpuTelemetry) == 64);
@@ -1702,7 +1707,7 @@ bool NVAccelerator::submitPagingZero(NVVidMemory *vidMem,
                                      uint64_t sizeBytes,
                                      const IOAccelEvent *waitEv,
                                      IOAccelEvent *outStampEv) {
-    PagingSubmission submission(this);
+    GpuUse submission(this);
     if (!submission ||
         _pagingChannel == nullptr ||
         _pagingLock == nullptr ||
@@ -2012,7 +2017,7 @@ void NVAccelerator::returnVram(const VramAllocation &allocation, bool evicted) {
 }
 
 bool NVAccelerator::trimVram(bool all) {
-    bool freed = all && retryVramRetirements();
+    bool freed = all && !__atomic_load_n(&_pmQuiesced, __ATOMIC_ACQUIRE) && retryVramRetirements();
     NVScopedLock guard(_vramSlabLock);
     if (!_vramSlabs || !_rmAdapter)
         return false;
@@ -2057,7 +2062,7 @@ bool NVAccelerator::trimVram(bool all) {
 bool NVAccelerator::destroyVramSlabPool() {
     trimVram(true);
     NVScopedLock guard(_vramSlabLock);
-    if (_pendingVram || _retryingVram)
+    if (_pendingVram || _retiringBatches)
         return false;
     for (uint32_t i = 0; i < kMaxVramSlabs; ++i) {
         if (_vramSlabs[i].loading || _vramSlabs[i].backing.rm)
@@ -2071,8 +2076,10 @@ bool NVAccelerator::destroyVramSlabPool() {
 }
 
 void NVAccelerator::unwireAllVidMemory() {
+    GpuUse use(this);
     super::unwireAllVidMemory();
-    trimVram(true);
+    if (use)
+        trimVram(true);
 }
 
 bool NVAccelerator::submitPagingCopyLinear(IOAccelMemory *srcMem,
@@ -2410,7 +2417,7 @@ bool NVAccelerator::submitPagingCopyLinearMulti(IOAccelMemory *srcMem,
                                                 const IOAccelEvent *waitEv,
                                                 IOAccelEvent *outStampEv,
                                                 NVBlockFence *fence) {
-    PagingSubmission submission(this);
+    GpuUse submission(this);
     if (!submission ||
         _pagingChannel == nullptr ||
         _pagingLock == nullptr ||
@@ -2837,7 +2844,7 @@ bool NVAccelerator::submitPagingCopyTexture(IOAccelMemory *linearMem,
                                             IOAccelEvent *outStampEv,
                                             NVRMMemoryHandle *linearVidRm,
                                             NVBlockFence *fence) {
-    PagingSubmission submission(this);
+    GpuUse submission(this);
     if (!submission ||
         _pagingChannel == nullptr ||
         _pagingLock == nullptr ||
@@ -3042,6 +3049,9 @@ __attribute__((noinline)) void NVAccelerator::drainStampChannelRegistry() {
 }
 
 void NVAccelerator::handleRcError() {
+    GpuUse use(this);
+    if (!use)
+        return;
     forEachActiveChannel([](NVChannel *ch) { ch->recoverIfFaulted(); });
     drainVideoSessions();
     if (_eventMachine != nullptr) {
@@ -3297,12 +3307,18 @@ void NVAccelerator::handlePreSuspend() {
     {
         NVScopedLock stampGuard(_stampAllocLock);
         __atomic_store_n(&_pmQuiesced, true, __ATOMIC_RELEASE);
+        while (_gpuUsers > 1)
+            IOLockSleep(_stampAllocLock, &_gpuUsers, THREAD_UNINT);
     }
 
     setPtimerActive(false);
-    if (drainAllPagingOps())
-        trimVram(true);
+    redirectBar1Mappings(true);
     forEachActiveChannel([](NVChannel *ch) { ch->quiesceForSleep(); });
+    drainVideoSessions();
+    if (drainAllPagingOps()) {
+        flushSysPagingCache(false);
+        trimVram(true);
+    }
 }
 
 void NVAccelerator::handlePostResume(bool vramPreserved) {
@@ -3317,10 +3333,13 @@ void NVAccelerator::handlePostResume(bool vramPreserved) {
         ++_vramLossGeneration;
     setPtimerActive(true);
     forEachActiveChannel([](NVChannel *ch) { ch->resumeFromSleep(); });
+    redirectBar1Mappings(false);
     {
         NVScopedLock stampGuard(_stampAllocLock);
         __atomic_store_n(&_pmQuiesced, false, __ATOMIC_RELEASE);
     }
+    drainVideoSessions();
+    trimVram(true);
     if (_eventMachine != nullptr) {
         _eventMachine->signalWaitingStamps();
     }

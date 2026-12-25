@@ -27,6 +27,7 @@ class NVBlockFence;
 class NVSysMemory;
 class NVMappingSnapshot;
 class NVVidMemory;
+class NVResource;
 class NVAccelerator;
 struct NVVramRetirement;
 struct NVPagingZeroRange;
@@ -123,6 +124,9 @@ private:
     NVSharedStatusPage *_statusPage = nullptr;
     IOLock *_statusLock = nullptr;
     friend class NVVideoSession;
+    friend class NVResource;
+    NVResource *_bar1Resources = nullptr;
+    void redirectBar1Mappings(bool redirect);
     friend class NVVidMemory;
     friend struct NVVramRetirement;
     NVVideoSession *_deferredVideo = nullptr;
@@ -194,20 +198,24 @@ private:
         uint32_t beginScrub(NVPagingZeroRange *ranges);
         void finishScrub(bool completed);
     };
-    class PagingSubmission {
+
+public:
+    class GpuUse {
     public:
-        explicit PagingSubmission(NVAccelerator *accel);
-        ~PagingSubmission();
+        explicit GpuUse(NVAccelerator *accel);
+        ~GpuUse();
         explicit operator bool() const { return _accel != nullptr; }
-        PagingSubmission(const PagingSubmission &) = delete;
-        PagingSubmission &operator=(const PagingSubmission &) = delete;
+        GpuUse(const GpuUse &) = delete;
+        GpuUse &operator=(const GpuUse &) = delete;
 
     private:
         NVAccelerator *_accel = nullptr;
     };
+
+private:
     // stop owns one use until the last callback has been detached.
-    uint32_t _pagingUsers = 1;
-    void endPagingUse();
+    uint32_t _gpuUsers = 1;
+    void endGpuUse();
     struct NVPagingSlot {
         NVRMMemoryHandle *rmMem;
         uint64_t gpuVa;
@@ -272,8 +280,9 @@ private:
     VramResult allocVram(uint64_t bytes, VramAllocation &out);
     void returnVram(const VramAllocation &allocation, bool evicted);
     NVVramRetirement *_pendingVram = nullptr;
-    bool _retryingVram = false;
-    bool retireVram(const VramAllocation &allocation, uint64_t tag, NVVramRetirement *record, bool evicted);
+    uint32_t _retiringBatches = 0;
+    void deferVram(NVVramRetirement *record);
+    bool retireVram(NVVramRetirement *record, bool evicted);
     bool retryVramRetirements();
     bool trimVram(bool all);
     bool destroyVramSlabPool();
