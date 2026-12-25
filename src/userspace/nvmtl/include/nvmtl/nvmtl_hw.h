@@ -345,6 +345,12 @@ typedef struct NVMTLTicDesc {
     uint32_t bits[8];
 } NVMTLTicDesc;
 
+typedef enum NVMTLSamplerReduction {
+    NVMTL_REDUCTION_WEIGHTED_AVERAGE = 0,
+    NVMTL_REDUCTION_MINIMUM = 1,
+    NVMTL_REDUCTION_MAXIMUM = 2,
+} NVMTLSamplerReduction;
+
 typedef struct NVMTLSamplerDesc {
     NVMTLAddressMode addr_u;
     NVMTLAddressMode addr_v;
@@ -355,6 +361,8 @@ typedef struct NVMTLSamplerDesc {
     uint32_t max_anisotropy;
     float lod_min_clamp;
     float lod_max_clamp;
+    float lod_bias;
+    NVMTLSamplerReduction reduction;
     bool normalized_coords;
     bool compare_enable;
     NVMTLCompareFunc compare_func;
@@ -534,6 +542,10 @@ typedef struct NVMTLTessellationHW {
     bool scale_enabled;
 } NVMTLTessellationHW;
 
+// The encoder supplies the stride when the pipeline leaves it dynamic.
+#define NVMTL_DYNAMIC_VERTEX_STRIDE UINT32_MAX
+#define NVMTL_MAX_VERTEX_STRIDE 4095u
+
 typedef struct NVMTLRenderPipelineHW {
     NVMTLTessellationHW tessellation;
     NVMTLShaderBindHW vertex_shader;
@@ -549,6 +561,7 @@ typedef struct NVMTLRenderPipelineHW {
     bool point_size_output_vs;
     bool point_coord_lower_left;
     bool depth_stencil_write_disabled;
+    bool inherits_color_map;
     uint16_t disabled_samples;
     uint32_t sample_count;
     uint32_t color_count;
@@ -814,6 +827,8 @@ bool nvmtl_emit_zcull_end(NVMTLPushBuf *pb, bool store);
 
 bool nvmtl_emit_render_pass_begin(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, const NVMTLRenderPassDesc *rp);
 
+// Routes fragment output i to color target targets[i]. The targets must be a permutation.
+bool nvmtl_emit_color_target_select(NVMTLPushBuf *pb, const uint8_t targets[NVMTL_MAX_COLOR_TARGETS], uint32_t count);
 bool nvmtl_emit_render_pipeline(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, const NVMTLRenderPipelineHW *pipe);
 bool nvmtl_emit_render_template(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, const NVMTLRenderPipelineHW *pipe);
 
@@ -911,7 +926,7 @@ bool nvmtl_emit_copy_buffer(
     const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, uint64_t src_va, uint64_t dst_va, uint64_t size_bytes);
 
 bool nvmtl_emit_fill_buffer(
-    const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, uint64_t dst_va, uint64_t size_bytes, uint8_t value);
+    const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, uint64_t dst_va, uint64_t size_bytes, uint32_t pattern);
 
 bool nvmtl_copy_texture_requirements(const NVMTLDeviceInfo *dev,
                                      const NVMTLCopySurface *src,
@@ -955,7 +970,8 @@ bool nvmtl_emit_fence_acquire(const NVMTLDeviceInfo *dev,
 
 bool nvmtl_emit_occlusion_begin(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb);
 
-bool nvmtl_emit_occlusion_end(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, uint64_t scratch_va, uint64_t dst_va);
+bool nvmtl_emit_occlusion_end(
+    const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, uint64_t scratch_va, uint64_t dst_va, bool accumulate);
 
 bool nvmtl_emit_timestamp_3d(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, uint64_t report_va, bool barrier);
 

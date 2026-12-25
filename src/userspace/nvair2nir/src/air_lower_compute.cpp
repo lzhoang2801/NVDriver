@@ -1421,7 +1421,7 @@ void AirToNirConverter::lower_call(const AirInst &inst) {
         inline_resolved_callee(inst, *target.module, *target.function, target.options, nullptr, nullptr);
         return;
     }
-    if (lower_integer_call(inst, cname))
+    if (lower_integer_call(inst, cname) || lower_tensor_call(inst, cname))
         return;
     if (cname == "air.get_buffer_size" || cname == "air.get_buffer_size.i32") {
         const auto *src = inst.operands.size() == 2 ? get_value(mod, &fn, inst.operands[1]) : nullptr;

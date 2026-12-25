@@ -1476,7 +1476,10 @@ void AirToNirConverter::find_escaped_allocas() {
             } else if (inst.op == InstOp::Call && !inst.operands.empty()) {
                 const AirValue *cv = get_value(mod, &fn, inst.operands[0]);
                 const std::string &cn = cv ? cv->name : "";
-                if (is_memory_marker(cn))
+                const bool tensor_indices = is_tensor_index_operand(cn, oi) &&
+                                            (path.is_counted_array ||
+                                             (!path.steps.empty() && path.steps.back().kind == AllocaStep::ArrayConst));
+                if (is_memory_marker(cn) || tensor_indices)
                     continue;
                 if (is_memory_copy_or_fill(cn) && (oi == 1 || oi == 2)) {
                     if (memory_intrinsic_bytes(mod, fn, inst) <= mod.type_size_bytes(path.cur_air_ty))
@@ -2314,8 +2317,11 @@ struct PointerFlow {
         const auto target = callee && callee->kind == ValueKind::Function ? ctx.resolve_module_call(callee->name)
                                                                           : AirToNirConverter::InlineTarget {};
         if (!target.function || active.count(target.function)) {
-            if (out)
+            if (out) {
                 link(*out, {});
+                if (callee && is_tensor_call(callee->name) && out->size() == 1)
+                    out->front()->fact.space = tensor_pointer_space(callee->name);
+            }
             for (size_t i = 1; i < args.size(); ++i)
                 if (ctx.scratch_paths.count(args[i]))
                     link(frame.slot(args[i], true), {});

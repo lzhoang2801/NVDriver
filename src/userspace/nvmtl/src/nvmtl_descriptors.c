@@ -7,6 +7,7 @@
 
 #include "nvmtl/nvmtl_hw.h"
 
+#include <math.h>
 #include <stddef.h>
 #include <string.h>
 
@@ -1110,8 +1111,19 @@ void nvmtl_sampler_pack_tsc(const NVMTLDeviceInfo *dev, const NVMTLSamplerDesc *
     } else {
         TSC_E(out, NVA097, 1, CUBEMAP_INTERFACE_FILTERING, AUTO_SPAN_SEAM);
     }
-    TSC_E(out, NVB197, 1, REDUCTION_FILTER, RED_NONE);
-    TSC_SF(out, NV9097, 1, MIP_LOD_BIAS, 0.0f);
+    switch (desc->reduction) {
+    case NVMTL_REDUCTION_MINIMUM:
+        TSC_E(out, NVB197, 1, REDUCTION_FILTER, RED_MINIMUM);
+        break;
+    case NVMTL_REDUCTION_MAXIMUM:
+        TSC_E(out, NVB197, 1, REDUCTION_FILTER, RED_MAXIMUM);
+        break;
+    default:
+        TSC_E(out, NVB197, 1, REDUCTION_FILTER, RED_NONE);
+        break;
+    }
+    // The hardware range is signed with five integer bits.
+    TSC_SF(out, NV9097, 1, MIP_LOD_BIAS, fmaxf(-16.0f, fminf(desc->lod_bias, 15.996f)));
 
     if (desc->normalized_coords) {
         TSC_E(out, NVA097, 1, FLOAT_COORD_NORMALIZATION, USE_HEADER_SETTING);

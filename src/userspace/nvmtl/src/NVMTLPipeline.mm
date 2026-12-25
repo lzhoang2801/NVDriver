@@ -92,6 +92,12 @@ static bool renderTargetFormats(const NVMTLDeviceInfo *hw,
            record(descriptor.stencilAttachmentPixelFormat, formats.stencil, false);
 }
 
+static bool inheritsColorMap(id descriptor) {
+    const SEL state = sel_registerName("colorAttachmentMappingState");
+    return [descriptor respondsToSelector:state] &&
+           reinterpret_cast<NSInteger (*)(id, SEL)>(objc_msgSend)(descriptor, state) != 0;
+}
+
 static bool validRenderStages(MTLRenderPipelineDescriptor *descriptor, NSError **error) {
     return validFunctionStage(descriptor.vertexFunction, MTLFunctionTypeVertex, error) &&
            validFunctionStage(descriptor.fragmentFunction, MTLFunctionTypeFragment, error);
@@ -396,6 +402,8 @@ static NSData *extractDynamicLibraryMtlb(id<MTLDynamicLibrary> dylib) {
     return nil;
 }
 
+uint64_t visibleFunctionId(id<MTLFunction> fn);
+
 static uint64_t visibleFunctionId(NVMTLDevice *device, MTLLinkedFunctions *linked, id<MTLFunction> fn) {
     if (!fn ||
         !linked ||
@@ -412,8 +420,10 @@ static uint64_t visibleFunctionId(NVMTLDevice *device, MTLLinkedFunctions *linke
             }
         }
     }
-    if (!exported)
-        return 0;
+    return exported ? visibleFunctionId(fn) : 0;
+}
+
+uint64_t visibleFunctionId(id<MTLFunction> fn) {
     NSData *payload = nil;
     BOOL isMetallib = NO;
     NSString *entryName = nil;
@@ -1964,6 +1974,7 @@ static NVAirShaderResult *compileVertex(NVMTLDevice *device,
         dst->write_mask = colorWriteMask(att.writeMask);
     }
     _hwPipeline.color_count = colorCount ? colorCount : 1u;
+    _hwPipeline.inherits_color_map = inheritsColorMap(descriptor);
 
     MTLVertexDescriptor *vd = descriptor.vertexDescriptor;
     if (vd && !_hwPipeline.tessellation.enabled) {
@@ -1985,7 +1996,9 @@ static NVAirShaderResult *compileVertex(NVMTLDevice *device,
             if (ld && ld.stride > 0u) {
                 _hwPipeline.vertex_streams[b].enabled = true;
                 _hwPipeline.vertex_streams[b].stride =
-                    ld.stepFunction == MTLVertexStepFunctionConstant ? 0u : static_cast<uint32_t>(ld.stride);
+                    ld.stepFunction == MTLVertexStepFunctionConstant ? 0u
+                    : ld.stride == NSUIntegerMax /* MTLBufferLayoutStrideDynamic */ ? NVMTL_DYNAMIC_VERTEX_STRIDE
+                                                                                    : static_cast<uint32_t>(ld.stride);
                 _hwPipeline.vertex_streams[b].per_instance = (ld.stepFunction == MTLVertexStepFunctionPerInstance);
                 _hwPipeline.vertex_streams[b].divisor = static_cast<uint32_t>(ld.stepRate ? ld.stepRate : 1u);
             }
@@ -2004,7 +2017,9 @@ static NVAirShaderResult *compileVertex(NVMTLDevice *device,
             for (uint32_t b = 0; b < NVMTL_MAX_VERTEX_STREAMS; ++b) {
                 if (_hwPipeline.vertex_streams[b].enabled) {
                     t->stream_mask |= 1u << b;
-                    t->strides[b] = _hwPipeline.vertex_streams[b].stride;
+                    // Commands override a dynamic stride from their own slot.
+                    const uint32_t stride = _hwPipeline.vertex_streams[b].stride;
+                    t->strides[b] = stride == NVMTL_DYNAMIC_VERTEX_STRIDE ? 0u : stride;
                 }
             }
             const auto &tess = _hwPipeline.tessellation;
@@ -2368,6 +2383,7 @@ static NVAirShaderResult *compileVertex(NVMTLDevice *device,
         dst->write_mask = colorWriteMask(att.writeMask);
     }
     _hwPipeline.color_count = colorCount ? colorCount : 1u;
+    _hwPipeline.inherits_color_map = inheritsColorMap(descriptor);
 
     return self;
 }
@@ -2406,6 +2422,48 @@ static NVAirShaderResult *compileVertex(NVMTLDevice *device,
                                                                                pipeline:self
                                                                                   stage:target.stage
                                                                              functionId:fid]);
+}
+
+- (nullable MTLRenderPipelineReflection *)reflection {
+    return _synthesizedReflection;
+}
+
+- (nullable id<MTLFunctionHandle>)functionHandleWithBinaryFunction:(id<MTL4BinaryFunction>)function
+                                                             stage:(MTLRenderStages)stage API_AVAILABLE(macos(26.0)) {
+    return [self functionHandleWithFunction:NVMTL4UnderlyingFunction(function) stage:stage];
+}
+
+- (nullable id<MTLFunctionHandle>)functionHandleWithName:(NSString *)name stage:(MTLRenderStages)stage {
+    MTLLinkedFunctions *linked = [self visibleFunctionStage:stage].linked;
+    NSMutableArray<id<MTLFunction>> *functions = [NSMutableArray arrayWithArray:linked.functions ?: @[]];
+    [functions addObjectsFromArray:linked.binaryFunctions ?: @[]];
+    for (NSString *group in linked.groups)
+        [functions addObjectsFromArray:linked.groups[group]];
+    for (id<MTLFunction> function in functions)
+        if ([function.name isEqualToString:name])
+            return [self functionHandleWithFunction:function stage:stage];
+    return nil;
+}
+
+- (nullable id<MTLRenderPipelineState>)
+    newRenderPipelineStateWithBinaryFunctions:(MTL4RenderPipelineBinaryFunctionsDescriptor *)functions
+                                        error:(NSError *_Nullable *_Nullable)error API_AVAILABLE(macos(26.0)) {
+    return NVMTL4AddBinaryFunctions(self, functions, error);
+}
+
+- (nullable MTL4PipelineDescriptor *)newRenderPipelineDescriptorForSpecialization API_AVAILABLE(macos(26.0)) {
+    return [_mtl4Descriptor copy];
+}
+
+- (MTLSize)requiredThreadsPerTileThreadgroup {
+    return MTLSizeMake(0u, 0u, 0u);
+}
+- (MTLSize)requiredThreadsPerObjectThreadgroup {
+    return _objFixedWg ? MTLSizeMake(_defaultObjWg[0], _defaultObjWg[1], _defaultObjWg[2]) : MTLSizeMake(0u, 0u, 0u);
+}
+- (MTLSize)requiredThreadsPerMeshThreadgroup {
+    return _meshFixedWg ? MTLSizeMake(_defaultMeshWg[0], _defaultMeshWg[1], _defaultMeshWg[2])
+                        : MTLSizeMake(0u, 0u, 0u);
 }
 
 - (nullable id<MTLFunctionHandle>)vertexFunctionHandleWithFunction:(id<MTLFunction>)function {
@@ -2631,6 +2689,8 @@ struct NVMTLComputeVariant {
     BOOL _openCL;
     BOOL _archiveOnly;
     uint64_t _icbTemplateGpuVa;
+    std::once_flag _indirectOnce;
+    NVMTLComputePipelineState *_indirectPipeline;
 }
 
 - (NVMTLDevice *)nvDevice {
@@ -3092,8 +3152,49 @@ struct NVMTLComputeVariant {
                                                                              functionId:fid]);
 }
 
-- (nullable id<MTLFunctionHandle>)functionHandleWithBinaryFunction:(id<MTLFunction>)function {
+- (nullable id<MTLFunctionHandle>)functionHandleWithBinaryFunction:(id)function {
+    if (@available(macOS 26.0, *)) {
+        if (id<MTLFunction> underlying = NVMTL4UnderlyingFunction(function))
+            return [self functionHandleWithFunction:underlying];
+    }
     return [self functionHandleWithFunction:function];
+}
+
+- (nullable MTLComputePipelineReflection *)reflection {
+    return [self reflectionWithOptions:MTLPipelineOptionBindingInfo | MTLPipelineOptionBufferTypeInfo];
+}
+
+- (nullable id<MTLComputePipelineState>)
+    newComputePipelineStateWithBinaryFunctions:(NSArray<id<MTL4BinaryFunction>> *)binaries
+                                         error:(NSError *_Nullable *_Nullable)error API_AVAILABLE(macos(26.0)) {
+    NSMutableArray<id<MTLFunction>> *functions = [NSMutableArray array];
+    for (id<MTL4BinaryFunction> binary in binaries)
+        if (id<MTLFunction> function = NVMTL4UnderlyingFunction(binary))
+            [functions addObject:function];
+    return [self newComputePipelineStateWithAdditionalBinaryFunctions:functions error:error];
+}
+
+- (nullable NVMTLComputePipelineState *)indirectPipeline {
+    if (_icbTemplateGpuVa)
+        return self;
+    std::call_once(_indirectOnce, [self] {
+        MTLComputePipelineDescriptor *descriptor = [[MTLComputePipelineDescriptor alloc] init];
+        descriptor.computeFunction = self->_computeFunction;
+        descriptor.stageInputDescriptor = self->_stageInput;
+        descriptor.linkedFunctions = self->_linkedFunctions;
+        descriptor.supportIndirectCommandBuffers = YES;
+        descriptor.maxTotalThreadsPerThreadgroup = self->_requestedMaxThreads;
+        if (@available(macOS 26.0, *))
+            descriptor.requiredThreadsPerThreadgroup = self.requiredThreadsPerThreadgroup;
+        if (self->_preloadedLibraries.count)
+            descriptor.preloadedLibraries = self->_preloadedLibraries;
+        if (self->_computeFunction)
+            self->_indirectPipeline = [[NVMTLComputePipelineState alloc] initWithDevice:self->_nvDevice
+                                                                               function:self->_computeFunction
+                                                                             descriptor:descriptor
+                                                                                  error:nil];
+    });
+    return _indirectPipeline;
 }
 
 - (nullable id<MTLFunctionHandle>)functionHandleWithName:(NSString *)name {

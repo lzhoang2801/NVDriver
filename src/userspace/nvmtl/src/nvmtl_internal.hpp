@@ -256,8 +256,17 @@ struct NVMTLFenceOrder {
 - (uint32_t)allocTicSlotWithDescriptor:(const NVMTLTicDesc *)tic cubeFaces:(const NVMTLTicDesc *_Nullable)faces;
 - (void)updateTicSlot:(uint32_t)slot descriptor:(const NVMTLTicDesc *)tic;
 - (void)freeTicSlot:(uint32_t)slot;
+- (uint32_t)allocTicSlots:(uint32_t)count;
+- (void)copyTicSlot:(uint32_t)source toSlot:(uint32_t)target;
 - (uint32_t)allocTscSlotWithDescriptor:(const NVMTLTscDesc *)tsc;
 - (void)freeTscSlot:(uint32_t)slot;
+// Metal 4 binds by GPU address and resource ID, so the device maps them back to live objects.
+- (void)registerBuffer:(NVMTLBuffer *)buffer address:(uint64_t)address;
+- (void)unregisterBuffer:(const void *)buffer address:(uint64_t)address;
+- (nullable NVMTLBuffer *)bufferForGpuAddress:(uint64_t)address offset:(NSUInteger *)offset;
+- (void)registerDescriptorObject:(id)object handle:(uint32_t)handle;
+- (void)unregisterDescriptorHandle:(uint32_t)handle;
+- (nullable id)descriptorObjectForHandle:(uint32_t)handle;
 - (uint32_t)allocateInlineSamplerHandle:(const NVAirInlineSampler *)desc;
 - (uint32_t)resolveClampedSamplerHandle:(nullable id<MTLSamplerState>)sampler
                             lodMinClamp:(float)lodMin
@@ -447,6 +456,8 @@ struct NVMTLFenceOrder {
                                length:(NSUInteger)length
                          isVramBacked:(BOOL)isVramBacked;
 - (void)markDirtyRange:(NSRange)range;
+// Set on the storage of a function table so an address can be traced back to its table.
+@property(nonatomic, weak, nullable) NVMTLVisibleFunctionTable *functionTable;
 - (nullable id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
                                              offset:(NSUInteger)offset
                                         bytesPerRow:(NSUInteger)bytesPerRow;
@@ -551,6 +562,7 @@ struct NVMTLLinearShadowLayout {
                                                   levels:(NSRange)levelRange
                                                   slices:(NSRange)sliceRange
                                                  swizzle:(MTLTextureSwizzleChannels)swizzle;
+- (uint32_t)textureHandleForSlot:(uint32_t)slot;
 @end
 
 @interface NVMTLSamplerState : _MTLSamplerState
@@ -769,6 +781,11 @@ struct NVMTLFenceOp {
 @property(nonatomic, readonly) uint64_t functionId;
 @property(nonatomic, readonly) NVAirStage stage;
 @property(nonatomic, readonly) id pipeline;
+// Set only on handles that are independent of a pipeline.
+@property(nonatomic, readonly, nullable) id<MTLFunction> function;
+- (nullable instancetype)initWithFunction:(id<MTLFunction>)function
+                                   device:(NVMTLDevice *)device
+                               functionId:(uint64_t)functionId;
 - (nullable instancetype)initWithName:(NSString *)name
                                device:(NVMTLDevice *)device
                              pipeline:(id)pipeline
@@ -782,6 +799,12 @@ static constexpr NSUInteger kNVMTLFunctionTableOffset = NV_ROOT_CBUF_MAX_BUFFERS
 static inline bool functionTableRangeFits(NSRange range, NSUInteger count) {
     return range.location <= count && range.length <= count - range.location;
 }
+
+// A tensor: its elements and the layout that shaders read.
+@protocol NVMTLBufferBacked <NSObject>
+- (nullable NVMTLBuffer *)backingBuffer;
+- (nullable NVMTLBuffer *)descriptorBuffer;
+@end
 
 @interface NVMTLVisibleFunctionTable : MTLIOAccelVisibleFunctionTable
 @property(nonatomic, readonly) NVMTLDevice *nvDevice;
@@ -917,6 +940,9 @@ struct NVMTLMeshBindings {
 @property(nonatomic, readonly) uint64_t icbTemplateGpuVa;
 @property(nonatomic, readonly, nullable) MTLRenderPipelineReflection *synthesizedReflection;
 @property(nonatomic, readonly) uint64_t reflectionUsageFlags;
+@property(nonatomic, strong, nullable) MTL4PipelineDescriptor *mtl4Descriptor API_AVAILABLE(macos(26.0));
+@property(nonatomic, strong, nullable)
+    MTL4RenderPipelineDynamicLinkingDescriptor *mtl4Linking API_AVAILABLE(macos(26.0));
 - (uint64_t)icbNoHwCbufTemplateGpuVa;
 - (NVMTLRenderPipelineState *)icbNoHwCbufPipeline;
 - (MTLResourceID)gpuResourceID;
@@ -975,6 +1001,8 @@ struct NVMTLMeshBindings {
 @property(nonatomic, readonly) NSUInteger threadExecutionWidth;
 @property(nonatomic, readonly) NSUInteger staticThreadgroupMemoryLength;
 @property(nonatomic, readonly) uint64_t icbTemplateGpuVa;
+// The same kernel, compiled so that the GPU can prepare its dispatch.
+- (nullable NVMTLComputePipelineState *)indirectPipeline;
 - (MTLResourceID)gpuResourceID;
 - (uint64_t)uniqueIdentifier;
 
@@ -1087,6 +1115,7 @@ template <class T> static bool appendCommandRecord(std::vector<T> &records, T va
 - (void)deferFreeTscSlot:(uint32_t)slot;
 - (void)markComputePipelineError;
 - (void)markPushBufferError;
+- (void)markReplayError:(NSString *)message;
 - (void)finishVendorEncoder:(id)encoder;
 - (void)appendIndirectPushGpuVa:(uint64_t)gpuVa dwordCount:(uint32_t)dwords syncWait:(BOOL)syncWait;
 - (void)recordSlmForBytesPerLane:(uint32_t)slmBytesPerLane crsBytesPerWarp:(uint32_t)crsBytesPerWarp;
@@ -1119,6 +1148,10 @@ template <class T> static bool appendCommandRecord(std::vector<T> &records, T va
 @interface NVMTLRenderCommandEncoder : MTLIOAccelRenderCommandEncoder
 - (nullable instancetype)initWithCommandBuffer:(NVMTLCommandBuffer *)commandBuffer
                                     descriptor:(MTLRenderPassDescriptor *)descriptor;
+// The protocol leaves these two private.
+- (void)setObjectVisibleFunctionTable:(nullable id<MTLVisibleFunctionTable>)table atBufferIndex:(NSUInteger)index;
+- (void)setMeshVisibleFunctionTable:(nullable id<MTLVisibleFunctionTable>)table atBufferIndex:(NSUInteger)index;
+- (void)setVertexStride:(NSUInteger)stride atIndex:(NSUInteger)index;
 @end
 
 @interface NVMTLParallelRenderCommandEncoder : MTLIOAccelParallelRenderCommandEncoder
@@ -1137,6 +1170,8 @@ template <class T> static bool appendCommandRecord(std::vector<T> &records, T va
 - (nullable instancetype)initWithCommandBuffer:(NVMTLCommandBuffer *)commandBuffer
                                   dispatchType:(MTLDispatchType)dispatchType
                                     descriptor:(nullable MTLComputePassDescriptor *)descriptor;
+// Reads the grid and the threadgroup size from an MTLDispatchThreadsIndirectArguments structure.
+- (void)dispatchThreadsWithIndirectBuffer:(id<MTLBuffer>)buffer indirectBufferOffset:(NSUInteger)offset;
 @end
 
 @interface NVMTLBinaryArchive : NSObject
@@ -1216,6 +1251,64 @@ template <class T> static bool appendCommandRecord(std::vector<T> &records, T va
 - (nullable instancetype)initWithCommandBuffer:(NVMTLCommandBuffer *)commandBuffer;
 - (nullable instancetype)initWithCommandBuffer:(NVMTLCommandBuffer *)commandBuffer
                                     descriptor:(nullable MTLBlitPassDescriptor *)descriptor;
+- (void)fillBuffer:(id<MTLBuffer>)buffer range:(NSRange)range pattern4:(uint32_t)pattern;
 @end
+
+API_AVAILABLE(macos(26.0))
+MTLSizeAndAlign NVMTLTensorSizeAndAlign(NVMTLDevice *device, MTLTensorDescriptor *descriptor);
+API_AVAILABLE(macos(26.0))
+id<MTLTensor> _Nullable NVMTLCreateTensorFromDevice(NVMTLDevice *device,
+                                                    MTLTensorDescriptor *descriptor,
+                                                    NSError *_Nullable *_Nullable error);
+API_AVAILABLE(macos(26.0))
+id<MTLTensor> _Nullable NVMTLCreateTensorFromBuffer(NVMTLBuffer *buffer,
+                                                    MTLTensorDescriptor *descriptor,
+                                                    NSUInteger offset,
+                                                    NSError *_Nullable *_Nullable error);
+API_AVAILABLE(macos(26.0))
+id<MTL4CommandQueue> _Nullable NVMTL4CreateCommandQueue(NVMTLDevice *device,
+                                                        MTL4CommandQueueDescriptor *_Nullable descriptor,
+                                                        NSError *_Nullable *_Nullable error);
+API_AVAILABLE(macos(26.0))
+id<MTL4CommandAllocator> _Nullable NVMTL4CreateCommandAllocator(NVMTLDevice *device,
+                                                                MTL4CommandAllocatorDescriptor *_Nullable descriptor,
+                                                                NSError *_Nullable *_Nullable error);
+API_AVAILABLE(macos(26.0))
+id<MTL4CommandBuffer> _Nullable NVMTL4CreateCommandBuffer(NVMTLDevice *device);
+API_AVAILABLE(macos(26.0))
+id<MTL4ArgumentTable> _Nullable NVMTL4CreateArgumentTable(NVMTLDevice *device,
+                                                          MTL4ArgumentTableDescriptor *descriptor,
+                                                          NSError *_Nullable *_Nullable error);
+API_AVAILABLE(macos(26.0))
+id<MTL4Compiler> _Nullable NVMTL4CreateCompiler(NVMTLDevice *device,
+                                                MTL4CompilerDescriptor *descriptor,
+                                                NSError *_Nullable *_Nullable error);
+API_AVAILABLE(macos(26.0))
+id<MTL4CounterHeap> _Nullable NVMTL4CreateCounterHeap(NVMTLDevice *device,
+                                                      MTL4CounterHeapDescriptor *descriptor,
+                                                      NSError *_Nullable *_Nullable error);
+API_AVAILABLE(macos(26.0))
+NSUInteger NVMTL4SizeOfCounterHeapEntry(MTL4CounterHeapType type);
+API_AVAILABLE(macos(26.0))
+id<MTL4Archive> _Nullable NVMTL4CreateArchive(NVMTLDevice *device, NSURL *url, NSError *_Nullable *_Nullable error);
+API_AVAILABLE(macos(26.0))
+id<MTL4PipelineDataSetSerializer> _Nullable NVMTL4CreatePipelineDataSetSerializer(
+    NVMTLDevice *device, MTL4PipelineDataSetSerializerDescriptor *descriptor);
+API_AVAILABLE(macos(26.0))
+id<MTLFunctionHandle> _Nullable NVMTL4FunctionHandleForBinaryFunction(NVMTLDevice *device,
+                                                                      id<MTL4BinaryFunction> function);
+// Returns nil unless the object is a binary function of this driver.
+API_AVAILABLE(macos(26.0))
+id<MTLFunction> _Nullable NVMTL4UnderlyingFunction(id _Nullable function);
+API_AVAILABLE(macos(26.0))
+id<MTLRenderPipelineState> _Nullable NVMTL4AddBinaryFunctions(NVMTLRenderPipelineState *pipeline,
+                                                             MTL4RenderPipelineBinaryFunctionsDescriptor *functions,
+                                                             NSError *_Nullable *_Nullable error);
+API_AVAILABLE(macos(26.0))
+id<MTLTextureViewPool> _Nullable NVMTL4CreateTextureViewPool(NVMTLDevice *device,
+                                                             MTLResourceViewPoolDescriptor *descriptor,
+                                                             NSError *_Nullable *_Nullable error);
+// The caller has checked that the function is visible.
+uint64_t visibleFunctionId(id<MTLFunction> function);
 
 #endif

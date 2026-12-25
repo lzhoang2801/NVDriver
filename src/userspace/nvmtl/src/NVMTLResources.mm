@@ -308,6 +308,7 @@ static uint64_t addressAtOffset(uint64_t base, NSUInteger offset) {
     BOOL _isVramBacked;
     BOOL _isDualBackedManaged;
     BOOL _isBar1Vram;
+    uint64_t _registeredAddress;
     uint64_t _bar1Charge;
     void *_bar1CpuPtr;
     const NVSharedStatusPage *_statusPagePtr;
@@ -395,7 +396,15 @@ static uint64_t addressAtOffset(uint64_t base, NSUInteger offset) {
     return self;
 }
 
+- (void)registerAddress {
+    _registeredAddress = [self gpuAddress];
+    [_nvDevice registerBuffer:self address:_registeredAddress];
+}
+
 - (void)dealloc {
+    if (_registeredAddress) {
+        [_nvDevice unregisterBuffer:(__bridge const void *)self address:_registeredAddress];
+    }
     if (_bar1Charge) {
         [_nvDevice releaseBar1Bytes:_bar1Charge];
     }
@@ -551,6 +560,7 @@ static uint64_t addressAtOffset(uint64_t base, NSUInteger offset) {
             [self markDirtyRange:NSMakeRange(0u, length)];
         }
     }
+    [self registerAddress];
     return self;
 }
 
@@ -571,6 +581,7 @@ static uint64_t addressAtOffset(uint64_t base, NSUInteger offset) {
     _heapOffset = offset;
     _isVramBacked = isVramBacked;
     _isDualBackedManaged = heap.isDualBackedManaged;
+    [self registerAddress];
     return self;
 }
 
@@ -599,6 +610,7 @@ static uint64_t addressAtOffset(uint64_t base, NSUInteger offset) {
     }
     _nvDevice = device;
     _hasExternalBacking = YES;
+    [self registerAddress];
     return self;
 }
 
@@ -631,6 +643,17 @@ static uint64_t addressAtOffset(uint64_t base, NSUInteger offset) {
                                                                       descriptor:descriptor
                                                                           offset:offset
                                                                      bytesPerRow:bytesPerRow]);
+}
+
+
+- (nullable id<MTLTensor>)newTensorWithDescriptor:(MTLTensorDescriptor *)descriptor
+                                           offset:(NSUInteger)offset
+                                            error:(NSError *_Nullable *_Nullable)error API_AVAILABLE(macos(26.0)) {
+    return NVMTLCreateTensorFromBuffer(self, descriptor, offset, error);
+}
+
+- (NSUInteger)sparseBufferTier {
+    return 0u;
 }
 
 @end
@@ -1128,6 +1151,7 @@ static MTLTextureSwizzleChannels composeSwizzleChannels(MTLTextureSwizzleChannel
     if (texType == MTLTextureTypeTextureBuffer || (_layout.is_linear && texType == MTLTextureType1D)) {
         if ([self packBufferTic:&tic device:device address:_baseGpuVa]) {
             _ticSlot = [device allocTicSlotWithDescriptor:&tic cubeFaces:nullptr];
+            [device registerDescriptorObject:self handle:self.shaderTextureHandle];
         }
         return _ticSlot || !shaderAccess;
     }
@@ -1159,6 +1183,7 @@ static MTLTextureSwizzleChannels composeSwizzleChannels(MTLTextureSwizzleChannel
                 return !shaderAccess;
         }
         _ticSlot = [device allocTicSlotWithDescriptor:&tic cubeFaces:cube ? &faces : nullptr];
+        [device registerDescriptorObject:self handle:self.shaderTextureHandle];
         if (cube && _ticSlot)
             _storageTicSlot = _ticSlot + NV_TEXTURE_CUBE_FACE_TIC_OFFSET;
     }
@@ -1968,6 +1993,7 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
 - (void)dealloc {
     NVMTLDevice *dev = _nvDevice;
     if (dev && _ticSlot != 0u) {
+        [dev unregisterDescriptorHandle:self.shaderTextureHandle];
         [dev freeTicSlot:_ticSlot];
         _ticSlot = 0u;
     }
@@ -2423,6 +2449,19 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
                                        swizzle:swizzle];
 }
 
+- (nullable id<MTLTexture>)newTextureViewWithDescriptor:(MTLTextureViewDescriptor *)descriptor
+    API_AVAILABLE(macos(26.0)) {
+    return [self newTextureViewWithPixelFormat:descriptor.pixelFormat
+                                   textureType:descriptor.textureType
+                                        levels:descriptor.levelRange
+                                        slices:descriptor.sliceRange
+                                       swizzle:descriptor.swizzle];
+}
+
+- (NSUInteger)sparseTextureTier {
+    return 0u;
+}
+
 - (NSUInteger)sparseSurfaceDefaultValue {
     return 0u;
 }
@@ -2430,6 +2469,15 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
 - (MTLResourceID)gpuResourceID {
     MTLResourceID rid {self.shaderTextureHandle};
     return rid;
+}
+
+
+// No texture is sparse, so none has a mipmap tail.
+- (NSUInteger)firstMipmapInTail {
+    return self.mipmapLevelCount;
+}
+- (NSUInteger)tailSizeInBytes {
+    return 0u;
 }
 
 @end
@@ -2482,6 +2530,10 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
     sd.max_anisotropy = static_cast<uint32_t>(descriptor.maxAnisotropy ? descriptor.maxAnisotropy : 1u);
     sd.lod_min_clamp = descriptor.lodMinClamp;
     sd.lod_max_clamp = descriptor.lodMaxClamp;
+    if (@available(macOS 26.0, *)) {
+        sd.lod_bias = std::isfinite(descriptor.lodBias) ? descriptor.lodBias : 0.0f;
+        sd.reduction = static_cast<NVMTLSamplerReduction>(descriptor.reductionMode);
+    }
     sd.normalized_coords = descriptor.normalizedCoordinates ? true : false;
     sd.compare_enable = (descriptor.compareFunction != MTLCompareFunctionNever);
     sd.compare_func = toHwCompareFunc(descriptor.compareFunction);
@@ -2520,12 +2572,16 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
     _samplerDesc = sd;
     nvmtl_sampler_pack_tsc(device.hwInfo, &sd, &_tscDesc);
     _tscSlot = [device allocTscSlotWithDescriptor:&_tscDesc];
-    return _tscSlot ? self : nil;
+    if (!_tscSlot)
+        return nil;
+    [device registerDescriptorObject:self handle:nvmtlSamplerHandle(_tscSlot)];
+    return self;
 }
 
 - (void)dealloc {
     NVMTLDevice *dev = _nvDevice;
     if (dev && _tscSlot != 0u) {
+        [dev unregisterDescriptorHandle:nvmtlSamplerHandle(_tscSlot)];
         [dev freeTscSlot:_tscSlot];
         _tscSlot = 0u;
     }
@@ -4958,6 +5014,21 @@ static inline uint64_t icbReadU64(const uint8_t *slot, uint32_t off) {
     return rid;
 }
 
+- (nullable instancetype)initWithFunction:(id<MTLFunction>)function
+                                   device:(NVMTLDevice *)device
+                               functionId:(uint64_t)functionId {
+    if (!device || !function.name.length || !functionId)
+        return nil;
+    self = [super initWithFunctionType:MTLFunctionTypeVisible
+                                  name:function.name
+                                device:static_cast<id<MTLDevice>>(device)];
+    if (self) {
+        _functionId = functionId;
+        _function = function;
+    }
+    return self;
+}
+
 - (nullable instancetype)initWithName:(NSString *)name
                                device:(NVMTLDevice *)device
                              pipeline:(id)pipeline
@@ -5025,6 +5096,7 @@ static inline uint64_t icbReadU64(const uint8_t *slot, uint32_t off) {
     _slots = slots;
     _pipeline = pipeline;
     _stage = stage;
+    backing.functionTable = self;
     return self;
 }
 
@@ -5038,15 +5110,27 @@ static inline uint64_t icbReadU64(const uint8_t *slot, uint32_t off) {
         std::fill_n(_slots + NV_ROOT_CBUF_MAX_BUFFERS + range.location, range.length, value);
 }
 
+- (BOOL)linksFunction:(id<MTLFunction>)function {
+    if (_stage == NVAIR_STAGE_COMPUTE)
+        return [static_cast<NVMTLComputePipelineState *>(_pipeline) functionHandleWithFunction:function] != nil;
+    const MTLRenderStages stage = _stage == NVAIR_STAGE_VERTEX     ? MTLRenderStageVertex
+                                  : _stage == NVAIR_STAGE_FRAGMENT ? MTLRenderStageFragment
+                                  : _stage == NVAIR_STAGE_OBJECT   ? MTLRenderStageObject
+                                                                   : MTLRenderStageMesh;
+    return [static_cast<NVMTLRenderPipelineState *>(_pipeline) functionHandleWithFunction:function stage:stage] != nil;
+}
+
 - (BOOL)acceptsHandle:(nullable id<MTLFunctionHandle>)function {
     if (!function)
         return YES;
     if (![function isKindOfClass:[NVMTLFunctionHandle class]])
         return NO;
     auto *handle = static_cast<NVMTLFunctionHandle *>(function);
-    return handle.pipeline == _pipeline &&
-           handle.stage == _stage &&
-           handle.device == static_cast<id<MTLDevice>>(_nvDevice);
+    if (handle.device != static_cast<id<MTLDevice>>(_nvDevice))
+        return NO;
+    if (handle.function)
+        return [self linksFunction:handle.function];
+    return handle.pipeline == _pipeline && handle.stage == _stage;
 }
 
 - (void)setFunction:(nullable id<MTLFunctionHandle>)function atIndex:(NSUInteger)index {

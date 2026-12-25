@@ -415,6 +415,7 @@ struct AirArgDesc {
     bool has_location = false;
     uint32_t array_size = 1;
     uint32_t address_space = 0;
+    bool is_tensor = false;
     uint32_t elem_size = 0;
     uint32_t buffer_size = 0;
     uint32_t user_loc = 0;

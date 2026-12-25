@@ -8,7 +8,7 @@
 #ifndef NVAIR2NIR_NVAIR2NIR_H
 #define NVAIR2NIR_NVAIR2NIR_H
 
-#define NVAIR_CODEGEN_REVISION 104u
+#define NVAIR_CODEGEN_REVISION 105u
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -58,6 +58,17 @@ extern "C" {
 #define NV_ROOT_CBUF_TOTAL_SIZE 0x500u
 #define NV_MAX_HW_CBUFS 7u
 #define NV_HW_CBUF_MAX_BYTES 65536u
+
+// Tensor descriptor: the address of the first element, the element size in bits, and a pair of 64-bit values with the
+// extent and the stride in elements of each dimension. The innermost dimension comes first.
+#define NV_TENSOR_DATA_OFFSET 0u
+#define NV_TENSOR_BITS_OFFSET 8u
+#define NV_TENSOR_DIMS_OFFSET 16u
+#define NV_TENSOR_DIM_BYTES 16u
+#define NV_TENSOR_DIM_EXTENT 0u
+#define NV_TENSOR_DIM_STRIDE 8u
+#define NV_TENSOR_MAX_RANK 16u
+#define NV_TENSOR_MAX_BYTES (NV_TENSOR_DIMS_OFFSET + NV_TENSOR_MAX_RANK * NV_TENSOR_DIM_BYTES)
 
 #define NVAIR_MAX_BINDINGS 64u
 #define NVAIR_WARP_SIZE 32u

@@ -2865,6 +2865,14 @@ void AirToNirConverter::lower_instruction(const AirInst &inst) {
             const AirValue *cv = get_value(mod, &fn, inst.operands[0]);
             if (cv && cv->kind == ValueKind::ConstInt && cv->int_val > 0) {
                 count = cv->int_val;
+            } else if (cv && cv->kind != ValueKind::ConstInt) {
+                const auto size = constant_size(fn, inst.operands[0]);
+                if (!size || *size > UINT16_MAX) {
+                    fatal_status = NVAIR_ERR_UNSUPPORTED_IR;
+                    err = "Unresolved private object size";
+                    return;
+                }
+                count = std::max<uint64_t>(*size, 1u);
             }
         }
         auto pt = promotable_alloca_types.find(inst.result_val);

@@ -589,6 +589,18 @@ static inline NVMTLSegmentProvider nvmtl_segment_provider(bool begin, bool end, 
 @property(readonly) NSUInteger parentRelativeSlice;
 @end
 
+@protocol NVMTLAttachmentArray
+- (nullable id)_descriptorAtIndex:(NSUInteger)index;
+@end
+
+// Subscripting an attachment array creates every descriptor the client left unset. This reads the existing one or nil.
+template <class Array>
+static inline auto nvmtl_existing_attachment(Array *array, NSUInteger index) -> decltype(array[index]) {
+    if ([array respondsToSelector:@selector(_descriptorAtIndex:)])
+        return [(id<NVMTLAttachmentArray>)array _descriptorAtIndex:index];
+    return array[index];
+}
+
 @interface MTLIOAccelRenderCommandEncoder : NSObject
 - (nullable instancetype)initWithCommandBuffer:(MTLIOAccelCommandBuffer *)commandBuffer
                                     descriptor:(MTLRenderPassDescriptor *)descriptor;

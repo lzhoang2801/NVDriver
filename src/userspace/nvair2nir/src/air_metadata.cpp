@@ -258,6 +258,9 @@ static bool parse_arg_tuple(const AirModule &mod, const AirMetadata &tup, AirArg
             desc.semantic = ArgSemantic::VisibleFunctionTable;
         } else if (tag == "air.buffer") {
             desc.semantic = ArgSemantic::Buffer;
+        } else if (tag == "air.tensor") {
+            desc.semantic = ArgSemantic::Buffer;
+            desc.is_tensor = true;
         } else if (tag == "air.constant") {
             desc.semantic = ArgSemantic::Buffer;
             desc.address_space = 2u;
@@ -523,6 +526,9 @@ static bool parse_arg_tuple(const AirModule &mod, const AirMetadata &tup, AirArg
         desc.user_loc = desc.location_index;
         desc.has_explicit_location = true;
     }
+    // The address space describes the elements. The descriptor itself always lives in device memory.
+    if (desc.is_tensor)
+        desc.address_space = NVAIR_ADDRESS_SPACE_DEVICE;
     // AIR encodes [[threadgroup(N)]] arguments as "air.buffer" with address space 3.
     if (desc.semantic == ArgSemantic::Buffer && desc.address_space == NVAIR_ADDRESS_SPACE_THREADGROUP) {
         desc.semantic = ArgSemantic::Threadgroup;

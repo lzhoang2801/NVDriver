@@ -84,6 +84,11 @@ const glsl_type *air_type_to_glsl(const AirModule &mod, uint32_t ty_id);
 const glsl_type *air_type_to_glsl_full(const AirModule &mod, uint32_t ty_id, int depth = 0);
 nir_def *emit_ldc(
     nir_builder *b, unsigned comps, unsigned bit_size, uint32_t cbuf_idx, nir_def *byte_off, uint32_t align);
+bool is_tensor_call(const std::string &name);
+// Memory space that a tensor function returns or accesses. Its name states it, unlike other calls without a body.
+uint32_t tensor_pointer_space(std::string_view name);
+// Whether the operand is a private array of indices that the call only reads.
+bool is_tensor_index_operand(const std::string &name, size_t operand);
 nir_def *emit_load_global(nir_builder *b,
                           unsigned comps,
                           unsigned bit_size,
@@ -783,6 +788,11 @@ struct AirToNirConverter {
     nir_def *global_position();
     nir_def *opencl_channel(uint32_t handle, bool order);
     bool lower_integer_call(const AirInst &inst, const std::string &name);
+    bool lower_tensor_call(const AirInst &inst, const std::string &name);
+    std::optional<uint64_t> constant_size(const AirFunction &function, uint32_t vid, int depth = 0) const;
+    // Returns false for a null pointer.
+    bool read_tensor_indices(
+        uint32_t vid, unsigned rank, unsigned bits, bool is_signed, std::vector<nir_def *> &out);
     bool lower_opencl_call(const AirInst &inst, const std::string &name);
     void lower_call(const AirInst &inst);
     void store_value(
