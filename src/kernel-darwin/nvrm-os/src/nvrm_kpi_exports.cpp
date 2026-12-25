@@ -180,7 +180,7 @@ NVRM_EXPORT IOReturn nvrm_kpi_get_live_telemetry(NVRMOpenAdapter *adapter, NVRMG
 
 NVRM_EXPORT IOReturn nvrm_kpi_register_pm_hooks(NVRMOpenAdapter *adapter,
                                                 NVRMPmHookFn preSuspend,
-                                                NVRMPmHookFn postResume,
+                                                NVRMResumeHookFn postResume,
                                                 void *context) {
     if (adapter == nullptr || adapter->pmHookLock == nullptr) {
         return kIOReturnBadArgument;

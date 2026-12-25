@@ -28,14 +28,15 @@ protected:
     NVChannel *engine = nullptr;
     NVChannel *copy = nullptr;
     uint64_t stamps = 0;
-    uint32_t generation = 0, codec = 0;
+    uint64_t generation = 0;
+    uint32_t codec = 0;
     uint64_t frame = 0, retired = 0;
     bool failed = false;
     NVVideoBuffer dpb {};
 
     void close();
     bool init(NVAccelerator *owner, uint32_t type, uint32_t codecID);
-    uint32_t resetGeneration() const;
+    uint64_t resetGeneration() const;
     bool shutdown();
     IOReturn clearVram(uint64_t bytes, vendevtBarrierRec &barrier);
     IOReturn submit(const NVGpfifoWireEntry &entry, const vendevtBarrierRec &barrier, uint32_t *stampValue = nullptr);

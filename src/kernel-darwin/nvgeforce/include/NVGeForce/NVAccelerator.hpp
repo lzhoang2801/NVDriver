@@ -246,6 +246,7 @@ private:
     uint32_t _totalChannelWaiters = 0;
     IOLock *_pmLock = nullptr;
     bool _pmQuiesced = false;
+    uint32_t _vramLossGeneration = 0;
 
     uint64_t _ptimerCalibHostNs = 0;
     uint64_t _ptimerCalibGpuNs = 0;
@@ -348,9 +349,9 @@ private:
     __attribute__((noinline)) void drainStampChannelRegistry();
     void handleRcError();
     void handlePreSuspend();
-    void handlePostResume();
+    void handlePostResume(bool vramPreserved);
     static void pmPreSuspendCallback(void *context);
-    static void pmPostResumeCallback(void *context);
+    static void pmPostResumeCallback(void *context, bool vramPreserved);
     static void rcRecoveryAction(OSObject *owner, IOInterruptEventSource *sender, int count);
     static void rmCompletionCallback(void *context, uint32_t engineMask);
 

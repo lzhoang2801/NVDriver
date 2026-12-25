@@ -20,7 +20,7 @@ extern "C" {
 #define NVRM_EXPORT __attribute__((visibility("default")))
 #endif
 
-#define NVRM_OPEN_KPI_VERSION 14U
+#define NVRM_OPEN_KPI_VERSION 15U
 
 #define NVRM_EVENT_MASK_FIFO_COMPLETE (1U << 0)
 #define NVRM_EVENT_MASK_RC_ERROR (1U << 31)
@@ -420,10 +420,11 @@ NVRM_EXPORT bool nvrm_kpi_get_bar1_usage(
 NVRM_EXPORT IOReturn nvrm_kpi_get_live_telemetry(NVRMOpenAdapter *adapter, NVRMGpuTelemetry *outTelemetry);
 
 typedef void (*NVRMPmHookFn)(void *context);
+typedef void (*NVRMResumeHookFn)(void *context, bool vramPreserved);
 
 NVRM_EXPORT IOReturn nvrm_kpi_register_pm_hooks(NVRMOpenAdapter *adapter,
                                                 NVRMPmHookFn preSuspend,
-                                                NVRMPmHookFn postResume,
+                                                NVRMResumeHookFn postResume,
                                                 void *context);
 
 NVRM_EXPORT void nvrm_kpi_unregister_pm_hooks(NVRMOpenAdapter *adapter, void *context);

@@ -3279,10 +3279,10 @@ void NVAccelerator::pmPreSuspendCallback(void *context) {
     }
 }
 
-void NVAccelerator::pmPostResumeCallback(void *context) {
+void NVAccelerator::pmPostResumeCallback(void *context, bool vramPreserved) {
     auto *self = static_cast<NVAccelerator *>(context);
     if (self != nullptr) {
-        self->handlePostResume();
+        self->handlePostResume(vramPreserved);
     }
 }
 
@@ -3305,7 +3305,7 @@ void NVAccelerator::handlePreSuspend() {
     forEachActiveChannel([](NVChannel *ch) { ch->quiesceForSleep(); });
 }
 
-void NVAccelerator::handlePostResume() {
+void NVAccelerator::handlePostResume(bool vramPreserved) {
     if (!_pmLock) {
         return;
     }
@@ -3313,6 +3313,8 @@ void NVAccelerator::handlePostResume() {
     if (!__atomic_load_n(&_pmQuiesced, __ATOMIC_ACQUIRE)) {
         return;
     }
+    if (!vramPreserved)
+        ++_vramLossGeneration;
     setPtimerActive(true);
     forEachActiveChannel([](NVChannel *ch) { ch->resumeFromSleep(); });
     {
@@ -3439,7 +3441,7 @@ void NVAccelerator::systemDidWake() {
         return;
     }
     super::systemDidWake();
-    handlePostResume();
+    handlePostResume(true);
 }
 
 bool NVAccelerator::configureDevice(IOPCIDevice *pci) {

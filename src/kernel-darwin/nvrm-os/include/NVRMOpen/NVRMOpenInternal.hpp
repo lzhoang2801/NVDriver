@@ -790,7 +790,7 @@ struct NVRMOpenAdapter {
     IOLock *displayTopologyLock;
     IOLock *displayI2cLock;
     NVRMPmHookFn preSuspendHook;
-    NVRMPmHookFn postResumeHook;
+    NVRMResumeHookFn postResumeHook;
     void *pmHookContext;
     bool allMappingsRevoked;
     bool safeToMmap;
@@ -864,6 +864,8 @@ struct NVRMOpenAdapter {
     bool rusdPollUnsupported;
     bool rusdDisablePending;
     bool suspended;
+    bool hibernating;
+    bool vramPreserved;
     bool stopping;
     uint32_t copyEngines[kNVRMMaxCopyEngines];
     uint32_t asyncCopyEngines[kNVRMMaxCopyEngines];
@@ -949,6 +951,7 @@ NVRMOpenAdapter *findByIndex(uint32_t index);
 NVRMOpenAdapter *findByGpuId(uint32_t gpuId);
 uint32_t enumerateAdapters(nv_gpu_info_t *outInfo, uint32_t maxEntries);
 nv_state_t *getControlState();
+NV_STATUS restorePower(NVRMOpenAdapter *adapter);
 bool adapterOwnsBootConsole(const NVRMOpenAdapter *adapter, PE_Video *outConsoleInfo);
 #ifdef DEBUG
 void publishDisplayMask(NVRMOpenAdapter *adapter, uint32_t index, bool connected);

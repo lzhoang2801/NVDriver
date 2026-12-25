@@ -15,6 +15,7 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOMessage.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/pci/IOPCIDevice.h>
 #include <IOKit/acpi/IOACPIPlatformDevice.h>
@@ -881,14 +882,22 @@ static void disableInterrupts(NVRMOpenAdapter *adapter) {
 }
 
 static IOReturn resumeRm(NVRMOpenAdapter *adapter, NVScopedLock &pmGuard) {
-    const NV_STATUS status = rm_power_management(nullptr, &adapter->nv, NV_PM_ACTION_RESUME);
-    if (status != NV_OK) {
-        // Keep the single global hold until recovery or device removal. Never add a hold on retry.
+    if (adapter->nv.flags & NV_FLAG_SUSPENDED) {
+        const NV_STATUS status = restorePower(adapter);
+        if (status != NV_OK) {
+            disableInterrupts(adapter);
+            NVRM_LOG("RM resume failed (0x%x)", status);
+            return kIOReturnIOError;
+        }
+        // A restart retry must not reprogram PCI decode or resume an already live RM.
+        adapter->nv.flags &= ~NV_FLAG_SUSPENDED;
+    }
+    const NV_STATUS restart = rm_restart_user_channels(nullptr, &adapter->nv);
+    if (restart != NV_OK) {
         disableInterrupts(adapter);
-        NVRM_LOG("RM resume failed (0x%x)", status);
+        NVRM_LOG("RM channel restart failed (0x%x)", restart);
         return kIOReturnIOError;
     }
-    adapter->nv.flags &= ~NV_FLAG_SUSPENDED;
     {
         NVScopedLock guard(adapter->mmapLock);
         adapter->allMappingsRevoked = false;
@@ -901,7 +910,7 @@ static IOReturn resumeRm(NVRMOpenAdapter *adapter, NVScopedLock &pmGuard) {
     {
         NVScopedLock guard(adapter->pmHookLock);
         if (adapter->postResumeHook) {
-            adapter->postResumeHook(adapter->pmHookContext);
+            adapter->postResumeHook(adapter->pmHookContext, adapter->vramPreserved);
         }
     }
     if (!anyAdapterSuspended()) {
@@ -915,6 +924,19 @@ static IOReturn resumeRm(NVRMOpenAdapter *adapter, NVScopedLock &pmGuard) {
     return kIOReturnSuccess;
 }
 
+static bool systemHibernating() {
+    constexpr char kIOHibernateStateKey[] = "IOHibernateState";
+    constexpr uint32_t kIOHibernateStateHibernating = 1;
+    auto *root = IOService::getPMRootDomain();
+    auto *property = root ? root->copyProperty(kIOHibernateStateKey) : nullptr;
+    auto *data = OSDynamicCast(OSData, property);
+    uint32_t state = 0;
+    if (data && data->getLength() == sizeof(state))
+        memcpy(&state, data->getBytesNoCopy(), sizeof(state));
+    OSSafeReleaseNULL(property);
+    return state == kIOHibernateStateHibernating;
+}
+
 static void suspendAdapter(NVRMOpenAdapter *adapter) {
     NVScopedLock pmGuard(pmTransitionLock);
     if (!adapter->rmAdapterInit || adapter->suspended || adapter->nv.is_shutdown) {
@@ -922,11 +944,22 @@ static void suspendAdapter(NVRMOpenAdapter *adapter) {
     }
     quiesceAdapter(adapter);
     suspendDisplays();
-    const NV_STATUS status = rm_power_management(nullptr, &adapter->nv, NV_PM_ACTION_STANDBY);
+    nv_revoke_gpu_mappings(&adapter->nv);
+    const NV_STATUS stop = rm_stop_user_channels(nullptr, &adapter->nv);
+    if (stop != NV_OK) {
+        NVRM_LOG("RM channel stop failed (0x%x)", stop);
+        adapter->vramPreserved = true;
+        resumeRm(adapter, pmGuard);
+        return;
+    }
+    adapter->hibernating = systemHibernating();
+    adapter->vramPreserved = false;
+    const auto action = adapter->hibernating ? NV_PM_ACTION_HIBERNATE : NV_PM_ACTION_STANDBY;
+    const NV_STATUS status = rm_power_management(nullptr, &adapter->nv, action);
     adapter->nv.flags |= NV_FLAG_SUSPENDED;
     if (status != NV_OK) {
-        // Standby can fail after RM has already changed power depth. Roll it back with IRQs still enabled.
-        NVRM_LOG("RM standby failed (0x%x)", status);
+        // RM can fail after changing power depth. Roll it back with IRQs still enabled.
+        NVRM_LOG("RM suspend failed (0x%x)", status);
         resumeRm(adapter, pmGuard);
         return;
     }
@@ -949,8 +982,16 @@ IOReturn resumeAdapter(NVRMOpenAdapter *adapter) {
         return kIOReturnSuccess;
     }
     if (!bar1Reapply(adapter)) {
-        NVRM_LOG("PCI configuration invalid after standby, keeping adapter suspended");
+        NVRM_LOG("PCI configuration invalid after sleep, keeping adapter suspended");
         return kIOReturnIOError;
+    }
+    if (adapter->hibernating && (adapter->nv.flags & NV_FLAG_SUSPENDED)) {
+        const auto &pci = adapter->nv.pci_info;
+        if (!rm_wait_for_bar_firewall(
+                nullptr, pci.domain, pci.bus, pci.slot, pci.function, pci.device_id, adapter->nv.subsystem_id)) {
+            NVRM_LOG("BAR firewall unavailable after hibernation");
+            return kIOReturnIOError;
+        }
     }
     for (uint32_t i = 0; i < adapter->intrCount; ++i) {
         adapter->intrSources[i]->enable();
@@ -2325,8 +2366,9 @@ static bool bar1Reapply(const NVRMOpenAdapter *adapter) {
     }
     NVScopedLock bar1Guard(gBar1Lock);
     const auto *state = bar1StateForLocked(gpu, false);
-    if (state && !bar1Matches(*state, true) && !bar1Program(*state, true, true)) {
-        return false;
+    if (state && !bar1Matches(*state, true)) {
+        if (adapter->hibernating || !(adapter->nv.flags & NV_FLAG_SUSPENDED) || !bar1Program(*state, true, true))
+            return false;
     }
 
     // The CPU mappings survive standby even when the endpoint has lost its BARs.
