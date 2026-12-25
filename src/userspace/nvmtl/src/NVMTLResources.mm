@@ -397,11 +397,14 @@ static uint64_t addressAtOffset(uint64_t base, NSUInteger offset) {
 
 - (void)dealloc {
     if (_bar1Charge) {
-        [_nvDevice releaseBar1Bytes:_bar1Charge];
+        [_nvDevice releaseBar1Bytes:_bar1Charge managed:self.storageMode == MTLStorageModeManaged];
     }
 }
 
-- (nullable instancetype)initBar1VramWithDevice:(NVMTLDevice *)device length:(NSUInteger)length {
+- (nullable instancetype)initBar1VramWithDevice:(NVMTLDevice *)device
+                                         length:(NSUInteger)length
+                                        options:(MTLResourceOptions)options
+                                          bytes:(nullable const void *)bytes {
     if (!device || length == 0u || length > UINT64_MAX - kBigPageMask || device.bar1WcRingCap == 0u) {
         return nil;
     }
@@ -419,22 +422,23 @@ static uint64_t addressAtOffset(uint64_t base, NSUInteger offset) {
     args.base.data.resident_size = alignedLen;
     args.nvMagic = kNVResArgsMagic;
     args.nvFlags = kNVResFlagBar1CpuVisible;
+    const BOOL managed = (options & MTLResourceStorageModeMask) == MTLResourceStorageModeManaged;
     const uint64_t charge = (length + kBigPageMask) & ~kBigPageMask;
-    if (!charge || ![device reserveBar1Bytes:charge]) {
+    if (!charge || ![device reserveBar1Bytes:charge managed:managed]) {
         return nil;
     }
 
     self = [super initWithDevice:device
                          pointer:nullptr
                           length:length
-                         options:MTLResourceStorageModePrivate
+                         options:options
                       sysMemSize:alignedLen
                       vidMemSize:alignedLen
                             args:&args.base
                         argsSize:sizeof(args)
                      deallocator:nil];
     if (!self) {
-        [device releaseBar1Bytes:charge];
+        [device releaseBar1Bytes:charge managed:managed];
         return nil;
     }
     _nvDevice = device;
@@ -454,10 +458,23 @@ static uint64_t addressAtOffset(uint64_t base, NSUInteger offset) {
     _isVramBacked = YES;
     _isBar1Vram = YES;
     _bar1CpuPtr = reinterpret_cast<void *>(static_cast<uintptr_t>(info.bar1UserVa));
+    if (managed) {
+        // Mapped VRAM skips kernel zero-fill. Initialize the entire exposed page span before publication.
+        const NSUInteger copied = bytes ? length : 0u;
+        if (bytes)
+            memcpy(_bar1CpuPtr, bytes, length);
+        if (alignedLen > copied)
+            memset(static_cast<uint8_t *>(_bar1CpuPtr) + copied, 0, alignedLen - copied);
+        __builtin_ia32_sfence();
+    }
     return self;
 }
 
-- (void)markDirtyRange:(NSRange)range {
+- (void)didModifyRange:(NSRange)range {
+    if (_isBar1Vram) {
+        __builtin_ia32_sfence();
+        return;
+    }
     if (range.length == 0u) {
         return;
     }
@@ -502,28 +519,34 @@ static uint64_t addressAtOffset(uint64_t base, NSUInteger offset) {
     }
     BOOL isPrivate = (sm == MTLStorageModePrivate);
     BOOL isManaged = (sm == MTLStorageModeManaged);
-    // Streaming constants can be rewritten between draws without dirtying each subrange.
-    // Keep a single CPU-visible mapping when the whole allocation fits one hardware constant buffer.
-    BOOL useVidMem = isPrivate || (isManaged && length > NV_HW_CBUF_MAX_BYTES);
+    BOOL useVidMem = isPrivate || isManaged;
 
     const NSUInteger alignedLen = isPrivate && !noCopy ? privateVramSize(length, false) : pageAlign4K(length);
     if (!alignedLen)
         return nil;
-    IOAccelNewResourceArgs args {};
-    args.data.type = useVidMem ? kVideoMemory : kSystemMemory;
-    args.data.cache_mode = resourceCacheMode(options);
-    args.data.version_tag = 1u;
-    args.data.virtual_size = alignedLen;
-    args.data.resident_size = alignedLen;
+    NVAccelNewResourceArgs args {};
+    const BOOL constants = isManaged && !noCopy && length <= NV_HW_CBUF_MAX_BYTES;
+    if (constants) {
+        args.nvMagic = kNVResArgsMagic;
+        args.nvFlags = kNVResFlagManagedConstants;
+    }
+    args.base.data.type = useVidMem ? kVideoMemory : kSystemMemory;
+    args.base.data.cache_mode = resourceCacheMode(options);
+    args.base.data.version_tag = 1u;
+    args.base.data.virtual_size = alignedLen;
+    args.base.data.resident_size = alignedLen;
 
+    const NSUInteger vidMemSize = useVidMem ? alignedLen : 0u;
+    const uint32_t argsSize = constants ? sizeof(args) : sizeof(args.base);
     void *ptrArg = noCopy ? const_cast<void *>(bytes) : nullptr;
     self = [super initWithDevice:device
                          pointer:ptrArg
                           length:length
                          options:options
                       sysMemSize:alignedLen
-                      vidMemSize:(useVidMem ? alignedLen : 0u)args:&args
-                        argsSize:sizeof(args)
+                      vidMemSize:vidMemSize
+                            args:&args.base
+                        argsSize:argsSize
                      deallocator:deallocator];
     if (!self) {
         return nil;
@@ -544,11 +567,10 @@ static uint64_t addressAtOffset(uint64_t base, NSUInteger offset) {
     }
     if (_isDualBackedManaged && bytes != nullptr) {
         if (!noCopy && alignedLen > length) {
-            // Kernel-allocated sysmem is zero-padded to alignedLen; mark the full page-aligned range
-            // so zeroVidMemory() skips a redundant VRAM zero-fill before pageon().
+            // Include the zero-padded tail so pageon() can skip a redundant VRAM clear.
             [device notifyDirtyBufferRangeForResource:self offset:0ull length:static_cast<uint64_t>(alignedLen)];
         } else {
-            [self markDirtyRange:NSMakeRange(0u, length)];
+            [self didModifyRange:NSMakeRange(0u, length)];
         }
     }
     return self;
@@ -599,12 +621,16 @@ static uint64_t addressAtOffset(uint64_t base, NSUInteger offset) {
     }
     _nvDevice = device;
     _hasExternalBacking = YES;
+    const NVMTLDynamicABI *abi = nvmtl_get_abi();
+    IOAccelResourceRef ref = nvmtl_resolve_resource_ref(self);
+    NVResourceInfoReturn info {};
+    _isVramBacked = ref &&
+                    abi &&
+                    abi->resourceGetInfo &&
+                    abi->resourceGetInfo(ref, &info, sizeof(info)) &&
+                    info.magic == kNVResInfoMagic &&
+                    (info.flags & kNVResInfoFlagVram);
     return self;
-}
-
-- (void)didModifyRange:(NSRange)range {
-    [super didModifyRange:range];
-    [self markDirtyRange:range];
 }
 
 - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state {
@@ -974,7 +1000,7 @@ static bool validLinearRegion(const NVMTLTextureLayout &layout,
         return;
     }
     if (_backingBuffer && !_usesLinearShadow) {
-        [_backingBuffer markDirtyRange:NSMakeRange(static_cast<NSUInteger>([self bufferOffset] + start),
+        [_backingBuffer didModifyRange:NSMakeRange(static_cast<NSUInteger>([self bufferOffset] + start),
                                                    static_cast<NSUInteger>(length))];
         return;
     }
@@ -4260,7 +4286,7 @@ static inline uint8_t *icbSlotCpuPtr(NVMTLBuffer *buf, NSUInteger index) {
 static inline uint8_t *icbSlotCpuPtrMut(NVMTLBuffer *buf, NSUInteger index) {
     uint8_t *slot = icbSlotCpuPtr(buf, index);
     if (slot)
-        [buf markDirtyRange:NSMakeRange(NV_ICB_HEADER_BYTES + index * NV_ICB_SLOT_BYTES, NV_ICB_SLOT_BYTES)];
+        [buf didModifyRange:NSMakeRange(NV_ICB_HEADER_BYTES + index * NV_ICB_SLOT_BYTES, NV_ICB_SLOT_BYTES)];
     return slot;
 }
 
@@ -4899,7 +4925,7 @@ static inline uint64_t icbReadU64(const uint8_t *slot, uint32_t off) {
             NV_ICB_SLOT_BYTES,
         };
         memcpy([backing contents], hdr, sizeof(hdr));
-        [backing markDirtyRange:NSMakeRange(0u, totalBytes)];
+        [backing didModifyRange:NSMakeRange(0u, totalBytes)];
     }
 
     self = [super initWithBuffer:backing descriptor:descriptor maxCommandCount:maxCount];
@@ -4927,7 +4953,7 @@ static inline uint64_t icbReadU64(const uint8_t *slot, uint32_t off) {
     const size_t off = NV_ICB_HEADER_BYTES + range.location * NV_ICB_SLOT_BYTES;
     const size_t len = count * NV_ICB_SLOT_BYTES;
     memset(base + off, 0, len);
-    [_backingBuffer markDirtyRange:NSMakeRange(off, len)];
+    [_backingBuffer didModifyRange:NSMakeRange(off, len)];
 }
 
 - (id<MTLIndirectRenderCommand>)indirectRenderCommandAtIndex:(NSUInteger)commandIndex {

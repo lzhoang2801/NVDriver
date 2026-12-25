@@ -21,8 +21,8 @@ class NVEventMachine : public IOAccelEventMachineFast2 {
 private:
     static constexpr uint32_t kMaxTrackedStamps = 128U;
     NVAccelerator *_accel = nullptr;
-    uint32_t _lastWrittenStamp[kMaxTrackedStamps] {};
-    uint8_t _hasWrittenStamp[kMaxTrackedStamps] {};
+    static constexpr uint64_t kWritten = 1ULL << 32;
+    uint64_t _lastWrittenStamp[kMaxTrackedStamps] {};
     struct ForcedInterval {
         uint32_t low;
         uint32_t high;
@@ -32,13 +32,15 @@ private:
         ForcedHistory *older;
 
         void discardOlder();
-        void expire(uint32_t current);
+        bool expire(uint32_t current);
         ForcedInterval *reserve(uint32_t current);
         bool contains(uint32_t stamp) const;
     };
     IOLock *_forceLock = nullptr;
     mutable ForcedHistory _forced[kMaxTrackedStamps] {};
-    uint64_t _waiterMask[2] {};
+    mutable uint64_t _forcedSlotMask[kMaxTrackedStamps / 64] {};
+    void expireForcedLocked(uint32_t index, uint32_t current) const;
+    uint64_t _waiterMask[kMaxTrackedStamps / 64] {};
 
 public:
     static NVEventMachine *withAccelerator(NVAccelerator *accel);

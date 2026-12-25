@@ -195,7 +195,7 @@ void flatten_agg_leaves(const AirModule &mod,
 size_t agg_leaf_count(const AirModule &mod, uint32_t ty_id, int depth) {
     constexpr size_t overflow = kMaxAggLeaves + 1u;
     if (depth > kMaxAggregateDepth || ty_id >= mod.types.size()) {
-        return 1u;
+        return is_aggregate_type(mod, ty_id) ? overflow : 1u;
     }
     const AirType &t = mod.types[ty_id];
     if (t.kind == TypeKind::Struct) {
@@ -607,7 +607,7 @@ void emit_demote(nir_builder *b) {
 }
 
 nir_def *emit_subgroup_scan_reduce(nir_builder *b, nir_intrinsic_op op, nir_op red_op, nir_def *src) {
-    // NAK scan/reduce supports 32/64-bit integer and 16/32-bit float; widen 8/16-bit ints.
+    // NAK integer scans and reductions require 32-bit or 64-bit lanes.
     const unsigned orig_bits = src->bit_size;
     const bool is_int_narrow = (orig_bits < 32) && (red_op == nir_op_iadd ||
                                                     red_op == nir_op_imul ||
@@ -795,6 +795,31 @@ NVAirInlineSampler decode_air_inline_sampler(uint64_t bits) {
     s.lod_max_clamp = _mesa_half_to_float(field(40, 16));
     s.border_color = field(56, 2);
     return s;
+}
+
+uint32_t AirToNirConverter::alloc_scratch(uint64_t element_size, uint64_t count, uint64_t align, uint32_t alloca_id) {
+    const uint64_t offset = (nir->scratch_size + align - 1) & ~(align - 1);
+    uint64_t bytes;
+    uint32_t end = 0;
+    if (__builtin_mul_overflow(element_size, count, &bytes) ||
+        __builtin_add_overflow(offset, std::max<uint64_t>(sizeof(uint32_t), bytes), &end)) {
+        fatal_status = NVAIR_ERR_UNSUPPORTED_IR;
+        err = "AIR allocation exceeds scratch address range";
+        return kInvalidId;
+    }
+    const auto off = static_cast<uint32_t>(offset);
+    nir->scratch_size = end;
+    if (scratch_layout) {
+        const size_t index = scratch_layout->regions.size();
+        scratch_layout->regions.push_back({off, end, alloca_id == kInvalidId});
+        if (alloca_id != kInvalidId) {
+            if (index < sizeof(uint64_t) * CHAR_BIT)
+                scratch_ptr_mask[alloca_id] = uint64_t {1} << index;
+            else
+                mark_scratch_untracked();
+        }
+    }
+    return off;
 }
 
 void AirToNirConverter::emit_mem_copy_loop(uint32_t dst_aspace,
@@ -1394,28 +1419,28 @@ uint32_t AirToNirConverter::get_ptr_space(uint32_t vid) const {
     if (!v) {
         return kAddrSpaceDevice;
     }
+    const uint32_t space = is_pointer_type(mod, v->type_id) ? mod.types[v->type_id].addrspace : v->addrspace;
+    if (space != kAddrSpaceGeneric)
+        return space;
     if (v->kind == ValueKind::ConstExpr) {
         uint32_t base_vid = kInvalidId;
         uint64_t boff = 0;
-        if (v->expr_op == ConstCast && v->expr_operands.size() >= 3) {
+        if (v->expr_op == ConstCast &&
+            v->expr_operands.size() >= 3 &&
+            static_cast<CastKind>(v->expr_operands[0]) != CastKind::IntToPtr) {
             return get_ptr_space(v->expr_operands[2]);
         }
         if (decode_const_gep(mod, fn, *v, base_vid, boff)) {
             return get_ptr_space(base_vid);
         }
     }
-    if (v->type_id < mod.types.size()) {
-        const AirType &t = mod.types[v->type_id];
-        if (t.kind == TypeKind::Pointer || t.kind == TypeKind::OpaquePointer) {
-            return t.addrspace;
-        }
-    }
-    return v->addrspace;
+    return space;
 }
 
 bool AirToNirConverter::check_memory_access(uint32_t vid, bool write) {
     const uint32_t space = get_ptr_space(vid);
-    if (space == kAddrSpaceGeneric || (write && (space == kAddrSpaceConstant || write_protected_ptrs.count(vid)))) {
+    if (space == kAddrSpaceGeneric ||
+        (write && (space == kAddrSpaceConstant || hw_cbuf_ptrs.count(vid) || write_protected_ptrs.count(vid)))) {
         fatal_status = NVAIR_ERR_UNSUPPORTED_IR;
         err = write ? "store to unresolved or read-only pointer" : "load from unresolved pointer";
         return false;
@@ -1424,7 +1449,8 @@ bool AirToNirConverter::check_memory_access(uint32_t vid, bool write) {
 }
 
 SharedRange AirToNirConverter::shared_global(uint32_t gid) {
-    if (auto it = shared_globals.find(gid); it != shared_globals.end())
+    const auto key = std::make_pair(&mod, gid);
+    if (auto it = shared_globals.find(key); it != shared_globals.end())
         return it->second;
     const auto &v = mod.values[gid];
     const uint64_t bytes = mod.type_size_bytes(v.global_elem_type);
@@ -1444,7 +1470,7 @@ SharedRange AirToNirConverter::shared_global(uint32_t gid) {
     nir->info.shared_size = static_cast<uint32_t>(offset + size);
     ptr_known_align[gid] = ptr_max_align[gid] = std::min(align, 16u);
     SharedRange range {static_cast<uint32_t>(offset), static_cast<uint32_t>(bytes)};
-    shared_globals.emplace(gid, range);
+    shared_globals.emplace(key, range);
     return range;
 }
 
@@ -1686,15 +1712,10 @@ void AirToNirConverter::materialize_const_agg(const AirValue *v, uint32_t ty_id,
 
 AirToNirConverter::OversizedAggSlot AirToNirConverter::allocate_scratch_agg(uint32_t type) {
     const uint64_t bytes = mod.type_size_bytes(type);
-    constexpr uint64_t align = alignof(uint32_t);
-    const auto offset = (uint64_t {scratch_cursor} + align - 1u) & ~(align - 1u);
-    if (bytes > UINT32_MAX || offset + std::max(bytes, align) > UINT32_MAX) {
-        fatal_status = NVAIR_ERR_UNSUPPORTED_IR;
-        err = "aggregate exceeds scratch address space";
+    const uint32_t offset = alloc_scratch(bytes);
+    if (offset == kInvalidId)
         return {};
-    }
-    const auto size = static_cast<uint32_t>(bytes);
-    return {alloc_scratch_temp(size, align), size, type};
+    return {offset, static_cast<uint32_t>(bytes), type};
 }
 
 AggValue AirToNirConverter::load_scratch_agg(uint32_t type, uint32_t offset) {
@@ -1721,6 +1742,15 @@ AggValue AirToNirConverter::load_scratch_agg(uint32_t type, uint32_t offset) {
 }
 
 AggValue AirToNirConverter::get_agg_val(uint32_t vid) {
+    if (fatal_status != NVAIR_OK)
+        return {};
+    const AirValue *v = get_value(mod, &fn, vid);
+    // Oversized values must stay in scratch. A truncated field list can lose a live pointer.
+    if (v && agg_leaf_count(mod, v->type_id) > kMaxAggLeaves) {
+        fatal_status = NVAIR_ERR_UNSUPPORTED_IR;
+        err = "Cannot flatten oversized AIR aggregate";
+        return {};
+    }
     if (auto it = oversized_agg_slots.find(vid); it != oversized_agg_slots.end())
         return load_scratch_agg(it->second.type_id, it->second.scratch_off);
     auto it = agg_map.find(vid);
@@ -1743,7 +1773,6 @@ AggValue AirToNirConverter::get_agg_val(uint32_t vid) {
         }
         return av;
     }
-    const AirValue *v = get_value(mod, &fn, vid);
     AggValue av;
     if (v && is_aggregate_type(mod, v->type_id)) {
         materialize_const_agg(v, v->type_id, av);
@@ -2380,20 +2409,7 @@ nir_def *AirToNirConverter::lower_gep(const AirInst &inst) {
         if (range.offset != kInvalidId)
             shared_displacements[addr] = relative;
     }
-    const uint32_t known_al = compute_gep_known_align(inst);
-    if (known_al > 0u) {
-        auto kait = ptr_known_align.find(inst.result_val);
-        if (kait == ptr_known_align.end() || known_al < kait->second) {
-            ptr_known_align[inst.result_val] = known_al;
-        }
-    }
-    const uint32_t max_al = compute_gep_max_align(inst);
-    if (max_al < 16u) {
-        auto mait = ptr_max_align.find(inst.result_val);
-        if (mait == ptr_max_align.end() || max_al < mait->second) {
-            ptr_max_align[inst.result_val] = max_al;
-        }
-    }
+    propagate_gep_alignment(inst);
     if (is_const_global) {
         const_global_ptrs[inst.result_val] = cg_info;
         if (multi_block) {
@@ -2492,6 +2508,8 @@ void AirToNirConverter::store_value(
     const bool is_atomic_st = ordering != 0u;
     auto ap = alloca_paths.find(ptr_vid);
     if (ap != alloca_paths.end()) {
+        if (constant_tables.count(ap->second.root_alloca))
+            return;
         nir_deref_instr *deref = materialize_alloca_deref(ap->second);
         if (deref) {
             if (ap->second.is_counted_array && (glsl_type_is_array_or_matrix(deref->type) ||
@@ -2604,6 +2622,8 @@ void AirToNirConverter::lower_instruction(const AirInst &inst) {
             break;
         }
         const auto ck = static_cast<CastKind>(inst.subop);
+        if (ck == CastKind::AddrSpaceCast && !check_memory_access(src_vid, false))
+            return;
         if (ck == CastKind::BitCast || ck == CastKind::AddrSpaceCast) {
             const uint32_t ka = get_known_ptr_align(src_vid);
             if (ka > 0u) {
@@ -2713,7 +2733,7 @@ void AirToNirConverter::lower_instruction(const AirInst &inst) {
                                    4u,
                                    kAddrSpacePrivate,
                                    src,
-                                   4u,
+                                   std::min(lhs->second.alignment(), rhs->second.alignment()),
                                    false,
                                    false,
                                    0u,
@@ -2868,7 +2888,9 @@ void AirToNirConverter::lower_instruction(const AirInst &inst) {
             }
         }
         auto pt = promotable_alloca_types.find(inst.result_val);
-        if (pt != promotable_alloca_types.end()) {
+        if (constant_tables.count(inst.result_val)) {
+            bind_val(inst.result_val, nir_imm_int(&b, 0));
+        } else if (pt != promotable_alloca_types.end()) {
             nir_variable *lv = nir_local_variable_create(b.impl, pt->second, "alloca");
             if (count == 1 && !is_aggregate_type(mod, elem_ty)) {
                 nir_def *z = make_zero_def(&b, mod, elem_ty);
@@ -2883,19 +2905,9 @@ void AirToNirConverter::lower_instruction(const AirInst &inst) {
             while (align < raw_align && align < 64ULL) {
                 align <<= 1;
             }
-            const uint64_t sz = std::max<uint64_t>(4, mod.type_size_bytes(elem_ty) * count);
-            const uint32_t off = static_cast<uint32_t>((scratch_cursor + align - 1) & ~(align - 1));
-            scratch_cursor = off + static_cast<uint32_t>(sz);
-            nir->scratch_size = scratch_cursor;
-            if (scratch_layout) {
-                const size_t ridx = scratch_layout->regions.size();
-                scratch_layout->regions.push_back({off, scratch_cursor, false});
-                if (ridx < 64u) {
-                    scratch_ptr_mask[inst.result_val] = (1ULL << ridx);
-                } else {
-                    scratch_layout->has_untracked_ptr = true;
-                }
-            }
+            const uint32_t off = alloc_scratch(mod.type_size_bytes(elem_ty), count, align, inst.result_val);
+            if (off == kInvalidId)
+                return;
             const uint32_t clamped_align = static_cast<uint32_t>(align > 16ULL ? 16ULL : align);
             ptr_known_align[inst.result_val] = clamped_align;
             ptr_max_align[inst.result_val] = clamped_align;
@@ -2960,6 +2972,8 @@ void AirToNirConverter::lower_instruction(const AirInst &inst) {
                     ? shared_condition(ptr_vid, base, nir_imm_int64(&b, mod.type_size_bytes(inst.type_id)), true)
                     : nullptr;
             if (agg_leaf_count(mod, inst.type_id) >= kMaxAggLeaves) {
+                if (aspace == kAddrSpacePrivate)
+                    mark_dynamic_scratch_access(ptr_vid);
                 const auto slot = allocate_scratch_agg(inst.type_id);
                 if (fatal_status != NVAIR_OK)
                     return;
@@ -3046,6 +3060,16 @@ void AirToNirConverter::lower_instruction(const AirInst &inst) {
         }
         auto ap = alloca_paths.find(ptr_vid);
         if (ap != alloca_paths.end()) {
+            const auto root = ap->second.root_alloca;
+            if (auto table = constant_tables.find(root); table != constant_tables.end()) {
+                auto *index = coerce_bits(&b, get_val(ap->second.steps.front().idx), 32, false);
+                index = nir_umin(&b, index, nir_imm_int(&b, table->second.length - 1));
+                auto *base = emit_ldc(&b, 1, 64, NV_ROOT_CBUF_INDEX, nir_imm_int(&b, NV_ROOT_CBUF_RODATA_VA_OFFSET), 8);
+                auto *offset = nir_iadd_imm(&b, nir_imul_imm(&b, index, sizeof(uint32_t)), table->second.offset);
+                auto *addr = nir_iadd(&b, base, nir_u2u64(&b, offset));
+                bind_val(inst.result_val, emit_load_global(&b, 1, 32, addr, sizeof(uint32_t), true));
+                break;
+            }
             nir_deref_instr *deref = materialize_alloca_deref(ap->second);
             if (deref) {
                 if (ap->second.is_counted_array &&
@@ -3154,12 +3178,14 @@ void AirToNirConverter::lower_instruction(const AirInst &inst) {
                               : nullptr;
             auto oit = oversized_agg_slots.find(inst.operands[1]);
             if (oit != oversized_agg_slots.end()) {
+                if (aspace == kAddrSpacePrivate)
+                    mark_dynamic_scratch_access(ptr_vid);
                 emit_mem_copy_loop(aspace,
                                    base,
                                    base_align,
                                    kAddrSpacePrivate,
                                    nir_imm_int(&b, static_cast<int>(oit->second.scratch_off)),
-                                   4u,
+                                   oit->second.alignment(),
                                    false,
                                    false,
                                    0u,
@@ -3278,7 +3304,7 @@ void AirToNirConverter::lower_instruction(const AirInst &inst) {
                                    4u,
                                    kAddrSpacePrivate,
                                    src,
-                                   4u,
+                                   empty ? slot.alignment() : oit->second.alignment(),
                                    false,
                                    false,
                                    0u,
@@ -3307,7 +3333,7 @@ void AirToNirConverter::lower_instruction(const AirInst &inst) {
                                    align_for_byte_offset(4u, target_off),
                                    kAddrSpacePrivate,
                                    nir_imm_int(&b, static_cast<int>(eoit->second.scratch_off)),
-                                   4u,
+                                   eoit->second.alignment(),
                                    false,
                                    false,
                                    0u,
@@ -3337,6 +3363,8 @@ void AirToNirConverter::lower_instruction(const AirInst &inst) {
             break;
         }
         AggValue av = get_agg_val(inst.operands[0]);
+        if (fatal_status != NVAIR_OK)
+            return;
         std::vector<uint32_t> leaf_tys;
         flatten_agg_leaves(mod, inst.type_id, leaf_tys);
         if (av.fields.size() < leaf_tys.size()) {
@@ -3531,8 +3559,51 @@ void AirToNirConverter::store_alloca_agg(nir_deref_instr *d, uint32_t ty_id, con
     nir_store_deref(&b, d, sv_def, (1u << dst_comps) - 1u);
 }
 
+static bool supported_memory_types(const AirModule &mod, const AirFunction &fn) {
+    std::vector<uint32_t> pending;
+    std::unordered_set<uint32_t> aggregates;
+    for (const auto &inst : fn.insts) {
+        if (inst.op == InstOp::Alloca)
+            pending.push_back(inst.explicit_type_id);
+        else if (inst.op == InstOp::Load)
+            pending.push_back(inst.type_id);
+        else if (inst.op == InstOp::Store || inst.op == InstOp::AtomicRmw || inst.op == InstOp::CmpXchg) {
+            const auto *value = inst.operands.size() > 1 ? get_value(mod, &fn, inst.operands[1]) : nullptr;
+            if (!value)
+                return false;
+            pending.push_back(value->type_id);
+        }
+    }
+    while (!pending.empty()) {
+        const auto type = pending.back();
+        pending.pop_back();
+        if (type >= mod.types.size())
+            return false;
+        const auto &t = mod.types[type];
+        // Boolean storage has a byte conversion. Other integers must exactly match their memory transactions.
+        if (t.kind == TypeKind::Integer &&
+            t.bit_width != 1 &&
+            t.bit_width != 8 &&
+            t.bit_width != 16 &&
+            t.bit_width != 32 &&
+            t.bit_width != 64)
+            return false;
+        if ((t.kind == TypeKind::Array || t.kind == TypeKind::Vector) && aggregates.insert(type).second)
+            pending.push_back(t.elem_type);
+        if (t.kind == TypeKind::Struct && aggregates.insert(type).second)
+            pending.insert(pending.end(), t.fields.begin(), t.fields.end());
+    }
+    return true;
+}
+
 void AirToNirConverter::run_body() {
-    find_escaped_allocas();
+    if (!supported_memory_types(mod, fn)) {
+        fatal_status = NVAIR_ERR_UNSUPPORTED_IR;
+        err = "Unsupported AIR memory access width";
+        return;
+    }
+    find_escaped_allocas(opencl_pointers && !is_inlined);
+    promote_constant_tables();
     if (!is_inlined) {
         init_and_eval_const_globals();
         populate_entry_args();
@@ -3548,6 +3619,10 @@ void AirToNirConverter::run_body() {
         return;
     }
 
+    if (opencl_pointers && !is_inlined)
+        propagate_opencl_pointers();
+    else if (ep.stage == NVAIR_STAGE_FRAGMENT)
+        propagate_pointer_spills();
     if (!multi_block) {
         if (!fn.blocks.empty()) {
             for (uint32_t ii : fn.blocks[0].insts) {

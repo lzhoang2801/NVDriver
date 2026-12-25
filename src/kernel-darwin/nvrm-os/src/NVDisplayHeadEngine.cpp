@@ -95,6 +95,25 @@ void NVRMOpenRegistry::drainScanoutBackings(NVRMOpenAdapter *adapter, struct NvK
     }
 }
 
+static bool depthSwitchClearSize(const NVRMHeadDisplayState::Committed &old, IOIndex depth, size_t &size) {
+    if (old.apertureDepth == depth) {
+        return true;
+    }
+    const uint64_t bytes = static_cast<uint64_t>(old.scanoutPitch) * old.activeScanoutHeight;
+    if (old.apertureDepth > 1 ||
+        depth > 1 ||
+        !old.scanout.cpu ||
+        !old.scanout.range ||
+        !old.activeScanoutWidth ||
+        !bytes ||
+        old.activeScanoutWidth > old.scanoutPitch / sizeof(uint32_t) ||
+        bytes > old.scanout.range->getLength()) {
+        return false;
+    }
+    size = static_cast<size_t>(bytes);
+    return true;
+}
+
 static bool scanoutRangeFits(uint64_t bar, uint64_t capacity, uint64_t base, uint64_t mapped, uint64_t bytes) {
     return bar &&
            base >= bar &&
@@ -255,6 +274,7 @@ static __attribute__((noinline)) IOReturn allocAndMapScanoutSurface(NVRMOpenAdap
     __asm__ volatile("sfence" ::: "memory");
     out.range = range;
     out.memory = newMem;
+    out.cpu = cpu;
     out.views[depth == 1] = newSurf;
     return kIOReturnSuccess;
 }
@@ -723,7 +743,7 @@ IOReturn NVDisplayHeadController::reconcile(
     scratch->cfg.headsMask = _adapter->firstModesetCommitted ? (1U << _headIndex) : (1U << _adapter->numHwHeads) - 1U;
 
     struct NvKmsKapiHeadRequestedConfig &hc = scratch->cfg.headRequestedConfig[_headIndex];
-    // KmsSetMode unconditionally loads every layer's CSC11 matrix; identity prevents black scanout.
+    // KmsSetMode loads every CSC11 matrix. Identity prevents black scanout.
     initHeadLayerCscDefaults(hc, transition == Transition::FullModeset ? nullptr : &head);
     hc.modeSetConfig.bActive = NV_TRUE;
     hc.modeSetConfig.numDisplays = 1;
@@ -734,12 +754,21 @@ IOReturn NVDisplayHeadController::reconcile(
     hc.modeSetConfig.colorBpc = color.bpc;
     hc.flags.colorFormatChanged = formatChanged;
     hc.flags.colorBpcChanged = bpcChanged;
+    size_t clearBytes = 0;
     if (!keepPrimary) {
+        if (keepAperture && !depthSwitchClearSize(old, depth, clearBytes)) {
+            return kIOReturnBadArgument;
+        }
         configureScanoutPrimary(hc, entry, depth, (keepAperture ? old.scanout : td.scanout).view(depth));
     }
     const auto rc = applyHeadUpdate(dev, entry, transition, color.limited);
     if (rc != kIOReturnSuccess) {
         return rc;
+    }
+    if (clearBytes) {
+        // A rejected update must preserve the old image. The head still pins the accepted aperture here.
+        memset(old.scanout.cpu, 0, clearBytes);
+        __asm__ volatile("sfence" ::: "memory");
     }
     _adapter->firstModesetCommitted = true;
     const bool needDisableConsole = !__atomic_exchange_n(&_adapter->consoleDisabled, true, __ATOMIC_ACQ_REL);

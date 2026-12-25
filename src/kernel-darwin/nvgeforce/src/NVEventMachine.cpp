@@ -57,10 +57,11 @@ bool NVEventMachine::getLastWrittenStamp(int stampIndex, uint32_t *outValue) con
         return false;
     }
     const uint32_t idx = static_cast<uint32_t>(stampIndex);
-    if (__atomic_load_n(&_hasWrittenStamp[idx], __ATOMIC_ACQUIRE) == 0) {
+    const uint64_t written = __atomic_load_n(&_lastWrittenStamp[idx], __ATOMIC_ACQUIRE);
+    if (!(written & kWritten)) {
         return false;
     }
-    *outValue = __atomic_load_n(&_lastWrittenStamp[idx], __ATOMIC_ACQUIRE);
+    *outValue = static_cast<uint32_t>(written);
     return true;
 }
 
@@ -72,17 +73,26 @@ void NVEventMachine::ForcedHistory::discardOlder() {
     }
 }
 
-void NVEventMachine::ForcedHistory::expire(uint32_t current) {
+bool NVEventMachine::ForcedHistory::expire(uint32_t current) {
+    bool active = false;
     for (auto *block = this; block; block = block->older) {
         for (auto &range : block->ranges) {
             if (range.low != range.high && current - range.high >= (1U << 29)) {
                 range = ForcedInterval {};
             }
+            active |= range.low != range.high;
         }
         if (block->older && current - block->older->ranges[0].high >= (1U << 29)) {
             block->discardOlder();
             break;
         }
+    }
+    return active;
+}
+
+void NVEventMachine::expireForcedLocked(uint32_t index, uint32_t current) const {
+    if (!_forced[index].expire(current)) {
+        __atomic_fetch_and(&_forcedSlotMask[index >> 6], ~(1ULL << (index & 63U)), __ATOMIC_RELEASE);
     }
 }
 
@@ -145,12 +155,16 @@ bool NVEventMachine::isEventHardwareComplete(const IOAccelEvent *event) const {
         }
         const uint32_t target = static_cast<uint32_t>(pair >> 32);
         const auto *slot = reinterpret_cast<volatile uint32_t *>(base + offset);
-        NVScopedLock guard(_forceLock);
+        // Read the stamp before its bit. A forced advance publishes the bit first.
         const uint32_t current = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
         if (static_cast<int32_t>(target - current) > 0) {
             return false;
         }
-        _forced[index].expire(current);
+        if (!(__atomic_load_n(&_forcedSlotMask[index >> 6], __ATOMIC_ACQUIRE) & (1ULL << (index & 63U)))) {
+            continue;
+        }
+        NVScopedLock guard(_forceLock);
+        expireForcedLocked(index, __atomic_load_n(slot, __ATOMIC_ACQUIRE));
         if (_forced[index].contains(target)) {
             return false;
         }
@@ -168,29 +182,30 @@ bool NVEventMachine::advanceStampSlotToAtLeast(int stampIndex, uint32_t targetSt
         return false;
     }
     auto *slot = reinterpret_cast<volatile uint32_t *>(base + off);
+    const uint32_t idx = static_cast<uint32_t>(stampIndex);
     bool notify = false;
+    uint32_t cur;
     {
         NVScopedLock guard(_forceLock);
-        uint32_t cur = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+        cur = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
         while (static_cast<int32_t>(targetStamp - cur) > 0) {
             if (!resetRecorded && !notify) {
                 _accel->recordChannelReset(stampIndex);
                 notify = true;
             }
-            auto *next = _forced[stampIndex].reserve(cur);
-            const auto saved = *next;
-            next->high = targetStamp;
-            if (__atomic_compare_exchange_n(slot, &cur, targetStamp, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {
-                __asm__ __volatile__("sfence" ::: "memory");
+            __atomic_fetch_or(&_forcedSlotMask[idx >> 6], 1ULL << (idx & 63U), __ATOMIC_RELEASE);
+            if (__atomic_compare_exchange_n(slot, &cur, targetStamp, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                // Readers observing the bit must take _forceLock before consulting history.
+                _forced[idx].reserve(cur)->high = targetStamp;
+                cur = targetStamp;
                 break;
             }
-            // Hardware won the race. Exclude everything it actually completed.
-            *next = saved;
+            // Hardware won the race. Never mark its completed stamps as forced.
+            expireForcedLocked(idx, cur);
         }
     }
-    const uint32_t idx = static_cast<uint32_t>(stampIndex);
     if ((__atomic_load_n(&_waiterMask[idx >> 6], __ATOMIC_ACQUIRE) & (1ULL << (idx & 63U))) != 0ULL) {
-        signalStamp(stampIndex, targetStamp);
+        signalStamp(stampIndex, cur);
     }
     return notify;
 }
@@ -216,7 +231,7 @@ void NVEventMachine::signalWaitingStamps() {
         return;
     }
     auto *base = static_cast<volatile uint8_t *>(_accel->getStampCpuPtr());
-    for (uint32_t word = 0; word < 2U; ++word) {
+    for (uint32_t word = 0; word < kMaxTrackedStamps / 64; ++word) {
         uint64_t mask = __atomic_load_n(&_waiterMask[word], __ATOMIC_ACQUIRE);
         while (mask != 0ULL) {
             const uint32_t bit = static_cast<uint32_t>(__builtin_ctzll(mask));
@@ -237,13 +252,13 @@ void NVEventMachine::signalWaitingStamps() {
 }
 
 IOAccelChannel2 *NVEventMachine::eventTimeout(int stampIndex) {
-    NVGFX_LOG("NVEventMachine: stamp %d timed out; scheduling channel restart", stampIndex);
+    NVGFX_LOG("NVEventMachine: stamp %d timed out", stampIndex);
     if (_accel == nullptr) {
         return nullptr;
     }
     uint32_t lastWritten = 0;
     if (NVChannel *ch = _accel->lookupChannelForStamp(stampIndex)) {
-        ch->restart();
+        ch->recoverIfFaulted(true);
         ch->release();
     } else if (getLastWrittenStamp(stampIndex, &lastWritten)) {
         if (advanceStampSlotToAtLeast(stampIndex, lastWritten)) {
@@ -272,7 +287,7 @@ void NVEventMachine::onHardwareInterrupt(uint32_t engineMask) {
 }
 
 void NVEventMachine::writeStamp(int stampIndex, vendevtCommandRec *cmdRec, unsigned int value) {
-    // Record target stamp for GPU host semaphore release; never fake CPU completion.
+    // Publish validity and the target together, including a wrapped target of zero.
     if (stampIndex >= 0 && static_cast<uint32_t>(stampIndex) < kMaxTrackedStamps) {
         const uint32_t idx = static_cast<uint32_t>(stampIndex);
         // Retire old intervals even if the slot goes a full wrap without a display query.
@@ -282,19 +297,14 @@ void NVEventMachine::writeStamp(int stampIndex, vendevtCommandRec *cmdRec, unsig
             if (base && offset != UINT32_MAX) {
                 NVScopedLock guard(_forceLock);
                 const auto *slot = reinterpret_cast<volatile uint32_t *>(base + offset);
-                _forced[idx].expire(__atomic_load_n(slot, __ATOMIC_ACQUIRE));
+                expireForcedLocked(idx, __atomic_load_n(slot, __ATOMIC_ACQUIRE));
             }
         }
-        if (__atomic_load_n(&_hasWrittenStamp[idx], __ATOMIC_ACQUIRE) == 0) {
-            __atomic_store_n(&_lastWrittenStamp[idx], value, __ATOMIC_RELEASE);
-            __atomic_store_n(&_hasWrittenStamp[idx], 1U, __ATOMIC_RELEASE);
-        } else {
-            uint32_t cur = __atomic_load_n(&_lastWrittenStamp[idx], __ATOMIC_ACQUIRE);
-            while (static_cast<int32_t>(value - cur) > 0) {
-                if (__atomic_compare_exchange_n(
-                        &_lastWrittenStamp[idx], &cur, value, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {
-                    break;
-                }
+        uint64_t cur = __atomic_load_n(&_lastWrittenStamp[idx], __ATOMIC_ACQUIRE);
+        while (!(cur & kWritten) || static_cast<int32_t>(value - static_cast<uint32_t>(cur)) > 0) {
+            if (__atomic_compare_exchange_n(
+                    &_lastWrittenStamp[idx], &cur, kWritten | value, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                break;
             }
         }
     }
@@ -310,14 +320,27 @@ void NVEventMachine::prepareBarrier(vendevtBarrierRec *barrierRec) {
     }
 }
 
-bool NVEventMachine::completeBarrier(vendevtBarrierRec *barrierRec) { return (barrierRec != nullptr); }
+bool NVEventMachine::completeBarrier(vendevtBarrierRec *barrierRec) {
+    return barrierRec && barrierRec->count <= kIOAccelEventMaxEntries;
+}
 
 void NVEventMachine::writeBarrierElement(vendevtBarrierRec *barrierRec, int stampIndex, unsigned int value) {
-    if (barrierRec == nullptr || barrierRec->count >= 8U) {
+    if (!barrierRec || barrierRec->count > kIOAccelEventMaxEntries) {
         return;
     }
-    const uint32_t idx = barrierRec->count;
-    barrierRec->entries[idx].stampIndex = stampIndex;
-    barrierRec->entries[idx].value = value;
-    barrierRec->count = idx + 1U;
+    for (uint32_t i = 0; i < barrierRec->count; ++i) {
+        auto &entry = barrierRec->entries[i];
+        if (entry.stampIndex == stampIndex) {
+            if (static_cast<int32_t>(value - entry.value) > 0) {
+                entry.value = value;
+            }
+            return;
+        }
+    }
+    if (static_cast<uint32_t>(stampIndex) >= kMaxTrackedStamps || barrierRec->count == kIOAccelEventMaxEntries) {
+        // writeEventBarrierCommand returns void. Preserve failure until validBarrier rejects the submit.
+        barrierRec->count = UINT32_MAX;
+        return;
+    }
+    barrierRec->entries[barrierRec->count++] = vendevtBarrierEntry {stampIndex, value};
 }

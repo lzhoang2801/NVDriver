@@ -951,8 +951,7 @@ static bool mergeScratchStores(nir_intrinsic_instr *left, nir_intrinsic_instr *r
     return true;
 }
 
-// Lower bounded dynamic per-thread scratch in compute shaders with zero shared memory usage
-// into bank-conflict-free stride-32 warp-interleaved SMEM; fail-closed to SLM otherwise.
+// Warp-interleaved scratch can use shared memory only when the shader leaves it unused.
 bool nvair_opt_lower_scratch_to_smem(nir_shader *nir,
                                      const struct nv_device_info &dev,
                                      const NVAirReflection &refl,

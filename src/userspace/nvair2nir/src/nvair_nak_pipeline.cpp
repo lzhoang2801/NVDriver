@@ -2004,7 +2004,7 @@ NVAirStatus nvair_fill_qmd(const NVAirCompiler *compiler,
                            const NVAirQmdDesc *desc,
                            void *qmd_out,
                            size_t qmd_size) {
-    if (!compiler || !result || !desc || !qmd_out) {
+    if (!compiler || !result || !desc || !qmd_out || reinterpret_cast<uintptr_t>(qmd_out) % alignof(uint32_t)) {
         return NVAIR_ERR_INVALID_ARG;
     }
     if (result->stage != NVAIR_STAGE_COMPUTE) {

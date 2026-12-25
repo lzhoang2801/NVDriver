@@ -154,6 +154,8 @@ struct NVMTLComputeHazardState {
     bool hasDispatched = false;
     bool anyUnknownWrite = false;
     bool wroteAnyTex = false;
+    bool pendingTextureInvalidation = false;
+    bool pendingConstantInvalidation = false;
     bool dirtyConstUnknown = false;
     bool needsVisibility = false;
 #ifdef DEBUG
@@ -164,7 +166,14 @@ struct NVMTLComputeHazardState {
     uint32_t constantInvalidations = 0;
 #endif
 
-    void resetAfterBarrier(bool invalidatedConst) {
+    bool needsIndirectBarrier() const { return pendingTextureInvalidation || pendingConstantInvalidation; }
+
+    void resetAfterBarrier(bool invalidatedConst, bool invalidatedTex) {
+        // A later texture view may alias a buffer written before a data-only flush.
+        pendingTextureInvalidation =
+            !invalidatedTex &&
+            (pendingTextureInvalidation || !writtenBufRanges.empty() || wroteAnyTex || anyUnknownWrite);
+        pendingConstantInvalidation = !invalidatedConst && (dirtyConstUnknown || !dirtyConstBufRanges.empty());
         writtenBufRanges.clear();
         readBufRanges.clear();
         writtenTexRanges.clear();
@@ -179,7 +188,7 @@ struct NVMTLComputeHazardState {
         }
     }
 
-    void resetAll() { resetAfterBarrier(true); }
+    void resetAll() { resetAfterBarrier(true, true); }
 };
 
 struct NVMTLShaderCodeSlice {
@@ -205,6 +214,14 @@ struct NVMTLRenderTemplateRecord {
     uint64_t gpuVa;
     uint32_t slmBytesPerLane;
     uint32_t crsBytesPerWarp;
+};
+
+struct NVMTLRenderTemplateFrontier {
+    size_t count;
+    uint32_t slmBytesPerLane;
+    uint32_t crsBytesPerWarp;
+    NSArray<NVMTLBuffer *> *templates;
+    NSArray<NVMTLBuffer *> *shaders;
 };
 
 struct NVMTLRenderTemplateSnapshot {
@@ -238,8 +255,8 @@ struct NVMTLFenceOrder {
 @property(nonatomic, readonly) uint64_t channelResetGeneration;
 @property(nonatomic, readonly) uint64_t liveChannelResetGeneration;
 @property(nonatomic, readonly) uint64_t bar1WcRingCap;
-- (BOOL)reserveBar1Bytes:(uint64_t)bytes;
-- (void)releaseBar1Bytes:(uint64_t)bytes;
+- (BOOL)reserveBar1Bytes:(uint64_t)bytes managed:(BOOL)managed;
+- (void)releaseBar1Bytes:(uint64_t)bytes managed:(BOOL)managed;
 @property(nonatomic, readonly) BOOL compressionSupported;
 @property(nonatomic, readonly) uint32_t linearClampTscSlot;
 
@@ -282,6 +299,7 @@ struct NVMTLFenceOrder {
 - (uint64_t)publishComputeTemplate:(const NVAirIcbComputeTemplate *)data shader:(const NVAirShaderResult *)shader;
 - (void)trackComputeTemplates:(NVMTLCommandBuffer *)commandBuffer;
 - (nullable NVMTLBuffer *)publishRenderTemplate:(NVMTLRenderTemplateRecord)record NS_RETURNS_RETAINED;
+- (NVMTLRenderTemplateFrontier)renderTemplateFrontier;
 - (NVMTLRenderTemplateSnapshot)renderTemplateSnapshot;
 
 - (nullable NVMTLBuffer *)acquireTransientSlabMinBytes:(size_t)minBytes NS_RETURNS_RETAINED;
@@ -433,7 +451,10 @@ struct NVMTLFenceOrder {
 @property(nonatomic, readonly, nullable) const NVSharedStatusPage *statusPagePtr;
 
 - (nullable instancetype)initStatusPageWithDevice:(NVMTLDevice *)device;
-- (nullable instancetype)initBar1VramWithDevice:(NVMTLDevice *)device length:(NSUInteger)length;
+- (nullable instancetype)initBar1VramWithDevice:(NVMTLDevice *)device
+                                         length:(NSUInteger)length
+                                        options:(MTLResourceOptions)options
+                                          bytes:(nullable const void *)bytes;
 - (nullable instancetype)initWithDevice:(NVMTLDevice *)device
                                  length:(NSUInteger)length
                                 options:(MTLResourceOptions)options
@@ -446,7 +467,6 @@ struct NVMTLFenceOrder {
                                offset:(NSUInteger)offset
                                length:(NSUInteger)length
                          isVramBacked:(BOOL)isVramBacked;
-- (void)markDirtyRange:(NSRange)range;
 - (nullable id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
                                              offset:(NSUInteger)offset
                                         bytesPerRow:(NSUInteger)bytesPerRow;
@@ -874,6 +894,7 @@ static inline bool functionTableRangeFits(NSRange range, NSUInteger count) {
 @end
 
 struct NVMTLStageHwCbufs {
+    uint32_t readOnlyBuffers;
     uint8_t num_cbufs;
     uint8_t slots[NV_MAX_HW_CBUFS];
     uint32_t max_bytes[NV_MAX_HW_CBUFS];
@@ -1071,7 +1092,7 @@ template <class T> static bool appendCommandRecord(std::vector<T> &records, T va
 - (void)trackRawResource:(nullable id)resource access:(uint32_t)access;
 - (void)trackHeap:(nullable id<MTLHeap>)heap access:(uint32_t)access;
 - (void)markNeedsSysmemWrite;
-- (void)markUsedNonCopyEngine;
+- (void)markUsedComputeEngine;
 - (void)markUsedGraphicsEngine;
 - (void)recordRenderTemplateDemand:(NVAirIcbRenderPrepParams *)params;
 - (NVMTLComputeHazardState *)computeHazardState;
@@ -1150,7 +1171,10 @@ template <class T> static bool appendCommandRecord(std::vector<T> &records, T va
 - (BOOL)serializeToURL:(NSURL *)url error:(NSError *_Nullable *_Nullable)error;
 - (BOOL)serializeToURL:(NSURL *)url options:(NSUInteger)options error:(NSError *_Nullable *_Nullable)error;
 - (NSArray<NSString *> *)keys;
+- (BOOL)addLibraryWithDescriptor:(MTLStitchedLibraryDescriptor *)descriptor error:(NSError *_Nullable *_Nullable)error;
 - (NSArray<NSString *> *)archiveFunctionIds;
+- (nullable dispatch_data_t)linkedFunctionForRecord:(NSData *)record payloadSize:(NSUInteger)size;
+- (void)storeLinkedFunctionRecord:(NSData *)record;
 - (NSString *)formattedDescription:(NSUInteger)indent;
 - (NVAirShaderResult *_Nullable)copyResultForKey:(const uint8_t[kNVMTLCacheKeyBytes])key;
 - (NVAirShaderResult *_Nullable)copyResultForName:(NSString *)name maxThreads:(uint16_t *)maxThreads;
@@ -1180,7 +1204,6 @@ template <class T> static bool appendCommandRecord(std::vector<T> &records, T va
 - (BOOL)addFunctionWithDescriptor:(MTLFunctionDescriptor *)descriptor
                           library:(id<MTLLibrary>)library
                             error:(NSError *_Nullable *_Nullable)error;
-- (BOOL)addLibraryWithDescriptor:(id)descriptor error:(NSError *_Nullable *_Nullable)error;
 @end
 
 @interface NVMTLPipelineLibrary : NSObject

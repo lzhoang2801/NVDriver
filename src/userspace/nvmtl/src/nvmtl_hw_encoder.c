@@ -95,7 +95,6 @@ enum {
     NVMTL_SUBTILE_TRIANGLE_FRACTION = 22,
     NVMTL_SUBTILE_QUAD_FRACTION = 32,
     NVMTL_SUBTILE_PERF_KNOB_B = 32,
-    NVMTL_QMD_ALIGNMENT = 256,
     NVMTL_SAMPLE_CENTER = 0x88,
 };
 
@@ -2755,7 +2754,10 @@ bool nvmtl_emit_draw_mesh_indirect(const NVMTLDeviceInfo *dev,
 }
 
 bool nvmtl_emit_compute_dispatch(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, uint64_t qmd_gpu_va) {
-    if (!dev || !pb || qmd_gpu_va == 0u || (qmd_gpu_va & (NVMTL_QMD_ALIGNMENT - 1u)) != 0u) {
+    if (!dev || !pb)
+        return false;
+    const size_t bytes = dev->cls_compute >= BLACKWELL_COMPUTE_A ? NVAIR_MAX_QMD_SIZE : NVMTL_QMD_ALIGNMENT;
+    if (!nvmtl_qmd_range_valid(qmd_gpu_va, bytes)) {
         return false;
     }
 
@@ -2765,7 +2767,7 @@ bool nvmtl_emit_compute_dispatch(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, u
     }
 
     P_MTHD(&p, NVA0C0, SEND_PCAS_A);
-    P_NVA0C0_SEND_PCAS_A(&p, (uint32_t)(qmd_gpu_va >> 8));
+    P_NVA0C0_SEND_PCAS_A(&p, (uint32_t)(qmd_gpu_va / NVMTL_QMD_ALIGNMENT));
 
     if (dev->cls_compute <= TURING_COMPUTE_A) {
         P_IMMD(&p,

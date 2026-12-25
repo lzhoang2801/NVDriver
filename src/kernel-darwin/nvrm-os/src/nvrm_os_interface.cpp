@@ -86,20 +86,53 @@ struct os_wait_queue {
     int32_t waiters;
 };
 
+struct nv_nano_timer {
+    nv_state_t *nv;
+    void *pTmrEvent;
+    thread_call_t call;
+    IOLock *lock;
+    uintptr_t generation;
+    SInt32 refs;
+};
+
 static constexpr uint32_t kWorkQueueCapacity = 256U;
 
 struct os_work_queue {
     IOSimpleLock *lock;
     thread_call_t drainCall;
     void *ring[kWorkQueueCapacity];
+    uint32_t activeTimers;
     uint32_t head;
     uint32_t tail;
     uint32_t count;
     bool draining;
-    volatile SInt32 flushing;
+    SInt32 flushing;
+    bool closing;
 };
 
 static inline bool nvrmCanSleep() { return (!ml_at_interrupt_context() && ml_get_interrupts_enabled()); }
+
+static void nvrmNanoTimerTrampoline(thread_call_param_t p0, thread_call_param_t p1) {
+    auto *timer = static_cast<nv_nano_timer *>(p0);
+    NVScopedLock guard(timer->lock);
+    if (timer->generation == reinterpret_cast<uintptr_t>(p1) && timer->nv->queue) {
+        auto *queue = timer->nv->queue;
+        // RM reads adapter state before enqueueing. Keep it alive across that gap.
+        auto state = IOSimpleLockLockDisableInterrupt(queue->lock);
+        const bool admitted = !queue->closing;
+        if (admitted)
+            ++queue->activeTimers;
+        IOSimpleLockUnlockEnableInterrupt(queue->lock, state);
+        if (admitted) {
+            rm_run_nano_timer_callback(nullptr, timer->nv, timer->pTmrEvent);
+            state = IOSimpleLockLockDisableInterrupt(queue->lock);
+            --queue->activeTimers;
+            IOSimpleLockUnlockEnableInterrupt(queue->lock, state);
+        }
+    }
+    if (--timer->refs == 1)
+        IOLockWakeup(timer->lock, &timer->refs, true);
+}
 
 static void nvrmWorkQueueDrain(thread_call_param_t p0, thread_call_param_t p1) {
     (void)p1;
@@ -109,11 +142,10 @@ static void nvrmWorkQueueDrain(thread_call_param_t p0, thread_call_param_t p1) {
     }
 
     for (;;) {
-        void *rmData = nullptr;
+        void *data;
         const IOInterruptState state = IOSimpleLockLockDisableInterrupt(queue->lock);
         if (queue->count > 0) {
-            rmData = queue->ring[queue->head];
-            queue->ring[queue->head] = nullptr;
+            data = queue->ring[queue->head];
             queue->head = (queue->head + 1U) % kWorkQueueCapacity;
             queue->count--;
         } else {
@@ -123,9 +155,7 @@ static void nvrmWorkQueueDrain(thread_call_param_t p0, thread_call_param_t p1) {
         }
         IOSimpleLockUnlockEnableInterrupt(queue->lock, state);
 
-        if (rmData != nullptr) {
-            rm_execute_work_item(nullptr, rmData);
-        }
+        rm_execute_work_item(nullptr, data);
     }
 }
 
@@ -151,11 +181,20 @@ os_work_queue *allocWorkQueue() {
     return q;
 }
 
-void freeWorkQueue(os_work_queue *queue) {
+void closeWorkQueue(os_work_queue *queue) {
     if (queue == nullptr) {
         return;
     }
+    const IOInterruptState state = IOSimpleLockLockDisableInterrupt(queue->lock);
+    queue->closing = true;
+    IOSimpleLockUnlockEnableInterrupt(queue->lock, state);
     os_flush_work_queue(queue, NV_TRUE);
+}
+
+void freeWorkQueue(os_work_queue *queue) {
+    if (!queue) {
+        return;
+    }
     if (queue->drainCall != nullptr) {
         thread_call_cancel(queue->drainCall);
         thread_call_free(queue->drainCall);
@@ -203,11 +242,7 @@ void NV_API_CALL os_free_mem(void *address) {
     }
     auto *hdr = static_cast<NVRMAllocHeader *>(address) - 1;
     if (hdr->magic != kNVRMAllocMagic) {
-#ifdef DEBUG
-        NVRM_LOG("os_free_mem: corrupted magic at %p", address);
-#else
         NVRM_LOG("os_free_mem: corrupted magic");
-#endif
         return;
     }
     const uint64_t total = hdr->totalSize;
@@ -568,7 +603,7 @@ NV_STATUS NV_API_CALL os_cond_acquire_semaphore(void *pSema) {
     if (sem == nullptr || sem->lock == nullptr) {
         return NV_ERR_INVALID_ARGUMENT;
     }
-    // Called from primary hard ISR (GPU lock trylock); must not take a sleeping mutex.
+    // The primary ISR cannot take a sleeping mutex.
     NV_STATUS st = NV_ERR_TIMEOUT_RETRY;
     const IOInterruptState state = IOSimpleLockLockDisableInterrupt(sem->lock);
     if (sem->count > 0) {
@@ -731,13 +766,79 @@ void NV_API_CALL os_wake_up(os_wait_queue *wq) {
     }
 }
 
+void NV_API_CALL nv_create_nano_timer(nv_state_t *nv, void *pTmrEvent, nv_nano_timer_t **ppTimer) {
+    if (ppTimer == nullptr) {
+        return;
+    }
+    auto *timer = static_cast<nv_nano_timer_t *>(IOMalloc(sizeof(nv_nano_timer_t)));
+    if (timer == nullptr) {
+        *ppTimer = nullptr;
+        return;
+    }
+    timer->nv = nv;
+    timer->pTmrEvent = pTmrEvent;
+    timer->refs = 1;
+    timer->generation = 0;
+    timer->lock = IOLockAlloc();
+    timer->call = timer->lock ? thread_call_allocate(nvrmNanoTimerTrampoline, timer) : nullptr;
+    if (timer->call == nullptr) {
+        if (timer->lock) {
+            IOLockFree(timer->lock);
+        }
+        IOFree(timer, sizeof(nv_nano_timer_t));
+        *ppTimer = nullptr;
+        return;
+    }
+    *ppTimer = timer;
+}
+
+void NV_API_CALL nv_start_nano_timer(nv_state_t *nv, nv_nano_timer_t *timer, NvU64 timens) {
+    (void)nv;
+    if (timer == nullptr || timer->call == nullptr) {
+        return;
+    }
+    uint64_t now = 0;
+    uint64_t deltaAbs = 0;
+    clock_get_uptime(&now);
+    nanoseconds_to_absolutetime(timens, &deltaAbs);
+    NVScopedLock guard(timer->lock);
+    // A replacement inherits the pending call's reference. A dispatched call releases its own.
+    auto generation = reinterpret_cast<thread_call_param_t>(++timer->generation);
+    if (!thread_call_enter1_delayed(timer->call, generation, now + deltaAbs)) {
+        ++timer->refs;
+    }
+}
+
+void NV_API_CALL nv_cancel_nano_timer(nv_state_t *nv, nv_nano_timer_t *timer) {
+    (void)nv;
+    if (timer) {
+        NVScopedLock guard(timer->lock);
+        ++timer->generation;
+        if (thread_call_cancel(timer->call))
+            --timer->refs;
+        // A dequeued thread call may still be waiting to acquire the timer lock.
+        while (timer->refs > 1)
+            IOLockSleep(timer->lock, &timer->refs, THREAD_UNINT);
+    }
+}
+
+void NV_API_CALL nv_destroy_nano_timer(nv_state_t *nv, nv_nano_timer_t *timer) {
+    if (timer == nullptr) {
+        return;
+    }
+    nv_cancel_nano_timer(nv, timer);
+    thread_call_free(timer->call);
+    IOLockFree(timer->lock);
+    IOFree(timer, sizeof(*timer));
+}
+
 NV_STATUS NV_API_CALL os_queue_work_item(struct os_work_queue *queue, void *pData) {
-    if (queue == nullptr || queue->lock == nullptr || queue->drainCall == nullptr) {
+    if (!pData || queue == nullptr || queue->lock == nullptr || queue->drainCall == nullptr) {
         return NV_ERR_INVALID_ARGUMENT;
     }
     bool needKick = false;
     const IOInterruptState state = IOSimpleLockLockDisableInterrupt(queue->lock);
-    if (queue->count >= kWorkQueueCapacity) {
+    if (queue->closing || queue->count >= kWorkQueueCapacity) {
         IOSimpleLockUnlockEnableInterrupt(queue->lock, state);
         return NV_ERR_INSUFFICIENT_RESOURCES;
     }
@@ -757,27 +858,33 @@ NV_STATUS NV_API_CALL os_queue_work_item(struct os_work_queue *queue, void *pDat
 }
 
 NV_STATUS NV_API_CALL os_flush_work_queue(struct os_work_queue *queue, NvBool is_unload) {
-    (void)is_unload;
     if (queue == nullptr || queue->lock == nullptr) {
         return NV_OK;
     }
-    OSCompareAndSwap(0, 1, &queue->flushing);
+    __atomic_add_fetch(&queue->flushing, 1, __ATOMIC_ACQ_REL);
     uint32_t waitedMs = 0;
-    while (waitedMs < 5000U) {
+    for (;;) {
         const IOInterruptState state = IOSimpleLockLockDisableInterrupt(queue->lock);
-        const bool busy = (queue->count > 0 || queue->draining);
+        const bool busy = queue->count || queue->draining || queue->activeTimers;
+        const bool closing = queue->closing;
         IOSimpleLockUnlockEnableInterrupt(queue->lock, state);
         if (!busy) {
             break;
+        }
+        if (++waitedMs == 5000U) {
+            NVRM_LOG("RM work queue still active after five seconds");
+            if (!closing && (!is_unload || !nvrmCanSleep())) {
+                __atomic_sub_fetch(&queue->flushing, 1, __ATOMIC_ACQ_REL);
+                return NV_ERR_TIMEOUT_RETRY;
+            }
         }
         if (!nvrmCanSleep()) {
             IODelay(1000);
         } else {
             IOSleep(1);
         }
-        waitedMs++;
     }
-    OSCompareAndSwap(1, 0, &queue->flushing);
+    __atomic_sub_fetch(&queue->flushing, 1, __ATOMIC_ACQ_REL);
     return NV_OK;
 }
 
@@ -785,7 +892,7 @@ NvBool NV_API_CALL os_is_queue_flush_ongoing(struct os_work_queue *queue) {
     if (queue == nullptr) {
         return NV_FALSE;
     }
-    return (queue->flushing != 0) ? NV_TRUE : NV_FALSE;
+    return __atomic_load_n(&queue->flushing, __ATOMIC_ACQUIRE) ? NV_TRUE : NV_FALSE;
 }
 
 void *NV_API_CALL os_pci_init_handle(NvU32 domain, NvU8 bus, NvU8 slot, NvU8 function, NvU16 *vendor, NvU16 *device) {
@@ -1098,27 +1205,14 @@ NV_STATUS NV_API_CALL os_registry_init(void) {
     }
     return NV_OK;
 }
-static volatile SInt32 gConsoleDisableDepth = 0;
-
 void NV_API_CALL os_disable_console_access(void) {
-    if (OSIncrementAtomic(&gConsoleDisableDepth) == 0) {
-        if (IOPlatformExpert *platform = IOService::getPlatform()) {
-            (void)platform->setConsoleInfo(nullptr, kPEDisableScreen);
-        }
+    if (NVRMOpenRegistry::disableBootConsoleForRm()) {
         os_flush_cpu_write_combine_buffer();
         IODelay(100);
     }
 }
 
-void NV_API_CALL os_enable_console_access(void) {
-    if (OSDecrementAtomic(&gConsoleDisableDepth) == 1) {
-        if (!NVRMOpenRegistry::isBootConsoleHandedOff()) {
-            if (IOPlatformExpert *platform = IOService::getPlatform()) {
-                (void)platform->setConsoleInfo(nullptr, kPEEnableScreen);
-            }
-        }
-    }
-}
+void NV_API_CALL os_enable_console_access(void) { NVRMOpenRegistry::enableBootConsoleForRm(); }
 NvBool NV_API_CALL os_is_bif_reset_supported(void *handle) {
     (void)handle;
     return NV_FALSE;

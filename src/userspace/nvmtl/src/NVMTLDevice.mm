@@ -5,7 +5,7 @@
 // Copyright © 2026 lzhoang2801. All rights reserved.
 //
 
-#import "nvmtl_internal.hpp"
+#import "NVMTLReflection.hpp"
 #import <IOKit/IOKitKeys.h>
 #import <objc/message.h>
 
@@ -297,6 +297,11 @@ struct NVMTLShaderUpload {
     bool done = false;
 };
 
+@protocol NVMTLDynamicLibraryDescriptorSPI <NSObject>
+@property(nonatomic, readonly) id<MTLLibrary> library;
+@property(nonatomic, readonly) NSURL *url;
+@end
+
 @implementation NVMTLDevice {
     NVMTLDeviceInfo _hwInfo;
     NVAirCompiler *_airCompiler;
@@ -310,6 +315,7 @@ struct NVMTLShaderUpload {
     bool _staticBar1;
     uint64_t _bar1WcRingCap;
     std::atomic<uint64_t> _internalBar1Bytes;
+    std::atomic<uint64_t> _managedBar1Bytes;
     BOOL _compressionSupported;
     std::atomic<bool> _descPoolReady;
     io_service_t _acceleratorPort;
@@ -422,6 +428,7 @@ struct NVMTLShaderUpload {
     }
     _bar1WcRingCap = readIORegU64(_acceleratorPort, CFSTR("NVBar1WcRingCap"), 0u);
     _internalBar1Bytes.store(0u, std::memory_order_relaxed);
+    _managedBar1Bytes.store(0u, std::memory_order_relaxed);
     _compressionSupported = readIORegBool(_acceleratorPort, CFSTR("NVCompressionSupported"), NO);
 
     if (!sm ||
@@ -464,8 +471,7 @@ struct NVMTLShaderUpload {
 
     const NVMTLDynamicABI *abi = nvmtl_get_abi();
     if (abi->ivarSegmentByteThreshold >= 0) {
-        // MTLIOAccelDevice::lazyInitialize zeroes _segmentByteThreshold; set a real working-set
-        // budget so IOAccelResourceListAddResource never underflows remainingBytes.
+        // lazyInitialize clears the budget, which would underflow remainingBytes on the first resource.
         uint64_t threshold = vramBytes;
         constexpr uint64_t kMinSegmentThreshold = 1024ull * 1024ull * 1024ull;
         if (threshold < kMinSegmentThreshold) {
@@ -699,7 +705,10 @@ struct NVMTLShaderUpload {
     }
 
     // The table is read by every shader queue. Charge it to the same bounded aperture as transient uploads.
-    NVMTLBuffer *buffer = [[NVMTLBuffer alloc] initBar1VramWithDevice:self length:kDescPoolBytes];
+    NVMTLBuffer *buffer = [[NVMTLBuffer alloc] initBar1VramWithDevice:self
+                                                               length:kDescPoolBytes
+                                                              options:MTLResourceStorageModePrivate
+                                                                bytes:nullptr];
     if (!buffer) {
         buffer = [[NVMTLBuffer alloc] initWithDevice:self
                                               length:kDescPoolBytes
@@ -824,9 +833,11 @@ struct NVMTLShaderUpload {
 - (BOOL)compressionSupported {
     return _compressionSupported;
 }
-- (BOOL)reserveBar1Bytes:(uint64_t)bytes {
-    auto &counter = _internalBar1Bytes;
-    const uint64_t limit = std::min<uint64_t>(_bar1WcRingCap / 8u, kTransientPoolMaxBytes);
+- (BOOL)reserveBar1Bytes:(uint64_t)bytes managed:(BOOL)managed {
+    // Managed buffers cannot spend the credits reserved for descriptors and command rings.
+    auto &counter = managed ? _managedBar1Bytes : _internalBar1Bytes;
+    const uint64_t internalLimit = std::min<uint64_t>(_bar1WcRingCap / 8u, kTransientPoolMaxBytes);
+    const uint64_t limit = managed ? internalLimit / 4u : internalLimit;
     uint64_t used = counter.load(std::memory_order_relaxed);
     while (used <= limit && bytes <= limit - used) {
         if (counter.compare_exchange_weak(used, used + bytes, std::memory_order_relaxed)) {
@@ -836,8 +847,8 @@ struct NVMTLShaderUpload {
     return false;
 }
 
-- (void)releaseBar1Bytes:(uint64_t)bytes {
-    _internalBar1Bytes.fetch_sub(bytes, std::memory_order_relaxed);
+- (void)releaseBar1Bytes:(uint64_t)bytes managed:(BOOL)managed {
+    (managed ? _managedBar1Bytes : _internalBar1Bytes).fetch_sub(bytes, std::memory_order_relaxed);
 }
 
 - (uint32_t)linearClampTscSlot {
@@ -1641,7 +1652,10 @@ static bool copySurfaceRows(IOSurfaceRef surface,
         size_t slabBytes = alignUp(size > kPersistentSlabBytes ? size : kPersistentSlabBytes, kPersistentSlabAlignment);
         NVMTLBuffer *slab = nil;
         if (_staticBar1) {
-            slab = [[NVMTLBuffer alloc] initBar1VramWithDevice:self length:slabBytes];
+            slab = [[NVMTLBuffer alloc] initBar1VramWithDevice:self
+                                                        length:slabBytes
+                                                       options:MTLResourceStorageModePrivate
+                                                         bytes:nullptr];
         }
         if (!slab) {
             slab = [[NVMTLBuffer alloc]
@@ -1715,6 +1729,12 @@ static bool copySurfaceRows(IOSurfaceRef surface,
             record.gpuVa - base <= size - NV_ICB_RENDER_TMPL_BYTES) {
             if (_renderTemplates.size() == _renderTemplates.max_size())
                 return nil;
+            // Each published prefix carries the scratch requirements of every address it admits.
+            if (!_renderTemplates.empty()) {
+                const auto &prev = _renderTemplates.back();
+                record.slmBytesPerLane = std::max(record.slmBytesPerLane, prev.slmBytesPerLane);
+                record.crsBytesPerWarp = std::max(record.crsBytesPerWarp, prev.crsBytesPerWarp);
+            }
             try {
                 _renderTemplates.push_back(record);
             } catch (const std::bad_alloc &) {
@@ -1726,50 +1746,71 @@ static bool copySurfaceRows(IOSurfaceRef surface,
     return nil;
 }
 
+- (NVMTLRenderTemplateFrontier)renderTemplateFrontier {
+    std::lock_guard<std::mutex> lock(_poolLock);
+    const auto peak = _renderTemplates.empty() ? NVMTLRenderTemplateRecord {} : _renderTemplates.back();
+    return {_renderTemplates.size(),
+            peak.slmBytesPerLane,
+            peak.crsBytesPerWarp,
+            [_persistentSlabs copy],
+            [_shaderSlabs copy]};
+}
+
 - (NVMTLRenderTemplateSnapshot)renderTemplateSnapshot {
     std::lock_guard<std::mutex> lock(_poolLock);
     return {_renderTemplates, [_persistentSlabs copy], [_shaderSlabs copy]};
 }
 
+- (nullable NVMTLBuffer *)takeTransientSlab:(size_t)wantBytes allowShared:(BOOL)allowShared NS_RETURNS_RETAINED {
+    std::lock_guard<std::mutex> lock(_transientPoolLock);
+    NSUInteger bestIdx = NSNotFound;
+    NSUInteger bestCap = NSUIntegerMax;
+    bool bestLocal = false;
+    for (NSUInteger i = _freeTransientSlabs.count; i > 0u; --i) {
+        NVMTLBuffer *candidate = _freeTransientSlabs[i - 1u];
+        const NSUInteger cap = candidate.length;
+        const bool local = candidate.isBar1Vram;
+        if (cap < wantBytes || (!local && !allowShared))
+            continue;
+        // Borrow the largest normal growth tier only when a fresh BAR1 allocation failed.
+        if (cap - wantBytes > wantBytes && !(local && allowShared && cap <= kTransientSlabBytes))
+            continue;
+        if (local != bestLocal ? local : cap < bestCap) {
+            bestIdx = i - 1u;
+            bestCap = cap;
+            bestLocal = local;
+            if (local && cap == wantBytes)
+                break;
+        }
+    }
+    if (bestIdx == NSNotFound)
+        return nil;
+    NVMTLBuffer *candidate = _freeTransientSlabs[bestIdx];
+    [_freeTransientSlabs removeObjectAtIndex:bestIdx];
+    auto &used = bestLocal ? _freeBar1TransientBytes : _freeTransientBytes;
+    used -= bestCap;
+    return candidate;
+}
+
 - (nullable NVMTLBuffer *)acquireTransientSlabMinBytes:(size_t)minBytes NS_RETURNS_RETAINED {
-    if (minBytes > SIZE_MAX - 4095u) {
+    if (minBytes > SIZE_MAX - (kNVMTLPageBytes - 1u)) {
         return nil;
     }
     const size_t defaultSlabBytes = _staticBar1 ? kTransientSlabBytes : kTransientBar1SlabBytes;
     const size_t wantBytes = alignUp(std::max(minBytes, defaultSlabBytes), kNVMTLPageBytes);
-    {
-        std::lock_guard<std::mutex> lock(_transientPoolLock);
-        NSUInteger bestIdx = NSNotFound;
-        NSUInteger bestCap = NSUIntegerMax;
-        for (NSUInteger i = _freeTransientSlabs.count; i > 0u; --i) {
-            NVMTLBuffer *candidate = _freeTransientSlabs[i - 1u];
-            NSUInteger cap = [candidate length];
-            if (cap >= wantBytes && cap - wantBytes <= wantBytes && cap < bestCap) {
-                bestIdx = i - 1u;
-                bestCap = cap;
-                if (cap == wantBytes) {
-                    break;
-                }
-            }
-        }
-        if (bestIdx != NSNotFound) {
-            NVMTLBuffer *candidate = _freeTransientSlabs[bestIdx];
-            [_freeTransientSlabs removeObjectAtIndex:bestIdx];
-            if (candidate.isBar1Vram) {
-                _freeBar1TransientBytes =
-                    (_freeBar1TransientBytes >= bestCap) ? (_freeBar1TransientBytes - bestCap) : 0u;
-            } else {
-                _freeTransientBytes = (_freeTransientBytes >= bestCap) ? (_freeTransientBytes - bestCap) : 0u;
-            }
-            return candidate;
-        }
-    }
     if (_bar1WcRingCap > 0u && wantBytes <= kTransientBar1MaxSlabBytes) {
-        NVMTLBuffer *bar1Slab = [[NVMTLBuffer alloc] initBar1VramWithDevice:self length:wantBytes];
+        if (NVMTLBuffer *cached = [self takeTransientSlab:wantBytes allowShared:NO])
+            return cached;
+        NVMTLBuffer *bar1Slab = [[NVMTLBuffer alloc] initBar1VramWithDevice:self
+                                                                     length:wantBytes
+                                                                    options:MTLResourceStorageModePrivate
+                                                                      bytes:nullptr];
         if (bar1Slab) {
             return bar1Slab;
         }
     }
+    if (NVMTLBuffer *cached = [self takeTransientSlab:wantBytes allowShared:YES])
+        return cached;
     NVMTLBuffer *slab =
         [[NVMTLBuffer alloc] initWithDevice:self
                                      length:wantBytes
@@ -1817,8 +1858,8 @@ static bool copySurfaceRows(IOSurfaceRef surface,
         for (NSUInteger i = _freeTransientSlabs.count; i > 0u; --i) {
             NVMTLBuffer *slab = _freeTransientSlabs[i - 1u];
             if (slab.isBar1Vram) {
-                if (kept < kIdleBar1Bytes && slab.length == kTransientBar1SlabBytes) {
-                    kept += kTransientBar1SlabBytes;
+                if (slab.length <= kIdleBar1Bytes - kept) {
+                    kept += slab.length;
                     continue;
                 }
                 if (!evicted) {
@@ -2401,6 +2442,16 @@ static bool copySurfaceRows(IOSurfaceRef surface,
 - (nullable id<MTLBuffer>)newOwnedBufferWithLength:(NSUInteger)length
                                            options:(MTLResourceOptions)options
                                              bytes:(nullable const void *)pointer {
+    const MTLResourceOptions placement = options & (MTLResourceStorageModeMask | MTLResourceCPUCacheModeMask);
+    if (placement == (MTLResourceStorageModeManaged | MTLResourceCPUCacheModeWriteCombined) &&
+        length <= NV_HW_CBUF_MAX_BYTES) {
+        NVMTLBuffer *buffer = [[NVMTLBuffer alloc] initBar1VramWithDevice:self
+                                                                   length:length
+                                                                  options:options
+                                                                    bytes:pointer];
+        if (buffer)
+            return static_cast<id<MTLBuffer>>(buffer);
+    }
     return static_cast<id<MTLBuffer>>([[NVMTLBuffer alloc] initWithDevice:self
                                                                    length:length
                                                                   options:options
@@ -2513,7 +2564,7 @@ static bool copySurfaceRows(IOSurfaceRef surface,
                  stage:NVAIR_STAGE_UNKNOWN]);
 }
 
-static NSData *extractLibraryContainerData(id<MTLLibrary> library) {
+NSData *extractLibraryContainerData(id<MTLLibrary> library) {
     if (!library) {
         return nil;
     }
@@ -2523,31 +2574,26 @@ static NSData *extractLibraryContainerData(id<MTLLibrary> library) {
     SEL ldcSel = sel_registerName("libraryDataContents");
     if ([library respondsToSelector:ldcSel]) {
         id obj = reinterpret_cast<id (*)(id, SEL)>(objc_msgSend)(library, ldcSel);
-        if ([obj isKindOfClass:[NSData class]]) {
-            return static_cast<NSData *>(obj);
-        }
-        if (obj) {
-            dispatch_data_t dd = static_cast<dispatch_data_t>(obj);
-            size_t total = dispatch_data_get_size(dd);
-            if (total > 0u) {
-                NSMutableData *buf = [NSMutableData dataWithCapacity:total];
-                dispatch_data_apply(dd, ^bool(dispatch_data_t, size_t, const void *ptr, size_t sz) {
-                    [buf appendBytes:ptr length:sz];
-                    return true;
-                });
-                return buf;
-            }
-        }
+        return extractNSDataFromBitcodeObj(obj);
     }
     return nil;
 }
 
+- (nullable id<MTLDynamicLibrary>)_newDynamicLibraryWithDescriptor:(id<NVMTLDynamicLibraryDescriptorSPI>)descriptor
+                                                 computeDescriptor:(nullable MTLComputePipelineDescriptor *)compute
+                                                             error:(NSError *_Nullable *_Nullable)error {
+    if ([descriptor respondsToSelector:@selector(url)] && descriptor.url)
+        return [self newDynamicLibraryWithURL:descriptor.url error:error];
+    id<MTLLibrary> library = [descriptor respondsToSelector:@selector(library)] ? descriptor.library : nil;
+    return [self newDynamicLibrary:library computeDescriptor:compute error:error];
+}
+
 - (nullable id<MTLDynamicLibrary>)newDynamicLibrary:(id<MTLLibrary>)library error:(NSError *_Nullable *_Nullable)error {
-    if (!library) {
+    if (!library || library.device != static_cast<id<MTLDevice>>(self)) {
         if (error) {
             *error = [NSError errorWithDomain:MTLDynamicLibraryDomain
                                          code:MTLDynamicLibraryErrorInvalidFile
-                                     userInfo:@{NSLocalizedDescriptionKey : @"Library must not be nil"}];
+                                     userInfo:@{NSLocalizedDescriptionKey : @"Expected a library from this device"}];
         }
         return nil;
     }

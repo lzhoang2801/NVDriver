@@ -62,6 +62,7 @@ enum {
 #define NVMTL_SUBMIT_FLAG_COMPUTE_ONLY (1u << 4)
 #define NVMTL_SUBMIT_FLAG_REUSE_CHANNEL (1u << 5)
 #define NVMTL_SUBMIT_FLAG_INIT_CHANNEL (1u << 6)
+#define NVMTL_SUBMIT_FLAG_NO_COMPUTE (1u << 7)
 
 #define NVMTL_STAGE_BIT_VERTEX (1u << 0)
 #define NVMTL_STAGE_BIT_FRAGMENT (1u << 1)
@@ -904,6 +905,14 @@ bool nvmtl_emit_draw_mesh_indirect(const NVMTLDeviceInfo *dev,
                                    uint64_t indirect_va,
                                    uint64_t first_stage_cb0_va,
                                    const uint32_t threads[3]);
+
+// SEND_PCAS_A encodes a single 32-bit address in units of 256 bytes.
+enum { NVMTL_QMD_ALIGNMENT = 256 };
+
+static inline bool nvmtl_qmd_range_valid(uint64_t va, size_t bytes) {
+    const uint64_t limit = (UINT64_C(1) + UINT32_MAX) * NVMTL_QMD_ALIGNMENT;
+    return va && bytes && !(va & (NVMTL_QMD_ALIGNMENT - 1u)) && va < limit && bytes <= limit - va;
+}
 
 bool nvmtl_emit_compute_dispatch(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, uint64_t qmd_gpu_va);
 

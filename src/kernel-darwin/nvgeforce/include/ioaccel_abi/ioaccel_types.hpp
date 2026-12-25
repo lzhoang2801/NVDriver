@@ -115,7 +115,7 @@ struct IOAccelKernelCommand {
 };
 static_assert(sizeof(IOAccelKernelCommand) == 8, "IOAccelKernelCommand must be 8 bytes");
 
-// Fixed 8-slot hardware stamp vector; unused slots carry stampIndex == -1.
+// Fixed 8-slot hardware stamp vector. Unused slots carry stampIndex == -1.
 static constexpr uint32_t kIOAccelEventMaxEntries = 8U;
 
 struct IOAccelEventEntry {
@@ -146,7 +146,7 @@ struct vendevtBarrierEntry {
 
 struct vendevtBarrierRec {
     uint32_t count;
-    vendevtBarrierEntry entries[8];
+    vendevtBarrierEntry entries[kIOAccelEventMaxEntries];
 };
 
 #endif

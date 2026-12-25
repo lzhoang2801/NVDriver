@@ -5,7 +5,7 @@
 // Copyright © 2026 lzhoang2801. All rights reserved.
 //
 
-#import "nvmtl_internal.hpp"
+#import "NVMTLReflection.hpp"
 
 #include <memory>
 #include <mutex>
@@ -21,6 +21,9 @@ static constexpr uint32_t kNVBinaryArchiveVersion = 4u;
 static constexpr uint32_t kMaxArchiveNameBytes = 4096u;
 static constexpr uint32_t kNamedEntry = 1u;
 static constexpr unsigned kRevisionShift = 1;
+// Unnamed executable entries always carry a zero revision.
+static constexpr uint32_t kLinkedFunction = 1u << kRevisionShift;
+static constexpr uint32_t kMetalData = 2u << kRevisionShift;
 static constexpr unsigned kMaxThreadsShift = sizeof(uint16_t) * CHAR_BIT;
 static constexpr uint32_t kRevisionMask = UINT16_MAX >> kRevisionShift;
 static_assert(NVAIR_CODEGEN_REVISION <= kRevisionMask);
@@ -36,6 +39,7 @@ struct NVBinaryArchiveHeader {
 struct NVBinaryArchiveEntry {
     uint8_t key[kNVMTLCacheKeyBytes];
     bool supportsNamedLookup;
+    uint32_t dataKind;
     uint16_t maxThreads;
     std::string name;
     std::vector<uint8_t> blob;
@@ -52,6 +56,16 @@ static std::string keyToHexString(const uint8_t key[kNVMTLCacheKeyBytes]) {
     }
     return out;
 }
+
+@protocol NVMTLAirEntrySPI <NSObject>
+@property(nonatomic, readonly) dispatch_data_t data;
+@end
+
+@interface NVMTLDevice (Stitching)
+- (nullable id<MTLLibrary>)newLibraryWithStitchedDescriptor:(MTLStitchedLibraryDescriptor *)descriptor
+                                   destinationBinaryArchive:(NVMTLBinaryArchive *)archive
+                                                      error:(NSError **)error;
+@end
 
 @implementation NVMTLBinaryArchive {
     NVMTLDevice *_nvDevice;
@@ -139,7 +153,9 @@ static std::string keyToHexString(const uint8_t key[kNVMTLCacheKeyBytes]) {
         const bool named = (flags & kNamedEntry) != 0u;
         const uint16_t maxThreads = static_cast<uint16_t>(flags >> kMaxThreadsShift);
         const uint32_t revision = (flags >> kRevisionShift) & kRevisionMask;
-        if ((named ? revision != NVAIR_CODEGEN_REVISION : revision != 0u) ||
+        e.dataKind = named ? 0u : flags;
+        if ((named && revision != NVAIR_CODEGEN_REVISION) ||
+            (e.dataKind && (nameLen || (flags != kLinkedFunction && flags != kMetalData))) ||
             maxThreads > NVAIR_MAX_WORKGROUP_THREADS ||
             (maxThreads && !named) ||
             nameLen > kMaxArchiveNameBytes ||
@@ -174,6 +190,27 @@ static std::string keyToHexString(const uint8_t key[kNVMTLCacheKeyBytes]) {
         e.maxThreads = e.supportsNamedLookup ? maxThreads : 0u;
         e.name.assign(reinterpret_cast<const char *>(ptr), nameLen);
         ptr += nameLen;
+        if (e.dataKind) {
+            e.blob.assign(ptr, ptr + blobLen);
+            const bool metal = e.dataKind == kMetalData;
+            if (metal && blobLen > sizeof(e.key))
+                memcpy(e.blob.data(), e.key, sizeof(e.key));
+            uint8_t digest[kNVMTLCacheKeyBytes] {};
+            nvair_sha256(e.blob.data(), e.blob.size(), digest);
+            if ((metal && blobLen <= sizeof(e.key)) || memcmp(digest, metal ? ptr : e.key, sizeof(digest))) {
+                if (error)
+                    *error =
+                        [NSError errorWithDomain:MTLBinaryArchiveDomain
+                                            code:MTLBinaryArchiveErrorInvalidFile
+                                        userInfo:@{NSLocalizedDescriptionKey : @"Invalid binary archive data record"}];
+                return NO;
+            }
+            if (metal)
+                memcpy(e.blob.data(), digest, sizeof(digest));
+            ptr += blobLen;
+            loaded.emplace(keyToHexString(e.key), std::move(e));
+            continue;
+        }
         NVAirShaderResult *decoded = nullptr;
         if (nvair_result_deserialize(ptr, blobLen, e.key, hdr.sm, &decoded) != NVAIR_OK) {
             if (error)
@@ -326,10 +363,11 @@ static std::string keyToHexString(const uint8_t key[kNVMTLCacheKeyBytes]) {
             [out appendBytes:e.key length:sizeof(e.key)];
             [out appendBytes:&nameLen length:sizeof(nameLen)];
             [out appendBytes:&blobLen length:sizeof(blobLen)];
-            const uint32_t flags = e.supportsNamedLookup ? kNamedEntry |
-                                                               (NVAIR_CODEGEN_REVISION << kRevisionShift) |
-                                                               (static_cast<uint32_t>(e.maxThreads) << kMaxThreadsShift)
-                                                         : 0u;
+            uint32_t flags = e.dataKind;
+            if (e.supportsNamedLookup)
+                flags = kNamedEntry |
+                        (NVAIR_CODEGEN_REVISION << kRevisionShift) |
+                        (static_cast<uint32_t>(e.maxThreads) << kMaxThreadsShift);
             [out appendBytes:&flags length:sizeof(flags)];
             if (nameLen > 0u) {
                 [out appendBytes:e.name.data() length:nameLen];
@@ -406,18 +444,89 @@ static std::string keyToHexString(const uint8_t key[kNVMTLCacheKeyBytes]) {
     return NO;
 }
 
-// Metal's private AIRNT caches cannot consume native SASS archive entries.
+- (BOOL)addLibraryWithDescriptor:(MTLStitchedLibraryDescriptor *)descriptor error:(NSError **)error {
+    if (!descriptor.functionGraphs.count) {
+        if (error)
+            *error = [NSError errorWithDomain:MTLBinaryArchiveDomain
+                                         code:MTLBinaryArchiveErrorCompilationFailure
+                                     userInfo:@{NSLocalizedDescriptionKey : @"Expected a stitching graph"}];
+        return NO;
+    }
+    return [_nvDevice newLibraryWithStitchedDescriptor:descriptor destinationBinaryArchive:self error:error] != nil;
+}
+
+- (void)storeMetalData:(NSData *)data key:(const NVMTLArchiveHash *)key {
+    if (!key || !data.length || data.length > UINT32_MAX - kNVMTLCacheKeyBytes)
+        return;
+    NVBinaryArchiveEntry entry {};
+    entry.dataKind = kMetalData;
+    memcpy(entry.key, key->bytes, sizeof(entry.key));
+    entry.blob.resize(kNVMTLCacheKeyBytes + data.length);
+    // Metal supplies the lookup key. Bind it to the serialized library before writing the digest.
+    memcpy(entry.blob.data(), entry.key, sizeof(entry.key));
+    memcpy(entry.blob.data() + sizeof(entry.key), data.bytes, data.length);
+    uint8_t digest[kNVMTLCacheKeyBytes] {};
+    nvair_sha256(entry.blob.data(), entry.blob.size(), digest);
+    memcpy(entry.blob.data(), digest, sizeof(digest));
+    std::lock_guard<std::mutex> lock(_lock);
+    _entries[keyToHexString(entry.key)] = std::move(entry);
+}
+
+- (nullable dispatch_data_t)getArchiveDataForKey:(const NVMTLArchiveHash *)key {
+    if (!key)
+        return nil;
+    std::lock_guard<std::mutex> lock(_lock);
+    auto it = _entries.find(keyToHexString(key->bytes));
+    if (it == _entries.end() || it->second.dataKind != kMetalData)
+        return nil;
+    const auto &blob = it->second.blob;
+    return dispatch_data_create(blob.data() + kNVMTLCacheKeyBytes,
+                                blob.size() - kNVMTLCacheKeyBytes,
+                                nullptr,
+                                DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+}
+
+- (void)addArchiveEntry:(dispatch_data_t)data forKey:(const NVMTLArchiveHash *)key {
+    [self storeMetalData:extractNSDataFromBitcodeObj(data) key:key];
+}
+
+- (void)addStitchedLibraryWithKey:(const NVMTLArchiveHash *)key
+                      descriptors:(const void *)descriptors
+                   inputFunctions:(NSArray<id<MTLFunction>> *)functions
+                          library:(id<MTLLibrary>)library {
+    [self storeMetalData:extractLibraryContainerData(library) key:key];
+}
+
+- (nullable id<MTLLibrary>)newStitchedLibraryWithKey:(const NVMTLArchiveHash *)key
+                                         descriptors:(const void *)descriptors {
+    dispatch_data_t data = [self getArchiveDataForKey:key];
+    return data ? [self.device newLibraryWithData:data error:nil] : nil;
+}
+
 - (nullable id<MTLFunction>)newSpecializedFunctionWithHash:(NVMTLArchiveHash *)hash
                                                libraryPath:(nullable NSString *)path {
-    return nil;
+    dispatch_data_t data = [self getArchiveDataForKey:hash];
+    if (!data)
+        return nil;
+    id<MTLLibrary> library = [self.device newLibraryWithData:data error:nil];
+    NSArray<NSString *> *names = library.functionNames;
+    return names.count == 1 ? [library newFunctionWithName:names.firstObject] : nil;
 }
-- (nullable id)newArchiveDataForKeyInternal:(const NVMTLArchiveHash *)key {
+
+- (nullable dispatch_data_t)newArchiveDataForKeyInternal:(const NVMTLArchiveHash *)key {
+    return [self getArchiveDataForKey:key];
+}
+
+- (void)addArchiveEntryInternal:(id<NVMTLAirEntrySPI>)entry forKey:(const NVMTLArchiveHash *)key {
+    [self addArchiveEntry:entry.data forKey:key];
+}
+
+// Native pipeline results are never Apple binary cache entries.
+- (nullable id)getBinaryDataForKey:(id)key {
     return nil;
 }
 - (nullable id)getBinaryDataForKey:(id)key reflectionType:(int8_t)reflectionType {
     return nil;
-}
-- (void)addArchiveEntryInternal:(id)entry forKey:(const NVMTLArchiveHash *)key {
 }
 - (void)addBinaryEntryInternal:(id)entry forKey:(id)key {
 }
@@ -447,6 +556,31 @@ static std::string keyToHexString(const uint8_t key[kNVMTLCacheKeyBytes]) {
     return [self serializeToURL:url error:error];
 }
 
+- (nullable dispatch_data_t)linkedFunctionForRecord:(NSData *)record payloadSize:(NSUInteger)size {
+    if (!size || size > record.length)
+        return nil;
+    uint8_t key[kNVMTLCacheKeyBytes] {};
+    nvair_sha256(record.bytes, record.length, key);
+    std::lock_guard<std::mutex> lock(_lock);
+    auto it = _entries.find(keyToHexString(key));
+    if (it == _entries.end() || it->second.dataKind != kLinkedFunction)
+        return nil;
+    const auto &blob = it->second.blob;
+    if (blob.size() != record.length || memcmp(blob.data(), record.bytes, blob.size()))
+        return nil;
+    return dispatch_data_create(blob.data() + (blob.size() - size), size, nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+}
+
+- (void)storeLinkedFunctionRecord:(NSData *)record {
+    NVBinaryArchiveEntry entry {};
+    entry.dataKind = kLinkedFunction;
+    nvair_sha256(record.bytes, record.length, entry.key);
+    const auto *bytes = static_cast<const uint8_t *>(record.bytes);
+    entry.blob.assign(bytes, bytes + record.length);
+    std::lock_guard<std::mutex> lock(_lock);
+    _entries[keyToHexString(entry.key)] = std::move(entry);
+}
+
 - (NVAirShaderResult *_Nullable)copyResultForKey:(const uint8_t[kNVMTLCacheKeyBytes])key {
     if (!key) {
         return nullptr;
@@ -455,7 +589,7 @@ static std::string keyToHexString(const uint8_t key[kNVMTLCacheKeyBytes]) {
     {
         std::lock_guard<std::mutex> lock(_lock);
         auto it = _entries.find(keyToHexString(key));
-        if (it == _entries.end()) {
+        if (it == _entries.end() || it->second.dataKind) {
             return nullptr;
         }
         blob = it->second.blob;
