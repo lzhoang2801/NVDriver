@@ -363,7 +363,6 @@ void NVDisplayHeadController::onSinkReset() {
     _selected.mode.modeId = NVDisplayModeCatalog::kOfflineModeId;
     _detailed = false;
     _depth = 0;
-    _dpmsOff = false;
     _hdr = HdrState {};
     _output = NVDisplayOutput {};
     _limitedRange = false;
@@ -956,20 +955,12 @@ IOReturn NVDisplayHeadController::replay(NVDisplaySink sink, NVHeadTeardownHandl
 }
 
 IOReturn NVDisplayHeadController::applyDpms(NVDisplaySink sink, bool dpmsOff, NVHeadTeardownHandles &td) {
-    if (!sink.display) {
-        return kIOReturnSuccess;
-    }
-    const bool previous = _dpmsOff;
     _dpmsOff = dpmsOff;
     const auto *mode = current();
-    if (!mode) {
+    if (!sink.display || !mode) {
         return kIOReturnSuccess;
     }
-    const IOReturn rc = reconcile(sink, *mode, _depth, td, HeadChange::Power);
-    if (rc != kIOReturnSuccess) {
-        _dpmsOff = previous;
-    }
-    return rc;
+    return reconcile(sink, *mode, _depth, td, HeadChange::Power);
 }
 
 IOReturn NVDisplayHeadController::applyHdr(NVDisplaySink sink, const IOFBHDRMetaData *hdr, NVHeadTeardownHandles &td) {

@@ -92,7 +92,7 @@ void NVDADisplayFramebuffer::free() {
 }
 
 unsigned long NVDADisplayFramebuffer::initialPowerStateForDomainState(IOPMPowerFlags domainState) {
-    return (domainState & kIOPMPowerOn) ? 2UL : 0UL;
+    return (domainState & kIOPMPowerOn) ? On : Sleep;
 }
 
 unsigned long NVDADisplayFramebuffer::powerStateForDomainState(IOPMPowerFlags capabilities) {
@@ -158,7 +158,7 @@ bool NVDADisplayFramebuffer::finishTransition(const NVHeadTeardownHandles &td) {
     if (td.syncRouting) {
         (void)_vblank.syncRouting(_head.dpmsOff());
     }
-    const bool ready = _powerState >= 2 && !_head.dpmsOff() && _head.current();
+    const bool ready = _powerState == On && !_head.dpmsOff() && _head.current();
     return _panel.setOutput(ready ? _topology.displayHandle() : 0, td.restorePanel);
 }
 
@@ -168,8 +168,11 @@ bool NVDADisplayFramebuffer::refreshDisplayState(NvKmsKapiDisplay filterDisplay,
                                                  Scan scan) {
     // Serialize each head through registry publication without blocking framebuffer readers during discovery.
     auto refreshGuard = _topology.serializeRefresh();
-    if (_stopping) {
-        return false;
+    {
+        NVScopedLock guard(_fbLock);
+        if (_stopping || _powerState != On || _head.dpmsOff()) {
+            return false;
+        }
     }
     auto *snap = static_cast<NVDisplayTopologySnapshot *>(IOMallocZero(sizeof(NVDisplayTopologySnapshot)));
     if (snap == nullptr) {
@@ -180,6 +183,15 @@ bool NVDADisplayFramebuffer::refreshDisplayState(NvKmsKapiDisplay filterDisplay,
     if (!probed && (notifyListeners || !_head.hasBootRange())) {
         IOFree(snap, sizeof(*snap));
         return false;
+    }
+    // A queued hotplug can run before the panel has a powered link again.
+    if (_pmRegistered && _panel.internal() && snap->internal && snap->displayHandle == _topology.displayHandle()) {
+        NVScopedLock flipGuard(_adapter->displayFlipLock);
+        if (!_adapter->heads[_headIndex].drives(snap->displayHandle)) {
+            flipGuard.unlock();
+            IOFree(snap, sizeof(*snap));
+            return false;
+        }
     }
     uint32_t brightness = 0;
     const bool hasBacklight = _panel.probe(snap->internal, snap->displayHandle, snap->signalFormat, brightness);
@@ -242,10 +254,7 @@ bool NVDADisplayFramebuffer::refreshDisplayState(NvKmsKapiDisplay filterDisplay,
         _panel.publishHandler(this, retired);
     }
 
-    if (notifyListeners && (changed || forceNotify)) {
-        _topology.notifyConnectInterrupt(_fbLock);
-    }
-    return true;
+    return notifyListeners && (changed || forceNotify);
 }
 
 static void retainFramebuffers(NVRMOpenAdapter *adapter, NVDADisplayFramebuffer *(&heads)[NVKMS_KAPI_MAX_HEADS]) {
@@ -267,20 +276,29 @@ void NVDADisplayFramebuffer::refreshDisplays(NVRMOpenAdapter *adapter,
     }
     NVDADisplayFramebuffer *heads[NVKMS_KAPI_MAX_HEADS] {};
     retainFramebuffers(adapter, heads);
-    // Release stale assignments before any head can claim a sibling on the same socket.
-    for (auto *fb : heads) {
-        if (fb) {
-            const bool scanned = fb->refreshDisplayState(changedDisplay, true, fb == probe, Scan::Retain);
-            if (scanned && fb == probe) {
-                probe = nullptr;
-            }
+    const bool external = hasExternalDisplay(adapter);
+    // Release stale bindings first. Notify each head once, after all clamshell inputs are current.
+    constexpr Scan passes[] {Scan::Retain, Scan::Assign};
+    bool notify[NVKMS_KAPI_MAX_HEADS] {};
+    for (auto pass : passes) {
+        for (uint32_t h = 0; h < NVKMS_KAPI_MAX_HEADS; ++h) {
+            if (auto *fb = heads[h])
+                notify[h] |= fb->refreshDisplayState(changedDisplay, true, fb == probe, pass);
         }
     }
-    for (auto *fb : heads) {
-        if (fb) {
-            fb->refreshDisplayState(changedDisplay, true, fb == probe, Scan::Assign);
-            fb->release();
+    const bool externalChanged = external != hasExternalDisplay(adapter);
+    for (uint32_t h = 0; h < NVKMS_KAPI_MAX_HEADS; ++h) {
+        auto *fb = heads[h];
+        if (!fb)
+            continue;
+        // A disabled panel can be reprobed from cached topology without touching its AUX channel.
+        if (!notify[h] && (externalChanged || fb == probe)) {
+            NVScopedLock guard(fb->_fbLock);
+            notify[h] = !fb->_stopping && fb->_powerState == On && fb->_panel.internal();
         }
+        if (notify[h])
+            fb->_topology.notifyConnectInterrupt(fb->_fbLock);
+        fb->release();
     }
 }
 
@@ -303,13 +321,47 @@ void NVDADisplayFramebuffer::syncPeerVblanks(NVRMOpenAdapter *adapter, uint32_t 
     }
 }
 
+void NVDADisplayFramebuffer::suspendDisplay() {
+    auto refresh = _topology.serializeRefresh();
+    NVScopedLock guard(_fbLock);
+    _vblank.syncRouting(true);
+    _panel.setOutput(0, true);
+}
+
 void NVDADisplayFramebuffer::handleSystemWake() {
-    refreshDisplayState(0, true, true);
-    replayHead();
+    NVScopedLock guard(_fbLock);
+    if (_powerState == On && !_head.dpmsOff()) {
+        guard.unlock();
+        replayHead();
+    }
 }
 
 IOReturn NVDADisplayFramebuffer::replayHead() {
-    return transition([&](NVHeadTeardownHandles &td) { return _head.replay(sink(), td); });
+    auto refresh = _topology.serializeRefresh();
+    NVScopedLock guard(_fbLock);
+    if (_stopping) {
+        return kIOReturnNotReady;
+    }
+    if (_powerState != On) {
+        return kIOReturnSuccess;
+    }
+    NVHeadTeardownHandles td {};
+    const bool sinkInternal = _panel.internal();
+    const auto rc = _head.applyDpms(sink(), false, td);
+    if (rc == kIOReturnSuccess && td.syncRouting) {
+        _vblank.syncRouting(false);
+    }
+    // The panel backend must be probed on a powered link before restoring the cached brightness.
+    if (td.restorePanel) {
+        _panel.setOutput(0, true);
+    }
+    guard.unlock();
+    refresh.unlock();
+    _head.releaseTeardown(td);
+    if ((rc == kIOReturnSuccess || !sinkInternal) && refreshDisplayState(0, true)) {
+        _topology.notifyConnectInterrupt(_fbLock);
+    }
+    return rc;
 }
 
 bool NVDADisplayFramebuffer::isDisplayConnected() const {
@@ -375,11 +427,12 @@ IOReturn NVDADisplayFramebuffer::enableController() {
     setProperty(
         kIOFBProbeOptionsKey, _adapter->info.displayCapability == NVRM_DISPLAY_CAPABLE ? kSetTransform : 0U, 32);
 
+    const auto replay = [&] { return transition([&](NVHeadTeardownHandles &td) { return _head.replay(sink(), td); }); };
     {
         auto refresh = _topology.serializeRefresh();
         if (_pmRegistered) {
             refresh.unlock();
-            return replayHead();
+            return replay();
         }
         NVDisplayModeCatalog::publishLimits(
             this, _adapter->nvkmsResInfo, isVrrSupported(), _head.output().caps().hdrDepths);
@@ -388,7 +441,7 @@ IOReturn NVDADisplayFramebuffer::enableController() {
     }
     registerPowerDriver(this, kNVFBPowerStates, 3);
     temporaryPowerClampOn();
-    changePowerStateTo(1);
+    changePowerStateTo(Doze);
     if (IOService *prov = getProvider()) {
         prov->setProperty("IOPMIsPowerManaged", kOSBooleanTrue);
     }
@@ -407,7 +460,7 @@ IOReturn NVDADisplayFramebuffer::enableController() {
         return _head.selectMode(sink(), _catalog, mode->modeId, _head.depth(), td);
     });
     // A valid per-sink timing can still exceed the shared link budget. Retire the rejected attempt first.
-    return restoring && rc == kIOReturnIOError ? replayHead() : rc;
+    return restoring && rc == kIOReturnIOError ? replay() : rc;
 }
 
 bool NVDADisplayFramebuffer::isConsoleDevice() {
@@ -436,12 +489,15 @@ IODeviceMemory *NVDADisplayFramebuffer::getVRAMRange() {
 const char *NVDADisplayFramebuffer::getPixelFormats() { return kNVPixelFormats; }
 IOItemCount NVDADisplayFramebuffer::getDisplayModeCount() {
     NVScopedLock guard(_fbLock);
-    return _catalog.count() ? _catalog.count() : 1;
+    return _catalog.count() + (!_catalog.count() || _panel.internal());
 }
 
 IOReturn NVDADisplayFramebuffer::getDisplayModes(IODisplayModeID *ids) {
     NVScopedLock guard(_fbLock);
-    return _catalog.copyModeIds(ids);
+    auto result = _catalog.copyModeIds(ids);
+    if (result == kIOReturnSuccess && _catalog.count() && _panel.internal())
+        ids[_catalog.count()] = NVDisplayModeCatalog::kOfflineModeId;
+    return result;
 }
 
 IOReturn NVDADisplayFramebuffer::getInformationForDisplayMode(IODisplayModeID id, IODisplayModeInformation *info) {

@@ -1292,6 +1292,7 @@ void NVDisplayPipe::willPowerOff() {
 void NVDisplayPipe::didPowerOn() {
     retireCompletedPins();
     __atomic_store_n(&_poweredOff, false, __ATOMIC_RELEASE);
+    signalTransactionInterrupt(nullptr);
 }
 
 void NVDisplayPipe::framebufferTerminated() {
