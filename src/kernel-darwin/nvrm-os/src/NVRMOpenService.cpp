@@ -2812,8 +2812,11 @@ void NVRMOpen::startDisplayClients(bool initial) {
 #endif
                 continue;
             }
-            __atomic_store_n(
-                &_adapter->heads[h].framebuffer, static_cast<NVDADisplayFramebuffer *>(nullptr), __ATOMIC_RELEASE);
+            {
+                NVScopedLock topologyGuard(_adapter->displayTopologyLock);
+                __atomic_store_n(
+                    &_adapter->heads[h].framebuffer, static_cast<NVDADisplayFramebuffer *>(nullptr), __ATOMIC_RELEASE);
+            }
             fb->detach(this);
         }
         NVRMOpenRegistry::nvkmsResetBacklight(_adapter, h);
@@ -2865,7 +2868,7 @@ void NVRMOpen::stopDisplayClients() {
     }
 
     if (_adapter != nullptr) {
-        NVScopedLock guard(_adapter->displayTopologyLock);
+        NVScopedLock topologyGuard(_adapter->displayTopologyLock);
         for (uint32_t h = 0; h < NVKMS_KAPI_MAX_HEADS; ++h) {
             __atomic_store_n(
                 &_adapter->heads[h].framebuffer, static_cast<NVDADisplayFramebuffer *>(nullptr), __ATOMIC_RELEASE);

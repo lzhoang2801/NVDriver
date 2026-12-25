@@ -450,6 +450,9 @@ void NVDisplayHeadController::releaseTeardown(const NVHeadTeardownHandles &td) {
     if (!_adapter) {
         return;
     }
+    if (td.syncRouting) {
+        NVDADisplayFramebuffer::syncPeerVblanks(_adapter, _headIndex);
+    }
     if (td.notify) {
         NVRMOpenRegistry::nvkmsNotifyHeadEvent(_adapter, _headIndex, NVRM_DISPLAY_EVENT_MODESET, td.sequence);
     }

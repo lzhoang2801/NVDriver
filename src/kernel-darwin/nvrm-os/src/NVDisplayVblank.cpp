@@ -6,7 +6,6 @@
 //
 
 #include <kern/thread.h>
-#include <class/clc570.h>
 
 #include "NVRMOpen/NVDisplayFramebuffer.hpp"
 
@@ -66,13 +65,6 @@ void NVDisplayVblankController::dispatch() {
     }
 }
 
-void NVDisplayVblankController::nvkmsVblankCallback(NvU64 clientData, NvU64) {
-    auto *self = reinterpret_cast<NVDisplayVblankController *>(static_cast<uintptr_t>(clientData));
-    if (self) {
-        self->dispatch();
-    }
-}
-
 void NVDisplayVblankController::rmVblankCallback(void *parm1, void *) {
     auto *self = static_cast<NVDisplayVblankController *>(parm1);
     if (self) {
@@ -97,9 +89,6 @@ void NVDisplayVblankController::drainSlot(NVDisplayInterruptSlot &slot) {
 }
 
 IOReturn NVDisplayVblankController::syncRouting(bool dpmsOff) {
-    if (_vblankHandle || !_adapter) {
-        return kIOReturnSuccess;
-    }
     bool subscribed = false;
     bool enabled = false;
     const IOInterruptState s = IOSimpleLockLockDisableInterrupt(_vblLock);
@@ -120,7 +109,7 @@ IOReturn NVDisplayVblankController::syncRouting(bool dpmsOff) {
     if (_rmVblankHandle && (_rmVblankHwHead != hwHead || hwHead >= _adapter->numHwHeads)) {
         unbind();
     }
-    if (hwHead >= _adapter->numHwHeads) {
+    if (hwHead >= _adapter->numHwHeads || (!enabled && !_rmVblankHandle)) {
         return kIOReturnSuccess;
     }
     const bool binding = !_rmVblankHandle;
@@ -138,7 +127,7 @@ IOReturn NVDisplayVblankController::syncRouting(bool dpmsOff) {
     const IOReturn rc = NVRMOpenRegistry::rmSetVblankNotification(_adapter, _rmVblankHandle, enabled);
     if (rc != kIOReturnSuccess) {
         NVRM_LOG("head[%u]: RM VBL notification failed (0x%x)", _headIndex, rc);
-        if (binding) {
+        if (binding || !enabled) {
             unbind();
         }
     }
@@ -149,16 +138,6 @@ void NVDisplayVblankController::unbind() {
     IOInterruptState s = IOSimpleLockLockDisableInterrupt(_vblLock);
     _draining = true;
     IOSimpleLockUnlockEnableInterrupt(_vblLock, s);
-    if (_vblankHandle && _adapter) {
-        NVNvkmsDeviceRef devRef(_adapter);
-        auto *dev = devRef.get();
-        if (dev &&
-            !__atomic_load_n(&_adapter->suspended, __ATOMIC_ACQUIRE) &&
-            _adapter->nvkmsKapiTable.unregisterVblankIntrCallback) {
-            _adapter->nvkmsKapiTable.unregisterVblankIntrCallback(dev, _headIndex, _vblankHandle);
-        }
-        _vblankHandle = nullptr;
-    }
     if (_rmVblankHandle && _adapter) {
         NVRMOpenRegistry::rmUnregisterVblankCallback(_adapter, _rmVblankHandle);
         _rmVblankHandle = 0;
@@ -193,20 +172,6 @@ IOReturn NVDisplayVblankController::registerSubscriber(
     if (!available) {
         return kIOReturnNoResources;
     }
-    if (!_vblankHandle && !_slots[0].proc && !_slots[1].proc) {
-        const auto &kapi = _adapter->nvkmsKapiTable;
-        if (_adapter->info.classes.clsDisplay != NVC570_DISPLAY &&
-            kapi.registerVblankIntrCallback &&
-            kapi.unregisterVblankIntrCallback) {
-            NVNvkmsDeviceRef devRef(_adapter);
-            if (auto *dev = devRef.get()) {
-                _vblankHandle = kapi.registerVblankIntrCallback(dev,
-                                                                _headIndex,
-                                                                &NVDisplayVblankController::nvkmsVblankCallback,
-                                                                static_cast<NvU64>(reinterpret_cast<uintptr_t>(this)));
-            }
-        }
-    }
     const IOInterruptState s = IOSimpleLockLockDisableInterrupt(_vblLock);
     available->proc = proc;
     available->target = target;
@@ -226,11 +191,8 @@ IOReturn NVDisplayVblankController::unregisterSubscriber(void *interruptRef, boo
     for (auto &slot : _slots) {
         if (interruptRef == &slot && slot.proc) {
             drainSlot(slot);
-            if (!_slots[0].proc && !_slots[1].proc) {
-                unbind();
-            } else {
-                (void)syncRouting(dpmsOff);
-            }
+            // The slot can already belong to another subscriber. Routing reports its own failures.
+            syncRouting(dpmsOff);
             return kIOReturnSuccess;
         }
     }

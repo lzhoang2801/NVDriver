@@ -145,7 +145,6 @@ public:
 
 private:
     void dispatch();
-    static void nvkmsVblankCallback(NvU64 clientData, NvU64 timestamp);
     static void rmVblankCallback(void *parm1, void *parm2);
     void drainSlot(NVDisplayInterruptSlot &slot);
     void unbind();
@@ -153,7 +152,6 @@ private:
     uint32_t _headIndex = 0;
     IOSimpleLock *_vblLock = nullptr;
     NVDisplayInterruptSlot _slots[2] {};
-    NvKmsKapiVblankIntrCallback *_vblankHandle = nullptr;
     NvHandle _rmVblankHandle = 0;
     uint32_t _rmVblankHwHead = NV_INVALID_HEAD;
     uint32_t _dispatchInFlight = 0;
@@ -473,6 +471,7 @@ public:
     static void refreshDisplays(NVRMOpenAdapter *adapter,
                                 NvKmsKapiDisplay changedDisplay,
                                 NVDADisplayFramebuffer *probe = nullptr);
+    static void syncPeerVblanks(NVRMOpenAdapter *adapter, uint32_t changedHead);
     void clearTopologyAssignment();
     void handleSystemWake();
 

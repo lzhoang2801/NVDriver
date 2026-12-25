@@ -249,20 +249,25 @@ bool NVDADisplayFramebuffer::refreshDisplayState(NvKmsKapiDisplay filterDisplay,
     return true;
 }
 
+static void retainFramebuffers(NVRMOpenAdapter *adapter, NVDADisplayFramebuffer *(&heads)[NVKMS_KAPI_MAX_HEADS]) {
+    NVScopedLock guard(adapter->displayTopologyLock);
+    // A sibling may already be scanning out while the remaining framebuffers are starting.
+    for (uint32_t h = 0; h < NVKMS_KAPI_MAX_HEADS; ++h) {
+        heads[h] = __atomic_load_n(&adapter->heads[h].framebuffer, __ATOMIC_ACQUIRE);
+        if (heads[h]) {
+            heads[h]->retain();
+        }
+    }
+}
+
 void NVDADisplayFramebuffer::refreshDisplays(NVRMOpenAdapter *adapter,
                                              NvKmsKapiDisplay changedDisplay,
                                              NVDADisplayFramebuffer *probe) {
-    NVDADisplayFramebuffer *heads[NVKMS_KAPI_MAX_HEADS] {};
-    {
-        NVScopedLock guard(adapter->displayTopologyLock);
-        const uint32_t count = __atomic_load_n(&adapter->numHeads, __ATOMIC_ACQUIRE);
-        for (uint32_t h = 0; h < count && h < NVKMS_KAPI_MAX_HEADS; ++h) {
-            heads[h] = __atomic_load_n(&adapter->heads[h].framebuffer, __ATOMIC_ACQUIRE);
-            if (heads[h]) {
-                heads[h]->retain();
-            }
-        }
+    if (!__atomic_load_n(&adapter->numHeads, __ATOMIC_ACQUIRE)) {
+        return;
     }
+    NVDADisplayFramebuffer *heads[NVKMS_KAPI_MAX_HEADS] {};
+    retainFramebuffers(adapter, heads);
     // Release stale assignments before any head can claim a sibling on the same socket.
     for (auto *fb : heads) {
         if (fb) {
@@ -281,6 +286,24 @@ void NVDADisplayFramebuffer::refreshDisplays(NVRMOpenAdapter *adapter,
 }
 
 void NVDADisplayFramebuffer::clearTopologyAssignment() { _topology.clearAssignment(_adapter, _headIndex); }
+
+void NVDADisplayFramebuffer::syncPeerVblanks(NVRMOpenAdapter *adapter, uint32_t changedHead) {
+    NVDADisplayFramebuffer *heads[NVKMS_KAPI_MAX_HEADS] {};
+    retainFramebuffers(adapter, heads);
+    for (auto *fb : heads) {
+        if (!fb) {
+            continue;
+        }
+        if (fb->_headIndex != changedHead) {
+            NVScopedLock guard(fb->_fbLock);
+            if (!fb->_stopping && !fb->_head.dpmsOff() && fb->_head.current()) {
+                (void)fb->_vblank.syncRouting(false);
+            }
+        }
+        fb->release();
+    }
+}
+
 void NVDADisplayFramebuffer::handleSystemWake() {
     refreshDisplayState(0, true, true);
     replayHead();
