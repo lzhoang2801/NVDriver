@@ -175,19 +175,21 @@ struct NVModePreflight {
         return ok;
     }
 
-    void flushStats() {
 #ifdef DEBUG
+    void flushStats() {
         if (checks || hits) {
             NVRM_DBG("Timing preflight: reused=%u validated=%u validation_us=%llu", hits, checks, elapsed);
             hits = checks = 0;
             elapsed = 0;
         }
-#endif
     }
+#endif
 
     void finish() {
         invalidate();
+#ifdef DEBUG
         flushStats();
+#endif
     }
 };
 
@@ -471,12 +473,14 @@ void finishNvkmsPreflight(NvKmsKapiDevice *device) {
     }
 }
 
+#ifdef DEBUG
 void flushNvkmsPreflightStats(NvKmsKapiDevice *device) {
     NVScopedLock guard(getNvkmsLock());
     if (auto *open = findKapiOpenLocked(device)) {
         open->preflight.flushStats();
     }
 }
+#endif
 
 uint32_t getNvkmsBootDisplays(struct NvKmsKapiDevice *device) {
     NVScopedLock guard(getNvkmsLock());
@@ -802,12 +806,14 @@ static bool configureHdmi(nvkms_per_open *open,
                           const NVT_EDID_INFO &info,
                           NVRMOutputCaps &caps) {
     const auto &cea = info.ext861;
-    caps.selectableRange = cea.valid.VCDB && (cea.video_capability & NVT_CEA861_VCDB_QS_MASK);
-    const bool legacy = !info.hdmiForumInfo.max_TMDS_char_rate && !cea.valid.SCDB;
+    const auto &cea2 = info.ext861_2;
+    caps.selectableRange = (cea.valid.VCDB && (cea.video_capability & NVT_CEA861_VCDB_QS_MASK)) ||
+                           (cea2.valid.VCDB && (cea2.video_capability & NVT_CEA861_VCDB_QS_MASK));
+    const bool legacy = !info.hdmiForumInfo.max_TMDS_char_rate && !(cea.valid.SCDB || cea2.valid.SCDB);
     if (!info.hdmiForumInfo.max_FRL_Rate) {
         caps.tmdsKHz = info.hdmiLlcInfo.effective_tmds_clock * 5000U;
     }
-    const auto flags = cea.basic_caps | info.ext861_2.basic_caps;
+    const auto flags = cea.basic_caps | cea2.basic_caps;
     if (!info.hdmiLlcInfo.dc_30_bit) {
         caps.depths &= ~0x0404U;
     }

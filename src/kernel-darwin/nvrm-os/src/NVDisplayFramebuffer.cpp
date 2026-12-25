@@ -486,7 +486,7 @@ IOReturn NVDADisplayFramebuffer::getTimingInfoForDisplayMode(IODisplayModeID id,
     if (ref.mode && !ref.timing) {
         _head.describeOutput(_topology.displayHandle(), *ref.mode, encoding, bpc);
     }
-    return _catalog.buildTimingInfo(id, ref, encoding, bpc, ref.mode && _head.hdrEnabled(*ref.mode), info);
+    return _catalog.buildTimingInfo(id, ref, encoding, bpc, info);
 }
 
 IOReturn NVDADisplayFramebuffer::validateDetailedTiming(void *description, IOByteCount size) {
@@ -507,13 +507,13 @@ IOReturn NVDADisplayFramebuffer::setDetailedTimings(OSArray *array) {
     if (result != kIOReturnSuccess) {
         return result;
     }
-    {
-        NVNvkmsDeviceRef dev(_adapter);
-        guard.unlock();
-        if (dev.get()) {
-            NVRMOpenRegistry::flushNvkmsPreflightStats(dev.get());
-        }
+    guard.unlock();
+#ifdef DEBUG
+    NVNvkmsDeviceRef dev(_adapter);
+    if (dev.get()) {
+        NVRMOpenRegistry::flushNvkmsPreflightStats(dev.get());
     }
+#endif
     if (array) {
         setProperty(kIOFBDetailedTimingsKey, array);
     } else {

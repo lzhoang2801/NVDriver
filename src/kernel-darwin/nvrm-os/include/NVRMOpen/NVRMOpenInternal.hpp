@@ -907,7 +907,9 @@ void releaseGlobalNvkms();
 IOLock *getKernelMapLock();
 IOLock *getNvkmsLock();
 void finishNvkmsPreflight(NvKmsKapiDevice *device);
+#ifdef DEBUG
 void flushNvkmsPreflightStats(NvKmsKapiDevice *device);
+#endif
 uint32_t getNvkmsBootDisplays(struct NvKmsKapiDevice *device);
 bool nvkmsSupportsFlipSynchronizedInfoframes(struct NvKmsKapiDevice *device);
 uint32_t getNvkmsPrimaryHwHead(struct NvKmsKapiDevice *device, uint32_t apiHead);

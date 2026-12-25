@@ -82,7 +82,7 @@ struct NVDisplayModeRef {
 class NVDisplayModeCatalog {
 public:
     static constexpr IODisplayModeID kOfflineModeId = 0x3000;
-    static constexpr uint32_t kMaxDisplayModes = 64;
+    static constexpr uint32_t kMaxDisplayModes = 256;
     using StandardModes = NVDisplayModeEntry[kMaxDisplayModes];
     static uint32_t collectStandard(const NvKmsKapiFunctionsTable &kapi,
                                     NvKmsKapiDevice *dev,
@@ -115,12 +115,8 @@ public:
                               IOIndex depth,
                               IOPixelAperture aperture,
                               IOPixelInformation *info);
-    static IOReturn buildTimingInfo(IODisplayModeID id,
-                                    NVDisplayModeRef mode,
-                                    uint16_t encoding,
-                                    uint32_t bpc,
-                                    bool hdr,
-                                    IOTimingInformation *info);
+    static IOReturn buildTimingInfo(
+        IODisplayModeID id, NVDisplayModeRef mode, uint16_t encoding, uint32_t bpc, IOTimingInformation *info);
     static void publishLimits(IOService *provider, const NvKmsKapiDeviceResourcesInfo *resources, bool vrr, bool hdr);
 
 private:

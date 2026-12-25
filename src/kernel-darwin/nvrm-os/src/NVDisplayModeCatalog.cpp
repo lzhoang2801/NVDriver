@@ -255,12 +255,8 @@ IOReturn NVDisplayModeCatalog::pixelInfo(IODisplayModeID displayMode,
     return kIOReturnSuccess;
 }
 
-IOReturn NVDisplayModeCatalog::buildTimingInfo(IODisplayModeID displayMode,
-                                               NVDisplayModeRef ref,
-                                               uint16_t encoding,
-                                               uint32_t bpc,
-                                               bool hdr,
-                                               IOTimingInformation *info) {
+IOReturn NVDisplayModeCatalog::buildTimingInfo(
+    IODisplayModeID displayMode, NVDisplayModeRef ref, uint16_t encoding, uint32_t bpc, IOTimingInformation *info) {
     if (!info || displayMode == 0 || displayMode == -1) {
         return kIOReturnBadArgument;
     }
@@ -299,8 +295,9 @@ IOReturn NVDisplayModeCatalog::buildTimingInfo(IODisplayModeID displayMode,
             d.verticalSyncConfig = t.flags.vSyncPos ? kIOSyncPositivePolarity : 0U;
             d.pixelEncoding = encoding;
             d.bitsPerColorComponent = colorBpcToMask(bpc);
-            d.colorimetry = linkColorimetry(encoding, d.verticalActive, hdr);
-            d.dynamicRange = hdr ? kIODynamicRangeHDR10 : kIODynamicRangeSDR;
+            d.colorimetry = linkColorimetry(encoding, d.verticalActive, false);
+            // HDR belongs to the detailed descriptor, never to the preferred SDR catalog entry.
+            d.dynamicRange = kIODynamicRangeSDR;
         }
     }
     memcpy(output, &timing, sizeof(timing));
@@ -313,7 +310,7 @@ static uint32_t maxBlankingExtension(const NVRMVrrRange &range, const NvKmsKapiD
     if (range.hdmi && (t.vVisible < 720U || t.refreshRate < 50000U)) {
         return 0;
     }
-    const auto nominal = t.refreshRate / 1000U;
+    const auto nominal = (t.refreshRate + 500ULL) / 1000U;
     uint32_t minimum = range.minimum;
     for (const auto &rate : range.rates) {
         if (rate.nominal && rate.nominal == nominal) {
@@ -370,9 +367,9 @@ bool NVDisplayModeCatalog::decodeTiming(const IODetailedTimingInformationV2 &dt,
         return false;
     }
     mode.viewport = NVRMDisplayViewport {};
-    // A full-frame uniform upscale can share the native viewport and its latched primary.
+    // Exact-aspect composition keeps the primary at wire size in both scaling directions.
     const bool composite = _compositeScaling &&
-                           logicalW < dt.horizontalActive &&
+                           logicalW != dt.horizontalActive &&
                            logicalW * dt.verticalActive == logicalH * dt.horizontalActive &&
                            !dt.horizontalScaledInset &&
                            !dt.verticalScaledInset;
@@ -561,77 +558,74 @@ void NVDisplayModeCatalog::publishLimits(IOService *provider,
     const uint32_t maxH =
         (resources != nullptr && resources->caps.maxHeightInPixels > 0U) ? resources->caps.maxHeightInPixels : 4320U;
 
-    auto *range = static_cast<IODisplayTimingRange *>(IOMallocZero(sizeof(IODisplayTimingRange)));
-    if (range != nullptr) {
-        range->version = kIOTimingRangeV1;
-        range->minPixelClock = 40000ULL;
-        range->maxPixelClock = 1500000000ULL;
-        range->maxPixelError = 1000000U;
-        constexpr uint32_t kRangeSupportsVRR = 0x10U;
-        const auto maxBlank = vrr ? kMaxVrrBlanking : 1024U;
-        range->supportedSyncFlags = kIORangeSupportsSeparateSyncs | (vrr ? kRangeSupportsVRR : 0U);
-        range->supportedSignalLevels = 0;
-        range->supportedSignalConfigs = 0;
-        range->minFrameRate = 10U;
-        range->maxFrameRate = 500U;
-        range->minLineRate = 10000U;
-        range->maxLineRate = 500000U;
-        range->maxHorizontalTotal = maxW + 4096U;
-        range->maxVerticalTotal = maxH + maxBlank;
-        range->charSizeHorizontalActive = 1U;
-        range->charSizeHorizontalBlanking = 1U;
-        range->charSizeHorizontalSyncOffset = 1U;
-        range->charSizeHorizontalSyncPulse = 1U;
-        range->charSizeVerticalActive = 1U;
-        range->charSizeVerticalBlanking = 1U;
-        range->charSizeVerticalSyncOffset = 1U;
-        range->charSizeVerticalSyncPulse = 1U;
-        range->charSizeHorizontalBorderLeft = 1U;
-        range->charSizeHorizontalBorderRight = 1U;
-        range->charSizeVerticalBorderTop = 1U;
-        range->charSizeVerticalBorderBottom = 1U;
-        range->charSizeHorizontalTotal = 1U;
-        range->charSizeVerticalTotal = 1U;
-        range->minHorizontalActiveClocks = 320U;
-        range->maxHorizontalActiveClocks = maxW;
-        range->minHorizontalBlankingClocks = 8U;
-        range->maxHorizontalBlankingClocks = 4096U;
-        range->minHorizontalSyncOffsetClocks = 1U;
-        range->maxHorizontalSyncOffsetClocks = 1024U;
-        range->minHorizontalPulseWidthClocks = 1U;
-        range->maxHorizontalPulseWidthClocks = 1024U;
-        range->minVerticalActiveClocks = 200U;
-        range->maxVerticalActiveClocks = maxH;
-        range->minVerticalBlankingClocks = 1U;
-        range->maxVerticalBlankingClocks = maxBlank;
-        range->minVerticalSyncOffsetClocks = 1U;
-        range->maxVerticalSyncOffsetClocks = 256U;
-        range->minVerticalPulseWidthClocks = 1U;
-        range->maxVerticalPulseWidthClocks = 256U;
-        range->maxNumLinks = 1U;
-        range->minLink0PixelClock = static_cast<UInt32>(range->minPixelClock / 1000ULL);
-        range->maxLink0PixelClock = static_cast<UInt32>(range->maxPixelClock / 1000ULL);
-        range->minLink1PixelClock = range->minLink0PixelClock;
-        range->maxLink1PixelClock = range->maxLink0PixelClock;
-        range->supportedPixelEncoding = kIORangePixelEncodingRGB444 |
-                                        kIORangePixelEncodingYCbCr444 |
-                                        kIORangePixelEncodingYCbCr422 |
-                                        kIORangePixelEncodingYCbCr420;
-        range->supportedBitsPerColorComponent =
-            kIORangeBitsPerColorComponent8 | kIORangeBitsPerColorComponent10 | kIORangeBitsPerColorComponent12;
-        range->supportedColorimetryModes = kIORangeColorimetryNativeRGB |
-                                           kIORangeColorimetrysRGB |
-                                           kIORangeColorimetryDCIP3 |
-                                           kIORangeColorimetryBT601 |
-                                           kIORangeColorimetryBT709 |
-                                           kIORangeColorimetryBT2020 |
-                                           (hdr ? kIORangeColorimetryBT2100 : 0U);
-        range->supportedDynamicRangeModes = kIORangeDynamicRangeSDR | (hdr ? kIORangeDynamicRangeHDR10 : 0U);
-        if (OSData *data = OSData::withBytes(range, sizeof(IODisplayTimingRange))) {
-            provider->setProperty(kIOFBTimingRangeKey, data);
-            data->release();
-        }
-        IOFree(range, sizeof(IODisplayTimingRange));
+    IODisplayTimingRange range {};
+    range.version = kIOTimingRangeV1;
+    range.minPixelClock = 40000ULL;
+    range.maxPixelClock = UINT32_MAX;
+    range.maxPixelError = 1000000U;
+    constexpr uint32_t kRangeSupportsVRR = 0x10U;
+    const auto maxBlank = vrr ? kMaxVrrBlanking : 1024U;
+    range.supportedSyncFlags = kIORangeSupportsSeparateSyncs | (vrr ? kRangeSupportsVRR : 0U);
+    range.supportedSignalLevels = 0;
+    range.supportedSignalConfigs = 0;
+    range.minFrameRate = 10U;
+    range.maxFrameRate = 500U;
+    range.minLineRate = 10000U;
+    range.maxHorizontalTotal = maxW + 4096U;
+    range.maxVerticalTotal = maxH + maxBlank;
+    range.maxLineRate = range.maxVerticalTotal * range.maxFrameRate;
+    range.charSizeHorizontalActive = 1U;
+    range.charSizeHorizontalBlanking = 1U;
+    range.charSizeHorizontalSyncOffset = 1U;
+    range.charSizeHorizontalSyncPulse = 1U;
+    range.charSizeVerticalActive = 1U;
+    range.charSizeVerticalBlanking = 1U;
+    range.charSizeVerticalSyncOffset = 1U;
+    range.charSizeVerticalSyncPulse = 1U;
+    range.charSizeHorizontalBorderLeft = 1U;
+    range.charSizeHorizontalBorderRight = 1U;
+    range.charSizeVerticalBorderTop = 1U;
+    range.charSizeVerticalBorderBottom = 1U;
+    range.charSizeHorizontalTotal = 1U;
+    range.charSizeVerticalTotal = 1U;
+    range.minHorizontalActiveClocks = 320U;
+    range.maxHorizontalActiveClocks = maxW;
+    range.minHorizontalBlankingClocks = 8U;
+    range.maxHorizontalBlankingClocks = 4096U;
+    range.minHorizontalSyncOffsetClocks = 1U;
+    range.maxHorizontalSyncOffsetClocks = 1024U;
+    range.minHorizontalPulseWidthClocks = 1U;
+    range.maxHorizontalPulseWidthClocks = 1024U;
+    range.minVerticalActiveClocks = 200U;
+    range.maxVerticalActiveClocks = maxH;
+    range.minVerticalBlankingClocks = 1U;
+    range.maxVerticalBlankingClocks = maxBlank;
+    range.minVerticalSyncOffsetClocks = 1U;
+    range.maxVerticalSyncOffsetClocks = 256U;
+    range.minVerticalPulseWidthClocks = 1U;
+    range.maxVerticalPulseWidthClocks = 256U;
+    range.maxNumLinks = 1U;
+    range.minLink0PixelClock = static_cast<UInt32>(range.minPixelClock / 1000ULL);
+    range.maxLink0PixelClock = static_cast<UInt32>(range.maxPixelClock / 1000ULL);
+    range.minLink1PixelClock = range.minLink0PixelClock;
+    range.maxLink1PixelClock = range.maxLink0PixelClock;
+    range.supportedPixelEncoding = kIORangePixelEncodingRGB444 |
+                                   kIORangePixelEncodingYCbCr444 |
+                                   kIORangePixelEncodingYCbCr422 |
+                                   kIORangePixelEncodingYCbCr420;
+    range.supportedBitsPerColorComponent =
+        kIORangeBitsPerColorComponent8 | kIORangeBitsPerColorComponent10 | kIORangeBitsPerColorComponent12;
+    range.supportedColorimetryModes = kIORangeColorimetryNativeRGB |
+                                      kIORangeColorimetrysRGB |
+                                      kIORangeColorimetryDCIP3 |
+                                      kIORangeColorimetryBT601 |
+                                      kIORangeColorimetryBT709 |
+                                      kIORangeColorimetryBT2020 |
+                                      (hdr ? kIORangeColorimetryBT2100 : 0U);
+    range.supportedDynamicRangeModes = kIORangeDynamicRangeSDR | (hdr ? kIORangeDynamicRangeHDR10 : 0U);
+    if (OSData *data = OSData::withBytes(&range, sizeof(range))) {
+        provider->setProperty(kIOFBTimingRangeKey, data);
+        data->release();
     }
 
     IODisplayScalerInformation scaler {};

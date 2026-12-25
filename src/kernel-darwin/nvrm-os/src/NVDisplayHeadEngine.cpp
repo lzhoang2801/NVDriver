@@ -854,14 +854,15 @@ void NVDisplayHeadController::describeOutput(NvKmsKapiDisplay display,
                                              uint32_t &bpc) const {
     const auto &timing = mode.kapiMode.timings;
     if (current() &&
-        hdrEnabled(mode) == hdrEnabled(*current()) &&
+        !hdrEnabled(*current()) &&
         NVDisplayModeCatalog::sameSignalTimings(current()->kapiMode.timings, timing)) {
         encoding = _pixelEncoding;
         bpc = _colorBpc;
         return;
     }
     NVNvkmsDeviceRef dev(_adapter);
-    const auto choice = chooseOutput(dev.get(), display, mode);
+    const auto choice = _output.choose(
+        timing.pixelClockHz, false, _output.hdmi() && NVRMOpenRegistry::nvkmsNeeds420(dev.get(), display, timing));
     const bool packed = _output.hdmi() && choice.format == NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_UNKNOWN;
     encoding = packed                                                                  ? kIOPixelEncodingYCbCr420
                : choice.format == NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_YCbCr422 ? kIOPixelEncodingYCbCr422
