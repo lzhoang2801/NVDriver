@@ -289,7 +289,10 @@ public:
     const NVRMOutputCaps &caps() const { return _caps; }
     bool hdmi() const { return _caps.hdmi; }
     IOReturn request(IOSelect attribute, uintptr_t value);
-    Choice choose(uint64_t clockHz, bool hdr, bool needs420) const;
+    Choice choose(NvKmsKapiDevice *dev,
+                  NvKmsKapiDisplay display,
+                  const NvKmsKapiDisplayModeTimings &wire,
+                  bool hdr) const;
 
 private:
     NVRMOutputCaps _caps {};
@@ -385,9 +388,6 @@ private:
                        HeadChange change = HeadChange::Mode);
     IOReturn commitCursor(NvKmsKapiDevice *dev, const NVRMHeadDisplayState::Cursor &next);
     IOReturn commitOlutUpdate();
-    NVDisplayOutput::Choice chooseOutput(NvKmsKapiDevice *dev,
-                                         NvKmsKapiDisplay display,
-                                         const NVDisplayModeEntry &entry) const;
     void refreshLinkColor(NvKmsKapiDisplay display);
     bool uploadCachedOlut(decltype(NvKmsKapiHeadModeSetConfig::olut) &lut);
     IODeviceMemory *activeScanoutLocked(NvKmsKapiDisplay display) const;

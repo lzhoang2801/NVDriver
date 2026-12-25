@@ -14,6 +14,7 @@
 #include <libkern/OSDebug.h>
 #include <libkern/copyio.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/graphics/IOGraphicsTypes.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/acpi/IOACPIPlatformDevice.h>
 #include <libkern/c++/OSArray.h>
@@ -31,6 +32,8 @@ extern "C" {
 #include <nv-modeset-interface.h>
 #include <../modeset/timing/nvtiming.h>
 #include <class/clc570.h>
+#include <class/clc670.h>
+#include <class/clc770.h>
 void NVT_TIMINGtoNvModeTimings(const NVT_TIMING *, NvModeTimingsPtr);
 }
 
@@ -93,6 +96,7 @@ struct NVOutputMode {
 
 struct NVOutputProfile {
     NvKmsDpyOutputColorFormatInfo formats;
+    uint32_t maxPixelClockKHz;
     bool supportsHDR;
     NvKmsDeviceHandle device;
     NvKmsDispHandle disp;
@@ -746,6 +750,8 @@ template <typename Params> static bool displayIoctlLocked(NVRMOpenAdapter *adapt
     return nvKmsIoctl(client->nvkmsData, cmd, reinterpret_cast<NvU64>(&params), sizeof(params));
 }
 
+static constexpr uint32_t kDeepColor = kIOBitsPerColorComponent10 | kIOBitsPerColorComponent12;
+
 static uint32_t depthBits(uint32_t minimum, uint32_t maximum) {
     uint32_t bits = 0;
     for (uint32_t bpc = 6; bpc <= 12; bpc += 2) {
@@ -804,29 +810,50 @@ static bool configureHdmi(nvkms_per_open *open,
                           NVOutputProfile &output,
                           NvKmsKapiDisplay display,
                           const NVT_EDID_INFO &info,
+                          uint32_t displayClass,
+                          bool nativeHdmi,
                           NVRMOutputCaps &caps) {
     const auto &cea = info.ext861;
     const auto &cea2 = info.ext861_2;
     caps.selectableRange = (cea.valid.VCDB && (cea.video_capability & NVT_CEA861_VCDB_QS_MASK)) ||
                            (cea2.valid.VCDB && (cea2.video_capability & NVT_CEA861_VCDB_QS_MASK));
-    const bool legacy = !info.hdmiForumInfo.max_TMDS_char_rate && !(cea.valid.SCDB || cea2.valid.SCDB);
-    if (!info.hdmiForumInfo.max_FRL_Rate) {
-        caps.tmdsKHz = info.hdmiLlcInfo.effective_tmds_clock * 5000U;
+    static constexpr uint32_t kMaxTmdsKHz = 600000U;
+    static constexpr uint32_t kHdmi20MinTmdsKHz = 340000U;
+    static constexpr uint32_t kEdidClockUnitKHz = 5000U;
+    const auto sinkKHz = info.hdmiLlcInfo.effective_tmds_clock * kEdidClockUnitKHz;
+    // NVKMS raises the reported clock above TMDS only after assessing the FRL link.
+    const bool frl = nativeHdmi &&
+                     displayClass != NVC570_DISPLAY &&
+                     info.hdmiForumInfo.max_FRL_Rate &&
+                     output.maxPixelClockKHz > kMaxTmdsKHz;
+    if (frl) {
+        caps.tmdsKHz = 0;
+        // C6 and C7 share the EVO3 restriction on 4:2:2 over FRL.
+        if (displayClass == NVC670_DISPLAY || displayClass == NVC770_DISPLAY) {
+            caps.tmds422KHz = NV_MIN(kMaxTmdsKHz, NV_MAX(sinkKHz, kHdmi20MinTmdsKHz));
+        }
+    } else {
+        // KAPI can report 340 MHz even when a legacy HDMI sink specifies a lower clock.
+        caps.tmdsKHz = NV_MIN(caps.tmdsKHz, kMaxTmdsKHz);
+        if (sinkKHz) {
+            caps.tmdsKHz = NV_MIN(caps.tmdsKHz, sinkKHz);
+        }
     }
     const auto flags = cea.basic_caps | cea2.basic_caps;
     if (!info.hdmiLlcInfo.dc_30_bit) {
-        caps.depths &= ~0x0404U;
+        caps.depths &= ~NVRMOutputCaps::allDepths(kIOBitsPerColorComponent10);
     }
     if (!info.hdmiLlcInfo.dc_36_bit) {
-        caps.depths &= ~0x0808U;
+        constexpr uint32_t kDepth12 = kIOBitsPerColorComponent12;
+        caps.depths &= ~(kDepth12 | (kDepth12 << NVRMOutputCaps::k444));
     }
     if (!(flags & NVT_CEA861_CAP_YCbCr_444)) {
-        caps.depths &= ~0xff00U;
+        caps.depths &= ~(NVRMOutputCaps::kLaneMask << NVRMOutputCaps::k444);
     } else if (!info.hdmiLlcInfo.dc_y444) {
-        caps.depths &= ~0x0c00U;
+        caps.depths &= ~(kDeepColor << NVRMOutputCaps::k444);
     }
     if (!(flags & NVT_CEA861_CAP_YCbCr_422)) {
-        caps.depths &= ~0xff0000U;
+        caps.depths &= ~(NVRMOutputCaps::kLaneMask << NVRMOutputCaps::k422);
     }
     if (!info.total_timings || info.total_timings > NVT_EDID_MAX_TOTAL_TIMING) {
         return true;
@@ -844,18 +871,22 @@ static bool configureHdmi(nvkms_per_open *open,
         NVT_TIMINGtoNvModeTimings(&timing, &mode.timing);
         // Without selectable quantization the sink interprets the AVI default by CTA video code.
         mode.limited = !caps.selectableRange && NVT_GET_CEA_FORMAT(timing.etc.status) > 1;
-        if (!timing.etc.yuv420.bpcs) {
+        if (!IS_BPC_SUPPORTED_COLORFORMAT(timing.etc.yuv420.bpcs) ||
+            ((timing.HSyncWidth | timing.HFrontPorch | timing.HVisible | timing.HTotal | timing.VVisible) & 1U)) {
             continue;
         }
-        const bool rgb = timing.etc.rgb444.bpc.bpc8;
+        caps.yuv420 = true;
+        if (IS_BPC_SUPPORTED_COLORFORMAT(timing.etc.rgb444.bpcs) && info.hdmiForumInfo.max_TMDS_char_rate) {
+            continue;
+        }
         const bool fits = !caps.tmdsKHz || mode.timing.pixelClockHz <= 1000ULL * caps.tmdsKHz;
         mode.preferRgb =
-            legacy &&
-            rgb &&
+            !(cea.valid.SCDB || cea2.valid.SCDB) &&
+            timing.etc.rgb444.bpc.bpc8 &&
             fits &&
             validateOutput(
                 open, output, display, mode.timing, NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_RGB, 8U, true);
-        mode.needs420 = !rgb || (legacy && !mode.preferRgb);
+        mode.needs420 = !mode.preferRgb;
     }
     return true;
 }
@@ -901,7 +932,7 @@ static NvKmsHDRStaticMetadata desktopHdrMetadata(const NVT_HDR_STATIC_METADATA &
 bool nvkmsReadOutput(NVRMOpenAdapter *adapter,
                      NvKmsKapiDevice *device,
                      NvKmsKapiDynamicDisplayParams &display,
-                     NvKmsConnectorSignalFormat signal,
+                     const NVRMConnectorEntry *connector,
                      NVRMOutputCaps &caps) {
     NVScopedLock guard(getNvkmsLock());
     auto *open = findKapiOpenLocked(device);
@@ -911,14 +942,21 @@ bool nvkmsReadOutput(NVRMOpenAdapter *adapter,
     }
     open->preflight.invalidate();
     const auto &formats = output->formats;
+    const auto signal = connector ? connector->signalFormat : NVKMS_CONNECTOR_SIGNAL_FORMAT_UNKNOWN;
     caps = NVRMOutputCaps {};
     caps.depths = depthBits(formats.rgb444.minBpc, formats.rgb444.maxBpc) |
-                  (depthBits(formats.yuv444.minBpc, formats.yuv444.maxBpc) << 8) |
-                  (depthBits(formats.yuv422.minBpc, formats.yuv422.maxBpc) << 16);
+                  (depthBits(formats.yuv444.minBpc, formats.yuv444.maxBpc) << NVRMOutputCaps::k444) |
+                  (depthBits(formats.yuv422.minBpc, formats.yuv422.maxBpc) << NVRMOutputCaps::k422);
     caps.hdmi = signal == NVKMS_CONNECTOR_SIGNAL_FORMAT_TMDS && formats.yuv444.maxBpc;
-    // The HDMI depth check also applies to explicit 4:2:2 requests.
-    if (caps.hdmi && adapter->info.classes.clsDisplay == NVC570_DISPLAY) {
-        caps.depths &= ~0x040404U;
+    const auto displayClass = adapter->info.classes.clsDisplay;
+    if (caps.hdmi) {
+        caps.tmdsKHz = output->maxPixelClockKHz;
+        if (!caps.tmdsKHz) {
+            return false;
+        }
+        if (displayClass == NVC570_DISPLAY) {
+            caps.depths &= ~NVRMOutputCaps::allDepths(kIOBitsPerColorComponent10);
+        }
     }
     if (display.edid.bufferSize > sizeof(display.edid.buffer)) {
         return false;
@@ -941,16 +979,20 @@ bool nvkmsReadOutput(NVRMOpenAdapter *adapter,
     NVOutputProfile replacement = *output;
     replacement.modes = nullptr;
     replacement.count = 0;
-    const bool ready = !parsed || !caps.hdmi || configureHdmi(open, replacement, display.handle, *edid, caps);
+    const bool ready =
+        !parsed ||
+        !caps.hdmi ||
+        configureHdmi(
+            open, replacement, display.handle, *edid, displayClass, connector->type == NVKMS_CONNECTOR_TYPE_HDMI, caps);
     if (parsed && output->supportsHDR && hdr.supported_eotf.smpte_st_2084_eotf && hdr.static_metadata_type == 1) {
-        caps.hdrDepths = caps.depths & 0x0c0c0cU;
+        caps.hdrDepths = caps.depths & NVRMOutputCaps::allDepths(kDeepColor);
         if (caps.hdmi) {
             const auto colors = edid->ext861.colorimetry.byte1 | edid->ext861_2.colorimetry.byte1;
             if (!(colors & NVT_CEA861_COLORIMETRY_BT2020YCC)) {
-                caps.hdrDepths &= ~0xffff00U;
+                caps.hdrDepths &= NVRMOutputCaps::kLaneMask;
             }
             if (!(colors & NVT_CEA861_COLORIMETRY_BT2020RGB)) {
-                caps.hdrDepths &= ~0xffU;
+                caps.hdrDepths &= ~NVRMOutputCaps::kLaneMask;
             }
         }
         caps.hdrMetadata = desktopHdrMetadata(hdr);
@@ -1805,6 +1847,7 @@ static void recordNvkmsOutput(nvkms_per_open *popen, const NvKmsQueryDpyDynamicD
         output->device = query.request.deviceHandle;
         output->disp = query.request.dispHandle;
         output->formats = query.reply.supportedOutputColorFormats;
+        output->maxPixelClockKHz = query.reply.maxPixelClockKHz;
         output->supportsHDR = query.reply.connected && query.reply.supportsHDR;
         if (!query.reply.connected) {
             output->clear();

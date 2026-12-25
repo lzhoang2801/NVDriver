@@ -164,8 +164,17 @@ struct NVRMVrrRange {
 };
 
 struct NVRMOutputCaps {
+    // IOGraphics packs RGB, YCbCr444 and YCbCr422 depths into consecutive bytes.
+    static constexpr uint32_t kLaneMask = UINT8_MAX;
+    static constexpr unsigned k444 = 8U;
+    static constexpr unsigned k422 = 16U;
+    static constexpr uint32_t allDepths(uint32_t bits) { return bits | (bits << k444) | (bits << k422); }
+    static constexpr uint32_t lane(uint32_t depths, unsigned shift) { return (depths >> shift) & kLaneMask; }
+
     uint32_t depths;
     uint32_t tmdsKHz;
+    uint32_t tmds422KHz;
+    bool yuv420;
     bool hdmi;
     bool audio;
     bool selectableRange;
@@ -261,7 +270,7 @@ struct NVHeadTeardownHandles {
         NvKmsKapiSurface *views[2];
 
         // Packed 8- and 10-bit views share the same pitch and lifetime. FP16 has its own allocation.
-        NvKmsKapiSurface *view(uint32_t depth) const { return views[depth == 1]; }
+        NvKmsKapiSurface *view(int32_t depth) const { return views[depth == 1]; }
 
         void release(const NvKmsKapiFunctionsTable &kapi, NvKmsKapiDevice *device) const {
             for (auto *surface : views) {
@@ -349,8 +358,8 @@ public:
         struct NvKmsKapiDisplayMode activeMode;
         NVHeadTeardownHandles::Scanout scanout;
         uint32_t scanoutPitch;
-        uint32_t scanoutDepth;
-        uint32_t apertureDepth; // A retained pipe primary can defer reinterpreting the backing.
+        int32_t scanoutDepth;
+        int32_t apertureDepth; // A retained pipe primary can defer reinterpreting the backing.
         uint32_t activeScanoutWidth;
         uint32_t activeScanoutHeight;
         bool hdrEnabled;
@@ -506,8 +515,8 @@ public:
         }
     }
 
-    void cacheScanoutView(uint32_t depth, NvKmsKapiSurface *view) { _state.scanout.views[depth == 1] = view; }
-    void selectScanoutDepth(uint32_t depth) { _state.scanoutDepth = depth; }
+    void cacheScanoutView(int32_t depth, NvKmsKapiSurface *view) { _state.scanout.views[depth == 1] = view; }
+    void selectScanoutDepth(int32_t depth) { _state.scanoutDepth = depth; }
 
     void commitBlank(NVHeadTeardownHandles &td) {
         retireLayers(td);
@@ -701,7 +710,7 @@ public:
     void acceptMode(const NvKmsKapiHeadRequestedConfig &hc,
                     uint32_t width,
                     uint32_t height,
-                    uint32_t depth,
+                    int32_t depth,
                     NVHeadTeardownHandles &td,
                     uint32_t newPitch,
                     bool keepPrimary,
@@ -739,18 +748,18 @@ public:
         _validatedPrimary.valid = false;
     }
 
-    bool hasScanout(NvKmsKapiDisplay display, uint32_t width, uint32_t height, uint32_t depth) const {
+    bool hasScanout(NvKmsKapiDisplay display, uint32_t width, uint32_t height, int32_t depth) const {
         return _state.scanoutDepth == depth && canReuseScanout(display, width, height, depth);
     }
 
-    bool canReuseScanout(NvKmsKapiDisplay display, uint32_t width, uint32_t height, uint32_t depth) const {
+    bool canReuseScanout(NvKmsKapiDisplay display, uint32_t width, uint32_t height, int32_t depth) const {
         return _state.modeActive &&
                _state.activeDisplay == display &&
                _state.scanout.view(_state.scanoutDepth) &&
                _state.scanout.range &&
                _state.activeScanoutWidth == width &&
                _state.activeScanoutHeight == height &&
-               (_state.scanoutDepth == 2U) == (depth == 2U);
+               (_state.scanoutDepth == 2) == (depth == 2);
     }
 
     bool hasActiveSink() const {
@@ -993,7 +1002,7 @@ IOACPIPlatformDevice *findPciAcpiDevice(IOPCIDevice *pci);
 bool nvkmsReadOutput(NVRMOpenAdapter *adapter,
                      NvKmsKapiDevice *device,
                      NvKmsKapiDynamicDisplayParams &display,
-                     NvKmsConnectorSignalFormat signal,
+                     const NVRMConnectorEntry *connector,
                      NVRMOutputCaps &caps);
 bool nvkmsApplyHead(NVRMOpenAdapter *adapter,
                     NvKmsKapiDevice *device,

@@ -176,6 +176,7 @@ bool NVDisplayTopologyController::probe(NVRMOpenAdapter *adapter,
         }
 
         // The first modeset takes every head, so prefer the live firmware output on the console framebuffer.
+        const NVRMConnectorEntry *connector = nullptr;
         const NvKmsKapiDisplay preferredDisplay = prevAssigned ? prevAssigned : _displayHandle;
         const uint32_t bootDisplays =
             ownsBootConsole && !preferredDisplay && !__atomic_load_n(&adapter->consoleDisabled, __ATOMIC_ACQUIRE)
@@ -215,7 +216,7 @@ bool NVDisplayTopologyController::probe(NVRMOpenAdapter *adapter,
                 if (!(scratch->si.headMask & (1U << headIndex))) {
                     continue;
                 }
-                const NVRMConnectorEntry *connector = nullptr;
+                connector = nullptr;
                 const auto port = findConnectorInfo(adapter, scratch->si.connectorHandle, &connector);
                 const bool panel = isInternalPanel(scratch->si, connector);
                 const bool analog = connector && connector->signalFormat == NVKMS_CONNECTOR_SIGNAL_FORMAT_VGA;
@@ -272,8 +273,7 @@ bool NVDisplayTopologyController::probe(NVRMOpenAdapter *adapter,
                 memcpy(outSnap->edidData, scratch->dyn.edid.buffer, outSnap->edidLength);
             }
 
-            if (!NVRMOpenRegistry::nvkmsReadOutput(
-                    adapter, dev, scratch->dyn, outSnap->signalFormat, outSnap->output)) {
+            if (!NVRMOpenRegistry::nvkmsReadOutput(adapter, dev, scratch->dyn, connector, outSnap->output)) {
                 break;
             }
             outSnap->modeCount =
@@ -382,10 +382,14 @@ const OSSymbol *NVDisplayTopologyController::copyPreferenceKey(IOPCIDevice *pci)
     const OSSymbol *key = nullptr;
     int length = capacity;
     if (pci->getPath(path, &length, gIOServicePlane) && length > 0 && length < capacity) {
-        const unsigned vendor = (_edidData[8] << 8) | _edidData[9];
-        const unsigned product = (_edidData[11] << 8) | _edidData[10];
-        const int used = snprintf(
-            path + length, capacity - length, "-%x-%x-%llx", vendor, product, edidHash(_edidData, _edidLength));
+        const unsigned vendor = (static_cast<unsigned>(_edidData[8]) << 8) | _edidData[9];
+        const unsigned product = (static_cast<unsigned>(_edidData[11]) << 8) | _edidData[10];
+        const int used = snprintf(path + length,
+                                  static_cast<size_t>(capacity - length),
+                                  "-%x-%x-%llx",
+                                  vendor,
+                                  product,
+                                  edidHash(_edidData, _edidLength));
         if (used > 0 && used < capacity - length) {
             key = OSSymbol::withCString(path);
         }

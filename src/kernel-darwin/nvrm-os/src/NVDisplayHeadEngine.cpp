@@ -675,7 +675,7 @@ IOReturn NVDisplayHeadController::reconcile(
     const auto &old = head.committed();
     const bool keepAperture = head.canReuseScanout(sink.display, entry.scanoutWidth(), entry.scanoutHeight(), depth) &&
                               old.scanout.range->getLength() >= apertureBytes(entry, depth);
-    const auto color = chooseOutput(dev, sink.display, entry);
+    const auto color = _output.choose(dev, sink.display, entry.kapiMode.timings, hdrEnabled(entry));
     const bool formatChanged = !old.modeActive || color.format != old.colorFormat || color.limited != old.limitedRgb;
     const bool bpcChanged = !old.modeActive || color.bpc != old.colorBpc;
     if (!color.bpc && color.format != NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_UNKNOWN) {
@@ -840,14 +840,6 @@ void NVDisplayHeadController::refreshLinkColor(NvKmsKapiDisplay display) {
              _output.depths());
 }
 
-NVDisplayOutput::Choice NVDisplayHeadController::chooseOutput(NvKmsKapiDevice *dev,
-                                                              NvKmsKapiDisplay display,
-                                                              const NVDisplayModeEntry &entry) const {
-    const auto &wire = entry.kapiMode.timings;
-    return _output.choose(
-        wire.pixelClockHz, hdrEnabled(entry), _output.hdmi() && NVRMOpenRegistry::nvkmsNeeds420(dev, display, wire));
-}
-
 void NVDisplayHeadController::describeOutput(NvKmsKapiDisplay display,
                                              const NVDisplayModeEntry &mode,
                                              uint16_t &encoding,
@@ -861,8 +853,7 @@ void NVDisplayHeadController::describeOutput(NvKmsKapiDisplay display,
         return;
     }
     NVNvkmsDeviceRef dev(_adapter);
-    const auto choice = _output.choose(
-        timing.pixelClockHz, false, _output.hdmi() && NVRMOpenRegistry::nvkmsNeeds420(dev.get(), display, timing));
+    const auto choice = _output.choose(dev.get(), display, timing, false);
     const bool packed = _output.hdmi() && choice.format == NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_UNKNOWN;
     encoding = packed                                                                  ? kIOPixelEncodingYCbCr420
                : choice.format == NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_YCbCr422 ? kIOPixelEncodingYCbCr422

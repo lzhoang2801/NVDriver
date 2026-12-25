@@ -457,10 +457,7 @@ static bool validateWireMode(NVRMOpenAdapter *adapter,
     if (mode.hdr10) {
         NVDisplayOutput output;
         output.update(caps);
-        const auto &wire = mode.kapiMode.timings;
-        const auto color =
-            output.choose(wire.pixelClockHz, true, caps.hdmi && NVRMOpenRegistry::nvkmsNeeds420(dev, display, wire));
-        return color.bpc && NVRMOpenRegistry::nvkmsValidateHdr(dev, display, wire, color.format, color.bpc);
+        return output.choose(dev, display, mode.kapiMode.timings, true).bpc != 0U;
     }
     return adapter->nvkmsKapiTable.validateDisplayMode(dev, display, &mode.kapiMode);
 }
