@@ -40,7 +40,6 @@ extern "C" {
 }
 
 struct os_work_queue;
-struct nvkms_per_open;
 class NVDADisplayFramebuffer;
 
 static constexpr uint32_t kNVRMMaxAdapters = 8;
@@ -825,7 +824,7 @@ struct NVRMOpenAdapter {
     NVRMDisplayFlipScratch *displayFlipScratch;
     bool displayIsGpuL2Coherent;
     bool flipEventsEnabled;
-    struct nvkms_per_open *nvkmsQueryOpen;
+    void *nvkmsQueryData;
     NvKmsDeviceHandle nvkmsQueryDevHandle;
     NvKmsDispHandle nvkmsQueryDispHandle;
 #ifdef DEBUG
@@ -910,7 +909,6 @@ struct NVRMOpenAdapter {
 namespace NVRMOpenRegistry {
 
 bool initialize();
-void shutdown();
 
 bool retainGlobalRm();
 void releaseGlobalRm();
@@ -990,8 +988,8 @@ void rmVaspaceFree(NVRMOpenAdapter *adapter, NVRMVASpaceHandle *vaspace);
 void releaseSgtImport(NVRMSgtImport *imp);
 NvS32 allocKernelExportFd(nv_file_private_t **outNvfp);
 void releaseKernelExportFd(NvS32 fd);
-void initKernelKapiCopyin();
-void shutdownKernelKapiCopyin();
+bool startNvkmsDispatch();
+void stopNvkmsDispatch();
 void setKernelKapiCopyinRange(const void *ptr, size_t len);
 void clearKernelKapiCopyinRange();
 

@@ -154,12 +154,12 @@ void NVDADisplayFramebuffer::prepareDisplay() {
     refreshDisplayState(0, false);
 }
 
-void NVDADisplayFramebuffer::finishTransition(const NVHeadTeardownHandles &td) {
+bool NVDADisplayFramebuffer::finishTransition(const NVHeadTeardownHandles &td) {
     if (td.syncRouting) {
         (void)_vblank.syncRouting(_head.dpmsOff());
     }
     const bool ready = _powerState >= 2 && !_head.dpmsOff() && _head.current();
-    _panel.setOutput(ready ? _topology.displayHandle() : 0, td.restorePanel);
+    return _panel.setOutput(ready ? _topology.displayHandle() : 0, td.restorePanel);
 }
 
 bool NVDADisplayFramebuffer::refreshDisplayState(NvKmsKapiDisplay filterDisplay,
@@ -203,7 +203,7 @@ bool NVDADisplayFramebuffer::refreshDisplayState(NvKmsKapiDisplay filterDisplay,
     if (notifyListeners && !connected) {
         _head.disable(td);
     }
-    finishTransition(td);
+    const bool restore = finishTransition(td);
     fbGuard.unlock();
 
     if (delta.changed) {
@@ -235,6 +235,9 @@ bool NVDADisplayFramebuffer::refreshDisplayState(NvKmsKapiDisplay filterDisplay,
     refreshGuard.unlock();
     IOFree(snap, sizeof(NVDisplayTopologySnapshot));
     _head.releaseTeardown(td);
+    if (restore) {
+        _panel.restore();
+    }
     if (retired || (notifyListeners && changed)) {
         _panel.publishHandler(this, retired);
     }

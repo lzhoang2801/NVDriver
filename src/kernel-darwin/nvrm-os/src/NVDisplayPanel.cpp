@@ -5,6 +5,7 @@
 // Copyright © 2026 lzhoang2801. All rights reserved.
 //
 
+#include <kern/thread.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/graphics/IODisplay.h>
 #include <libkern/c++/OSDictionary.h>
@@ -13,7 +14,7 @@
 #include "NVRMOpen/NVDisplayFramebuffer.hpp"
 
 static constexpr uint32_t kLinearMax = 65535U;
-static constexpr uint32_t kUsableMin = kLinearMax / 100U;
+static constexpr SInt32 kUsableMin = kLinearMax / 100U;
 static constexpr uint64_t kPanelMaxSquared = static_cast<uint64_t>(kPanelMax) * kPanelMax;
 
 // Only the optical scale uses gamma. NVKMS takes the calibrated perceptual percentage directly.
@@ -52,14 +53,16 @@ static uint32_t linearToPanel(uint32_t linear) {
 }
 
 static bool setPanelParameters(OSDictionary *params, uint32_t level, uint32_t linear, bool probe) {
+    const auto perceptual = static_cast<SInt32>(level);
+    const auto optical = static_cast<SInt32>(linear);
     if (probe) {
-        return IODisplay::setParameter(params, gIODisplayBrightnessProbeKey, level) &&
-               IODisplay::setParameter(params, gIODisplayLinearBrightnessProbeKey, linear);
+        return IODisplay::setParameter(params, gIODisplayBrightnessProbeKey, perceptual) &&
+               IODisplay::setParameter(params, gIODisplayLinearBrightnessProbeKey, optical);
     }
-    return IODisplay::setParameter(params, gIODisplayBrightnessKey, level) &&
-           IODisplay::setParameter(params, gIODisplayLinearBrightnessKey, linear) &&
+    return IODisplay::setParameter(params, gIODisplayBrightnessKey, perceptual) &&
+           IODisplay::setParameter(params, gIODisplayLinearBrightnessKey, optical) &&
            IODisplay::setParameter(
-               params, gIODisplayUsableLinearBrightnessKey, linear < kUsableMin ? kUsableMin : linear);
+               params, gIODisplayUsableLinearBrightnessKey, optical < kUsableMin ? kUsableMin : optical);
 }
 
 class NVPanelParameters : public IODisplayParameterHandler {
@@ -68,6 +71,7 @@ class NVPanelParameters : public IODisplayParameterHandler {
 
 public:
     void bind(NVDisplayPanelController &owner) { _owner = &owner; }
+    bool retiringFor(const NVDisplayPanelController *owner) const { return _owner == owner || isInactive(); }
     bool setDisplay(IODisplay *display) override;
     bool doIntegerSet(OSDictionary *, const OSSymbol *key, UInt32 value) override;
     bool doDataSet(const OSSymbol *, OSData *) override { return false; }
@@ -97,7 +101,7 @@ static OSDictionary *makeParameters(IODisplay *display, uint32_t level, uint32_t
         setPanelParameters(params, level, linear, false) &&
         setPanelParameters(params, level, linear, true) &&
         IODisplay::addParameter(params, gIODisplayPowerStateKey, kIODisplayPowerStateOff, kIODisplayPowerStateOn) &&
-        IODisplay::setParameter(params, gIODisplayPowerStateKey, power) &&
+        IODisplay::setParameter(params, gIODisplayPowerStateKey, static_cast<SInt32>(power)) &&
         IODisplay::addParameter(params, gIODisplayParametersCommitKey, 0, 0) &&
         merged->merge(params) &&
         display->setProperty(gIODisplayParametersKey, merged);
@@ -148,9 +152,30 @@ void NVDisplayPanelController::destroy() {
     OSSafeReleaseNULL(_panelHandler);
 }
 
+void NVDisplayPanelController::waitForIo() {
+    // Sleepers can reacquire the gate out of order after a slow firmware write.
+    const auto ticket = _nextWriter++;
+    while (_busy || ticket != _servingWriter) {
+        IOLockSleep(_gate, &_busy, THREAD_UNINT);
+    }
+    if (++_servingWriter != _nextWriter) {
+        IOLockWakeup(_gate, &_busy, false);
+    }
+}
+
+void NVDisplayPanelController::finishIo() {
+    _busy = false;
+    if (_servingWriter != _nextWriter) {
+        IOLockWakeup(_gate, &_busy, false);
+    }
+}
+
 void NVDisplayPanelController::disable() {
     _hasBacklight = false;
     _output = 0;
+    if (_busy) {
+        waitForIo();
+    }
     OSSafeReleaseNULL(_parameters);
 }
 
@@ -158,10 +183,16 @@ bool NVDisplayPanelController::probe(bool internal,
                                      NvKmsKapiDisplay display,
                                      NvKmsConnectorSignalFormat signal,
                                      uint32_t &percent) {
+    // Reserve the backend until applyPanel publishes the matching sink under the gate.
+    NVScopedLock guard(_gate);
+    if (!internal && !_internalPanel) {
+        return false;
+    }
+    waitForIo();
+    _busy = true;
+    guard.unlock();
     if (!internal) {
-        if (_internalPanel) {
-            NVRMOpenRegistry::nvkmsResetBacklight(_adapter, _headIndex);
-        }
+        NVRMOpenRegistry::nvkmsResetBacklight(_adapter, _headIndex);
         return false;
     }
     NVNvkmsDeviceRef dev(_adapter);
@@ -171,6 +202,9 @@ bool NVDisplayPanelController::probe(bool internal,
 
 bool NVDisplayPanelController::applyPanel(
     bool internal, bool hasBacklight, uint32_t percent, bool newSink, IOService *&retired) {
+    if (_busy) {
+        finishIo();
+    }
     const bool samePanel = _internalPanel && internal && !newSink;
     const bool changed = _internalPanel != internal || _hasBacklight != hasBacklight || (_internalPanel && newSink);
     retired = nullptr;
@@ -222,6 +256,7 @@ bool NVDisplayPanelController::setParameter(IOService *caller,
         return false;
     }
     NVScopedLock guard(_gate);
+    waitForIo();
     if (!_hasBacklight || _panelHandler != caller || !_parameters) {
         return false;
     }
@@ -234,7 +269,8 @@ bool NVDisplayPanelController::setParameter(IOService *caller,
         return true;
     }
     if (key == gIODisplayPowerStateKey) {
-        return setLevel(_brightness, value) == kIOReturnSuccess && IODisplay::setParameter(_parameters, key, value);
+        return setLevel(guard, _brightness, value) &&
+               IODisplay::setParameter(_parameters, key, static_cast<SInt32>(value));
     }
     if (key == gIODisplayUsableLinearBrightnessKey) {
         SInt32 current = 0;
@@ -251,12 +287,11 @@ bool NVDisplayPanelController::setParameter(IOService *caller,
                         IODisplay::getIntegerRange(_parameters, key, &current, nullptr, nullptr) &&
                         clamped == static_cast<uint32_t>(current);
     if (replay) {
-        return setLevel(_brightness, _panelPower) == kIOReturnSuccess;
+        return setLevel(guard, _brightness, _panelPower);
     }
     const uint32_t level = isLinear ? linearToPanel(clamped) : clamped;
     const uint32_t linear = isLinear ? clamped : panelToLinear(clamped);
-    return (probe || setLevel(level, _panelPower) == kIOReturnSuccess) &&
-           setPanelParameters(_parameters, level, linear, probe);
+    return (probe || setLevel(guard, level, _panelPower)) && setPanelParameters(_parameters, level, linear, probe);
 }
 
 void NVDisplayPanelController::publishHandler(IOService *provider, IOService *retired) {
@@ -290,14 +325,24 @@ void NVDisplayPanelController::publishHandler(IOService *provider, IOService *re
         handler->release();
         return;
     }
-    // IOGraphics checks for a backlight service once on first open. Never displace an existing platform provider.
+    // A retiring handler can still match alongside a platform provider. Check every match before naming ours.
     if (auto *match = IOService::nameMatching("backlight")) {
-        IOService *service = IOService::copyMatchingService(match);
+        auto *services = IOService::getMatchingServices(match);
         match->release();
-        if (!service) {
+        bool available = true;
+        if (services) {
+            while (auto *service = services->getNextObject()) {
+                auto *panel = OSDynamicCast(NVPanelParameters, service);
+                if (!panel || !panel->retiringFor(this)) {
+                    available = false;
+                    break;
+                }
+            }
+            services->release();
+        }
+        if (available) {
             handler->setName("backlight");
         }
-        OSSafeReleaseNULL(service);
     }
     guard.lock();
     if (!_hasBacklight || _panelHandler) {
@@ -322,40 +367,58 @@ static uint32_t panelPercent(uint32_t level, uint32_t power) {
     return power == kIODisplayPowerStateMinUsable || !percent ? 1U : percent;
 }
 
-IOReturn NVDisplayPanelController::setLevel(uint32_t brightness, uint32_t power) {
-    if (!_hasBacklight) {
-        return kIOReturnUnsupported;
-    }
+bool NVDisplayPanelController::setLevel(NVScopedLock &guard, uint32_t brightness, uint32_t power) {
     if (power > kIODisplayPowerStateOn) {
-        return kIOReturnBadArgument;
+        return false;
     }
-    const uint32_t level = brightness > kPanelMax ? kPanelMax : brightness;
-    const uint32_t percent = panelPercent(level, power);
-    if (_restorePending || percent != panelPercent(_brightness, _panelPower)) {
+    const uint32_t percent = panelPercent(brightness, power);
+    while (_restorePending || percent != panelPercent(_brightness, _panelPower)) {
         if (!_output || __atomic_load_n(&_adapter->suspended, __ATOMIC_ACQUIRE)) {
             _restorePending = true;
-        } else {
-            NVNvkmsDeviceRef dev(_adapter);
-            if (!dev.get() || !NVRMOpenRegistry::nvkmsSetBacklight(_adapter, _output, percent, _restorePending)) {
-                return kIOReturnIOError;
-            }
-            _restorePending = false;
+            break;
         }
+        const auto output = _output;
+        const auto epoch = _outputEpoch;
+        const bool restore = _restorePending;
+        _busy = true;
+        guard.unlock();
+        NVNvkmsDeviceRef dev(_adapter);
+        const bool ok = dev.get() && NVRMOpenRegistry::nvkmsSetBacklight(_adapter, output, percent, restore);
+        dev.release();
+        guard.lock();
+        finishIo();
+        if (!_hasBacklight) {
+            return false;
+        }
+        if (epoch != _outputEpoch) {
+            continue;
+        }
+        _restorePending = !ok;
+        if (!ok) {
+            return false;
+        }
+        break;
     }
-    _brightness = level;
+    _brightness = brightness;
     _panelPower = power;
-    return kIOReturnSuccess;
+    return true;
 }
 
-void NVDisplayPanelController::setOutput(NvKmsKapiDisplay display, bool restore) {
-    _output = _hasBacklight ? display : 0;
-    if (!_output || (!restore && !_restorePending)) {
-        return;
+bool NVDisplayPanelController::setOutput(NvKmsKapiDisplay display, bool restore) {
+    if (!_hasBacklight) {
+        return false;
     }
-    NVNvkmsDeviceRef dev(_adapter);
-    _restorePending = !dev.get() || !NVRMOpenRegistry::nvkmsSetBacklight(
-                                        _adapter, _output, panelPercent(_brightness, _panelPower), true);
-    if (_restorePending) {
+    if (restore || display != _output) {
+        ++_outputEpoch;
+        _output = display;
+        _restorePending |= restore || _busy;
+    }
+    return _output && _restorePending && !_busy;
+}
+
+void NVDisplayPanelController::restore() {
+    NVScopedLock guard(_gate);
+    if (_output && _restorePending && !_busy && !setLevel(guard, _brightness, _panelPower) && _hasBacklight) {
         NVRM_LOG("head[%u]: panel brightness restore failed", _headIndex);
     }
 }

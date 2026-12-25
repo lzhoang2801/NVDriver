@@ -161,7 +161,8 @@ public:
     bool internal() const { return _internalPanel; }
     bool probe(bool internal, NvKmsKapiDisplay display, NvKmsConnectorSignalFormat signal, uint32_t &percent);
     bool applyPanel(bool internal, bool hasBacklight, uint32_t percent, bool newSink, IOService *&retired);
-    void setOutput(NvKmsKapiDisplay display, bool restore);
+    bool setOutput(NvKmsKapiDisplay display, bool restore);
+    void restore();
     void publishHandler(IOService *provider, IOService *retired = nullptr);
     void disable();
     bool readParameters(IOService *caller, uint32_t &level, uint32_t &power);
@@ -169,7 +170,9 @@ public:
     bool setParameter(IOService *caller, OSDictionary *params, const OSSymbol *key, UInt32 value);
 
 private:
-    IOReturn setLevel(uint32_t brightness, uint32_t power);
+    void waitForIo();
+    void finishIo();
+    bool setLevel(NVScopedLock &guard, uint32_t brightness, uint32_t power);
     NVRMOpenAdapter *_adapter = nullptr;
     uint32_t _headIndex = 0;
     IOLock *_gate = nullptr;
@@ -177,6 +180,10 @@ private:
     bool _internalPanel = false;
     bool _hasBacklight = false;
     bool _brightnessValid = false;
+    bool _busy = false;
+    uint32_t _nextWriter = 0;
+    uint32_t _servingWriter = 0;
+    uint64_t _outputEpoch = 0;
     bool _restorePending = false;
     uint32_t _brightness = 0;
     uint32_t _panelPower = kIODisplayPowerStateOn;
@@ -455,7 +462,7 @@ private:
                              Scan scan = Scan::All);
     void stopControllers();
     IOReturn replayHead();
-    void finishTransition(const NVHeadTeardownHandles &td);
+    bool finishTransition(const NVHeadTeardownHandles &td);
     template <typename Apply> IOReturn transition(Apply apply) {
         NVHeadTeardownHandles td {};
         NVScopedLock guard(_fbLock);
@@ -463,11 +470,12 @@ private:
             return kIOReturnNotReady;
         }
         const auto rc = apply(td);
-        if (rc == kIOReturnSuccess) {
-            finishTransition(td);
-        }
+        const bool restore = rc == kIOReturnSuccess && finishTransition(td);
         guard.unlock();
         _head.releaseTeardown(td);
+        if (restore) {
+            _panel.restore();
+        }
         return rc;
     }
 

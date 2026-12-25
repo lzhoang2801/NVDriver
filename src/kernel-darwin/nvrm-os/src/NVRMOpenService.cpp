@@ -29,7 +29,6 @@ enum class Bar1Result { Skipped, Resized, ConsoleMoved, Failed };
 static Bar1Result bar1Resize(NVRMOpenAdapter *adapter);
 static void bar1Reapply(IOPCIDevice *gpu);
 static void bar1RestoreFirmware(IOPCIDevice *gpu, bool forShutdown, bool handedOff);
-static void bar1ReleaseAll();
 
 static IOLock *gBar1Lock = nullptr;
 static IOLock *gConsoleAccessLock = nullptr;
@@ -70,6 +69,7 @@ static NVRMOpenAdapter *gAdapters[kNVRMMaxAdapters] {};
 static nv_state_t gControlState {};
 static uint32_t gRmRefCount = 0;
 static uint32_t gNvkmsRefCount = 0;
+static bool gNvkmsStopping = false;
 static bool gInitialized = false;
 static volatile SInt32 gPowerStateBits = 1; // bit 0: AC plugged (default 1), bit 1: battery present, bit 2: probed
 
@@ -181,43 +181,12 @@ bool initialize() {
     memset(&gControlState, 0, sizeof(gControlState));
     gControlState.flags = NV_FLAG_CONTROL;
 
-    initKernelKapiCopyin();
 #ifdef DEBUG
     int dbgFlag = 0;
     gDebugLogging = PE_parse_boot_argn("-nvrmdbg", &dbgFlag, sizeof(dbgFlag));
 #endif
     __atomic_store_n(&gInitialized, true, __ATOMIC_RELEASE);
     return true;
-}
-
-void shutdown() {
-    if (__atomic_load_n(&gInitialized, __ATOMIC_ACQUIRE)) {
-        shutdownKernelKapiCopyin();
-    }
-    bar1ReleaseAll();
-    gRmConsoleDisableDepth = 0;
-    gBootConsoleHeld = false;
-    if (gConsoleAccessLock != nullptr) {
-        IOLockFree(gConsoleAccessLock);
-        gConsoleAccessLock = nullptr;
-    }
-    if (gBar1Lock != nullptr) {
-        IOLockFree(gBar1Lock);
-        gBar1Lock = nullptr;
-    }
-    if (gNvkmsLock != nullptr) {
-        IOLockFree(gNvkmsLock);
-        gNvkmsLock = nullptr;
-    }
-    if (gKernelMapLock != nullptr) {
-        IOLockFree(gKernelMapLock);
-        gKernelMapLock = nullptr;
-    }
-    if (gRegistryLock != nullptr) {
-        IOLockFree(gRegistryLock);
-        gRegistryLock = nullptr;
-    }
-    __atomic_store_n(&gInitialized, false, __ATOMIC_RELEASE);
 }
 
 bool retainGlobalRm() {
@@ -260,28 +229,36 @@ bool retainGlobalNvkms() {
     if (!initialize()) {
         return false;
     }
-    NVScopedLock guard(gRegistryLock);
-    bool ok = true;
-    if (gNvkmsRefCount == 0) {
-        ok = (nvKmsModuleLoad() != NV_FALSE);
+    NVScopedLock guard(gNvkmsLock);
+    while (gNvkmsStopping) {
+        IOLockSleep(gNvkmsLock, &gNvkmsStopping, THREAD_UNINT);
     }
-    if (ok) {
-        gNvkmsRefCount++;
+    if (!gNvkmsRefCount) {
+        if (!nvKmsModuleLoad()) {
+            return false;
+        }
+        if (!startNvkmsDispatch()) {
+            nvKmsModuleUnload();
+            return false;
+        }
     }
-    return ok;
+    ++gNvkmsRefCount;
+    return true;
 }
 
 void releaseGlobalNvkms() {
-    if (!gRegistryLock) {
+    NVScopedLock guard(gNvkmsLock);
+    if (!gNvkmsRefCount || --gNvkmsRefCount) {
         return;
     }
-    NVScopedLock guard(gRegistryLock);
-    if (gNvkmsRefCount > 0) {
-        gNvkmsRefCount--;
-        if (gNvkmsRefCount == 0) {
-            nvKmsModuleUnload();
-        }
-    }
+    // Workers need the modeset lock to retire their references.
+    gNvkmsStopping = true;
+    guard.unlock();
+    stopNvkmsDispatch();
+    guard.lock();
+    nvKmsModuleUnload();
+    gNvkmsStopping = false;
+    IOLockWakeup(gNvkmsLock, &gNvkmsStopping, false);
 }
 
 IOLock *getKernelMapLock() { return gKernelMapLock; }
@@ -1709,18 +1686,6 @@ static void bar1ReleaseState(Bar1State &s) {
     OSSafeReleaseNULL(s.port);
     OSSafeReleaseNULL(s.gpu);
     memset(&s, 0, sizeof(s));
-}
-
-static void bar1ReleaseAll() {
-    if (!gBar1Lock) {
-        return;
-    }
-    NVScopedLock guard(gBar1Lock);
-    for (uint32_t i = 0; i < kNVRMMaxAdapters; ++i) {
-        if (gBar1States[i].gpu) {
-            bar1ReleaseState(gBar1States[i]);
-        }
-    }
 }
 
 static Bar1State *bar1StateForLocked(IOPCIDevice *gpu, bool create) {
