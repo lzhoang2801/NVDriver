@@ -206,10 +206,6 @@ NVRM_EXPORT void nvrm_kpi_unregister_pm_hooks(NVRMOpenAdapter *adapter, void *co
     IOLockUnlock(adapter->pmHookLock);
 }
 
-NVRM_EXPORT IOReturn nvrm_kpi_power_suspend(NVRMOpenAdapter *adapter) {
-    return NVRMOpenRegistry::suspendAdapter(adapter);
-}
-
 NVRM_EXPORT IOReturn nvrm_kpi_power_resume(NVRMOpenAdapter *adapter) {
     return NVRMOpenRegistry::resumeAdapter(adapter);
 }

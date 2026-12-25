@@ -257,7 +257,8 @@ bool NVDADisplayFramebuffer::refreshDisplayState(NvKmsKapiDisplay filterDisplay,
     return notifyListeners && (changed || forceNotify);
 }
 
-static void retainFramebuffers(NVRMOpenAdapter *adapter, NVDADisplayFramebuffer *(&heads)[NVKMS_KAPI_MAX_HEADS]) {
+void NVDADisplayFramebuffer::retainFramebuffers(NVRMOpenAdapter *adapter,
+                                                NVDADisplayFramebuffer *(&heads)[NVKMS_KAPI_MAX_HEADS]) {
     NVScopedLock guard(adapter->displayTopologyLock);
     // A sibling may already be scanning out while the remaining framebuffers are starting.
     for (uint32_t h = 0; h < NVKMS_KAPI_MAX_HEADS; ++h) {
@@ -324,6 +325,9 @@ void NVDADisplayFramebuffer::syncPeerVblanks(NVRMOpenAdapter *adapter, uint32_t 
 void NVDADisplayFramebuffer::suspendDisplay() {
     auto refresh = _topology.serializeRefresh();
     NVScopedLock guard(_fbLock);
+    if (_stopping) {
+        return;
+    }
     _vblank.syncRouting(true);
     _panel.setOutput(0, true);
 }

@@ -106,7 +106,7 @@ struct os_work_queue {
     uint32_t tail;
     uint32_t count;
     bool draining;
-    SInt32 flushing;
+    SInt32 unloadFlushes;
     bool closing;
 };
 
@@ -861,7 +861,11 @@ NV_STATUS NV_API_CALL os_flush_work_queue(struct os_work_queue *queue, NvBool is
     if (queue == nullptr || queue->lock == nullptr) {
         return NV_OK;
     }
-    __atomic_add_fetch(&queue->flushing, 1, __ATOMIC_ACQ_REL);
+    if (is_unload) {
+        __atomic_add_fetch(&queue->unloadFlushes, 1, __ATOMIC_ACQ_REL);
+    }
+    NV_STATUS status = NV_OK;
+    constexpr uint32_t kDrainWarningMs = 5000;
     uint32_t waitedMs = 0;
     for (;;) {
         const IOInterruptState state = IOSimpleLockLockDisableInterrupt(queue->lock);
@@ -871,11 +875,11 @@ NV_STATUS NV_API_CALL os_flush_work_queue(struct os_work_queue *queue, NvBool is
         if (!busy) {
             break;
         }
-        if (++waitedMs == 5000U) {
+        if (++waitedMs == kDrainWarningMs) {
             NVRM_LOG("RM work queue still active after five seconds");
             if (!closing && (!is_unload || !nvrmCanSleep())) {
-                __atomic_sub_fetch(&queue->flushing, 1, __ATOMIC_ACQ_REL);
-                return NV_ERR_TIMEOUT_RETRY;
+                status = NV_ERR_TIMEOUT_RETRY;
+                break;
             }
         }
         if (!nvrmCanSleep()) {
@@ -884,15 +888,17 @@ NV_STATUS NV_API_CALL os_flush_work_queue(struct os_work_queue *queue, NvBool is
             IOSleep(1);
         }
     }
-    __atomic_sub_fetch(&queue->flushing, 1, __ATOMIC_ACQ_REL);
-    return NV_OK;
+    if (is_unload) {
+        __atomic_sub_fetch(&queue->unloadFlushes, 1, __ATOMIC_ACQ_REL);
+    }
+    return status;
 }
 
 NvBool NV_API_CALL os_is_queue_flush_ongoing(struct os_work_queue *queue) {
     if (queue == nullptr) {
         return NV_FALSE;
     }
-    return __atomic_load_n(&queue->flushing, __ATOMIC_ACQUIRE) ? NV_TRUE : NV_FALSE;
+    return __atomic_load_n(&queue->unloadFlushes, __ATOMIC_ACQUIRE) ? NV_TRUE : NV_FALSE;
 }
 
 void *NV_API_CALL os_pci_init_handle(NvU32 domain, NvU8 bus, NvU8 slot, NvU8 function, NvU16 *vendor, NvU16 *device) {

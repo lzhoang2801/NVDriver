@@ -490,6 +490,7 @@ public:
 
     bool hasAcceleratorBacking();
     void prepareDisplay();
+    static void retainFramebuffers(NVRMOpenAdapter *adapter, NVDADisplayFramebuffer *(&heads)[NVKMS_KAPI_MAX_HEADS]);
     static void refreshDisplays(NVRMOpenAdapter *adapter,
                                 NvKmsKapiDisplay changedDisplay,
                                 NVDADisplayFramebuffer *probe = nullptr);

@@ -522,15 +522,12 @@ public:
         resetCursor();
     }
 
-    bool invalidateHardware() {
+    void invalidateHardware() {
         _validatedPrimary.valid = false;
         flip.quiesce();
-        bool previous = _state.dpmsOff;
         _state.modeActive = false;
         _state.dpmsOff = true;
-        return previous;
     }
-    void rollbackSuspend(bool off) { _state.dpmsOff = off; }
 
     void detachSink() {
         // Retain the last scanout and its slot until hardware quiesces, but never replay its display profile.
@@ -787,8 +784,6 @@ struct NVRMOpenAdapter {
     uint32_t intrCount;
     IOTimerEventSource *rcTimer;
     os_work_queue *workQueue;
-    IOLock *adapterLock;
-    IOLock *pmTransitionLock;
     IOLock *pmHookLock;
     IOLock *mmapLock;
     IOLock *displayFlipLock;
@@ -869,6 +864,7 @@ struct NVRMOpenAdapter {
     bool rusdPollUnsupported;
     bool rusdDisablePending;
     bool suspended;
+    bool stopping;
     uint32_t copyEngines[kNVRMMaxCopyEngines];
     uint32_t asyncCopyEngines[kNVRMMaxCopyEngines];
     uint32_t asyncCopyEngineCount;
@@ -914,7 +910,9 @@ bool nvkmsSupportsFlipSynchronizedInfoframes(struct NvKmsKapiDevice *device);
 uint32_t getNvkmsPrimaryHwHead(struct NvKmsKapiDevice *device, uint32_t apiHead);
 bool armNvkmsFlip(struct NvKmsKapiDevice *device, uint32_t head);
 bool currentNvkmsFlip(struct NvKmsKapiDevice *device, uint32_t head);
-void stopNvkmsEvents(struct NvKmsKapiDevice *device);
+void stopNvkmsEvents(struct NvKmsKapiDevice *device, bool closing = true);
+void resumeNvkmsEvents(NvKmsKapiDevice *device);
+bool waitForNvkmsResume(const bool *canceled);
 struct NvKmsKapiDevice *retainNvkmsDeviceLocked(NVRMOpenAdapter *adapter);
 struct NvKmsKapiDevice *retainNvkmsDevice(NVRMOpenAdapter *adapter);
 void drainDeferredSurfaces(NVRMOpenAdapter *adapter, struct NvKmsKapiDevice *dev);
@@ -983,6 +981,7 @@ void clearKernelKapiCopyinRange();
 
 bool nvkmsAllocQueryClient(NVRMOpenAdapter *adapter);
 void nvkmsFreeQueryClient(NVRMOpenAdapter *adapter);
+void detachSuspendedNvkmsDevice(NVRMOpenAdapter *adapter, NvKmsKapiDevice *dev);
 bool nvkmsOwnsPanel(NVRMOpenAdapter *adapter, NvKmsKapiDisplay display);
 void nvkmsResetBacklight(NVRMOpenAdapter *adapter, uint32_t head = NVKMS_KAPI_MAX_HEADS);
 bool nvkmsProbeBacklight(
@@ -1089,9 +1088,7 @@ IOReturn rmRegisterVblankCallback(NVRMOpenAdapter *adapter,
 IOReturn rmSetVblankNotification(NVRMOpenAdapter *adapter, NvHandle handle, bool enable);
 void rmUnregisterVblankCallback(NVRMOpenAdapter *adapter, NvHandle handle);
 IOReturn rmQueryTelemetry(NVRMOpenAdapter *adapter, NVRMGpuTelemetry *outTelemetry, bool queryLive);
-IOReturn suspendAdapter(NVRMOpenAdapter *adapter);
 IOReturn resumeAdapter(NVRMOpenAdapter *adapter);
-void shutdownAdapter(NVRMOpenAdapter *adapter);
 
 IOReturn nvkmsDisplayGetHeadForFramebuffer(NVRMOpenAdapter *adapter, const void *ioFramebuffer, uint32_t *outHeadIndex);
 IOReturn nvkmsDisplayGetHeadInfo(NVRMOpenAdapter *adapter, uint32_t headIndex, NVRMDisplayHeadInfo *outInfo);

@@ -620,6 +620,9 @@ bool NVAccelerator::start(IOService *provider) {
 }
 
 void NVAccelerator::stop(IOService *provider) {
+    if (_rmAdapter) {
+        nvrm_kpi_unregister_pm_hooks(_rmAdapter, this);
+    }
     disableAccelerator();
     __atomic_store_n(&_pmQuiesced, true, __ATOMIC_RELEASE);
     if (!drainAllPagingOps()) {
@@ -628,7 +631,6 @@ void NVAccelerator::stop(IOService *provider) {
     flushSysPagingCache(true);
 
     if (_rmAdapter != nullptr) {
-        nvrm_kpi_unregister_pm_hooks(_rmAdapter, this);
         nvrm_kpi_unregister_event_cb(_rmAdapter, &NVAccelerator::rmCompletionCallback, this);
     }
 
@@ -3288,11 +3290,11 @@ void NVAccelerator::handlePreSuspend() {
     if (!_pmLock) {
         return;
     }
+    NVScopedLock pmGuard(_pmLock);
+    if (__atomic_load_n(&_pmQuiesced, __ATOMIC_ACQUIRE)) {
+        return;
+    }
     {
-        NVScopedLock pmGuard(_pmLock);
-        if (__atomic_load_n(&_pmQuiesced, __ATOMIC_ACQUIRE)) {
-            return;
-        }
         NVScopedLock stampGuard(_stampAllocLock);
         __atomic_store_n(&_pmQuiesced, true, __ATOMIC_RELEASE);
     }
@@ -3307,17 +3309,16 @@ void NVAccelerator::handlePostResume() {
     if (!_pmLock) {
         return;
     }
+    NVScopedLock pmGuard(_pmLock);
+    if (!__atomic_load_n(&_pmQuiesced, __ATOMIC_ACQUIRE)) {
+        return;
+    }
+    setPtimerActive(true);
+    forEachActiveChannel([](NVChannel *ch) { ch->resumeFromSleep(); });
     {
-        NVScopedLock pmGuard(_pmLock);
-        if (!__atomic_load_n(&_pmQuiesced, __ATOMIC_ACQUIRE)) {
-            return;
-        }
         NVScopedLock stampGuard(_stampAllocLock);
         __atomic_store_n(&_pmQuiesced, false, __ATOMIC_RELEASE);
     }
-
-    setPtimerActive(true);
-    forEachActiveChannel([](NVChannel *ch) { ch->resumeFromSleep(); });
     if (_eventMachine != nullptr) {
         _eventMachine->signalWaitingStamps();
     }
@@ -3325,11 +3326,8 @@ void NVAccelerator::handlePostResume() {
 }
 
 void NVAccelerator::systemWillSleep() {
-    handlePreSuspend();
     super::systemWillSleep();
-    if (_rmAdapter != nullptr) {
-        (void)nvrm_kpi_power_suspend(_rmAdapter);
-    }
+    handlePreSuspend();
 }
 
 void NVAccelerator::setPtimerActive(bool active) {
@@ -3437,8 +3435,8 @@ IOAccelFenceMachine *NVAccelerator::getFenceMachine() const {
 }
 
 void NVAccelerator::systemDidWake() {
-    if (_rmAdapter != nullptr) {
-        (void)nvrm_kpi_power_resume(_rmAdapter);
+    if (_rmAdapter && nvrm_kpi_power_resume(_rmAdapter) != kIOReturnSuccess) {
+        return;
     }
     super::systemDidWake();
     handlePostResume();
