@@ -3577,7 +3577,8 @@ IOAccelMemoryMap *NVAccelerator::newMemoryMap() { return NVMemoryMap::withAccele
 
 unsigned int NVAccelerator::resourceTypeForIOSurface(IOSurface *surface) {
     if (_rmAdapter != nullptr &&
-        nvClassifyIOSurfaceForVram(surface, _gpuInfo.smVersion, nullptr, nullptr, nullptr, nullptr, nullptr)) {
+        (nvPlanarIOSurfaceBytes(surface) ||
+         nvClassifyIOSurfaceForVram(surface, _gpuInfo.smVersion, nullptr, nullptr, nullptr, nullptr, nullptr))) {
         return 0xC0U;
     }
     return 0x80U;

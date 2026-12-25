@@ -43,6 +43,7 @@ public:
     size_t getPlaneOffset(unsigned int plane) const;
     bool isSysMemOnly() const;
     bool isDisplayable() const;
+    IOMemoryDescriptor *getMemoryDescriptor() const;
 };
 
 class IOGraphicsAccelerator2;

@@ -682,21 +682,16 @@ static bool validSurfacePlane(IOSurfaceRef surface, size_t plane, const NVMTLTex
 
 static bool resolveSurfaceLayout(const NVMTLDeviceInfo *dev,
                                  NVMTLTextureDesc td,
-                                 size_t planeCount,
                                  uint32_t bpp,
                                  const NVResourceInfoReturn *info,
                                  NVMTLTextureLayout &layout) {
-    // Multi-plane surfaces are excluded from the kernel's device cache.
-    if (!info)
-        return planeCount > 1u;
-    if (info->magic != kNVResInfoMagic)
+    if (!info || info->magic != kNVResInfoMagic)
         return false;
     const bool pitched = info->flags & kNVResInfoFlagPitchLinear;
     const bool tiled = info->flags & kNVResInfoFlagBlockLinear;
     if (!pitched && !tiled)
         return !(info->flags & (kNVResInfoFlagVram | kNVResInfoFlagCompressed));
-    if (planeCount > 1u ||
-        !(info->flags & kNVResInfoFlagVram) ||
+    if (!(info->flags & kNVResInfoFlagVram) ||
         (info->flags & kNVResInfoFlagCompressed) ||
         (pitched && tiled) ||
         !bpp ||
@@ -1667,8 +1662,7 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
     IOAccelResourceRef resRef = nvmtl_resolve_resource_ref(self);
     NVResourceInfoReturn info {};
     const bool identified = resRef && abi && abi->resourceGetInfo && abi->resourceGetInfo(resRef, &info, sizeof(info));
-    if (!resolveSurfaceLayout(
-            device.hwInfo, td, IOSurfaceGetPlaneCount(iosurface), bpp, identified ? &info : nullptr, _layout))
+    if (!resolveSurfaceLayout(device.hwInfo, td, bpp, identified ? &info : nullptr, _layout))
         return nil;
     if (info.flags & kNVResInfoFlagVram) {
         _usesLockedSurfaceAccess = supportsLockedSurfaceAccess(iosurface, plane, descriptor);

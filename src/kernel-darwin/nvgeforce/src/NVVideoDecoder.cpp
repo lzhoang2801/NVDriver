@@ -20,10 +20,9 @@ struct NVVideoFlight {
     uint32_t stamp;
     uint8_t slot;
 
-    void retire(NVChannel *channel) {
+    void retire() {
         for (auto *&plane : planes) {
             if (plane) {
-                plane->removeFromChannel(channel);
                 plane->complete();
                 OSSafeReleaseNULL(plane);
             }
@@ -51,7 +50,7 @@ class NVVideoDecoder final : public NVVideoSession {
 
 void NVVideoDecoder::retireJobs() {
     for (auto &job : queue)
-        job.retire(copy);
+        job.retire();
 }
 
 NVVideoDecoder::~NVVideoDecoder() { delete state; }
@@ -66,6 +65,8 @@ NVVideoOutput *NVVideoDecoder::outputFor(IOAccelMemory *mem, uint64_t bytes) {
     if (!bytes || bytes > mem->getLength() || mem->getLength() > (128U << 20))
         return nullptr;
     NVVideoOutput *victim = nullptr;
+    for (auto &entry : outputs)
+        entry.dropReplaced();
     for (auto &entry : outputs) {
         if (entry.owns(mem)) {
             if (entry.inFlight())
@@ -138,11 +139,19 @@ IOReturn NVVideoDecoder::transfer(NVVideoPlanes &planes, NVVideoFlight &job) {
     vendevtCommandRec stamp {};
     copy->writeStampCommand(nullptr, &stamp);
     IOReturn rc = copy->emitPagingCopyTexture(
-        job.output->address(), dpb.address(), planes.blits, 2, !dpb.inVram(), true, &barrier, &stamp);
+        job.output->address(), dpb.address(), planes.blits, 2, !dpb.inVram(), !job.output->inVram(), &barrier, &stamp);
     if (rc != kIOReturnSuccess) {
         copy->abortUnsentStamp(stamp.value);
+        for (auto *plane : job.planes)
+            plane->removeFromChannel(copy);
         return rc;
     }
+    // Leaving the channel records the stamp of the copy on the storage. Only then may the planes become current: a reader
+    // that finds them valid must also find the event to wait for.
+    for (auto *plane : job.planes)
+        plane->removeFromChannel(copy);
+    for (auto *plane : job.planes)
+        plane->dirtyLevel(0U, 0U);
     job.stamp = stamp.value;
     job.slot = state->slot();
     job.output->submit(frame + 1);
@@ -175,7 +184,7 @@ IOReturn NVVideoDecoder::retire(uint32_t index, IOAccelEvent *slots) {
             return kIOReturnIOError;
         }
         state->finish(dpb, accel->getGpuInfo().classes.clsCopy >= kClsCopyBlackwellB);
-        job.retire(copy);
+        job.retire();
         accel->getEventMachine()->initEvent(&slots[current]);
     }
     return kIOReturnSuccess;

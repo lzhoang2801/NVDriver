@@ -278,6 +278,9 @@ bool nvClassifyIOSurfaceForVram(const IOSurface *surface,
                                 uint32_t *outHeight,
                                 uint32_t *outLinearPitch,
                                 uint64_t *outLinearOffset);
+// Bytes of a multi-planar surface that can live in video memory, or 0. Its planes keep the offsets and pitches that
+// IOSurface published: the family adds them to the storage address, wherever the storage is.
+uint64_t nvPlanarIOSurfaceBytes(const IOSurface *surface);
 
 class NVResource : public IOAccelResource2 {
     OSDeclareDefaultStructors(NVResource);
@@ -368,6 +371,7 @@ private:
     void clearDirtyTracking();
     void releaseSysPagingMappings();
     bool tryPromoteFallbackToVram();
+    bool describePlane(const NVResource &storage, IOAccelGetResourceInfoReturnData *out) const;
 
 public:
     static NVResource *withAccelerator(NVAccelerator *accel);
@@ -396,6 +400,8 @@ public:
     const NVTexLinearShadowInfo *getLinearShadowInfo() const { return _linearShadowInfo; }
     bool hasLinearShadow() const { return _linearShadowInfo != nullptr; }
     void markGpuVidWrite();
+    bool updateSystemCopy();
+    IOAccelMemory *systemMemory() const;
     void markFullPageonRequired();
     void gatherResourceEvents(IOAccelEvent *outEv) const;
     void recordPagingEventOnResource(const IOAccelEvent *ev);

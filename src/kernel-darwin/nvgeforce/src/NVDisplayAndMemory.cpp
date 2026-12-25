@@ -48,6 +48,7 @@ static constexpr size_t kAccelPipeFbFormatOff = 0x28C;
 // The queued barrier excludes later writes to the same surface.
 static constexpr size_t kAccelTxnWaitEventOff = 0x60;
 static constexpr size_t kAccelResSurfaceStoreOff = 0xE0;
+static constexpr size_t kAccelResPlaneIndexOff = 0xF8;
 static constexpr size_t kAccelResAliasParentOff = 0xE8;
 static constexpr size_t kAccelResSubResParentOff = 0xF8;
 static constexpr size_t kAccelResDirtyStartOff = 0x138;
@@ -222,7 +223,7 @@ bool nvClassifyIOSurfaceForVram(const IOSurface *surface,
     if (surface == nullptr || surface->isSysMemOnly()) {
         return false;
     }
-    // Single-plane IOSurfaces report planeCount 0 or 1; multi-planar YUV reports >= 2.
+    // Single-plane IOSurfaces report planeCount 0 or 1; see nvPlanarIOSurfaceBytes for the others.
     if (surface->getPlaneCount() > 1U) {
         return false;
     }
@@ -259,6 +260,30 @@ bool nvClassifyIOSurfaceForVram(const IOSurface *surface,
     if (outLinearOffset != nullptr)
         *outLinearOffset = offset64;
     return true;
+}
+
+uint64_t nvPlanarIOSurfaceBytes(const IOSurface *surface) {
+    if (surface == nullptr || surface->isSysMemOnly()) {
+        return 0;
+    }
+    const uint32_t planes = surface->getPlaneCount();
+    const IOMemoryDescriptor *md = planes > 1U ? surface->getMemoryDescriptor() : nullptr;
+    if (md == nullptr) {
+        return 0;
+    }
+    const uint64_t bytes = md->getLength();
+    const uint64_t base = surface->getClientAlignedOffset();
+    const uint64_t alloc = surface->getAllocSize();
+    if (base > UINT32_MAX || alloc > UINT32_MAX - base || base + alloc > bytes) {
+        return 0;
+    }
+    for (uint32_t i = 0; i < planes; ++i) {
+        const uint64_t offset = surface->getPlaneOffset(i);
+        if (offset > alloc || surface->getPlaneSize(i) > alloc - offset) {
+            return 0;
+        }
+    }
+    return bytes;
 }
 
 static void computeBlockLinear2DLayout(bool isBlackwellB,
@@ -2555,6 +2580,14 @@ void NVResource::markGpuVidWrite() {
     _fullPageonRequired = false;
 }
 
+IOAccelMemory *NVResource::systemMemory() const { return accelResSysMemory(this); }
+
+bool NVResource::updateSystemCopy() {
+    _pageoffFailed = false;
+    pageoffIfNeeded(0x3FU, UINT32_MAX);
+    return !_pageoffFailed && accelResSysMemory(this);
+}
+
 void NVResource::zeroVidMemory(IOAccelEvent *ev, unsigned long long ktraceId) {
     (void)ktraceId;
     if (!_accel || (_nvResFlags & kNVResFlagBar1CpuVisible) != 0) {
@@ -3335,6 +3368,12 @@ NVResource::SyncResult NVResource::syncResourceAsync(uint32_t op,
         return SyncResult::Failed;
     }
 
+    if ((flags & kNVSyncFlagSliceLevel) && !_linearShadowInfo && accelDevCacheSurface(this)) {
+        // The planes of a surface share one linear copy; a texel region of one of them is not a byte range of it.
+        offset = 0;
+        length = 0;
+    }
+
     const bool toVid = (op == kNVSyncOpSysToVid);
     uint64_t generation;
     {
@@ -3488,7 +3527,7 @@ bool NVResource::getResourceInfo(IOAccelGetResourceInfoReturnData *out, unsigned
         IOAccelResource2 *backing = resolveStorageResource(this);
         if (backing && backing != this) {
             if (auto *nvBacking = OSDynamicCast(NVResource, backing)) {
-                return nvBacking->getResourceInfo(out, outSize);
+                return nvBacking->getResourceInfo(out, outSize) && describePlane(*nvBacking, out);
             }
         }
     }
@@ -3542,6 +3581,31 @@ bool NVResource::getResourceInfo(IOAccelGetResourceInfoReturnData *out, unsigned
     return true;
 }
 
+bool NVResource::describePlane(const NVResource &storage, IOAccelGetResourceInfoReturnData *out) const {
+    const auto *surface = accelDevCacheSurface(&storage);
+    if (!surface || surface->getPlaneCount() < 2U) {
+        return true;
+    }
+    NVResourceInfoReturn info {};
+    memcpy(&info, out, sizeof(info));
+    if (!(info.flags & kNVResInfoFlagVram)) {
+        return true;
+    }
+    const uint32_t plane = accelField<uint32_t>(this, kAccelResPlaneIndexOff);
+    if (plane >= surface->getPlaneCount()) {
+        return false;
+    }
+    const auto pitch = static_cast<uint32_t>(surface->getPlaneBytesPerRow(plane));
+    info.flags |= kNVResInfoFlagPitchLinear;
+    info.reserved[0] = pitch;
+    info.reserved[1] = (static_cast<uint32_t>(surface->getPlaneBytesPerElement(plane)) & 0xFFU) << 24;
+    info.reserved[2] = static_cast<uint32_t>(surface->getPlaneWidth(plane));
+    info.reserved[3] = static_cast<uint32_t>(surface->getPlaneHeight(plane));
+    info.reserved[4] = pitch;
+    memcpy(out, &info, sizeof(info));
+    return true;
+}
+
 void NVResource::rebuildPagingBuffer() {}
 
 uint64_t NVResource::getLevelOffset(unsigned char face, unsigned char level, int *outPitch) {
@@ -3578,7 +3642,18 @@ void NVResource::calculateIOSurfaceDeviceCacheVRAMBytes(unsigned long long *outV
     uint64_t linOff = 0;
     const uint32_t smVersion = (_accel != nullptr) ? _accel->getGpuInfo().smVersion : 75U;
     const bool isBlackwellB = (_accel != nullptr && _accel->getGpuInfo().classes.clsCopy >= 0xCAB5U);
-    if (_accel != nullptr && nvClassifyIOSurfaceForVram(surf, smVersion, &bpp, &w, &h, &linPitch, &linOff)) {
+    if (const uint64_t planarBytes = _accel != nullptr ? nvPlanarIOSurfaceBytes(surf) : 0) {
+        if (_linearShadowInfo != nullptr) {
+            IOFree(_linearShadowInfo, sizeof(NVTexLinearShadowInfo));
+            _linearShadowInfo = nullptr;
+        }
+        _nvResFlags = 0;
+        _width = static_cast<uint32_t>(surf->getWidth());
+        _height = static_cast<uint32_t>(surf->getHeight());
+        _pitch = static_cast<uint32_t>(surf->getPlaneBytesPerRow(0U));
+        vramBytes = alignVramAllocSizeKernel(planarBytes);
+        pitchBytes = _pitch;
+    } else if (_accel != nullptr && nvClassifyIOSurfaceForVram(surf, smVersion, &bpp, &w, &h, &linPitch, &linOff)) {
         uint8_t yLog2 = 0, bwGobKind = 0;
         uint32_t tiledRowStride = 0;
         uint64_t rawBytes = 0;

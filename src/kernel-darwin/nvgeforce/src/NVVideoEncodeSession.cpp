@@ -53,9 +53,10 @@ IOReturn NVVideoEncodeSession::launch(NVVideoPlanes &source) {
             return rc;
     }
     auto *base = static_cast<uint8_t *>(upload.bytes()) + baseOffset;
-    if (!source.waitForRead(engine, accel->getEventMachine()) || generation != resetGeneration())
+    const auto *pixels = source.waitForSystemCopy(engine, accel->getEventMachine());
+    if (!pixels || generation != resetGeneration())
         return kIOReturnAborted;
-    NVVideoMapping input(source.resources[0], 0, source.length(), false);
+    NVVideoMapping input(pixels, 0, source.length(), false);
     const auto *src = input.bytes();
     if (!src)
         return kIOReturnBadArgument;

@@ -12,6 +12,7 @@
 #include "NVVideoABI.hpp"
 
 class NVTask;
+class NVResource;
 
 struct NVVideoPlaneGeometry {
     uint32_t surfaceWidth, surfaceHeight;
@@ -50,6 +51,7 @@ class NVVideoMapping {
 
 public:
     NVVideoMapping(const NVVideoResource &resource, uint64_t offset, uint64_t bytes, bool write);
+    NVVideoMapping(const IOAccelMemory *memory, uint64_t offset, uint64_t bytes, bool write);
     NVVideoMapping(const NVVideoMapping &) = delete;
     NVVideoMapping &operator=(const NVVideoMapping &) = delete;
     ~NVVideoMapping();
@@ -59,6 +61,7 @@ public:
 struct NVVideoPlanes {
     NVVideoResource resources[2];
     const IOSurface *surface = nullptr;
+    NVResource *storage = nullptr;
     NVPagingTexBlitDesc blits[2] {};
 
     bool prepare(const IOAccelContext2 &context,
@@ -68,7 +71,8 @@ struct NVVideoPlanes {
     bool describe(const NVVideoPlaneGeometry &geometry);
     uint64_t length() const;
     bool matchesDepth(uint32_t depth) const;
-    bool waitForRead(NVChannel *channel, NVEventMachine *events) const;
+    // Brings the system copy of the surface up to date and waits for it. Returns that copy.
+    const IOAccelMemory *waitForSystemCopy(NVChannel *channel, NVEventMachine *events) const;
 };
 
 // NVDEC offset methods carry a 32-bit address in 256-byte units.
@@ -82,8 +86,9 @@ class NVVideoBuffer {
     uint64_t va = 0, size = 0;
     void *cpu = nullptr;
     bool vram = false;
+    bool shared = false;
 
-    bool map(NVAccelerator *accel, NVRMVASpaceHandle *vas, uint64_t bytes);
+    bool map(NVAccelerator *accel, NVRMVASpaceHandle *vas, uint64_t bytes, uint64_t offset = 0);
 
 public:
     NVVideoBuffer() = default;
@@ -104,6 +109,7 @@ class NVVideoOutput {
     IOAccelMemory *backing = nullptr;
     IOMemoryDescriptor *descriptor = nullptr;
     uint64_t length = 0;
+    uint64_t offset = 0;
     uint64_t used = 0;
     bool busy = false;
     void reset();
@@ -112,7 +118,10 @@ public:
     ~NVVideoOutput() { reset(); }
     bool owns(IOAccelMemory *mem) const { return backing == mem; }
     bool matches(uint64_t bytes) const;
+    // An evicted allocation stays in video memory for as long as this mapping refers to it.
+    void dropReplaced();
     uint64_t address() const { return mapping.address(); }
+    bool inVram() const { return mapping.inVram(); }
     bool inFlight() const { return busy; }
     uint64_t lastUse() const { return used; }
     void submit(uint64_t serial) {
