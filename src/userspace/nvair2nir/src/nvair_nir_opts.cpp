@@ -1619,6 +1619,57 @@ unsigned nvair_opt_global_chunks(nir_shader *shader) {
     return triples;
 }
 
+bool nvair_opt_skip_helper_loads(nir_shader *shader) {
+    if (shader->info.stage != MESA_SHADER_FRAGMENT)
+        return false;
+
+    // Helper invocations extrapolate their inputs, so an address they compute may lie outside the buffer. Only read
+    // memory for them when a derivative, control flow, or a quad operation consumes the result.
+    nir_divergence_analysis(shader);
+    nir_opt_load_skip_helpers_options options {};
+    options.no_add_divergence = true;
+    options.intrinsic_cb = [](nir_intrinsic_instr *op, void *) {
+        return op->intrinsic == nir_intrinsic_load_global || op->intrinsic == nir_intrinsic_load_global_constant;
+    };
+    nir_opt_load_skip_helpers(shader, &options);
+
+    auto *impl = nir_shader_get_entrypoint(shader);
+    nir_builder b = nir_builder_create(impl);
+    nir_def *size = nullptr;
+    bool progress = false;
+    nir_foreach_block(block, impl) {
+        nir_foreach_instr_safe(ins, block) {
+            if (ins->type != nir_instr_type_intrinsic)
+                continue;
+            auto *op = nir_instr_as_intrinsic(ins);
+            const bool constant = op->intrinsic == nir_intrinsic_load_global_constant;
+            if ((!constant && op->intrinsic != nir_intrinsic_load_global) ||
+                !(nir_intrinsic_access(op) & ACCESS_SKIP_HELPERS))
+                continue;
+            if (!size) {
+                b.cursor = nir_before_impl(impl);
+                size = nir_bcsel(&b, nir_is_helper_invocation(&b, 1), nir_imm_int(&b, 0), nir_imm_int(&b, INT32_MAX));
+            }
+            // A bounded read with no room returns zero without touching memory.
+            b.cursor = nir_before_instr(ins);
+            auto *read = nir_intrinsic_instr_create(shader,
+                                                    constant ? nir_intrinsic_load_global_constant_bounded
+                                                             : nir_intrinsic_load_global_bounded);
+            read->num_components = op->num_components;
+            nir_def_init(&read->instr, &read->def, op->def.num_components, op->def.bit_size);
+            read->src[0] = nir_src_for_ssa(op->src[0].ssa);
+            read->src[1] = nir_src_for_ssa(nir_imm_int(&b, 0));
+            read->src[2] = nir_src_for_ssa(size);
+            nir_intrinsic_set_access(read, nir_intrinsic_access(op));
+            nir_intrinsic_set_align(read, nir_intrinsic_align_mul(op), nir_intrinsic_align_offset(op));
+            nir_builder_instr_insert(&b, &read->instr);
+            nir_def_replace(&op->def, &read->def);
+            progress = true;
+        }
+    }
+    return nir_progress(progress, impl, nir_metadata_control_flow);
+}
+
 static constexpr auto kImmutableAccess = static_cast<gl_access_qualifier>(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
 
 static bool pipeline_shared_reads(nir_shader *shader, nir_loop *loop) {

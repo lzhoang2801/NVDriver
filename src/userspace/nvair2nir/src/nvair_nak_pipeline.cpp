@@ -1344,6 +1344,8 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
         if (capture_nir && out_nir_dump)
             *out_nir_dump += "split_triples=" + std::to_string(triples) + "\n";
 #endif
+        if (compiler->dev.sm >= 73u)
+            nvair_opt_skip_helper_loads(cand);
 
         struct nak_shader_bin *out_bin = nullptr;
         std::string verr;

@@ -111,6 +111,8 @@ void nvair_guard_shared(nir_shader *shader);
 void nvair_opt_predicate_zero_loads(nir_shader *shader, const NVAirReflection &refl, const FixedCbufReads &reads);
 void nvair_opt_conditional_accumulations(nir_shader *shader);
 unsigned nvair_opt_global_chunks(nir_shader *shader);
+// Stops helper invocations from reading global memory whose value they do not need. Needs bounded loads (Turing+).
+bool nvair_opt_skip_helper_loads(nir_shader *shader);
 bool nvair_opt_pipeline_tiles(nir_shader *shader);
 void nvair_opt_strip_mine_loops(nir_shader *nir);
 void nvair_mark_dont_unroll_barrier_loops(nir_shader *nir);

@@ -197,6 +197,11 @@ bool nvmtl_push_validate(const NVMTLPushBuf *pb) {
 #define NVMTL_MME_DRAW_INDIRECT 0u
 #define NVMTL_MME_DRAW_INDEXED_INDIRECT 1u
 #define NVMTL_MME_DRAW_MESH_INDIRECT 2u
+#define NVMTL_MME_SET_PRIV_REG 3u
+
+/* gr_gpcs_tpcs_sm_disp_ctrl. While bit 3 is set, helper invocations skip global memory loads. */
+#define NVMTL_SM_DISP_CTRL_REG(cls) ((cls) >= HOPPER_A ? 0x4243a4u : 0x419ba4u)
+#define NVMTL_SM_DISP_CTRL_SKIP_HELPER_LOADS (1u << 3)
 
 static const uint32_t kMmeDrawIndirect[45] = {
     0x00000003u, 0x1d080000u, 0x31c00300u, 0x00140003u, 0x1d180455u, 0x31c10300u, 0x20200003u, 0x01c00000u, 0x300c0300u,
@@ -222,6 +227,15 @@ static const uint32_t kMmeDrawMeshIndirect[57] = {
     0x00200003u, 0x18c00000u, 0x0c1c1300u, 0x6a204003u, 0x18c004dau, 0x4e4c1300u, 0x00d40003u, 0x18c00511u, 0x88219300u,
     0x00d43003u, 0x18c00426u, 0x318c0300u, 0x10d40003u, 0x18c00427u, 0x303c0300u, 0x00000003u, 0x18c00000u, 0x318c0301u,
     0x00000003u, 0x18c00000u, 0x318c0300u,
+};
+
+/* Writes a privileged register through the firmware and waits for its reply in shadow scratch 0.
+ * Parameters: value, mask, register. Same sequence as nvk_mme_set_priv_reg. */
+static const uint32_t kMmeSetPrivReg[36] = {
+    0x00000003u, 0x1d080000u, 0x31c00300u, 0x00d40003u, 0x18c00411u, 0x31c10300u, 0x10d40003u, 0x18c00740u, 0x300c0300u,
+    0x2a200003u, 0x02c00631u, 0x301c0300u, 0x00000003u, 0x18c00000u, 0x31818300u, 0x00000003u, 0x18c02000u, 0xf18c6300u,
+    0x00000003u, 0x18c00340u, 0x3191db00u, 0x00d40003u, 0x18c00410u, 0x318c0300u, 0x00000007u, 0x18c007ffu, 0xb43c7700u,
+    0x00000003u, 0x18c00000u, 0x318c0300u, 0x00000003u, 0x18c00000u, 0x318c0301u, 0x00000003u, 0x18c00000u, 0x318c0300u,
 };
 
 static bool graphics_slm_size_fits(uint32_t cls, uint64_t size) {
@@ -268,7 +282,7 @@ bool nvmtl_emit_channel_init(const NVMTLDeviceInfo *dev,
 
     const struct nv_device_info *nvdev = get_nv_dev(dev);
     struct nv_push p;
-    if (!push_begin(pb, 732u, &p)) {
+    if (!push_begin(pb, 780u, &p)) {
         return false;
     }
 
@@ -371,9 +385,24 @@ bool nvmtl_emit_channel_init(const NVMTLDeviceInfo *dev,
         P_1INC(&p, NV9097, LOAD_MME_INSTRUCTION_RAM_POINTER);
         P_NV9097_LOAD_MME_INSTRUCTION_RAM_POINTER(&p, mme_pos);
         P_INLINE_ARRAY(&p, kMmeDrawMeshIndirect, (uint32_t)(sizeof(kMmeDrawMeshIndirect) / sizeof(uint32_t)));
+        mme_pos += (uint32_t)(sizeof(kMmeDrawMeshIndirect) / sizeof(uint32_t));
+
+        P_MTHD(&p, NV9097, LOAD_MME_START_ADDRESS_RAM_POINTER);
+        P_NV9097_LOAD_MME_START_ADDRESS_RAM_POINTER(&p, NVMTL_MME_SET_PRIV_REG);
+        P_NV9097_LOAD_MME_START_ADDRESS_RAM(&p, mme_pos);
+        P_1INC(&p, NV9097, LOAD_MME_INSTRUCTION_RAM_POINTER);
+        P_NV9097_LOAD_MME_INSTRUCTION_RAM_POINTER(&p, mme_pos);
+        P_INLINE_ARRAY(&p, kMmeSetPrivReg, (uint32_t)(sizeof(kMmeSetPrivReg) / sizeof(uint32_t)));
     }
     if (dev->cls_eng3d >= TURING_A && dev->cls_eng3d < BLACKWELL_A) {
         P_IMMD(&p, NVC597, SET_MME_DATA_FIFO_CONFIG, FIFO_SIZE_SIZE_4KB);
+    }
+    if (dev->cls_eng3d >= TURING_A) {
+        /* Derivatives need helper invocations to read the same memory as covered pixels. */
+        P_1INC(&p, NV9097, CALL_MME_MACRO(NVMTL_MME_SET_PRIV_REG));
+        P_INLINE_DATA(&p, 0u);
+        P_INLINE_DATA(&p, NVMTL_SM_DISP_CTRL_SKIP_HELPER_LOADS);
+        P_INLINE_DATA(&p, NVMTL_SM_DISP_CTRL_REG(dev->cls_eng3d));
     }
     if (dev->cls_eng3d >= HOPPER_A) {
         P_IMMD(&p, NVCB97, SET_TEXTURE_HEADER_VERSION, 1u);
