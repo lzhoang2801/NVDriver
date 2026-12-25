@@ -20,10 +20,11 @@ static inline uint32_t nvVideoImplementedDecodeMask(uint32_t arch, uint32_t deco
         return 0;
     switch (arch) {
     case NVRM_ARCH_TURING:
+        return kNVVideoImplementedDecode;
     case NVRM_ARCH_AMPERE:
     case NVRM_ARCH_ADA:
     case NVRM_ARCH_BLACKWELL:
-        return kNVVideoImplementedDecode;
+        return kNVVideoImplementedDecode | (decodeClass >= 0xc7b0U ? kNVVideoCodecAV1 : 0U);
     default:
         return 0;
     }
@@ -81,6 +82,7 @@ struct NVVideoRegistryCodec {
 static constexpr NVVideoRegistryCodec kNVVideoRegistryCodecs[] {
     {kNVVideoCodecHEVC, "IOGVAHEVCDecode", "1", "IOGVAHEVCDecodeCapabilities", {1, 2, 0, 0}, 2, 153},
     {kNVVideoCodecVP9, "IOGVAXDecode", "1", "IOGVAVP9DecodeCapabilities", {0, 2, 0, 0}, 2, 0},
+    {kNVVideoCodecAV1, "NVVideoAV1Decode", "1", "NVVideoAV1DecodeCapabilities", {0, 0, 0, 0}, 1, 17},
 };
 
 static inline uint32_t nvVp9MinDimension(uint32_t cls) { return cls == 0xc4b0U ? 65U : 16U; }

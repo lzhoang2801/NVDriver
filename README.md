@@ -10,7 +10,7 @@ A macOS GPU driver stack for modern GSP-RM NVIDIA GPUs, built over unmodified up
 | Component | Role |
 |---|---|
 | `NVRMOpen.kext` | GSP-RM core, PCI/BAR management, and firmware loader over upstream OGKM |
-| `NVGeForce.kext` | Darwin accelerator, command queues, and VRAM/GART paging |
+| `NVGeForce.kext` | Darwin accelerator, command queues, VRAM/GART paging, and native `AppleAVD` AV1 decoding (NVDEC) |
 | `NVMTLDriver.bundle` | Metal userspace plugin and AIR-to-NAK shader compiler over upstream Mesa |
 | `NVVADriver.bundle` | AppleGVA and VideoToolbox support for H.264, HEVC and VP9 decoding (NVDEC) and H.264 and HEVC encoding (NVENC) |
 
@@ -75,3 +75,4 @@ Run `bash NVDriver.command --uninstall` from macOS or Recovery. Confirm the targ
 - [Acidanthera](https://github.com/acidanthera) for [MacKernelSDK](https://github.com/acidanthera/MacKernelSDK) and [Lilu](https://github.com/acidanthera/Lilu)
 - [b00t0x](https://github.com/b00t0x) for [AMFIAnchor](https://github.com/b00t0x/AMFIAnchor)
 - [mickys/nvenc](https://github.com/mickys/nvenc/tree/1e91845d6f37d8bce671d62c14f4390324da3659) for HEVC and VP9 decoding and NVENC bitstream setup
+- [xnpty/NVAV1](https://github.com/xnpty/NVAV1/tree/054161842b89db1a8b5f3861b0df3ab837d75102) for AV1 decoding and the native `AppleAVD` VideoToolbox bridge

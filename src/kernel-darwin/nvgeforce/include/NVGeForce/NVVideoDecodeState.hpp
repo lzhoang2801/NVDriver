@@ -24,6 +24,8 @@ public:
     virtual size_t uploadSize() const = 0;
     virtual uint64_t dpbBytes() const = 0;
     virtual uint8_t slot() const = 0;
+    virtual uint8_t outputSlot() const { return slot(); }
+    virtual bool isShowExisting() const { return false; }
     virtual bool load(const NVVideoRequest &request,
                       const NVVideoResource &input,
                       NVVideoBuffer &upload,

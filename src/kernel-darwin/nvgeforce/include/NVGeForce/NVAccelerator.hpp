@@ -126,6 +126,7 @@ private:
     friend class NVVidMemory;
     friend struct NVVramRetirement;
     NVVideoSession *_deferredVideo = nullptr;
+    IOService *_appleAvd = nullptr;
     void deferVideoSession(NVVideoSession *session);
     bool drainVideoSessions();
     IOLock *_propertyLock = nullptr;

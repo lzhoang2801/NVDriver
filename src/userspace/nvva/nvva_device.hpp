@@ -17,6 +17,7 @@
 #include <NVGeForce/NVVideoEncode.hpp>
 #include <NVGeForce/NVVideoHEVC.hpp>
 #include <NVGeForce/NVVideoVP9.hpp>
+#include <NVGeForce/NVVideoAV1.hpp>
 
 struct NVVAFrame {
     uint32_t frameNum, slices;
@@ -89,6 +90,8 @@ public:
         const NVHEVCPicture &picture, const uint8_t *stream, size_t length, IOSurfaceRef surface, uint64_t &ticket);
     bool decodeVp9(
         const NVVP9Picture &picture, const uint8_t *frame, size_t length, IOSurfaceRef surface, uint64_t &ticket);
+    bool decodeAv1(
+        const NVAV1Picture &picture, const uint8_t *frame, size_t length, IOSurfaceRef surface, uint64_t &ticket);
     bool finish(uint64_t ticket, std::unique_lock<std::mutex> &guard, bool *busy) {
         if (!busy && pending(ticket)) {
             // Pin the slot before dropping the driver lock. Reuse also takes this lock.

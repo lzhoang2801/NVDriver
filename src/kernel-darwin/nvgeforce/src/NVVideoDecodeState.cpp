@@ -11,6 +11,7 @@
 #include "NVGeForce/NVVideoDecode.hpp"
 #include "NVGeForce/NVVideoHEVCDecode.hpp"
 #include "NVGeForce/NVVideoVP9Decode.hpp"
+#include "NVGeForce/NVVideoAV1Decode.hpp"
 #include "NVGeForce/NVDisplayAndMemory.hpp"
 
 template <typename Layout>
@@ -125,6 +126,34 @@ class NVVp9DecodeState final : public NVCodecState<NVVP9Picture, NVVP9Layout, NV
     }
 };
 
+class NVAv1DecodeState final : public NVCodecState<NVAV1Picture, NVAV1Layout, NVVideoAv1Upload> {
+    NVAV1Tracker tracker, next;
+    NVAV1Frame frame;
+    NVAV1Plan plan;
+    NVAV1GrainScratch grainScratch;
+    uint32_t streamBytes = 0;
+    uint16_t width = 0, height = 0;
+    uint8_t depth = 8;
+
+    bool parse(uint8_t *, uint32_t, uint32_t, bool, uint32_t) override;
+    NVGpfifoWireEntry pack(NVVideoBuffer &, const NVVideoBuffer &, uint32_t, uint32_t) override;
+    uint8_t slot() const override { return plan.slot; }
+    uint8_t outputSlot() const override { return plan.outputSlot; }
+    bool isShowExisting() const override { return plan.showExisting != 0; }
+    void commit() override { tracker = next; }
+    bool describe(NVVideoPlanes &planes) const override {
+        return describeOutput(planes, layout, plan.outputSlot, depth, plan.outputWidth, plan.outputHeight);
+    }
+    bool validReport(const NVVideoBuffer &upload) const override {
+        if (plan.showExisting)
+            return true;
+        const auto *buffer = static_cast<const volatile NVVideoAv1Upload *>(upload.bytes());
+        return buffer->completed == 1U &&
+               buffer->status.error_status == 0U &&
+               buffer->status.slice_header_error_code == 0U;
+    }
+};
+
 size_t NVVideoDecodeState::headerSize(uint32_t codec) {
     switch (codec) {
     case kNVVideoCodecH264:
@@ -133,6 +162,8 @@ size_t NVVideoDecodeState::headerSize(uint32_t codec) {
         return sizeof(NVHEVCPicture);
     case kNVVideoCodecVP9:
         return sizeof(NVVP9Picture);
+    case kNVVideoCodecAV1:
+        return sizeof(NVAV1Picture);
     default:
         return 0;
     }
@@ -146,6 +177,8 @@ NVVideoDecodeState *NVVideoDecodeState::create(uint32_t codec) {
         return new NVHevcDecodeState();
     case kNVVideoCodecVP9:
         return new NVVp9DecodeState();
+    case kNVVideoCodecAV1:
+        return new NVAv1DecodeState();
     default:
         return nullptr;
     }
@@ -309,4 +342,41 @@ void NVVp9DecodeState::finish(const NVVideoBuffer &dpb, bool blackwell) {
     }
     if (nvVP9NeedsCounts(f))
         tracker.finish(f, *reinterpret_cast<const nvdec_vp9EntropyCounts_t *>(area + l.countsOffset));
+}
+
+bool NVAv1DecodeState::parse(uint8_t *stream, uint32_t bytes, uint32_t padded, bool first, uint32_t cls) {
+    if (cls < 0xc7b0U || !nvValidateAV1Picture(picture, bytes))
+        return false;
+    if (first) {
+        if (!layout.derive(picture.sessionWidth, picture.sessionHeight, picture.bitDepth))
+            return false;
+        width = picture.sessionWidth;
+        height = picture.sessionHeight;
+        depth = picture.bitDepth;
+        tracker.reset();
+    } else if (picture.sessionWidth != width || picture.sessionHeight != height || picture.bitDepth != depth) {
+        return false;
+    }
+    const NVAV1Admit session {
+        width, height, depth, static_cast<uint8_t>((picture.flags & kNVAV1FlagApplyFilmGrain) ? 1 : 0)};
+    uint32_t tileBytes = 0;
+    if (!next.admit(picture, stream, bytes, tracker, session, frame, plan, tileBytes))
+        return false;
+    streamBytes = tileBytes;
+    if (streamBytes < padded)
+        memset(stream + streamBytes, 0, padded - streamBytes);
+    return true;
+}
+
+NVGpfifoWireEntry NVAv1DecodeState::pack(NVVideoBuffer &upload, const NVVideoBuffer &dpb, uint32_t, uint32_t) {
+    auto *buffer = static_cast<NVVideoAv1Upload *>(upload.bytes());
+    if (plan.showExisting) {
+        memset(&buffer->status, 0, sizeof(buffer->status));
+        buffer->completed = 1;
+        return {0, 0, 0};
+    }
+    buffer->pack(frame, next.state(), plan, layout, streamBytes, grainScratch);
+    const auto words =
+        buffer->encode(plan, layout, upload.address(), upload.address() + sizeof(NVVideoAv1Upload), dpb.address());
+    return {upload.address() + offsetof(NVVideoAv1Upload, commands), words, 1};
 }

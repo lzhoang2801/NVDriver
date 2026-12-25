@@ -90,11 +90,12 @@ bool NVVideoDecoder::load(const NVVideoRequest &request,
                           const NVVideoResource &input,
                           NVVideoBuffer &upload) {
     const bool isVp9 = codec == kNVVideoCodecVP9;
+    const bool isAv1 = codec == kNVVideoCodecAV1;
     // VP9 retirement still owns the previous frame plan and probability counts.
     if (isVp9 && frame != retired)
         return false;
     const uint32_t bytes = request.inputBytes - static_cast<uint32_t>(header);
-    const uint32_t padded = ((bytes + 255U) & ~255U) + (isVp9 ? 64 : 16);
+    const uint32_t padded = ((bytes + 255U) & ~255U) + ((isVp9 || isAv1) ? 64 : 16);
     const uint32_t allocation = (state->uploadSize() + padded + 4095U) & ~4095U;
     if (allocation > upload.length()) {
         if (!upload.allocate(accel, vas, allocation, false))
@@ -117,12 +118,14 @@ IOReturn NVVideoDecoder::launch(NVVideoBuffer &upload) {
     // A recycled picture slot may still be the source of a copy on the other channel.
     for (uint64_t i = retired; i < frame; ++i) {
         const auto &prev = queue[i % kNVVideoDepth];
-        if (prev.slot == state->slot()) {
+        if (prev.slot == state->slot() || prev.slot == state->outputSlot()) {
             barrier.count = 1;
             barrier.entries[0] = vendevtBarrierEntry {copy->getStampIndex(), prev.stamp};
         }
     }
     const auto entry = state->pack(upload, dpb, accel->getGpuInfo().classes.clsNvdec, static_cast<uint32_t>(frame));
+    if (state->isShowExisting())
+        return kIOReturnSuccess;
     return entry.dwordCount ? submit(entry, barrier) : kIOReturnNoSpace;
 }
 
@@ -144,7 +147,7 @@ IOReturn NVVideoDecoder::transfer(NVVideoPlanes &planes, NVVideoFlight &job) {
         return rc;
     }
     job.stamp = stamp.value;
-    job.slot = state->slot();
+    job.slot = state->outputSlot();
     job.output->submit(frame + 1);
     // Later submissions use speculative DPB state. Check every predecessor before publishing a result.
     state->commit();
