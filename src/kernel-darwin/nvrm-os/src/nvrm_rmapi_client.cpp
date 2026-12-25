@@ -145,6 +145,12 @@ struct NVRMMemoryHandle {
     bool smallPages;
 };
 
+// Context save memory that hardware may write until RM confirms the channel is gone.
+struct NVRMChannelSaveArea {
+    NVRMMemoryHandle *memory;
+    uint64_t mapBase;
+};
+
 struct NVRMChannelHandle {
     NVRMVASpaceHandle *vaspace;
     NVRMOpenAdapter *adapter;
@@ -156,8 +162,8 @@ struct NVRMChannelHandle {
     NvHandle hPushbufVirt;
     NvHandle hUserdMem;
     NVRMChannelHandle *nextDeferred;
-    NVRMMemoryHandle *zcullMemory;
-    uint64_t zcullMapBase;
+    NVRMChannelSaveArea zcullSave;
+    NVRMChannelSaveArea preemptSave;
     bool zcullReady;
     NvHandle hEngineObjs[4];
     uint32_t engineObjCount;
@@ -1484,7 +1490,8 @@ void rmClientShutdown(NVRMOpenAdapter *adapter) {
         auto *ch = __atomic_exchange_n(&adapter->deferredChannels, nullptr, __ATOMIC_ACQ_REL);
         while (ch) {
             auto *next = ch->nextDeferred;
-            rmMemoryRelease(adapter, ch->zcullMemory);
+            rmMemoryRelease(adapter, ch->zcullSave.memory);
+            rmMemoryRelease(adapter, ch->preemptSave.memory);
             rmVaspaceFree(adapter, ch->vaspace);
             IOFree(ch, sizeof(*ch));
             ch = next;
@@ -2382,22 +2389,124 @@ static void applyTsgInterleaveLevel(NVRMOpenAdapter *adapter, NVRMChannelHandle 
     }
 }
 
-static bool releaseZcullMemory(NVRMOpenAdapter *adapter, NVRMChannelHandle *ch) {
-    auto *memory = ch->zcullMemory;
+static bool releaseSaveArea(NVRMOpenAdapter *adapter, NVRMChannelHandle *ch, NVRMChannelSaveArea &area) {
+    auto *memory = area.memory;
     if (!memory)
         return true;
-    if (ch->zcullMapBase) {
-        if (rmMemoryUnmapGpuVa(adapter, ch->vaspace, memory, ch->zcullMapBase) != kIOReturnSuccess)
+    if (area.mapBase) {
+        if (rmMemoryUnmapGpuVa(adapter, ch->vaspace, memory, area.mapBase) != kIOReturnSuccess)
             return false;
-        ch->zcullMapBase = 0;
+        area.mapBase = 0;
     }
-    // The channel owns the only reference to this system allocation until RM confirms the free.
+    // The channel owns the only reference to this allocation until RM confirms the free.
     if (rmFreeObj(adapter->rmClient, adapter->rmDevice, memory->hMemory) != NV_OK)
         return false;
     memory->hMemory = 0;
     rmMemoryRelease(adapter, memory);
-    ch->zcullMemory = nullptr;
+    area.memory = nullptr;
     return true;
+}
+
+static uint64_t alignUp(uint64_t value, uint64_t alignment) { return (value + alignment - 1) / alignment * alignment; }
+
+// Without a preemption mode the engine only leaves a context once its queued work has drained, so one long draw or
+// dispatch from any client delays every other context, including the compositor, past its time slice.
+static void bindPreemption(NVRMOpenAdapter *adapter, NVRMChannelHandle *ch) {
+    const auto client = adapter->rmClient;
+    const auto subdevice = adapter->rmSubDevice;
+    NV2080_CTRL_GR_ROUTE_INFO route {};
+    route.flags = NV2080_CTRL_GR_ROUTE_INFO_FLAGS_TYPE_CHANNEL;
+    route.route = ch->hChannel;
+
+    if (adapter->info.classes.clsCompute) {
+        // Thread groups that already started run to completion, so this mode needs no save memory.
+        NV2080_CTRL_GR_SET_CTXSW_PREEMPTION_MODE_PARAMS mode {};
+        mode.flags = DRF_DEF(2080_CTRL_GR_SET_CTXSW, _PREEMPTION_MODE_FLAGS, _CILP, _SET);
+        mode.hChannel = ch->hChannel;
+        mode.cilpPreemptMode = NV2080_CTRL_SET_CTXSW_PREEMPTION_MODE_COMPUTE_CTA;
+        mode.grRouteInfo = route;
+        const auto status =
+            rmControl(client, subdevice, NV2080_CTRL_CMD_GR_SET_CTXSW_PREEMPTION_MODE, &mode, sizeof(mode));
+        if (status != NV_OK)
+            NVRM_LOG("Channel 0x%x compute preemption unavailable (0x%x)", ch->hChannel, status);
+    }
+    if (ch->engineType != NVRM_ENGINE_GR || !adapter->info.classes.clsEng3D)
+        return;
+
+    static constexpr struct {
+        uint32_t engine;
+        uint32_t buffer;
+    } kBuffers[] {
+        {NV0080_CTRL_FIFO_GET_ENGINE_CONTEXT_PROPERTIES_ENGINE_ID_GRAPHICS_PREEMPT,
+         NV2080_CTRL_CMD_GR_CTXSW_PREEMPTION_BIND_BUFFERS_MAIN},
+        {NV0080_CTRL_FIFO_GET_ENGINE_CONTEXT_PROPERTIES_ENGINE_ID_GRAPHICS_SPILL,
+         NV2080_CTRL_CMD_GR_CTXSW_PREEMPTION_BIND_BUFFERS_SPILL},
+        {NV0080_CTRL_FIFO_GET_ENGINE_CONTEXT_PROPERTIES_ENGINE_ID_GRAPHICS_PAGEPOOL,
+         NV2080_CTRL_CMD_GR_CTXSW_PREEMPTION_BIND_BUFFERS_PAGEPOOL},
+        {NV0080_CTRL_FIFO_GET_ENGINE_CONTEXT_PROPERTIES_ENGINE_ID_GRAPHICS_BETACB,
+         NV2080_CTRL_CMD_GR_CTXSW_PREEMPTION_BIND_BUFFERS_BETACB},
+        {NV0080_CTRL_FIFO_GET_ENGINE_CONTEXT_PROPERTIES_ENGINE_ID_GRAPHICS_RTV,
+         NV2080_CTRL_CMD_GR_CTXSW_PREEMPTION_BIND_BUFFERS_RTV},
+        {NV0080_CTRL_FIFO_GET_ENGINE_CONTEXT_PROPERTIES_ENGINE_ID_GRAPHICS_SETUP,
+         NV2080_CTRL_CMD_GR_CTXSW_PREEMPTION_BIND_BUFFERS_SETUP},
+    };
+    uint64_t offsets[NV_ARRAY_ELEMENTS(kBuffers)] {};
+    uint32_t sizes[NV_ARRAY_ELEMENTS(kBuffers)] {};
+    uint64_t length = 0, baseAlignment = 1;
+    for (uint32_t i = 0; i < NV_ARRAY_ELEMENTS(kBuffers); ++i) {
+        NV2080_CTRL_GR_GET_ENGINE_CONTEXT_PROPERTIES_PARAMS props {};
+        props.grRouteInfo = route;
+        props.engineId = kBuffers[i].engine;
+        const auto status =
+            rmControl(client, subdevice, NV2080_CTRL_CMD_GR_GET_ENGINE_CONTEXT_PROPERTIES, &props, sizeof(props));
+        // RM reports buffers this GPU does not have as unsupported or empty.
+        if (status == NV_ERR_NOT_SUPPORTED || (status == NV_OK && (!props.size || props.size == UINT32_MAX)))
+            continue;
+        if (status != NV_OK || !props.bInfoPopulated) {
+            NVRM_LOG("Channel 0x%x preemption buffer %u size unknown (0x%x)", ch->hChannel, kBuffers[i].buffer, status);
+            return;
+        }
+        const uint64_t alignment =
+            props.alignment && props.alignment != UINT32_MAX ? props.alignment : kSmallPageSizeBytes;
+        offsets[i] = alignUp(length, alignment);
+        sizes[i] = props.size;
+        length = offsets[i] + props.size;
+        if (alignment > baseAlignment)
+            baseAlignment = alignment;
+    }
+    if (!sizes[0]) {
+        NVRM_LOG("Channel 0x%x has no graphics preemption buffer", ch->hChannel);
+        return;
+    }
+
+    NVRMMemoryDesc desc {};
+    auto &area = ch->preemptSave;
+    // Big pages are 64 KiB aligned, so only a stricter requirement needs slack for the base.
+    length = alignUp(length + (baseAlignment > kBigPageSizeBytes ? baseAlignment : 0), kBigPageSizeBytes);
+    IOReturn rc = rmMemoryAlloc(adapter, length, NVRM_MEM_FLAG_VIDMEM | NVRM_MEM_FLAG_GPU_CACHED, &area.memory, &desc);
+    if (rc == kIOReturnSuccess)
+        rc = rmMemoryMapGpuVa(adapter, ch->vaspace, area.memory, 0, 0, 0, 0, &area.mapBase);
+    if (rc != kIOReturnSuccess || !area.mapBase) {
+        NVRM_LOG("Channel 0x%x has no memory for graphics preemption (%llu bytes, 0x%x)", ch->hChannel, length, rc);
+        releaseSaveArea(adapter, ch, area);
+        return;
+    }
+
+    NV2080_CTRL_GR_CTXSW_PREEMPTION_BIND_PARAMS bind {};
+    bind.flags = DRF_DEF(2080_CTRL_GR_SET_CTXSW, _PREEMPTION_MODE_FLAGS, _GFXP, _SET);
+    bind.hClient = client;
+    bind.hChannel = ch->hChannel;
+    bind.gfxpPreemptMode = NV2080_CTRL_SET_CTXSW_PREEMPTION_MODE_GFX_GFXP;
+    bind.grRouteInfo = route;
+    const uint64_t base = alignUp(area.mapBase, baseAlignment);
+    for (uint32_t i = 0; i < NV_ARRAY_ELEMENTS(kBuffers); ++i) {
+        if (sizes[i])
+            bind.vMemPtrs[kBuffers[i].buffer] = base + offsets[i];
+    }
+    // Even an unsuccessful bind may have installed the save addresses, so the area lives as long as the channel.
+    const auto status = rmControl(client, subdevice, NV2080_CTRL_CMD_GR_CTXSW_PREEMPTION_BIND, &bind, sizeof(bind));
+    if (status != NV_OK)
+        NVRM_LOG("Channel 0x%x graphics preemption bind failed (0x%x)", ch->hChannel, status);
 }
 
 static void bindZcull(NVRMOpenAdapter *adapter, NVRMChannelHandle *ch) {
@@ -2418,16 +2527,17 @@ static void bindZcull(NVRMOpenAdapter *adapter, NVRMChannelHandle *ch) {
 
     const uint64_t length = uint64_t(props.size) + props.alignment - 1;
     NVRMMemoryDesc desc {};
-    if (rmMemoryAlloc(adapter, length, NVRM_MEM_FLAG_SYSMEM | NVRM_MEM_FLAG_CACHED, &ch->zcullMemory, &desc) !=
+    if (rmMemoryAlloc(adapter, length, NVRM_MEM_FLAG_SYSMEM | NVRM_MEM_FLAG_CACHED, &ch->zcullSave.memory, &desc) !=
         kIOReturnSuccess)
         return;
     memset(desc.kernelCpuAddr, 0, desc.sizeBytes);
     __asm__ __volatile__("sfence" ::: "memory");
-    if (rmMemoryMapGpuVa(adapter, ch->vaspace, ch->zcullMemory, 0, 0, 0, 0, &ch->zcullMapBase) != kIOReturnSuccess) {
-        releaseZcullMemory(adapter, ch);
+    if (rmMemoryMapGpuVa(adapter, ch->vaspace, ch->zcullSave.memory, 0, 0, 0, 0, &ch->zcullSave.mapBase) !=
+        kIOReturnSuccess) {
+        releaseSaveArea(adapter, ch, ch->zcullSave);
         return;
     }
-    const uint64_t base = ch->zcullMapBase;
+    const uint64_t base = ch->zcullSave.mapBase;
     if (!base || base > UINT64_MAX - length)
         return;
     NV2080_CTRL_GR_CTXSW_ZCULL_BIND_PARAMS bind {};
@@ -2456,7 +2566,8 @@ static bool releaseChannelHwObjects(NVRMOpenAdapter *adapter, NVRMChannelHandle 
     if (ch->hTsg && rmFreeObj(client, device, ch->hTsg) != NV_OK)
         return false;
     ch->hTsg = 0;
-    return releaseZcullMemory(adapter, ch);
+    const bool zcullReleased = releaseSaveArea(adapter, ch, ch->zcullSave);
+    return releaseSaveArea(adapter, ch, ch->preemptSave) && zcullReleased;
 }
 
 static IOReturn bindChannelHwObjects(NVRMOpenAdapter *adapter, NVRMChannelHandle *ch) {
@@ -2619,6 +2730,8 @@ static IOReturn bindChannelHwObjects(NVRMOpenAdapter *adapter, NVRMChannelHandle
     }
     if (ch->engineType == NVRM_ENGINE_GR && adapter->info.classes.clsEng3D && adapter->info.zcull.subregionCount)
         bindZcull(adapter, ch);
+    if (ch->engineType == NVRM_ENGINE_GR || ch->engineType == NVRM_ENGINE_ASYNC_COMPUTE)
+        bindPreemption(adapter, ch);
     return kIOReturnSuccess;
 }
 
@@ -2834,7 +2947,8 @@ void rmChannelFree(NVRMOpenAdapter *adapter, NVRMChannelHandle *ch) {
     if (!adapter)
         adapter = ch->adapter;
     const bool live = adapter && __atomic_load_n(&adapter->rmClientReady, __ATOMIC_ACQUIRE);
-    if (live ? !releaseChannelHwObjects(adapter, ch) : (adapter && adapter->rmClient && ch->zcullMemory)) {
+    if (live ? !releaseChannelHwObjects(adapter, ch)
+             : (adapter && adapter->rmClient && (ch->zcullSave.memory || ch->preemptSave.memory))) {
         // Preserve the VAS and save area until successful RM client destruction.
         ch->nextDeferred = __atomic_load_n(&adapter->deferredChannels, __ATOMIC_RELAXED);
         while (!__atomic_compare_exchange_n(
@@ -2877,7 +2991,8 @@ void rmChannelFree(NVRMOpenAdapter *adapter, NVRMChannelHandle *ch) {
             rmFreeObj(hClient, hDevice, ch->hErrorMem);
         }
     } else {
-        rmMemoryRelease(ch->adapter, ch->zcullMemory);
+        rmMemoryRelease(ch->adapter, ch->zcullSave.memory);
+        rmMemoryRelease(ch->adapter, ch->preemptSave.memory);
     }
     rmVaspaceFree(ch->adapter, ch->vaspace);
     IOFree(ch, sizeof(NVRMChannelHandle));
