@@ -193,6 +193,7 @@ struct NVDisplayTopologySnapshot {
     NvKmsKapiConnector connectorHandle;
     uint32_t avSignalType;
     uint32_t portId;
+    uint32_t stream;
     NvKmsConnectorSignalFormat signalFormat;
     uint32_t edidLength;
     uint8_t edidData[NVKMS_KAPI_EDID_BUFFER_SIZE];
@@ -208,6 +209,14 @@ public:
     bool connected() const { return _connected; }
     NvKmsKapiDisplay displayHandle() const { return _connected ? _displayHandle : 0; }
     uint32_t portId() const { return _portId; }
+    uint32_t stream() const { return _stream; }
+    bool matches(const NVRMDisplayBinding &binding) const {
+        return _connected &&
+               _displayHandle == binding.display &&
+               _connectorHandle == binding.connector &&
+               _portId == binding.portId &&
+               _stream == binding.stream;
+    }
     NvKmsConnectorSignalFormat signalFormat() const { return _signalFormat; }
     uint32_t edidLength() const { return _edidLength; }
     struct Delta {
@@ -224,17 +233,13 @@ public:
     Delta applySnapshot(const NVDisplayTopologySnapshot &snapshot, bool hotplug = false);
     static void clearAssignment(NVRMOpenAdapter *adapter, uint32_t headIndex);
     const OSSymbol *copyPreferenceKey(IOPCIDevice *pci) const;
-    bool copyEdidBlock(uint32_t blockIndex, uint8_t outBlock[128]) const;
-    void registerConnectInterrupt(IOFBInterruptProc proc, OSObject *target, void *ref, void **interruptRef);
-    bool unregisterConnectInterrupt(void *interruptRef);
+    bool copyEdid(uint32_t offset, uint32_t length, uint8_t *data) const;
+    IOReturn registerConnectInterrupt(IOFBInterruptProc proc, OSObject *target, void *ref, void **interruptRef);
+    bool unregisterConnectInterrupt(void *interruptRef, IOLock *gate);
     bool setConnectInterruptEnabled(void *interruptRef, bool enabled);
-    void stopInterrupts();
-    NVDisplayInterruptSlot snapshotConnectInterrupt() const;
+    void stopInterrupts(IOLock *gate);
+    void notifyConnectInterrupt(IOLock *gate);
     static void publishBus(IOService *provider, NvKmsConnectorSignalFormat signal);
-    static IOReturn transfer(NVRMOpenAdapter *adapter,
-                             NvKmsKapiDisplay dpy,
-                             NvKmsConnectorSignalFormat signal,
-                             IOI2CRequest *request);
 
 private:
     static void setAssignmentLocked(NVRMOpenAdapter *adapter,
@@ -245,6 +250,7 @@ private:
     NvKmsKapiDisplay _displayHandle = 0;
     NvKmsKapiConnector _connectorHandle = 0;
     uint32_t _portId = 0;
+    uint32_t _stream = 0;
     NvKmsConnectorSignalFormat _signalFormat = NVKMS_CONNECTOR_SIGNAL_FORMAT_UNKNOWN;
     uint8_t _edidData[NVKMS_KAPI_EDID_BUFFER_SIZE] {};
     uint32_t _edidLength = 0;
@@ -262,6 +268,7 @@ struct NVDisplayLinkState {
     NvKmsKapiDisplay display;
     IODisplayModeID modeId;
     uint32_t portId;
+    uint32_t stream;
     uint32_t depths;
     uint32_t colorBpc;
     uint16_t encoding;
@@ -482,7 +489,8 @@ public:
     uint32_t cursorDimension() const { return _head.cursorDimension(); }
     bool isVrrSupported() const;
     NVDisplayLinkState copyAgdcLinkInfo() const;
-    bool copyEdidBlock(uint32_t blockIndex, uint8_t outBlock[128]);
+    bool copyEdidBlock(uint32_t blockIndex, uint8_t outBlock[128], const NVRMDisplayBinding *expected = nullptr);
+    IOReturn transferI2C(IOI2CRequest *request, const NVRMDisplayBinding *expected = nullptr);
 
     virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
     virtual void stop(IOService *provider) APPLE_KEXT_OVERRIDE;

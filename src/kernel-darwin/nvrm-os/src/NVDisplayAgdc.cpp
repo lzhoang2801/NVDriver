@@ -6,6 +6,7 @@
 //
 
 #include <string.h>
+#include <ctrl/ctrl0073/ctrl0073dp.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/graphics/IOGraphicsInterfaceTypes.h>
 
@@ -49,37 +50,56 @@ NVDADisplayFramebuffer *NVDC::framebufferForIndex(uint32_t index) const {
     return __atomic_load_n(&_adapter->heads[index].framebuffer, __ATOMIC_ACQUIRE);
 }
 
-static bool findPhysicalPort(NVRMOpenAdapter *adapter, uint32_t port, NVRMPhysicalPortEntry &out) {
+struct NVPortStream {
+    NVRMPhysicalPortEntry physical;
+    NVRMDisplayBinding binding;
+    NVDADisplayFramebuffer *fb;
+    uint32_t head;
+    bool connected;
+};
+
+static bool findPhysicalPort(NVRMOpenAdapter *adapter, AGDCStreamAddress_t addr, NVPortStream &out) {
     NVScopedLock guard(adapter->displayTopologyLock);
-    for (uint32_t i = 0; i < adapter->physicalPortCount; ++i) {
-        const auto &entry = adapter->physicalPorts[i];
-        if (entry.portId == port) {
-            out = entry;
+    if (!addr.port || addr.port > adapter->physicalPortCount) {
+        return false;
+    }
+    out.physical = adapter->physicalPorts[addr.port - 1U];
+    for (uint32_t h = 0; h < adapter->numHwHeads && h < NVKMS_KAPI_MAX_HEADS; ++h) {
+        const auto &binding = adapter->bindings[h];
+        if (binding.portId != addr.port) {
+            continue;
+        }
+        out.connected = true;
+        if (binding.stream == addr.stream) {
+            out.binding = binding;
+            out.head = h;
+            out.fb = __atomic_load_n(&adapter->heads[h].framebuffer, __ATOMIC_ACQUIRE);
             return true;
         }
     }
-    return false;
+    // Stream zero can query a physical port but never borrows an MST sink.
+    return !addr.stream;
 }
 
-static bool portStreamActive(NVRMOpenAdapter *adapter, const NVRMPhysicalPortEntry &port) {
-    if (!port.connected || port.boundHead < 0 || static_cast<uint32_t>(port.boundHead) >= adapter->numHwHeads) {
+static bool portStreamActive(NVRMOpenAdapter *adapter, const NVPortStream &port) {
+    if (!port.binding.display) {
         return false;
     }
     // Topology can name a new sink before the old modeset retires.
     NVScopedLock guard(adapter->displayFlipLock);
-    return adapter->heads[port.boundHead].drives(port.connectedDisplay);
+    return adapter->heads[port.head].drives(port.binding.display);
 }
 
 static uint8_t agdcDepthMask(uint32_t depths) {
     // Fold the three encoding lanes and map 6/8/10/12 bpc to the AGDC bit order.
-    const uint32_t mask = depths | (depths >> 8) | (depths >> 16);
+    const uint32_t mask = depths | (depths >> NVRMOutputCaps::k444) | (depths >> NVRMOutputCaps::k422);
     return static_cast<uint8_t>(((mask & 1U) << 2) | ((mask & 6U) >> 1) | (mask & 8U));
 }
 
 static void fillAgdcDpLinkConfig(NVRMOpenAdapter *adapter, const NVDisplayLinkState &link, AGDCDPLinkConfig_t *outCfg) {
     memset(outCfg, 0, sizeof(*outCfg));
     outCfg->version = 0x0102U;
-    outCfg->maxLinkRate = 0x1EU; // HBR3 (8.1 Gbps)
+    outCfg->maxLinkRate = NV0073_CTRL_CMD_DP_GET_LINK_CONFIG_LINK_BW_8_10GBPS;
     outCfg->maxLaneCount = 4U;
     if (!link.online || !link.display) {
         return;
@@ -87,11 +107,15 @@ static void fillAgdcDpLinkConfig(NVRMOpenAdapter *adapter, const NVDisplayLinkSt
     outCfg->active = link.active;
     outCfg->maxBpcMask = agdcDepthMask(link.depths);
     if (link.isDp) {
-        int64_t rate10Mhz = 0;
+        int64_t rate = 0;
         if (NVRMOpenRegistry::nvkmsQueryDpyAttribute(
-                adapter, link.display, NV_KMS_DPY_ATTRIBUTE_DISPLAYPORT_LINK_RATE_10MHZ, &rate10Mhz) &&
-            rate10Mhz > 0) {
-            outCfg->curLinkRate = static_cast<uint8_t>(rate10Mhz / 27LL);
+                adapter, link.display, NV_KMS_DPY_ATTRIBUTE_DISPLAYPORT_LINK_RATE, &rate) &&
+            rate > 0 &&
+            rate <= UINT8_MAX) {
+            outCfg->curLinkRate = static_cast<uint8_t>(rate);
+            if (outCfg->curLinkRate > outCfg->maxLinkRate) {
+                outCfg->maxLinkRate = outCfg->curLinkRate;
+            }
         }
         int64_t linkType = 0;
         if (NVRMOpenRegistry::nvkmsQueryDpyAttribute(
@@ -166,7 +190,7 @@ IOReturn NVDC::handleGPUCapability(void *outBuf, unsigned long *outSize) {
     cap->fbCount = (_adapter->numHeads <= 8U) ? _adapter->numHeads : 8U;
     cap->gpuProviderPtr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(_adapter->pciDevice));
     for (uint32_t h = 0; h < cap->fbCount && h < NVKMS_KAPI_MAX_HEADS; ++h) {
-        cap->fbPtrs[h] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(_adapter->heads[h].framebuffer));
+        cap->fbPtrs[h] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(framebufferForIndex(h)));
     }
     *outSize = sizeof(AGDCGPUCapability_t);
     return kIOReturnSuccess;
@@ -215,7 +239,7 @@ IOReturn NVDC::handleLinkConfig(void *outBuf, unsigned long *outSize) {
         lc->colorimetry = linkColorimetry(link.encoding, t.vVisible, link.hdrEnabled);
         lc->dynamicRange = link.hdrEnabled ? kIODynamicRangeHDR10 : kIODynamicRangeSDR;
         lc->streamAddr.port = link.portId;
-        lc->streamAddr.stream = 0U;
+        lc->streamAddr.stream = link.stream;
         lc->streamState = link.active ? 1U : 0x80000000U;
     }
     *outSize = sizeof(AGDCLinkConfig_t);
@@ -365,8 +389,8 @@ IOReturn NVDC::handlePortStatus(void *outBuf, unsigned long *outSize) {
     }
     auto *ps = static_cast<AGDCPortStatus_t *>(outBuf);
     ps->status = 0U;
-    NVRMPhysicalPortEntry port;
-    if (!findPhysicalPort(_adapter, ps->addr.port, port)) {
+    NVPortStream port {};
+    if (!findPhysicalPort(_adapter, ps->addr, port)) {
         return kIOReturnNotFound;
     }
     ps->status = port.connected;
@@ -382,18 +406,20 @@ IOReturn NVDC::handlePortCapability(void *outBuf, unsigned long *outSize) {
     const AGDCStreamAddress_t addr = pc->addr;
     memset(pc, 0, sizeof(*pc));
     pc->addr = addr;
-    NVRMPhysicalPortEntry port;
-    if (!findPhysicalPort(_adapter, addr.port, port)) {
+    NVPortStream port {};
+    if (!findPhysicalPort(_adapter, addr, port)) {
         return kIOReturnNotFound;
     }
-    if (port.internal) {
-        pc->flags = port.hasDp ? 3U : 0U;
-    } else if (port.hasDp) {
+    if (port.physical.internal) {
+        pc->flags = port.physical.hasDp ? 3U : 0U;
+    } else if (port.physical.hasDp) {
         pc->flags = 0x0003141BU;
         pc->flags2 = 0U;
-    } else if (port.hdmi6G) {
+    } else if (port.physical.hdmi6G) {
         pc->flags = 0x01000000U;
-        pc->flags2 = 0x00000009U;
+        constexpr uint32_t kHdmi6G = 0x09U;
+        constexpr uint32_t kYCbCr420 = 0x04U;
+        pc->flags2 = kHdmi6G | (port.binding.yuv420 ? kYCbCr420 : 0U);
     }
     *outSize = sizeof(AGDCPortCapability_t);
     return kIOReturnSuccess;
@@ -408,8 +434,8 @@ IOReturn NVDC::handlePortEnabledFeature(void *outBuf, unsigned long *outSize) {
     memset(pf, 0, sizeof(*pf));
     pf->addr = addr;
 
-    NVRMPhysicalPortEntry port;
-    if (!findPhysicalPort(_adapter, addr.port, port)) {
+    NVPortStream port {};
+    if (!findPhysicalPort(_adapter, addr, port)) {
         return kIOReturnNotFound;
     }
     pf->featureFlags = portStreamActive(_adapter, port);
@@ -422,18 +448,18 @@ IOReturn NVDC::handleDPStreamConfig(void *outBuf, unsigned long *outSize) {
         return kIOReturnBadArgument;
     }
     auto *cfg = static_cast<AGDCDPStreamConfig_t *>(outBuf);
-    NVRMPhysicalPortEntry port;
-    if (!findPhysicalPort(_adapter, cfg->addr.port, port)) {
+    NVPortStream port {};
+    if (!findPhysicalPort(_adapter, cfg->addr, port)) {
         return kIOReturnNotFound;
     }
     NVDisplayLinkState link {};
-    if (port.connected && port.boundHead >= 0) {
-        auto *fb = framebufferForIndex(port.boundHead);
-        if (fb) {
-            link = fb->copyAgdcLinkInfo();
-            if (link.display != port.connectedDisplay || link.portId != port.portId) {
-                return kIOReturnNotReady;
-            }
+    if (port.binding.display) {
+        if (!port.fb) {
+            return kIOReturnNotReady;
+        }
+        link = port.fb->copyAgdcLinkInfo();
+        if (link.display != port.binding.display || link.portId != cfg->addr.port || link.stream != cfg->addr.stream) {
+            return kIOReturnNotReady;
         }
     }
     fillAgdcDpLinkConfig(_adapter, link, &cfg->link);
@@ -463,7 +489,7 @@ IOReturn NVDC::handleVrrCapability(void *outBuf, unsigned long *outSize) {
     auto *vrr = static_cast<AGDCVrrCapability_t *>(outBuf);
     memset(vrr, 0, sizeof(*vrr));
     for (uint32_t h = 0; h < _adapter->numHeads && h < NVKMS_KAPI_MAX_HEADS; ++h) {
-        NVDADisplayFramebuffer *fb = _adapter->heads[h].framebuffer;
+        auto *fb = framebufferForIndex(h);
         if (fb != nullptr && fb->isDisplayConnected() && fb->isVrrSupported()) {
             vrr->vrrCapFlags = 1U;
             break;
@@ -483,11 +509,11 @@ static IOReturn transferI2C(NVRMOpenAdapter *adapter, AGDCI2CStreamAccess_t &pac
         (!packet.sendBytes && !packet.replyBytes)) {
         return kIOReturnBadArgument;
     }
-    if (packet.addr.stream || (packet.replyBytes && packet.sendBytes > 1)) {
+    if (packet.replyBytes && packet.sendBytes > 1) {
         return kIOReturnUnsupported;
     }
-    NVRMPhysicalPortEntry port;
-    if (!findPhysicalPort(adapter, packet.addr.port, port) || !port.connected || !port.connectedDisplay) {
+    NVPortStream port {};
+    if (!findPhysicalPort(adapter, packet.addr, port) || !port.fb) {
         return kIOReturnNoDevice;
     }
     IOI2CRequest req {};
@@ -507,8 +533,7 @@ static IOReturn transferI2C(NVRMOpenAdapter *adapter, AGDCI2CStreamAccess_t &pac
         req.sendBuffer = reinterpret_cast<uintptr_t>(packet.send);
         req.sendTransactionType = kIOI2CSimpleTransactionType;
     }
-    const auto rc =
-        NVDisplayTopologyController::transfer(adapter, port.connectedDisplay, port.activeSignalFormat, &req);
+    const auto rc = port.fb->transferI2C(&req, &port.binding);
     packet.replyBytes = req.replyBytes;
     packet.status = rc != kIOReturnSuccess;
     return rc;
@@ -522,12 +547,11 @@ IOReturn NVDC::handleStreamGetEDID(void *outBuf, unsigned long *outSize) {
     memset(req->edid, 0, sizeof(req->edid));
     req->status = 1U;
 
-    NVRMPhysicalPortEntry port;
-    if (!findPhysicalPort(_adapter, req->addr.port, port)) {
+    NVPortStream port {};
+    if (!findPhysicalPort(_adapter, req->addr, port)) {
         return kIOReturnBadArgument;
     }
-    auto *fb = framebufferForIndex(static_cast<uint32_t>(port.boundHead));
-    if (fb != nullptr && fb->copyEdidBlock(req->blockIndex, req->edid)) {
+    if (port.fb && port.fb->copyEdidBlock(req->blockIndex, req->edid, &port.binding)) {
         req->status = 0U;
     }
     *outSize = sizeof(AGDCStreamGetEDID_t);
@@ -601,16 +625,13 @@ IOReturn NVDC::vendor_doDeviceAttribute(uint32_t attribute,
             if (!fb) {
                 return kIOReturnBadArgument;
             }
-            sa->addr.port = fb->copyAgdcLinkInfo().portId;
-            sa->addr.stream = 0U;
+            const auto link = fb->copyAgdcLinkInfo();
+            sa->addr = AGDCStreamAddress_t {link.portId, link.stream};
             return kIOReturnSuccess;
         }
         auto *state = reinterpret_cast<AGDCStreamState_t *>(request());
-        if (state->addr.stream) {
-            return kIOReturnUnsupported;
-        }
-        NVRMPhysicalPortEntry port;
-        if (!findPhysicalPort(_adapter, state->addr.port, port)) {
+        NVPortStream port {};
+        if (!findPhysicalPort(_adapter, state->addr, port)) {
             return kIOReturnNotFound;
         }
         state->value = portStreamActive(_adapter, port);

@@ -2698,7 +2698,6 @@ void NVRMOpen::populateConnectorTopology() {
             port = &_adapter->physicalPorts[_adapter->physicalPortCount++];
             port->portId = _adapter->physicalPortCount;
             port->physicalIndex = ci.physicalIndex;
-            port->boundHead = -1;
         }
         if (port != nullptr) {
             ce.portId = port->portId;

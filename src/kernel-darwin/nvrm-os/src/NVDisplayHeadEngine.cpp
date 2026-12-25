@@ -1042,12 +1042,14 @@ bool NVDisplayHeadController::hasAcceleratorBacking(NvKmsKapiDisplay display) co
 }
 
 IODeviceMemory *NVDisplayHeadController::copyVRAMRange(NvKmsKapiDisplay display) const {
-    // Only the offline accelerator match uses a placeholder. Active VRAM and aperture share the same base.
-    if (_selected.mode.modeId == NVDisplayModeCatalog::kOfflineModeId && !display && _offlineRange) {
-        _offlineRange->retain();
-        return _offlineRange;
+    if (auto *range = copyActiveScanout(display)) {
+        return range;
     }
-    return copyActiveScanout(display);
+    // Matching can race the first hotplug before the selected mode has a scanout.
+    if (_offlineRange) {
+        _offlineRange->retain();
+    }
+    return _offlineRange;
 }
 
 void NVDisplayHeadController::applyScanoutPitch(NvKmsKapiDisplay display,

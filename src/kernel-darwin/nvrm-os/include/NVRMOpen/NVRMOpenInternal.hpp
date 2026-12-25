@@ -215,10 +215,14 @@ struct NVRMPhysicalPortEntry {
     bool hasNonDp;
     bool hdmi6G;
     bool internal;
-    bool connected;
-    NvKmsConnectorSignalFormat activeSignalFormat;
-    NvKmsKapiDisplay connectedDisplay;
-    int32_t boundHead; // -1 if unbound
+};
+
+struct NVRMDisplayBinding {
+    NvKmsKapiDisplay display;
+    NvKmsKapiConnector connector;
+    uint32_t portId;
+    uint32_t stream;
+    bool yuv420;
 };
 
 // The event worker and submitter serialize on displayFlipLock. Only the completion query is lock-free.
@@ -831,7 +835,7 @@ struct NVRMOpenAdapter {
     uint32_t connectorCount;
     NVRMPhysicalPortEntry physicalPorts[NVKMS_KAPI_MAX_CONNECTORS];
     uint32_t physicalPortCount;
-    NvKmsKapiDisplay headAssignedDisplay[NVKMS_KAPI_MAX_HEADS];
+    NVRMDisplayBinding bindings[NVKMS_KAPI_MAX_HEADS];
     NVRMHeadDisplayState heads[NVKMS_KAPI_MAX_HEADS];
     uint32_t numHeads;
     uint32_t numHwHeads;

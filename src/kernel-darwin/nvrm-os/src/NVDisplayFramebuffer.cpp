@@ -121,9 +121,10 @@ void NVDADisplayFramebuffer::stopControllers() {
         auto refreshGuard = _topology.serializeRefresh();
         NVScopedLock fbGuard(_fbLock);
         _stopping = true;
+        refreshGuard.unlock();
+        _topology.stopInterrupts(_fbLock);
         _panel.disable();
         _vblank.stopAndDrain();
-        _topology.stopInterrupts();
         _head.disable(td);
     }
     _head.releaseTeardown(td);
@@ -239,12 +240,7 @@ bool NVDADisplayFramebuffer::refreshDisplayState(NvKmsKapiDisplay filterDisplay,
     }
 
     if (notifyListeners && (changed || forceNotify)) {
-        fbGuard.lock();
-        const auto callback = _topology.snapshotConnectInterrupt();
-        fbGuard.unlock();
-        if (callback.proc) {
-            callback.proc(callback.target, callback.ref);
-        }
+        _topology.notifyConnectInterrupt(_fbLock);
     }
     return true;
 }
@@ -323,13 +319,19 @@ NVDisplayLinkState NVDADisplayFramebuffer::copyAgdcLinkInfo() const {
     NVScopedLock guard(_fbLock);
     auto link = _head.copyLinkState(_topology.displayHandle());
     link.portId = _topology.portId();
+    link.stream = _topology.stream();
     link.isDp = _topology.signalFormat() == NVKMS_CONNECTOR_SIGNAL_FORMAT_DP;
     return link;
 }
 
-bool NVDADisplayFramebuffer::copyEdidBlock(uint32_t blockIndex, uint8_t outBlock[128]) {
+bool NVDADisplayFramebuffer::copyEdidBlock(uint32_t blockIndex,
+                                           uint8_t outBlock[128],
+                                           const NVRMDisplayBinding *expected) {
     NVScopedLock guard(_fbLock);
-    return _topology.copyEdidBlock(blockIndex, outBlock);
+    constexpr uint32_t kBlockBytes = 128U;
+    return (!expected || _topology.matches(*expected)) &&
+           blockIndex < _topology.edidLength() / kBlockBytes &&
+           _topology.copyEdid(blockIndex * kBlockBytes, kBlockBytes, outBlock);
 }
 
 // IOGraphics attaches the framebuffer property only after enableController returns.
@@ -552,11 +554,7 @@ IOReturn NVDADisplayFramebuffer::doI2CRequest(UInt32 bus, IOI2CBusTiming *, IOI2
     if (bus || !request) {
         return kIOReturnBadArgument;
     }
-    NVScopedLock guard(_fbLock);
-    const auto display = _topology.displayHandle();
-    const auto signal = _topology.signalFormat();
-    guard.unlock();
-    return _topology.transfer(_adapter, display, signal, request);
+    return transferI2C(request);
 }
 
 IOReturn NVDADisplayFramebuffer::setGammaTable(UInt32 channelCount, UInt32 dataCount, UInt32 dataWidth, void *data) {
@@ -622,15 +620,14 @@ IOReturn NVDADisplayFramebuffer::registerForInterruptType(
         return _vblank.registerSubscriber(proc, target, ref, interruptRef, _head.dpmsOff());
     }
     if (interruptType == kIOFBConnectInterruptType) {
-        _topology.registerConnectInterrupt(proc, target, ref, interruptRef);
-        return kIOReturnSuccess;
+        return _topology.registerConnectInterrupt(proc, target, ref, interruptRef);
     }
     return kIOReturnUnsupported;
 }
 
 IOReturn NVDADisplayFramebuffer::unregisterInterrupt(void *interruptRef) {
     NVScopedLock guard(_fbLock);
-    if (_topology.unregisterConnectInterrupt(interruptRef)) {
+    if (_topology.unregisterConnectInterrupt(interruptRef, _fbLock)) {
         return kIOReturnSuccess;
     }
     return _vblank.unregisterSubscriber(interruptRef, _head.dpmsOff());
