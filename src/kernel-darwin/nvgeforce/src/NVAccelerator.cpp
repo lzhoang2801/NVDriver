@@ -600,6 +600,7 @@ bool NVAccelerator::start(IOService *provider) {
         OSSafeReleaseNULL(_stampMem);
         return false;
     }
+    limitVidMemoryPool();
 
     _pagingChannel = NVChannel::withAccelerator(this, 1U, 1024U, nullptr, _stampGpuVa, true, _tsPoolGpuVa);
     if (_pagingChannel == nullptr) {
@@ -3325,6 +3326,30 @@ IOAccelTask *NVAccelerator::createKernelGPUTask() { return NVTask::withAccelerat
 
 bool NVAccelerator::configIsHeadless() { return _gpuInfo.displayCapability == NVRM_DISPLAYLESS; }
 
+// The family creates the video pool without a limit and relies on memory pressure to empty it. RM allocates for video and
+// display on its own and cannot ask the family to give memory back, so the pool needs a bound.
+void NVAccelerator::limitVidMemoryPool() {
+    auto *raw = reinterpret_cast<uint8_t *>(this);
+    auto *sysPool = reinterpret_cast<IOAccelOrphanedMemoryPool *>(raw + kAccelSysPoolOff);
+    auto *vidPool = reinterpret_cast<IOAccelOrphanedMemoryPool *>(raw + kAccelVidPoolOff);
+    if (sysPool->_accel != this || vidPool->_accel != this || vidPool->_limitBytes != UINT64_MAX || vidPool->_maxAge != 0) {
+        NVGFX_LOG("NVAccelerator: unexpected video memory pool layout, reuse disabled");
+        *reinterpret_cast<uint32_t *>(raw + kAccelConfigFlagsOff) &=
+            ~(kAccelConfigReuseVidMemory | kAccelConfigKeepVidMappings);
+        return;
+    }
+    // One sixteenth holds dozens of full-screen surfaces and leaves the rest to RM. Same age as the system memory pool.
+    vidPool->_limitBytes = _gpuInfo.vramSizeBytes / 16U;
+    vidPool->_maxAge = sysPool->_maxAge;
+    _vidPool = vidPool;
+}
+
+void NVAccelerator::trimVidMemoryPool() {
+    if (_vidPool != nullptr) {
+        _vidPool->pruneReusableOrphanedMemory();
+    }
+}
+
 void NVAccelerator::populateAccelConfig(IOAccelConfig *config) {
     if (config == nullptr) {
         return;
@@ -3334,7 +3359,10 @@ void NVAccelerator::populateAccelConfig(IOAccelConfig *config) {
     *reinterpret_cast<const char **>(raw + 0x00) = _gpuInfo.chipName;
     constexpr uint32_t kHeadless = 1U << 11;
     auto &flags = *reinterpret_cast<uint32_t *>(raw + 0x08);
-    flags = (flags & ~kHeadless) | 0x00440100U | (configIsHeadless() ? kHeadless : 0U);
+    // Released video memory goes to the family's reuse pool, and keeps its GPU mappings there. matchForReuse() depends on
+    // both: without them every new surface pays for an RM allocation, its page tables and their teardown.
+    flags = (flags & ~kHeadless) | 0x00440100U | kAccelConfigReuseVidMemory | kAccelConfigKeepVidMappings |
+            (configIsHeadless() ? kHeadless : 0U);
     *reinterpret_cast<uint32_t *>(raw + 0x0c) = 0x0FU;
     *reinterpret_cast<uint32_t *>(raw + 0x18) = kNVNumStamps;
     *reinterpret_cast<uint64_t *>(raw + 0x20) = _gpuInfo.vramSizeBytes;

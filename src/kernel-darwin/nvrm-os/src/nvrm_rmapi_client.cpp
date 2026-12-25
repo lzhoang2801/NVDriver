@@ -1807,6 +1807,8 @@ IOReturn rmMemoryAlloc(NVRMOpenAdapter *adapter,
         if (page != NVOS32_ATTR_PAGE_SIZE_HUGE)
             effectiveFlags &= ~NVRM_MEM_FLAG_HUGE_PAGE;
         handle->smallPages = page == NVOS32_ATTR_PAGE_SIZE_4KB;
+        if (handle->smallPages)
+            effectiveFlags |= NVRM_MEM_FLAG_ALLOW_4K;
         if (wantCompressed &&
             (handle->smallPages || DRF_VAL(OS32, _ATTR, _COMPR, memParams.attr) == NVOS32_ATTR_COMPR_NONE)) {
             effectiveFlags &= ~NVRM_MEM_FLAG_COMPRESSED;

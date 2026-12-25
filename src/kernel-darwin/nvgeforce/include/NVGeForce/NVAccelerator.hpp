@@ -214,6 +214,7 @@ private:
 #endif
     bool _sysPagingCacheEnabled = false;
     volatile uint64_t _vramAllocatedBytes = 0;
+    IOAccelOrphanedMemoryPool *_vidPool = nullptr;
     uint64_t _channelWaitEpoch = 0;
     uint32_t _totalChannelWaiters = 0;
     IOLock *_pmLock = nullptr;
@@ -347,6 +348,8 @@ public:
     bool canAdmitVramAllocation(uint64_t bytes) const;
     void accountVramAlloc(uint64_t bytes);
     void accountVramFree(uint64_t bytes);
+    void limitVidMemoryPool();
+    void trimVidMemoryPool();
 
     bool allocVramSubAlloc(uint64_t sizeBytes,
                            NVRMMemoryHandle **outRmMem,
