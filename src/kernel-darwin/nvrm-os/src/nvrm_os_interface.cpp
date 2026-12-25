@@ -106,7 +106,7 @@ struct os_work_queue {
     uint32_t tail;
     uint32_t count;
     bool draining;
-    SInt32 flushing;
+    SInt32 unloadFlushes;
     bool closing;
 };
 
@@ -209,6 +209,16 @@ void freeWorkQueue(os_work_queue *queue) {
 
 static NVRMKernelMapping *gKernelMapHead = nullptr;
 static uint32_t gDbgLevel = NV_DBG_ERRORS;
+
+// RM closes the file synchronously during restore. pmTransitionLock serializes restores across GPUs.
+static bool gFbsrReadbackComplete;
+
+NV_STATUS NVRMOpenRegistry::restorePower(NVRMOpenAdapter *adapter) {
+    gFbsrReadbackComplete = false;
+    const auto status = rm_power_management(nullptr, &adapter->nv, NV_PM_ACTION_RESUME);
+    adapter->vramPreserved = status == NV_OK && adapter->nv.preserve_vidmem_allocations && gFbsrReadbackComplete;
+    return status;
+}
 
 extern "C" {
 
@@ -861,7 +871,11 @@ NV_STATUS NV_API_CALL os_flush_work_queue(struct os_work_queue *queue, NvBool is
     if (queue == nullptr || queue->lock == nullptr) {
         return NV_OK;
     }
-    __atomic_add_fetch(&queue->flushing, 1, __ATOMIC_ACQ_REL);
+    if (is_unload) {
+        __atomic_add_fetch(&queue->unloadFlushes, 1, __ATOMIC_ACQ_REL);
+    }
+    NV_STATUS status = NV_OK;
+    constexpr uint32_t kDrainWarningMs = 5000;
     uint32_t waitedMs = 0;
     for (;;) {
         const IOInterruptState state = IOSimpleLockLockDisableInterrupt(queue->lock);
@@ -871,11 +885,11 @@ NV_STATUS NV_API_CALL os_flush_work_queue(struct os_work_queue *queue, NvBool is
         if (!busy) {
             break;
         }
-        if (++waitedMs == 5000U) {
+        if (++waitedMs == kDrainWarningMs) {
             NVRM_LOG("RM work queue still active after five seconds");
             if (!closing && (!is_unload || !nvrmCanSleep())) {
-                __atomic_sub_fetch(&queue->flushing, 1, __ATOMIC_ACQ_REL);
-                return NV_ERR_TIMEOUT_RETRY;
+                status = NV_ERR_TIMEOUT_RETRY;
+                break;
             }
         }
         if (!nvrmCanSleep()) {
@@ -884,15 +898,17 @@ NV_STATUS NV_API_CALL os_flush_work_queue(struct os_work_queue *queue, NvBool is
             IOSleep(1);
         }
     }
-    __atomic_sub_fetch(&queue->flushing, 1, __ATOMIC_ACQ_REL);
-    return NV_OK;
+    if (is_unload) {
+        __atomic_sub_fetch(&queue->unloadFlushes, 1, __ATOMIC_ACQ_REL);
+    }
+    return status;
 }
 
 NvBool NV_API_CALL os_is_queue_flush_ongoing(struct os_work_queue *queue) {
     if (queue == nullptr) {
         return NV_FALSE;
     }
-    return __atomic_load_n(&queue->flushing, __ATOMIC_ACQUIRE) ? NV_TRUE : NV_FALSE;
+    return __atomic_load_n(&queue->unloadFlushes, __ATOMIC_ACQUIRE) ? NV_TRUE : NV_FALSE;
 }
 
 void *NV_API_CALL os_pci_init_handle(NvU32 domain, NvU8 bus, NvU8 slot, NvU8 function, NvU16 *vendor, NvU16 *device) {
@@ -1197,7 +1213,24 @@ NV_STATUS NV_API_CALL os_get_is_openrm(NvBool *bIsOpenRm) {
 }
 
 NvU64 NV_API_CALL os_get_max_user_va(void) { return 0x00007FFFFFFFFFFFULL; }
+static NvU32 gNvRegEnableGpuFirmware = 1;
+static NvU32 gNvRegEnableMsi = 1;
+static NvU32 gNvRegLogOnRc = NV_TRUE;
+static NvU32 gPreserveVideoMemory = NV_REG_PRESERVE_VIDEO_MEMORY_ALLOCATIONS_ENABLED;
+
+nv_parm_t nv_parms[] {
+    {const_cast<char *>("EnableGpuFirmware"), &gNvRegEnableGpuFirmware},
+    {const_cast<char *>("EnableMSI"), &gNvRegEnableMsi},
+    {const_cast<char *>(NV_REG_PRESERVE_VIDEO_MEMORY_ALLOCATIONS), &gPreserveVideoMemory},
+    {const_cast<char *>(NV_REG_RM_LOGON_RC), &gNvRegLogOnRc},
+    {nullptr, nullptr},
+};
+
 NV_STATUS NV_API_CALL os_registry_init(void) {
+    int disabled = 0;
+    if (PE_parse_boot_argn("-nvrmnopreserve", &disabled, sizeof(disabled))) {
+        gPreserveVideoMemory = NV_REG_PRESERVE_VIDEO_MEMORY_ALLOCATIONS_DISABLED;
+    }
     for (uint32_t i = 0; nv_parms[i].name != nullptr; ++i) {
         if (nv_parms[i].data != nullptr) {
             (void)rm_write_registry_dword(nullptr, nullptr, nv_parms[i].name, *nv_parms[i].data);
@@ -1308,26 +1341,118 @@ void NV_API_CALL os_free_pages_phys(NvU64 address, NvU32 size) {
     (void)address;
     (void)size;
 }
+
+struct NVFbsrFile {
+    struct Extent {
+        NvU64 base;
+        IOBufferMemoryDescriptor *memory;
+        Extent *next;
+    };
+    Extent *head;
+    NvU64 length;
+    NvU64 restored;
+    bool failed;
+
+    NV_STATUS transfer(NvU8 *buffer, NvU64 size, NvU64 offset, bool write) {
+        constexpr NvU64 window = 64ULL << 10;
+        static_assert(ANON_CHUNK_SIZE % window == 0);
+        if ((!buffer && size) || offset > INT64_MAX || size > INT64_MAX - offset || (!write && offset + size > length))
+            return NV_ERR_INVALID_ARGUMENT;
+        while (size) {
+            const NvU64 base = offset - offset % ANON_CHUNK_SIZE;
+            auto **slot = &head;
+            while (*slot && (*slot)->base < base)
+                slot = &(*slot)->next;
+            const auto within = offset % window;
+            const auto bytes = size < window - within ? size : window - within;
+            if ((!*slot || (*slot)->base != base) && write) {
+                auto *extent = static_cast<Extent *>(IOMalloc(sizeof(Extent)));
+                if (!extent)
+                    return NV_ERR_NO_MEMORY;
+                // A null task leaves the pageable memory entry unmapped between transfers.
+                extent->memory = IOBufferMemoryDescriptor::inTaskWithOptions(
+                    nullptr, kIOMemoryPageable | kIODirectionInOut, ANON_CHUNK_SIZE, PAGE_SIZE);
+                if (!extent->memory) {
+                    IOFree(extent, sizeof(Extent));
+                    return NV_ERR_NO_MEMORY;
+                }
+                extent->base = base;
+                extent->next = *slot;
+                *slot = extent;
+            }
+            if (!*slot || (*slot)->base != base) {
+                memset(buffer, 0, bytes);
+            } else {
+                auto *map = (*slot)->memory->createMappingInTask(
+                    kernel_task, 0, kIOMapAnywhere, offset - base - within, window);
+                if (!map || !map->getVirtualAddress()) {
+                    OSSafeReleaseNULL(map);
+                    return NV_ERR_NO_MEMORY;
+                }
+                auto *ptr = reinterpret_cast<NvU8 *>(map->getVirtualAddress()) + within;
+                if (write)
+                    memcpy(ptr, buffer, bytes);
+                else
+                    memcpy(buffer, ptr, bytes);
+                map->release();
+            }
+            offset += bytes;
+            buffer += bytes;
+            size -= bytes;
+        }
+        if (write && offset > length)
+            length = offset;
+        return NV_OK;
+    }
+};
+
 NV_STATUS NV_API_CALL os_allocate_temporary_file(void **ppFile, NvU64 size) {
-    (void)ppFile;
-    (void)size;
-    return NV_ERR_NOT_SUPPORTED;
+    if (!ppFile)
+        return NV_ERR_INVALID_ARGUMENT;
+    *ppFile = nullptr;
+    if (size > INT64_MAX)
+        return NV_ERR_INVALID_ARGUMENT;
+    // RM's reservation is an estimate. The unreserved save path starts at zero.
+    *ppFile = IOMallocZero(sizeof(NVFbsrFile));
+    return *ppFile ? NV_OK : NV_ERR_NO_MEMORY;
 }
-void NV_API_CALL os_close_file(void *pFile) { (void)pFile; }
+
+void NV_API_CALL os_close_file(void *pFile) {
+    auto *file = static_cast<NVFbsrFile *>(pFile);
+    if (!file)
+        return;
+    gFbsrReadbackComplete = !file->failed && file->length && file->restored == file->length;
+    while (file->head) {
+        auto *extent = file->head;
+        file->head = extent->next;
+        extent->memory->release();
+        IOFree(extent, sizeof(*extent));
+    }
+    IOFree(file, sizeof(*file));
+}
+
 NV_STATUS NV_API_CALL os_write_file(void *pFile, NvU8 *pBuffer, NvU64 size, NvU64 offset) {
-    (void)pFile;
-    (void)pBuffer;
-    (void)size;
-    (void)offset;
-    return NV_ERR_NOT_SUPPORTED;
+    auto *file = static_cast<NVFbsrFile *>(pFile);
+    if (!file)
+        return NV_ERR_INVALID_ARGUMENT;
+    // FBSR saves and restores the same contiguous stream, even across partial windows.
+    file->failed |= offset != file->length || file->restored;
+    const auto status = file->transfer(pBuffer, size, offset, true);
+    file->failed |= status != NV_OK;
+    return status;
 }
+
 NV_STATUS NV_API_CALL os_read_file(void *pFile, NvU8 *pBuffer, NvU64 size, NvU64 offset) {
-    (void)pFile;
-    (void)pBuffer;
-    (void)size;
-    (void)offset;
-    return NV_ERR_NOT_SUPPORTED;
+    auto *file = static_cast<NVFbsrFile *>(pFile);
+    if (!file)
+        return NV_ERR_INVALID_ARGUMENT;
+    const auto status = file->transfer(pBuffer, size, offset, false);
+    file->failed |= status != NV_OK || offset != file->restored;
+    if (!file->failed)
+        file->restored += size;
+    return status;
 }
+
 NV_STATUS NV_API_CALL os_open_readonly_file(const char *filename, void **ppFile) {
     (void)filename;
     (void)ppFile;

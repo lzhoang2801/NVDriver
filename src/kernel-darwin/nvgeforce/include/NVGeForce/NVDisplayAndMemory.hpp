@@ -295,6 +295,10 @@ class NVResource : public IOAccelResource2 {
 private:
     NVAccelerator *_accel = nullptr;
     IOLock *_dirtyLock = nullptr;
+    friend class NVAccelerator;
+    NVResource *_bar1Next = nullptr;
+    NVResource **_bar1Prev = nullptr;
+    void setBar1Range(IOMemoryDescriptor *&range, IOMemoryDescriptor *desc);
     IOMemoryDescriptor *_apertureDesc = nullptr;
     NVVidMemory *_apertureVidMem = nullptr;
     IOMemoryDescriptor *_bar1UserDesc = nullptr;
@@ -476,6 +480,7 @@ private:
     uint32_t _pagingTouchCount = 0;
     uint32_t _pagingCacheGen = 0;
     uint32_t _pagingActivePins = 0;
+    uint32_t _pendingUnmaps = 0;
     NVSysMemory *_pagingCachePrev = nullptr;
     NVSysMemory *_pagingCacheNext = nullptr;
     thread_t _pagingTeardownOwner = nullptr;

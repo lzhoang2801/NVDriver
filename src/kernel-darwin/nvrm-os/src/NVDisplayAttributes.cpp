@@ -140,14 +140,58 @@ NVDisplayOutput::Choice NVDisplayOutput::choose(NvKmsKapiDevice *dev,
     return !choice.bpc && hdr && _mode == Auto ? select(YCbCr422) : choice;
 }
 
-IOReturn NVDADisplayFramebuffer::changePower(bool off, const unsigned long *powerState) {
+IOReturn NVDADisplayFramebuffer::changePower(bool off) {
+    if (!off) {
+        return replayHead();
+    }
+    auto refresh = _topology.serializeRefresh();
     return transition([&](NVHeadTeardownHandles &td) {
-        const auto rc = _head.applyDpms(sink(), off, td);
-        if (rc == kIOReturnSuccess && powerState) {
-            _powerState = *powerState;
-        }
-        return rc;
+        refresh.unlock();
+        return _head.applyDpms(sink(), true, td);
     });
+}
+
+IOReturn NVDADisplayFramebuffer::setSystemPowerState(unsigned long state) {
+    if (state > On) {
+        return kIOReturnBadArgument;
+    }
+    unsigned long previous;
+    {
+        NVScopedLock guard(_fbLock);
+        previous = _powerState;
+        if (previous == state) {
+            return kIOReturnSuccess;
+        }
+    }
+
+    const bool poweringOff = state == Sleep || previous == On;
+    if (poweringOff) {
+        handleEvent(kIOFBNotifyWillPowerOff, nullptr);
+        if (state == Sleep) {
+            handleEvent(kIOFBNotifyWillSleep, reinterpret_cast<void *>(true));
+        }
+    } else {
+        handleEvent(kIOFBNotifyWillPowerOn, nullptr);
+        if (previous == Sleep) {
+            handleEvent(kIOFBNotifyDidWake, reinterpret_cast<void *>(true));
+        }
+    }
+
+    {
+        NVScopedLock guard(_fbLock);
+        _powerState = state;
+    }
+    IOReturn rc = kIOReturnSuccess;
+    if (state == On || previous == On) {
+        rc = changePower(state != On);
+    }
+    // DidPowerOn opens the display pipe for transactions. DarkWake only restores paging.
+    if (poweringOff) {
+        handleEvent(kIOFBNotifyDidPowerOff, nullptr);
+    } else if (state == On) {
+        handleEvent(kIOFBNotifyDidPowerOn, nullptr);
+    }
+    return rc;
 }
 
 IOReturn NVDADisplayFramebuffer::getAttribute(IOSelect attribute, uintptr_t *value) {
@@ -207,38 +251,8 @@ IOReturn NVDADisplayFramebuffer::setAttribute(IOSelect attribute, uintptr_t valu
         return transition([&](NVHeadTeardownHandles &td) {
             return _head.applyHdr(sink(), reinterpret_cast<const IOFBHDRMetaData *>(value), td);
         });
-    case kIOPowerAttribute: {
-        const unsigned long newState = static_cast<unsigned long>(value);
-        unsigned long oldState = 0UL;
-        {
-            NVScopedLock fbGuard(_fbLock);
-            oldState = _powerState;
-        }
-        if (newState == oldState) {
-            return kIOReturnSuccess;
-        }
-        NVRM_DBG("head[%u]: power %lu -> %lu", _headIndex, oldState, newState);
-        // States 0 (sleep) and 1 (doze) blank the display; only state >= 2 drives scanout.
-        const bool wasOn = (oldState >= 2UL);
-        const bool wantOn = (newState >= 2UL);
-        // IOFramebuffer::handleEvent() checks controller->onPowerThread(); invoke synchronously outside _fbLock.
-        if (wasOn && !wantOn) {
-            (void)handleEvent(kIOFBNotifyWillPowerOff, nullptr);
-            (void)handleEvent(kIOFBNotifyWillPowerOff, reinterpret_cast<void *>(1));
-        }
-        if (wasOn == wantOn) {
-            NVScopedLock guard(_fbLock);
-            _powerState = newState;
-            return kIOReturnSuccess;
-        }
-        const auto result = changePower(!wantOn, &newState);
-        if (result == kIOReturnSuccess ? wantOn : wasOn) {
-            (void)handleEvent(kIOFBNotifyDidPowerOn, reinterpret_cast<void *>(1));
-        }
-        return result;
-    }
-
-    // System shutdown and restart messages are not display power-state transitions.
+    case kIOPowerAttribute:
+        return setSystemPowerState(value);
     case kIOSystemPowerAttribute:
     case kIOVRAMSaveAttribute:
         return kIOReturnSuccess;
@@ -246,6 +260,31 @@ IOReturn NVDADisplayFramebuffer::setAttribute(IOSelect attribute, uintptr_t valu
     default:
         return super::setAttribute(attribute, value);
     }
+}
+
+bool NVDADisplayFramebuffer::hasExternalDisplay(NVRMOpenAdapter *adapter) {
+    NVScopedLock guard(adapter->displayTopologyLock);
+    for (const auto &binding : adapter->bindings) {
+        if (binding.display &&
+            binding.portId &&
+            binding.portId <= adapter->physicalPortCount &&
+            !adapter->physicalPorts[binding.portId - 1].internal)
+            return true;
+    }
+    return false;
+}
+
+bool NVDADisplayFramebuffer::connectionEnabled() {
+    {
+        NVScopedLock guard(_fbLock);
+        if (!_topology.connected() || !_panel.internal())
+            return _topology.connected() || _head.usesFirmware();
+    }
+    // IOGraphics supplies the effective lid state after applying desktop-mode policy.
+    uintptr_t closed = 0;
+    return super::getAttribute(kIOClamshellStateAttribute, &closed) != kIOReturnSuccess ||
+           !closed ||
+           !hasExternalDisplay(_adapter);
 }
 
 IOReturn NVDADisplayFramebuffer::getAttributeForConnection(IOIndex connectIndex, IOSelect attribute, uintptr_t *value) {
@@ -271,7 +310,7 @@ IOReturn NVDADisplayFramebuffer::getAttributeForConnection(IOIndex connectIndex,
     case kConnectionEnable:
     case kConnectionCheckEnable:
         if (value) {
-            *value = isDisplayConnected();
+            *value = connectionEnabled();
         }
         return kIOReturnSuccess;
     case kConnectionColorModesSupported: {

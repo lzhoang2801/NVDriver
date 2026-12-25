@@ -88,18 +88,6 @@ struct nv_dma_device {
     uint32_t addressBits;
 };
 
-struct NVRMDmaAllocation {
-    IOBufferMemoryDescriptor *memDesc;
-    IODMACommand *dmaCmd;
-    void *kernelAddr;
-    uint64_t *dmaAddrs;
-    uint32_t pageCount;
-    uint32_t cacheMode;
-    bool contiguous;
-    bool mappedToDevice;
-    int32_t refCount;
-};
-
 struct NVRMSgtImport {
     uint64_t *physPages;
     uint32_t pageCount;
@@ -534,15 +522,12 @@ public:
         resetCursor();
     }
 
-    bool invalidateHardware() {
+    void invalidateHardware() {
         _validatedPrimary.valid = false;
         flip.quiesce();
-        bool previous = _state.dpmsOff;
         _state.modeActive = false;
         _state.dpmsOff = true;
-        return previous;
     }
-    void rollbackSuspend(bool off) { _state.dpmsOff = off; }
 
     void detachSink() {
         // Retain the last scanout and its slot until hardware quiesces, but never replay its display profile.
@@ -789,6 +774,37 @@ public:
     uint32_t headEventRefs;
 };
 
+struct NVRMPendingUnmap;
+
+struct NVRMClientReleases {
+    template <typename T> struct List {
+        T *head;
+
+        void push(T *entry) {
+            entry->nextDeferred = head;
+            head = entry;
+        }
+
+        template <typename Release> void drain(NVRMOpenAdapter *adapter, Release release) {
+            while (auto *entry = head) {
+                head = entry->nextDeferred;
+                release(adapter, entry);
+            }
+        }
+    };
+
+    struct Batch {
+        List<NVRMChannelHandle> channels;
+        List<NVRMMemoryHandle> memory;
+        List<NVRMVASpaceHandle> vaspaces;
+    };
+
+    IORecursiveLock *lock;
+    NVRMPendingUnmap *unmaps;
+    Batch sleeping;
+    Batch quarantined;
+};
+
 struct NVRMOpenAdapter {
     nv_state_t nv;
     nv_dma_device dmaDev;
@@ -799,15 +815,13 @@ struct NVRMOpenAdapter {
     uint32_t intrCount;
     IOTimerEventSource *rcTimer;
     os_work_queue *workQueue;
-    IOLock *adapterLock;
-    IOLock *pmTransitionLock;
     IOLock *pmHookLock;
     IOLock *mmapLock;
     IOLock *displayFlipLock;
     IOLock *displayTopologyLock;
     IOLock *displayI2cLock;
     NVRMPmHookFn preSuspendHook;
-    NVRMPmHookFn postResumeHook;
+    NVRMResumeHookFn postResumeHook;
     void *pmHookContext;
     bool allMappingsRevoked;
     bool safeToMmap;
@@ -851,7 +865,7 @@ struct NVRMOpenAdapter {
 
     // Kernel RMAPI client hierarchy owned by NVRMOpen.
     NvHandle rmClient;
-    NVRMChannelHandle *deferredChannels;
+    NVRMClientReleases clientReleases;
     NvHandle rmDevice;
     NvHandle rmSubDevice;
     NvHandle rmDisplayCommon;
@@ -881,6 +895,9 @@ struct NVRMOpenAdapter {
     bool rusdPollUnsupported;
     bool rusdDisablePending;
     bool suspended;
+    bool hibernating;
+    bool vramPreserved;
+    bool stopping;
     uint32_t copyEngines[kNVRMMaxCopyEngines];
     uint32_t asyncCopyEngines[kNVRMMaxCopyEngines];
     uint32_t asyncCopyEngineCount;
@@ -926,7 +943,9 @@ bool nvkmsSupportsFlipSynchronizedInfoframes(struct NvKmsKapiDevice *device);
 uint32_t getNvkmsPrimaryHwHead(struct NvKmsKapiDevice *device, uint32_t apiHead);
 bool armNvkmsFlip(struct NvKmsKapiDevice *device, uint32_t head);
 bool currentNvkmsFlip(struct NvKmsKapiDevice *device, uint32_t head);
-void stopNvkmsEvents(struct NvKmsKapiDevice *device);
+void stopNvkmsEvents(struct NvKmsKapiDevice *device, bool closing = true);
+void resumeNvkmsEvents(NvKmsKapiDevice *device);
+bool waitForNvkmsResume(const bool *canceled);
 struct NvKmsKapiDevice *retainNvkmsDeviceLocked(NVRMOpenAdapter *adapter);
 struct NvKmsKapiDevice *retainNvkmsDevice(NVRMOpenAdapter *adapter);
 void drainDeferredSurfaces(NVRMOpenAdapter *adapter, struct NvKmsKapiDevice *dev);
@@ -963,6 +982,7 @@ NVRMOpenAdapter *findByIndex(uint32_t index);
 NVRMOpenAdapter *findByGpuId(uint32_t gpuId);
 uint32_t enumerateAdapters(nv_gpu_info_t *outInfo, uint32_t maxEntries);
 nv_state_t *getControlState();
+NV_STATUS restorePower(NVRMOpenAdapter *adapter);
 bool adapterOwnsBootConsole(const NVRMOpenAdapter *adapter, PE_Video *outConsoleInfo);
 #ifdef DEBUG
 void publishDisplayMask(NVRMOpenAdapter *adapter, uint32_t index, bool connected);
@@ -978,6 +998,23 @@ bool updatePowerSourceCache(bool acPlugged, bool batteryPresent);
 
 bool rmClientInit(NVRMOpenAdapter *adapter);
 void rmClientShutdown(NVRMOpenAdapter *adapter);
+
+// Channel destruction can recursively drop ZCULL, mappings and the last VAS reference.
+class RmReleaseGuard {
+public:
+    explicit RmReleaseGuard(NVRMOpenAdapter *adapter) : lock(adapter->clientReleases.lock) {
+        IORecursiveLockLock(lock);
+    }
+    ~RmReleaseGuard() { IORecursiveLockUnlock(lock); }
+    RmReleaseGuard(const RmReleaseGuard &) = delete;
+    RmReleaseGuard &operator=(const RmReleaseGuard &) = delete;
+
+private:
+    IORecursiveLock *lock;
+};
+
+bool drainClientUnmaps(NVRMOpenAdapter *adapter);
+void drainClientReleases(NVRMOpenAdapter *adapter);
 NvHandle rmAllocHandle(NVRMOpenAdapter *adapter);
 
 IOReturn rmVaspaceAlloc(NVRMOpenAdapter *adapter, uint64_t vaBase, uint64_t vaSize, NVRMVASpaceHandle **outVaspace);
@@ -995,6 +1032,7 @@ void clearKernelKapiCopyinRange();
 
 bool nvkmsAllocQueryClient(NVRMOpenAdapter *adapter);
 void nvkmsFreeQueryClient(NVRMOpenAdapter *adapter);
+void detachSuspendedNvkmsDevice(NVRMOpenAdapter *adapter, NvKmsKapiDevice *dev);
 bool nvkmsOwnsPanel(NVRMOpenAdapter *adapter, NvKmsKapiDisplay display);
 void nvkmsResetBacklight(NVRMOpenAdapter *adapter, uint32_t head = NVKMS_KAPI_MAX_HEADS);
 bool nvkmsProbeBacklight(
@@ -1051,19 +1089,8 @@ IOReturn rmMemoryAlloc(NVRMOpenAdapter *adapter,
                        uint32_t flags,
                        NVRMMemoryHandle **outHandle,
                        NVRMMemoryDesc *outDesc);
-IOReturn rmMemoryImportPhys(NVRMOpenAdapter *adapter,
-                            const uint64_t *pagePhysAddrs,
-                            uint32_t pageCount,
-                            uint32_t flags,
-                            NVRMMemoryHandle **outHandle);
-IOReturn rmMemoryImportPhysOwned(NVRMOpenAdapter *adapter,
-                                 uint64_t *pagePhysAddrs,
-                                 uint32_t pageCount,
-                                 uint32_t flags,
-                                 NVRMMemoryHandle **outHandle);
 void rmMemoryRetain(NVRMMemoryHandle *handle);
 void rmMemoryRelease(NVRMOpenAdapter *adapter, NVRMMemoryHandle *handle);
-void rmMemoryFree(NVRMOpenAdapter *adapter, NVRMMemoryHandle *handle);
 
 IOReturn rmMemoryMapGpuVa(NVRMOpenAdapter *adapter,
                           NVRMVASpaceHandle *vaspace,
@@ -1101,9 +1128,7 @@ IOReturn rmRegisterVblankCallback(NVRMOpenAdapter *adapter,
 IOReturn rmSetVblankNotification(NVRMOpenAdapter *adapter, NvHandle handle, bool enable);
 void rmUnregisterVblankCallback(NVRMOpenAdapter *adapter, NvHandle handle);
 IOReturn rmQueryTelemetry(NVRMOpenAdapter *adapter, NVRMGpuTelemetry *outTelemetry, bool queryLive);
-IOReturn suspendAdapter(NVRMOpenAdapter *adapter);
 IOReturn resumeAdapter(NVRMOpenAdapter *adapter);
-void shutdownAdapter(NVRMOpenAdapter *adapter);
 
 IOReturn nvkmsDisplayGetHeadForFramebuffer(NVRMOpenAdapter *adapter, const void *ioFramebuffer, uint32_t *outHeadIndex);
 IOReturn nvkmsDisplayGetHeadInfo(NVRMOpenAdapter *adapter, uint32_t headIndex, NVRMDisplayHeadInfo *outInfo);

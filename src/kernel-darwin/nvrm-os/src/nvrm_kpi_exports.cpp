@@ -66,22 +66,6 @@ NVRM_EXPORT IOReturn nvrm_kpi_alloc_memory(NVRMOpenAdapter *adapter,
     return NVRMOpenRegistry::rmMemoryAlloc(adapter, sizeBytes, flags, outHandle, outDesc);
 }
 
-NVRM_EXPORT IOReturn nvrm_kpi_import_phys_memory(NVRMOpenAdapter *adapter,
-                                                 const uint64_t *pagePhysAddrs,
-                                                 uint32_t pageCount,
-                                                 uint32_t flags,
-                                                 NVRMMemoryHandle **outHandle) {
-    return NVRMOpenRegistry::rmMemoryImportPhys(adapter, pagePhysAddrs, pageCount, flags, outHandle);
-}
-
-NVRM_EXPORT IOReturn nvrm_kpi_import_phys_memory_owned(NVRMOpenAdapter *adapter,
-                                                       uint64_t *pagePhysAddrs,
-                                                       uint32_t pageCount,
-                                                       uint32_t flags,
-                                                       NVRMMemoryHandle **outHandle) {
-    return NVRMOpenRegistry::rmMemoryImportPhysOwned(adapter, pagePhysAddrs, pageCount, flags, outHandle);
-}
-
 NVRM_EXPORT void nvrm_kpi_retain_memory(NVRMMemoryHandle *handle) { NVRMOpenRegistry::rmMemoryRetain(handle); }
 
 NVRM_EXPORT void nvrm_kpi_release_memory(NVRMOpenAdapter *adapter, NVRMMemoryHandle *handle) {
@@ -89,7 +73,7 @@ NVRM_EXPORT void nvrm_kpi_release_memory(NVRMOpenAdapter *adapter, NVRMMemoryHan
 }
 
 NVRM_EXPORT void nvrm_kpi_free_memory(NVRMOpenAdapter *adapter, NVRMMemoryHandle *handle) {
-    NVRMOpenRegistry::rmMemoryFree(adapter, handle);
+    NVRMOpenRegistry::rmMemoryRelease(adapter, handle);
 }
 
 NVRM_EXPORT IOReturn nvrm_kpi_map_gpu_va(NVRMOpenAdapter *adapter,
@@ -180,7 +164,7 @@ NVRM_EXPORT IOReturn nvrm_kpi_get_live_telemetry(NVRMOpenAdapter *adapter, NVRMG
 
 NVRM_EXPORT IOReturn nvrm_kpi_register_pm_hooks(NVRMOpenAdapter *adapter,
                                                 NVRMPmHookFn preSuspend,
-                                                NVRMPmHookFn postResume,
+                                                NVRMResumeHookFn postResume,
                                                 void *context) {
     if (adapter == nullptr || adapter->pmHookLock == nullptr) {
         return kIOReturnBadArgument;
@@ -204,10 +188,6 @@ NVRM_EXPORT void nvrm_kpi_unregister_pm_hooks(NVRMOpenAdapter *adapter, void *co
         adapter->pmHookContext = nullptr;
     }
     IOLockUnlock(adapter->pmHookLock);
-}
-
-NVRM_EXPORT IOReturn nvrm_kpi_power_suspend(NVRMOpenAdapter *adapter) {
-    return NVRMOpenRegistry::suspendAdapter(adapter);
 }
 
 NVRM_EXPORT IOReturn nvrm_kpi_power_resume(NVRMOpenAdapter *adapter) {

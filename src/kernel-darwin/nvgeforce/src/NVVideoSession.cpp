@@ -30,10 +30,11 @@ bool NVVideoSession::init(NVAccelerator *owner, uint32_t type, uint32_t codecID)
     return copy != nullptr;
 }
 
-uint32_t NVVideoSession::resetGeneration() const {
+uint64_t NVVideoSession::resetGeneration() const {
     auto *base = static_cast<uint8_t *>(accel->getStampCpuPtr());
-    return __atomic_load_n(reinterpret_cast<volatile uint32_t *>(base + NVAccelerator::kNVGlobalResetGenOff),
-                           __ATOMIC_ACQUIRE);
+    const auto reset = __atomic_load_n(
+        reinterpret_cast<volatile uint32_t *>(base + NVAccelerator::kNVGlobalResetGenOff), __ATOMIC_ACQUIRE);
+    return (static_cast<uint64_t>(accel->_vramLossGeneration) << 32) | reset;
 }
 
 bool NVVideoSession::shutdown() {
@@ -53,8 +54,20 @@ bool NVVideoSession::dispose() {
 }
 
 void NVVideoSession::close() {
-    if (!dispose())
-        accel->deferVideoSession(this);
+    auto *owner = accel;
+    if (!owner) {
+        delete this;
+        return;
+    }
+    NVAccelerator::GpuUse use(owner);
+    if (!use || !dispose()) {
+        owner->deferVideoSession(this);
+        if (!use) {
+            NVAccelerator::GpuUse resumed(owner);
+            if (resumed)
+                owner->drainVideoSessions();
+        }
+    }
 }
 
 void NVAccelerator::deferVideoSession(NVVideoSession *session) {

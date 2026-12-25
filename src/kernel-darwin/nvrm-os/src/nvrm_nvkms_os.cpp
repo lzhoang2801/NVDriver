@@ -43,14 +43,12 @@ struct nvkms_ref_ptr {
 };
 
 struct nvkms_timer_t {
-    IOSimpleLock *stateLock;
     thread_call_t call;
     nvkms_timer_proc_t *proc;
     void *dataPtr;
     NvU32 dataU32;
     bool canceled;
     bool complete;
-    bool ownerFreed;
 };
 
 struct nvkms_sema_t {
@@ -217,6 +215,7 @@ struct nvkms_per_open {
     thread_call_t eventCall;
     bool eventPending;
     bool eventRunning;
+    bool eventPaused;
     bool closing;
 };
 
@@ -228,9 +227,6 @@ static void nvkmsDestroyTimerObj(nvkms_timer_t *timer) {
     }
     if (timer->call != nullptr) {
         thread_call_free(timer->call);
-    }
-    if (timer->stateLock != nullptr) {
-        IOSimpleLockFree(timer->stateLock);
     }
     IOFree(timer, sizeof(nvkms_timer_t));
 }
@@ -244,10 +240,9 @@ static void nvkmsEventQueueWorker(thread_call_param_t p0, thread_call_param_t p1
 
     for (;;) {
         const IOInterruptState s0 = IOSimpleLockLockDisableInterrupt(popen->eventLock);
-        if (popen->closing || !popen->eventPending || popen->kapiDevice == nullptr) {
-            popen->eventPending = false;
+        if (popen->eventPaused || !popen->eventPending || !popen->kapiDevice) {
             popen->eventRunning = false;
-            const bool wake = popen->closing;
+            const bool wake = popen->eventPaused;
             auto *event = &popen->eventRunning;
             IOSimpleLockUnlockEnableInterrupt(popen->eventLock, s0);
             if (wake) {
@@ -266,26 +261,15 @@ static void nvkmsEventQueueWorker(thread_call_param_t p0, thread_call_param_t p1
 static void nvkmsTimerTrampoline(thread_call_param_t p0, thread_call_param_t p1) {
     (void)p1;
     auto *timer = static_cast<nvkms_timer_t *>(p0);
-    if (timer == nullptr || timer->stateLock == nullptr) {
-        return;
-    }
-
     NVScopedLock guard(NVRMOpenRegistry::getNvkmsLock());
-    const IOInterruptState s0 = IOSimpleLockLockDisableInterrupt(timer->stateLock);
-    const bool canceled = timer->canceled;
-    IOSimpleLockUnlockEnableInterrupt(timer->stateLock, s0);
-    if (!canceled && timer->proc) {
+    if (NVRMOpenRegistry::waitForNvkmsResume(&timer->canceled) && timer->proc) {
         timer->proc(timer->dataPtr, timer->dataU32);
     }
-    guard.unlock();
-
-    const IOInterruptState s1 = IOSimpleLockLockDisableInterrupt(timer->stateLock);
-    timer->complete = true;
-    const bool doFree = timer->ownerFreed;
-    IOSimpleLockUnlockEnableInterrupt(timer->stateLock, s1);
-
-    if (doFree) {
+    // The callback can cancel its own timer while holding the modeset lock.
+    if (timer->canceled) {
         nvkmsDestroyTimerObj(timer);
+    } else {
+        timer->complete = true;
     }
 }
 
@@ -389,8 +373,11 @@ static uint64_t timerDeadline(NvU64 usec) {
 
 static void dispatchTimer(const NVKMSDeferredTimerItem &item, bool cancel) {
     NVScopedLock guard(NVRMOpenRegistry::getNvkmsLock());
+    const bool run = !cancel &&
+                     !(__atomic_load_n(&gDeferredUsers, __ATOMIC_ACQUIRE) & kDeferredClosed) &&
+                     NVRMOpenRegistry::waitForNvkmsResume(nullptr);
     void *data = item.refPtr ? nvkms_dec_ref(item.refPtr) : nullptr;
-    if (!cancel && (!item.refPtr || data)) {
+    if (run && (!item.refPtr || data)) {
         gDispatchEpoch = item.epoch;
         item.proc(data, item.dataU32);
         gDispatchEpoch = 0;
@@ -529,15 +516,15 @@ bool currentNvkmsFlip(struct NvKmsKapiDevice *device, uint32_t head) {
     return open && !open->closing && open->flips.current(head);
 }
 
-void stopNvkmsEvents(struct NvKmsKapiDevice *device) {
+void stopNvkmsEvents(struct NvKmsKapiDevice *device, bool closing) {
     NVScopedLock guard(getNvkmsLock());
     auto *open = findKapiOpenLocked(device);
     if (!open) {
         return;
     }
     IOInterruptState state = IOSimpleLockLockDisableInterrupt(open->eventLock);
-    open->closing = true;
-    open->eventPending = false;
+    open->eventPaused = true;
+    open->closing |= closing;
     IOSimpleLockUnlockEnableInterrupt(open->eventLock, state);
     const bool canceled = thread_call_cancel(open->eventCall);
     guard.unlock();
@@ -557,6 +544,37 @@ void stopNvkmsEvents(struct NvKmsKapiDevice *device) {
     if (canceled) {
         thread_wakeup(event);
     }
+}
+
+void resumeNvkmsEvents(NvKmsKapiDevice *device) {
+    NVScopedLock guard(getNvkmsLock());
+    auto *open = findKapiOpenLocked(device);
+    if (!open || open->closing) {
+        return;
+    }
+    const auto state = IOSimpleLockLockDisableInterrupt(open->eventLock);
+    open->eventPaused = false;
+    const bool kick = open->eventPending && !open->eventRunning;
+    if (kick) {
+        open->eventRunning = true;
+    }
+    IOSimpleLockUnlockEnableInterrupt(open->eventLock, state);
+    if (kick) {
+        thread_call_enter(open->eventCall);
+    }
+}
+
+void detachSuspendedNvkmsDevice(NVRMOpenAdapter *adapter, NvKmsKapiDevice *dev) {
+    // Drop the query reference first so closing the owner destroys EVO without restoring the console.
+    nvkmsFreeQueryClient(adapter);
+    NVScopedLock guard(getNvkmsLock());
+    auto *open = findKapiOpenLocked(dev);
+    guard.unlock();
+    nvkms_close_from_kapi(open);
+    const auto state = IOSimpleLockLockDisableInterrupt(adapter->nvkmsDeviceLock);
+    adapter->nvkmsKapiDevice = nullptr;
+    adapter->nvkmsOwnerHeld = false;
+    IOSimpleLockUnlockEnableInterrupt(adapter->nvkmsDeviceLock, state);
 }
 
 bool startNvkmsDispatch() {
@@ -709,7 +727,7 @@ void nvkmsFreeQueryClient(NVRMOpenAdapter *adapter) {
     if (!adapter || !adapter->nvkmsQueryData) {
         return;
     }
-    if (adapter->nvkmsQueryDevHandle) {
+    if (adapter->nvkmsQueryDevHandle && !adapter->nv.is_shutdown) {
         NvKmsFreeDeviceParams params {};
         params.request.deviceHandle = adapter->nvkmsQueryDevHandle;
         (void)nvKmsIoctl(
@@ -1600,12 +1618,11 @@ nvkms_timer_handle_t *nvkms_alloc_timer(nvkms_timer_proc_t *proc, void *dataPtr,
     if (timer == nullptr) {
         return nullptr;
     }
-    timer->stateLock = IOSimpleLockAlloc();
     timer->proc = proc;
     timer->dataPtr = dataPtr;
     timer->dataU32 = dataU32;
     timer->call = thread_call_allocate(nvkmsTimerTrampoline, timer);
-    if (timer->stateLock == nullptr || timer->call == nullptr) {
+    if (!timer->call) {
         nvkmsDestroyTimerObj(timer);
         return nullptr;
     }
@@ -1667,26 +1684,16 @@ NvBool nvkms_alloc_timer_with_ref_ptr(nvkms_timer_proc_t *proc,
 }
 
 void nvkms_free_timer(nvkms_timer_handle_t *handle) {
-    if (handle == nullptr || handle->stateLock == nullptr) {
+    if (!handle) {
         return;
     }
-
-    // Cancel before transferring free ownership so the trampoline cannot free handle concurrently.
-    const IOInterruptState s0 = IOSimpleLockLockDisableInterrupt(handle->stateLock);
-    handle->canceled = true;
-    IOSimpleLockUnlockEnableInterrupt(handle->stateLock, s0);
-
-    const boolean_t canceledPending = (handle->call != nullptr) ? thread_call_cancel(handle->call) : TRUE;
-
-    const IOInterruptState s1 = IOSimpleLockLockDisableInterrupt(handle->stateLock);
-    const bool freeNow = (canceledPending != FALSE) || handle->complete;
-    if (!freeNow) {
-        handle->ownerFreed = true;
-    }
-    IOSimpleLockUnlockEnableInterrupt(handle->stateLock, s1);
-
-    if (freeNow) {
+    // NVKMS holds the modeset lock here and in the trampoline.
+    if (handle->complete || thread_call_cancel(handle->call)) {
         nvkmsDestroyTimerObj(handle);
+    } else {
+        handle->canceled = true;
+        auto *lock = NVRMOpenRegistry::getNvkmsLock();
+        IOLockWakeup(lock, lock, false);
     }
 }
 
@@ -1703,7 +1710,7 @@ void nvkms_event_queue_changed(nvkms_per_open_handle_t *pOpenKernel, NvBool even
     if (!pOpenKernel->closing) {
         pOpenKernel->flips.noteQueued(gDispatchEpoch);
         pOpenKernel->eventPending = true;
-        if (!pOpenKernel->eventRunning) {
+        if (!pOpenKernel->eventPaused && !pOpenKernel->eventRunning) {
             pOpenKernel->eventRunning = true;
             needKick = true;
         }

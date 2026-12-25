@@ -388,6 +388,7 @@ struct NVMTLShaderUpload {
     NSArray<id<MTLCounterSet>> *_counterSets;
     std::mutex _tsCalibLock;
     BOOL _tsCalibrated;
+    uint64_t _tsGeneration;
     uint64_t _tsCpuBaseNs;
     uint64_t _tsGpuBaseNs;
     std::atomic<bool> _dirtyRingReady;
@@ -815,17 +816,16 @@ struct NVMTLShaderUpload {
 - (uint64_t)tscPoolGeneration {
     return _tscPoolGeneration.load(std::memory_order_acquire);
 }
-- (uint64_t)channelResetGeneration {
-    if (_statusPage != nullptr) {
-        return __atomic_load_n(&_statusPage->channelResetGen, __ATOMIC_ACQUIRE);
-    }
-    return 0u;
-}
 - (uint64_t)liveChannelResetGeneration {
     if (_statusPage != nullptr) {
         return __atomic_load_n(&_statusPage->channelResetGen, __ATOMIC_ACQUIRE);
     }
-    return (_acceleratorPort != IO_OBJECT_NULL) ? readIORegU32(_acceleratorPort, CFSTR("NVChannelResetGen"), 0u) : 0u;
+    return readIORegU32(_acceleratorPort, CFSTR("NVChannelResetGen"), 0u);
+}
+- (uint64_t)channelInitGeneration {
+    const uint32_t power = _statusPage ? __atomic_load_n(&_statusPage->pmResumeGen, __ATOMIC_ACQUIRE)
+                                       : readIORegU32(_acceleratorPort, CFSTR("NVPMResumeGen"), 0u);
+    return (self.liveChannelResetGeneration << 32) | power;
 }
 - (uint64_t)bar1WcRingCap {
     return _bar1WcRingCap;
@@ -2739,7 +2739,15 @@ NSData *extractLibraryContainerData(id<MTLLibrary> library) {
     uint64_t gpuBase = 0u;
     BOOL calibrated = NO;
 
+    const auto generation = self.channelInitGeneration;
     const uint64_t queryNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (generation & 1U) {
+        if (cpuTimestamp)
+            *cpuTimestamp = queryNs;
+        if (gpuTimestamp)
+            *gpuTimestamp = 0;
+        return;
+    }
     constexpr uint64_t maxAgeNs = 1000000000ULL;
     if (_statusPage != nullptr) {
         for (uint32_t attempt = 0u; attempt < 8u; ++attempt) {
@@ -2762,8 +2770,11 @@ NSData *extractLibraryContainerData(id<MTLLibrary> library) {
 
     if (!calibrated) {
         std::lock_guard<std::mutex> lock(_tsCalibLock);
-        if (!_tsCalibrated || clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - _tsCpuBaseNs >= maxAgeNs) {
+        if (!_tsCalibrated ||
+            _tsGeneration != generation ||
+            clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - _tsCpuBaseNs >= maxAgeNs) {
             _tsCalibrated = NO;
+            _tsGeneration = generation;
             MTLCounterSampleBufferDescriptor *desc = [[MTLCounterSampleBufferDescriptor alloc] init];
             if (!_counterSets) {
                 NVMTLCounter *tsCounter = [[NVMTLCounter alloc] initWithName:MTLCommonCounterTimestamp];
@@ -2797,6 +2808,8 @@ NSData *extractLibraryContainerData(id<MTLLibrary> library) {
                                      withBarrier:YES];
                     [blit endEncoding];
                     const uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                    if (self.channelInitGeneration != generation)
+                        break;
                     [cb commit];
                     [cb waitUntilCompleted];
                     const uint64_t span = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0;
@@ -2828,7 +2841,7 @@ NSData *extractLibraryContainerData(id<MTLLibrary> library) {
         *cpuTimestamp = nowCpu;
     }
     if (gpuTimestamp) {
-        if (calibrated) {
+        if (calibrated && self.channelInitGeneration == generation) {
             int64_t delta = static_cast<int64_t>(nowCpu) - static_cast<int64_t>(cpuBase);
             *gpuTimestamp = static_cast<uint64_t>(static_cast<int64_t>(gpuBase) + delta);
         } else {

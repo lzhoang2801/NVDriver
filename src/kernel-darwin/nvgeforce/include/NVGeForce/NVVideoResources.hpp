@@ -76,6 +76,7 @@ static constexpr uint64_t kNVVideoVaSize = 1ULL << 40;
 
 class NVVideoBuffer {
     friend class NVVideoOutput;
+    IOAccelMemory *backing = nullptr;
     NVAccelerator *owner = nullptr;
     NVRMVASpaceHandle *space = nullptr;
     NVRMMemoryHandle *memory = nullptr;
@@ -101,7 +102,6 @@ public:
 
 class NVVideoOutput {
     NVVideoBuffer mapping;
-    IOAccelMemory *backing = nullptr;
     IOMemoryDescriptor *descriptor = nullptr;
     uint64_t length = 0;
     uint64_t used = 0;
@@ -109,8 +109,7 @@ class NVVideoOutput {
     void reset();
 
 public:
-    ~NVVideoOutput() { reset(); }
-    bool owns(IOAccelMemory *mem) const { return backing == mem; }
+    bool owns(IOAccelMemory *mem) const { return mapping.backing == mem; }
     bool matches(uint64_t bytes) const;
     uint64_t address() const { return mapping.address(); }
     bool inFlight() const { return busy; }

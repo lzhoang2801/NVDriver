@@ -252,8 +252,8 @@ void NVEventMachine::signalWaitingStamps() {
 }
 
 IOAccelChannel2 *NVEventMachine::eventTimeout(int stampIndex) {
-    NVGFX_LOG("NVEventMachine: stamp %d timed out", stampIndex);
-    if (_accel == nullptr) {
+    NVAccelerator::GpuUse use(_accel);
+    if (!use) {
         return nullptr;
     }
     uint32_t lastWritten = 0;

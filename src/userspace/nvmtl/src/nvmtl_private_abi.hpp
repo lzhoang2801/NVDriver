@@ -84,7 +84,7 @@ typedef struct NVSharedStatusPage {
     uint32_t channelResetGen;
     uint32_t reservedDisplayMask;
     uint32_t ptimerSeq;
-    uint32_t reserved;
+    uint32_t pmResumeGen;
     uint64_t ptimerCalibHostNs;
     uint64_t ptimerCalibGpuNs;
 } NVSharedStatusPage;

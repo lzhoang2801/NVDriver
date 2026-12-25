@@ -186,14 +186,20 @@ bool NVVideoPlanes::matchesDepth(uint32_t depth) const {
 }
 
 void NVVideoBuffer::reset() {
-    if (!memory)
-        return;
-    auto *rm = owner->getRmAdapter();
-    if (va)
-        nvrm_kpi_unmap_gpu_va(rm, space, memory, va);
-    if (vram)
-        owner->accountVramFree(size);
-    nvrm_kpi_free_memory(rm, memory);
+    if (memory) {
+        auto *rm = owner->getRmAdapter();
+        if (va && backing)
+            owner->unmapImport(backing, memory, space, va);
+        else if (va)
+            nvrm_kpi_unmap_gpu_va(rm, space, memory, va);
+        if (vram)
+            owner->accountVramFree(size);
+        nvrm_kpi_free_memory(rm, memory);
+    }
+    if (backing) {
+        backing->complete();
+        OSSafeReleaseNULL(backing);
+    }
     owner = nullptr;
     space = nullptr;
     memory = nullptr;
@@ -242,16 +248,15 @@ bool NVVideoBuffer::allocate(NVAccelerator *accel, NVRMVASpaceHandle *vas, uint6
 
 void NVVideoOutput::reset() {
     mapping.reset();
-    if (backing) {
-        backing->complete();
-        OSSafeReleaseNULL(backing);
-    }
     descriptor = nullptr;
     length = used = 0;
 }
 
 bool NVVideoOutput::matches(uint64_t bytes) const {
-    return backing && mapping.address() && length == bytes && descriptor == nvGetSysMemoryDescriptor(backing);
+    return mapping.backing &&
+           mapping.address() &&
+           length == bytes &&
+           descriptor == nvGetSysMemoryDescriptor(mapping.backing);
 }
 
 bool NVVideoOutput::pin(NVAccelerator *accel, NVRMVASpaceHandle *vas, IOAccelMemory *mem, uint64_t bytes) {
@@ -263,7 +268,7 @@ bool NVVideoOutput::pin(NVAccelerator *accel, NVRMVASpaceHandle *vas, IOAccelMem
     if (!mem->prepare())
         return false;
     mem->retain();
-    backing = mem;
+    mapping.backing = mem;
     descriptor = nvGetSysMemoryDescriptor(mem);
     length = bytes;
     uint64_t *pages = nullptr;

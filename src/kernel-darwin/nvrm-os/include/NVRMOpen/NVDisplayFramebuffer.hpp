@@ -446,7 +446,8 @@ private:
     IOLock *_fbLock = nullptr;
     bool _stopping = false;
     bool _pmRegistered = false;
-    unsigned long _powerState = 2UL;
+    enum : unsigned long { Sleep, Doze, On };
+    unsigned long _powerState = On;
     uint32_t _wsaaState = 0U;
     NVDisplayTopologyController _topology;
     NVDisplayModeCatalog _catalog;
@@ -460,6 +461,8 @@ private:
                              bool notifyListeners,
                              bool forceNotify = false,
                              Scan scan = Scan::All);
+    bool connectionEnabled();
+    static bool hasExternalDisplay(NVRMOpenAdapter *adapter);
     void stopControllers();
     IOReturn replayHead();
     bool finishTransition(const NVHeadTeardownHandles &td);
@@ -479,18 +482,21 @@ private:
         return rc;
     }
 
-    IOReturn changePower(bool off, const unsigned long *powerState = nullptr);
+    IOReturn changePower(bool off);
+    IOReturn setSystemPowerState(unsigned long state);
 
 public:
     static NVDADisplayFramebuffer *withAdapter(NVRMOpenAdapter *adapter, uint32_t headIndex);
 
     bool hasAcceleratorBacking();
     void prepareDisplay();
+    static void retainFramebuffers(NVRMOpenAdapter *adapter, NVDADisplayFramebuffer *(&heads)[NVKMS_KAPI_MAX_HEADS]);
     static void refreshDisplays(NVRMOpenAdapter *adapter,
                                 NvKmsKapiDisplay changedDisplay,
                                 NVDADisplayFramebuffer *probe = nullptr);
     static void syncPeerVblanks(NVRMOpenAdapter *adapter, uint32_t changedHead);
     void clearTopologyAssignment();
+    void suspendDisplay();
     void handleSystemWake();
 
     bool isDisplayConnected() const;

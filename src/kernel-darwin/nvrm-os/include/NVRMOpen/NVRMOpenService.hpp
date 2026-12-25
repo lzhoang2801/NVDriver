@@ -41,7 +41,7 @@ private:
     void teardown();
     void setupPowerSourceMonitoring();
     void teardownPowerSourceMonitoring();
-    void refreshPowerSourceFromService(IOService *service, bool notifyRm);
+    void refreshPowerSourceFromService(IOService *service);
     bool probePciBars(uint32_t *outPmcBoot0, uint32_t *outPmcBoot42);
     void clearPciBars();
     bool setupInterrupts();
@@ -52,7 +52,7 @@ private:
     void populateConnectorTopology();
     void startDisplayClients(bool initial);
     void stopDisplayClients();
-    void teardownNvkmsAndDisplay();
+    bool stopAdapter(NVScopedLock &pmGuard);
     void publishGpuRegistryProperties();
 
     static bool interruptFilter(OSObject *owner, IOFilterInterruptEventSource *sender);

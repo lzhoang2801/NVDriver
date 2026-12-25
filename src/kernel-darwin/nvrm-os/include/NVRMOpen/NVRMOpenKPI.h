@@ -13,6 +13,7 @@
 #include <IOKit/IOReturn.h>
 
 #ifdef __cplusplus
+class IODMACommand;
 extern "C" {
 #endif
 
@@ -20,7 +21,7 @@ extern "C" {
 #define NVRM_EXPORT __attribute__((visibility("default")))
 #endif
 
-#define NVRM_OPEN_KPI_VERSION 14U
+#define NVRM_OPEN_KPI_VERSION 16U
 
 #define NVRM_EVENT_MASK_FIFO_COMPLETE (1U << 0)
 #define NVRM_EVENT_MASK_RC_ERROR (1U << 31)
@@ -315,17 +316,23 @@ NVRM_EXPORT IOReturn nvrm_kpi_alloc_memory(NVRMOpenAdapter *adapter,
                                            NVRMMemoryHandle **outHandle,
                                            NVRMMemoryDesc *outDesc);
 
-NVRM_EXPORT IOReturn nvrm_kpi_import_phys_memory(NVRMOpenAdapter *adapter,
-                                                 const uint64_t *pagePhysAddrs,
-                                                 uint32_t pageCount,
-                                                 uint32_t flags,
-                                                 NVRMMemoryHandle **outHandle);
+#ifdef __cplusplus
+// Successful import transfers the DMA command and the caller's prepared descriptor reference to RM.
+NVRM_EXPORT IOReturn nvrm_kpi_import_dma_memory(NVRMOpenAdapter *adapter,
+                                                IODMACommand *dma,
+                                                uint64_t *pages,
+                                                uint32_t pageCount,
+                                                uint32_t flags,
+                                                NVRMMemoryHandle **outHandle);
+#endif
 
 NVRM_EXPORT IOReturn nvrm_kpi_import_phys_memory_owned(NVRMOpenAdapter *adapter,
                                                        uint64_t *pagePhysAddrs,
                                                        uint32_t pageCount,
                                                        uint32_t flags,
                                                        NVRMMemoryHandle **outHandle);
+
+NVRM_EXPORT bool nvrm_kpi_has_gpu_mappings(const NVRMOpenAdapter *adapter, const NVRMMemoryHandle *memory);
 
 NVRM_EXPORT void nvrm_kpi_retain_memory(NVRMMemoryHandle *handle);
 
@@ -420,15 +427,14 @@ NVRM_EXPORT bool nvrm_kpi_get_bar1_usage(
 NVRM_EXPORT IOReturn nvrm_kpi_get_live_telemetry(NVRMOpenAdapter *adapter, NVRMGpuTelemetry *outTelemetry);
 
 typedef void (*NVRMPmHookFn)(void *context);
+typedef void (*NVRMResumeHookFn)(void *context, bool vramPreserved);
 
 NVRM_EXPORT IOReturn nvrm_kpi_register_pm_hooks(NVRMOpenAdapter *adapter,
                                                 NVRMPmHookFn preSuspend,
-                                                NVRMPmHookFn postResume,
+                                                NVRMResumeHookFn postResume,
                                                 void *context);
 
 NVRM_EXPORT void nvrm_kpi_unregister_pm_hooks(NVRMOpenAdapter *adapter, void *context);
-
-NVRM_EXPORT IOReturn nvrm_kpi_power_suspend(NVRMOpenAdapter *adapter);
 
 NVRM_EXPORT IOReturn nvrm_kpi_power_resume(NVRMOpenAdapter *adapter);
 

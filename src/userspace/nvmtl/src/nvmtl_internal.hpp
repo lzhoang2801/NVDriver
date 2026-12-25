@@ -252,8 +252,8 @@ struct NVMTLFenceOrder {
 @property(nonatomic, readonly) uint64_t shaderSlabGeneration;
 @property(nonatomic, readonly) uint64_t ticPoolGeneration;
 @property(nonatomic, readonly) uint64_t tscPoolGeneration;
-@property(nonatomic, readonly) uint64_t channelResetGeneration;
 @property(nonatomic, readonly) uint64_t liveChannelResetGeneration;
+@property(nonatomic, readonly) uint64_t channelInitGeneration;
 @property(nonatomic, readonly) uint64_t bar1WcRingCap;
 - (BOOL)reserveBar1Bytes:(uint64_t)bytes managed:(BOOL)managed;
 - (void)releaseBar1Bytes:(uint64_t)bytes managed:(BOOL)managed;
