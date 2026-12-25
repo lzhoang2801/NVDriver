@@ -2592,6 +2592,7 @@ void NVRMOpen::nvkmsEventCallback(const struct NvKmsKapiEvent *event) {
         const uint64_t attempt = __atomic_load_n(&head.flip.attempt, __ATOMIC_ACQUIRE);
         NVRMDisplaySurfaceHandle *retired[NVRM_DISPLAY_MAX_FLIP_LAYERS] {};
         uint64_t completed = 0;
+        bool pending = false;
         {
             // KAPI dispatches on the event worker, outside kmsLock. Wait for the submit reply before retiring.
             NVScopedLock guard(adapter->displayFlipLock);
@@ -2603,11 +2604,12 @@ void NVRMOpen::nvkmsEventCallback(const struct NvKmsKapiEvent *event) {
             }
             completed = head.flip.submitted;
             head.takeRetiredLayers(retired);
+            head.retireCursorFlip();
+            // Leave the primary available to the pipe. Its next flip can carry any interlocked update.
             if (head.hasPendingUpdates() && !__atomic_load_n(&adapter->suspended, __ATOMIC_ACQUIRE)) {
-                const IOReturn rc = NVRMOpenRegistry::nvkmsCommitAuxLocked(adapter, headIdx, adapter->nvkmsKapiDevice);
-                if (rc != kIOReturnSuccess) {
-                    NVRM_DBG("head[%u] deferred color/cursor update failed: 0x%x", headIdx, rc);
-                }
+                const auto rc =
+                    NVRMOpenRegistry::nvkmsCommitAuxLocked(adapter, headIdx, adapter->nvkmsKapiDevice, false);
+                pending = rc == kIOReturnSuccess && head.hasPendingUpdates();
             }
         }
         for (auto *surf : retired) {
@@ -2616,6 +2618,18 @@ void NVRMOpen::nvkmsEventCallback(const struct NvKmsKapiEvent *event) {
             }
         }
         NVRMOpenRegistry::nvkmsNotifyHeadEvent(adapter, headIdx, NVRM_DISPLAY_EVENT_FLIP_OCCURRED, completed);
+        if (pending) {
+            NVScopedLock guard(adapter->displayFlipLock);
+            if (adapter->flipEventsEnabled &&
+                event->device == adapter->nvkmsKapiDevice &&
+                !head.flip.busy() &&
+                !__atomic_load_n(&adapter->suspended, __ATOMIC_ACQUIRE)) {
+                const IOReturn rc = NVRMOpenRegistry::nvkmsCommitAuxLocked(adapter, headIdx, adapter->nvkmsKapiDevice);
+                if (rc != kIOReturnSuccess) {
+                    NVRM_DBG("head[%u] deferred color/cursor update failed: 0x%x", headIdx, rc);
+                }
+            }
+        }
         return;
     }
 
@@ -2716,7 +2730,7 @@ bool NVRMOpen::bringupNvkmsAndDisplay() {
         _nvkmsRef = true;
         memset(&_adapter->nvkmsKapiTable, 0, sizeof(_adapter->nvkmsKapiTable));
         _adapter->nvkmsKapiTable.versionString = "";
-        // The statically linked modeset library supplies its version on the first mismatch.
+        // A version mismatch returns the linked NVKMS version for the second call.
         NvBool kapiOk = nvKmsKapiGetFunctionsTableInternal(&_adapter->nvkmsKapiTable);
         if (!kapiOk && _adapter->nvkmsKapiTable.versionString != nullptr) {
             kapiOk = nvKmsKapiGetFunctionsTableInternal(&_adapter->nvkmsKapiTable);

@@ -3379,7 +3379,7 @@ IOReturn rmDisplayDpAuxNative(NVRMOpenAdapter *adapter,
                          (isWrite ? DRF_DEF(0073_CTRL, _DP, _AUXCH_CMD_REQ_TYPE, _WRITE)
                                   : DRF_DEF(0073_CTRL, _DP, _AUXCH_CMD_REQ_TYPE, _READ));
             params.addr = (dpcdAddr + done) & 0xFFFFFU;
-            // Input size is 0-based (N - 1); output size is 1-based bytes transferred.
+            // RM takes the last byte index and returns the transferred byte count.
             params.size = chunk - 1U;
             if (isWrite) {
                 memcpy(params.data, buffer + done, chunk);
@@ -4109,7 +4109,32 @@ bool nvkmsArmPrimaryFlip(NVRMOpenAdapter *adapter,
     return true;
 }
 
-IOReturn nvkmsCommitAuxLocked(NVRMOpenAdapter *adapter, uint32_t headIndex, struct NvKmsKapiDevice *dev) {
+static uint64_t cursorLatchNs(const NVRMHeadDisplayState &head) {
+    static constexpr uint64_t kMinLatchNs = 50ULL * NSEC_PER_MSEC;
+    static constexpr uint64_t kMilliHzPerHz = 1000ULL;
+    const auto &t = head.committed().activeMode.timings;
+    if (!t.refreshRate || !t.vTotal) {
+        return UINT64_MAX;
+    }
+    uint64_t period = (NSEC_PER_SEC * kMilliHzPerHz + t.refreshRate - 1U) / t.refreshRate;
+    if (head.committed().vrrEnabled || head.vrrRequested()) {
+        // Requested blanking does not bound the hardware's VRR stretch.
+        if (!head.vrrMinHz) {
+            return UINT64_MAX;
+        }
+        period += (period * head.vrrMaxStretch() + t.vTotal - 1U) / t.vTotal;
+        const uint64_t longest = (NSEC_PER_SEC + head.vrrMinHz - 1U) / head.vrrMinHz;
+        if (longest > period) {
+            period = longest;
+        }
+    }
+    return 2U * period > kMinLatchNs ? 2U * period : kMinLatchNs;
+}
+
+IOReturn nvkmsCommitAuxLocked(NVRMOpenAdapter *adapter,
+                              uint32_t headIndex,
+                              struct NvKmsKapiDevice *dev,
+                              bool allowFlip) {
     auto &head = adapter->heads[headIndex];
     if (!head.hasPendingUpdates() || !head.hasActiveSink()) {
         return kIOReturnSuccess;
@@ -4126,27 +4151,31 @@ IOReturn nvkmsCommitAuxLocked(NVRMOpenAdapter *adapter, uint32_t headIndex, stru
     hc.modeSetConfig.olutFpNormScale = NVKMS_OLUT_FP_NORM_SCALE_DEFAULT;
     hc.modeSetConfig.colorFormat = NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_UNKNOWN;
     head.configureAux(hc, false);
-    hc.flags.olutFpNormScaleChanged = hc.flags.olutChanged;
     const auto &cc = hc.cursorRequestedConfig;
-    // A core-only update has no completion event. Interlock image changes with the primary window.
-    const bool needsFlip = hc.flags.olutChanged || cc.flags.surfaceChanged || hc.flags.vrrEnabledChanged;
-    if (head.flip.busy() && (needsFlip || head.cursorImageChanged())) {
+    const bool colorOrVrr = hc.flags.olutChanged || hc.flags.vrrEnabledChanged;
+    if (head.flip.busy() && (colorOrVrr || cc.flags.surfaceChanged || head.cursorImageChanged())) {
         return kIOReturnSuccess;
     }
-    IOReturn rc = kIOReturnSuccess;
+    const bool needsFlip = colorOrVrr || (cc.flags.surfaceChanged && !head.canUpdateCoreCursor(monotonicNowNs()));
+    if (needsFlip && !allowFlip) {
+        return kIOReturnSuccess;
+    }
     if (needsFlip && !nvkmsArmPrimaryFlip(adapter, headIndex, dev, hc)) {
-        rc = kIOReturnNotReady;
-    } else if (needsFlip || (cc.surface && cc.flags.dstXYChanged)) {
+        return kIOReturnNotReady;
+    }
+    if (needsFlip || cc.flags.surfaceChanged || (cc.surface && cc.flags.dstXYChanged)) {
         if (!adapter->nvkmsKapiTable.applyModeSetConfig(dev, &scratch.cfg, &scratch.reply, NV_TRUE) ||
             scratch.reply.flipResult != NV_KMS_FLIP_RESULT_SUCCESS) {
-            rc = kIOReturnIOError;
-        } else if (needsFlip) {
+            return kIOReturnIOError;
+        }
+        if (needsFlip) {
             head.acceptPresentation(hc);
             head.flip.accept(1U << NVKMS_KAPI_LAYER_PRIMARY_IDX);
         }
     }
-    head.finishAux(rc == kIOReturnSuccess);
-    return rc;
+    const uint64_t hold = !needsFlip && cc.flags.surfaceChanged ? cursorLatchNs(head) : UINT64_MAX;
+    head.acceptCursor(hc, hold == UINT64_MAX ? hold : monotonicNowNs() + hold, needsFlip);
+    return kIOReturnSuccess;
 }
 
 static bool validateFlipLayers(const NVRMOpenAdapter &adapter,
@@ -4240,7 +4269,7 @@ IOReturn nvkmsDisplayFlipEx(NVRMOpenAdapter *adapter, const NVRMDisplayFlipReque
     const NVRMDisplaySurfaceHandle *fastSurf = nullptr;
     bool fastTearing = false;
     if (!hasColorUpdate &&
-        !head.vrrPending() &&
+        !head.hasPendingUpdates() &&
         req->layerCount == 1U &&
         req->layers[0].layerIndex == NVKMS_KAPI_LAYER_PRIMARY_IDX &&
         req->layers[0].enabled &&
@@ -4446,6 +4475,10 @@ IOReturn nvkmsDisplayFlipEx(NVRMOpenAdapter *adapter, const NVRMDisplayFlipReque
 
     // NVKMS signals the displaced layer, including disable. First activation has no previous reader.
     const uint32_t expected = changedLayers & head.activeLayers();
+    const bool carryAux = (expected & (1U << NVKMS_KAPI_LAYER_PRIMARY_IDX)) && head.hasPendingAux();
+    if (carryAux) {
+        head.configureAux(hc, false);
+    }
     if (req->commit && expected != 0U) {
         if (!armNvkmsFlip(dev, req->headIndex)) {
             IOLockUnlock(adapter->displayFlipLock);
@@ -4460,6 +4493,9 @@ IOReturn nvkmsDisplayFlipEx(NVRMOpenAdapter *adapter, const NVRMDisplayFlipReque
     }
     if (req->commit) {
         head.acceptPresentation(hc, req->hasPostLut);
+        if (carryAux) {
+            head.acceptCursor(hc);
+        }
         flipSeq = head.flip.accept(expected);
         // A native pipe may terminate while the head is still reading its prepared resources.
         if (req->readerOwner && !head.readerOwner && req->layerCount) {

@@ -569,6 +569,10 @@ IOReturn NVDADisplayFramebuffer::setGammaTable(UInt32 channels, UInt32 count, UI
 }
 
 IOReturn NVDADisplayFramebuffer::setCursorImage(void *cursorImage) {
+    NVScopedLock guard(_fbLock);
+    if (_stopping) {
+        return kIOReturnNotReady;
+    }
     const uint32_t cursorDim = _head.cursorDimension();
     if (!cursorDim) {
         return kIOReturnUnsupported;
@@ -588,27 +592,15 @@ IOReturn NVDADisplayFramebuffer::setCursorImage(void *cursorImage) {
     info.minorVersion = kHardwareCursorInfoMinorVersion;
 
     // IOFramebuffer also passes a null image for frame zero. The converter distinguishes the probe.
-    const size_t stagingBytes = static_cast<size_t>(cursorDim) * static_cast<size_t>(cursorDim) * 4U;
-    auto *staging = static_cast<uint8_t *>(IOMallocZero(stagingBytes));
-    if (staging == nullptr) {
+    info.hardwareCursorData = _head.cursorStaging();
+    if (!info.hardwareCursorData) {
         return kIOReturnNoMemory;
     }
-
-    info.hardwareCursorData = staging;
     if (!convertCursorImage(cursorImage, &desc, &info)) {
-        IOFree(staging, stagingBytes);
         return kIOReturnUnsupported;
     }
-
-    NVScopedLock guard(_fbLock);
-    const auto rc =
-        _stopping
-            ? kIOReturnNotReady
-            : _head.setCursorImage(
-                  cursorDim, staging, info.cursorWidth, info.cursorHeight, info.cursorHotSpotX, info.cursorHotSpotY);
-    guard.unlock();
-    IOFree(staging, stagingBytes);
-    return rc;
+    return _head.setCursorImage(
+        cursorDim, info.cursorWidth, info.cursorHeight, info.cursorHotSpotX, info.cursorHotSpotY);
 }
 
 IOReturn NVDADisplayFramebuffer::setCursorState(SInt32 x, SInt32 y, bool visible) {

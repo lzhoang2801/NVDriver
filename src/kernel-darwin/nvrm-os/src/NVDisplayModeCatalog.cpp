@@ -431,9 +431,12 @@ bool NVDisplayModeCatalog::decodeTiming(const IODetailedTimingInformationV2 &dt,
     if (mode.hdr10 && !caps.hdrDepths) {
         return false;
     }
-    mode.variableRefresh = dt.verticalBlankingExtension != 0U;
-    if (mode.variableRefresh && dt.verticalBlankingExtension > maxBlankingExtension(caps.vrr, t)) {
-        return false;
+    if (dt.verticalBlankingExtension) {
+        if (dt.verticalBlankingExtension > maxBlankingExtension(caps.vrr, t)) {
+            return false;
+        }
+        mode.vrrMaxStretch =
+            dt.__reservedB[0] ? dt.__reservedB[0] : static_cast<uint16_t>(dt.verticalBlankingExtension);
     }
     mode.refreshHz16_16 = static_cast<uint32_t>(refresh);
     if ((dt.horizontalSyncConfig & kIOSyncPositivePolarity) != 0U) {
@@ -538,7 +541,7 @@ IOReturn NVDisplayModeCatalog::replaceDetailed(OSArray *array,
         memcpy(&dst.timing, bytes, sizeof(IODetailedTimingInformationV2));
 
         const IODetailedTimingInformationV2 &dt = dst.timing;
-        // Public headers name offset 0 __reservedA[0]; IOGraphicsFamily stores detailedTimingModeID there.
+        // IOGraphicsFamily stores detailedTimingModeID in the public header's __reservedA[0].
         const auto modeId = static_cast<IODisplayModeID>(dt.__reservedA[0]);
         if (modeId == 0 || modeId == -1 || modeId == kOfflineModeId || !decodeTiming(dt, dst.mode, resources, caps)) {
             continue;

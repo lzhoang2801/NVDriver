@@ -45,7 +45,7 @@ struct NVDisplayModeEntry {
     uint32_t strideBytes;
     bool hasKapiMode;
     bool preferred;
-    bool variableRefresh;
+    uint16_t vrrMaxStretch;
     bool hdr10;
     uint8_t rotation;
     NVRMDisplayViewport viewport;
@@ -345,8 +345,8 @@ public:
     IOReturn applyHdr(NVDisplaySink sink, const IOFBHDRMetaData *hdr, NVHeadTeardownHandles &td);
     IOReturn setGamma(UInt32 channels, UInt32 count, UInt32 width, const void *data);
     uint32_t cursorDimension() const;
-    IOReturn setCursorImage(
-        uint32_t cursorDim, const uint8_t *staging, uint32_t width, uint32_t height, uint16_t hotX, uint16_t hotY);
+    uint8_t *cursorStaging();
+    IOReturn setCursorImage(uint32_t cursorDim, uint32_t width, uint32_t height, uint16_t hotX, uint16_t hotY);
     IOReturn setCursorState(SInt32 x, SInt32 y, bool visible);
     IOReturn replay(NVDisplaySink sink, NVHeadTeardownHandles &td);
     bool disable(NVHeadTeardownHandles &td, bool blank = false);
@@ -387,6 +387,7 @@ private:
                        IOIndex depth,
                        NVHeadTeardownHandles &td,
                        HeadChange change = HeadChange::Mode);
+    IOReturn commitCursor(NvKmsKapiDevice *dev, const NVRMHeadDisplayState::Cursor &next);
     IOReturn commitOlutUpdate();
     NVDisplayOutput::Choice chooseOutput(NvKmsKapiDevice *dev,
                                          NvKmsKapiDisplay display,
@@ -404,8 +405,14 @@ private:
     bool _dpmsOff = false;
     HdrState _hdr {};
     bool _gammaDirty = false;
-    uint16_t *_gammaCache = nullptr;
-    uint32_t _gammaCount = 0;
+    static constexpr size_t kCursorBytes = kIOFBMaxCursorWidth * kIOFBMaxCursorWidth * sizeof(uint32_t);
+    uint8_t *_cursorStaging = nullptr;
+    struct GammaTable {
+        uint16_t samples[3][kMaxGammaEntries];
+        uint32_t count;
+    };
+    GammaTable *_gammaCache = nullptr;
+    uint32_t _gammaSlot = 0;
     IODeviceMemory *_bootRange = nullptr;
     IODeviceMemory *_offlineRange = nullptr;
     uint16_t _bootWidth = 0;
