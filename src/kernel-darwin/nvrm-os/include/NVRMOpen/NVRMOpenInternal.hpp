@@ -88,18 +88,6 @@ struct nv_dma_device {
     uint32_t addressBits;
 };
 
-struct NVRMDmaAllocation {
-    IOBufferMemoryDescriptor *memDesc;
-    IODMACommand *dmaCmd;
-    void *kernelAddr;
-    uint64_t *dmaAddrs;
-    uint32_t pageCount;
-    uint32_t cacheMode;
-    bool contiguous;
-    bool mappedToDevice;
-    int32_t refCount;
-};
-
 struct NVRMSgtImport {
     uint64_t *physPages;
     uint32_t pageCount;

@@ -15,6 +15,7 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODMACommand.h>
 #include <IOKit/IOMapper.h>
+#include <IOKit/IOMultiMemoryDescriptor.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOTimerEventSource.h>
@@ -78,9 +79,116 @@ static uint8_t dmaAddressBitsFromMask(uint64_t mask) {
     return (bits > 64) ? 64 : bits;
 }
 
+struct NVRMDmaAllocation {
+    IOMemoryDescriptor *memory;
+    IOMemoryMap *mapping;
+    IODMACommand *command;
+    void *address;
+    int32_t refs;
+
+    void release() {
+        if (OSDecrementAtomic(&refs) > 1)
+            return;
+        if (command) {
+            command->clearMemoryDescriptor();
+            command->release();
+        }
+        OSSafeReleaseNULL(mapping);
+        if (memory) {
+            memory->complete(kIODirectionInOut);
+            memory->release();
+        }
+        IOFree(this, sizeof(*this));
+    }
+
+    NV_STATUS bind(nv_state_t *nv, uint64_t mask, uint32_t alignment, NvU64 *ptes, bool contiguous) {
+        const uint64_t length = memory->getLength();
+        const uint64_t segmentSize = contiguous ? length : alignment;
+        IOMapper *mapper = nullptr;
+        if (nv && nv->os_state) {
+            auto *adapter = static_cast<NVRMOpenAdapter *>(nv->os_state);
+            if (adapter->pciDevice)
+                mapper = IOMapper::copyMapperForDevice(adapter->pciDevice);
+        }
+        command = IODMACommand::withSpecification(kIODMACommandOutputHost64,
+                                                  dmaAddressBitsFromMask(mask),
+                                                  segmentSize,
+                                                  IODMACommand::kMapped,
+                                                  0,
+                                                  alignment,
+                                                  mapper);
+        OSSafeReleaseNULL(mapper);
+        if (!command)
+            return NV_ERR_NO_MEMORY;
+        const bool compound = !contiguous && alignment > os_page_size;
+        auto failure = [compound](IOReturn status) {
+            if (status == kIOReturnNoMemory ||
+                status == kIOReturnNoResources ||
+                (compound && status == kIOReturnNotAligned))
+                return NV_ERR_NO_MEMORY;
+            return NV_ERR_OPERATING_SYSTEM;
+        };
+        auto status = command->setMemoryDescriptor(memory);
+        if (status != kIOReturnSuccess)
+            return failure(status);
+
+        // RM indexes a compound run by OS page even when the last run is partial.
+        UInt64 offset = 0;
+        while (offset < length) {
+            const uint64_t bytes = min(segmentSize, length - offset);
+            const uint64_t end = offset + bytes;
+            IODMACommand::Segment64 segment {};
+            UInt32 count = 1;
+            status = command->gen64IOVMSegments(&offset, &segment, &count);
+            if (status != kIOReturnSuccess)
+                return failure(status);
+            if (count != 1 || segment.fIOVMAddr > mask || bytes - 1 > mask - segment.fIOVMAddr)
+                return NV_ERR_OPERATING_SYSTEM;
+            if (offset != end || segment.fLength != bytes || (segment.fIOVMAddr & (alignment - 1)))
+                return failure(kIOReturnNotAligned);
+            *ptes++ = segment.fIOVMAddr;
+            if (!contiguous)
+                for (uint64_t i = os_page_size; i < bytes; i += os_page_size)
+                    *ptes++ = segment.fIOVMAddr + i;
+        }
+        return NV_OK;
+    }
+};
+
+static IOMemoryDescriptor *allocateCompoundPages(IOOptionBits options,
+                                                 uint64_t bytes,
+                                                 uint32_t runSize,
+                                                 uint64_t mask) {
+    const uint32_t count = static_cast<uint32_t>(1 + (bytes - 1) / runSize);
+    auto **runs = IONew(IOMemoryDescriptor *, count);
+    if (!runs)
+        return nullptr;
+
+    // Alignment above PAGE_SIZE forces a contiguous host allocation, so constrain one run at a time.
+    uint32_t allocated = 0;
+    while (allocated < count) {
+        const auto length = min(bytes, static_cast<uint64_t>(runSize));
+        runs[allocated] =
+            IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+                                                             options | kIOMemoryHostPhysicallyContiguous,
+                                                             length,
+                                                             mask & ~(static_cast<uint64_t>(runSize) - 1));
+        if (!runs[allocated])
+            break;
+        bytes -= length;
+        ++allocated;
+    }
+    auto *memory =
+        allocated == count ? IOMultiMemoryDescriptor::withDescriptors(runs, count, kIODirectionInOut) : nullptr;
+    while (allocated)
+        runs[--allocated]->release();
+    IODelete(runs, IOMemoryDescriptor *, count);
+    return memory;
+}
+
 NV_STATUS NV_API_CALL nv_alloc_pages(nv_state_t *nv,
                                      NvU32 page_count,
-                                     NvU64 page_size,
+                                     NvU64 requestedPageSize,
                                      NvBool contiguous,
                                      NvU32 cache_type,
                                      NvBool zeroed,
@@ -90,196 +198,87 @@ NV_STATUS NV_API_CALL nv_alloc_pages(nv_state_t *nv,
                                      void **priv_data) {
     (void)unencrypted;
     (void)node_id;
-    // nv may be NULL for client-associated system memory allocations.
-    if (page_count == 0 || page_size == 0 || pte_array == nullptr || priv_data == nullptr) {
+    // IOBufferMemoryDescriptor zeroes wired storage before applying the cache policy.
+    (void)zeroed;
+    if (!page_count || !requestedPageSize || !pte_array || !priv_data || (requestedPageSize & (requestedPageSize - 1)))
         return NV_ERR_INVALID_ARGUMENT;
-    }
-    if (ml_at_interrupt_context()) {
+    if (ml_at_interrupt_context())
         return NV_ERR_INVALID_STATE;
-    }
-
-    // OGKM passes page_count in os_page_size (4 KiB) units. page_size is the requested compound granularity.
-    const uint64_t totalBytes = static_cast<uint64_t>(page_count) * os_page_size;
-    if (totalBytes / os_page_size != page_count) {
-        return NV_ERR_INVALID_ARGUMENT;
-    }
-
-    // Discontiguous huge/big page requests fall back to RM_PAGE_SIZE (4 KiB) on NV_ERR_NO_MEMORY.
-    if (!contiguous && page_size > os_page_size) {
+    if (requestedPageSize > UINT32_MAX)
         return NV_ERR_NO_MEMORY;
-    }
 
+    const uint64_t bytes = static_cast<uint64_t>(page_count) * os_page_size;
+    const uint32_t alignment = static_cast<uint32_t>(max(requestedPageSize, static_cast<NvU64>(os_page_size)));
+    const bool multipleRuns = !contiguous && alignment > os_page_size && bytes > alignment;
+    constexpr uint64_t defaultMask = (1ULL << 48) - 1;
+    constexpr uint64_t wideMask = (1ULL << 47) - 1;
+    uint64_t mask = nv && nv->dma_mask ? nv->dma_mask : defaultMask;
+    if (nv && nv->force_dma32_alloc)
+        mask = UINT32_MAX;
     IOOptionBits options = kIODirectionInOut | kIOMemoryKernelUserShared;
-    if (contiguous) {
-        options |= kIOMemoryPhysicallyContiguous;
-    }
-    if (cache_type == NV_MEMORY_WRITECOMBINED) {
+    if (cache_type == NV_MEMORY_WRITECOMBINED)
         options |= kIOMapWriteCombineCache;
-    } else if (cache_type == NV_MEMORY_UNCACHED) {
+    else if (cache_type == NV_MEMORY_UNCACHED)
         options |= kIOMapInhibitCache;
-    } else {
+    else
         options |= kIOMapCopybackCache;
-    }
 
-    const bool forceDma32 = (nv != nullptr && nv->force_dma32_alloc != NV_FALSE);
-    const uint64_t rawMask = forceDma32                             ? 0x00000000FFFFFFFFULL
-                             : (nv != nullptr && nv->dma_mask != 0) ? nv->dma_mask
-                                                                    : 0x0000FFFFFFFFFFFFULL;
-    const uint64_t alignMask =
-        (contiguous && page_size > os_page_size && (page_size & (page_size - 1ULL)) == 0 && page_size <= totalBytes)
-            ? ~(page_size - 1ULL)
-            : ~(os_page_size - 1ULL);
-    const uint64_t physMask = rawMask & alignMask;
-
-    IOBufferMemoryDescriptor *bmd = nullptr;
-    if (!contiguous && !forceDma32 && rawMask >= 0x00007FFFFFFFFFFFULL) {
-        bmd = IOBufferMemoryDescriptor::inTaskWithOptions(
-            kernel_task, options, static_cast<vm_size_t>(totalBytes), static_cast<vm_offset_t>(os_page_size));
+    auto *alloc = static_cast<NVRMDmaAllocation *>(IOMallocZero(sizeof(NVRMDmaAllocation)));
+    if (!alloc)
+        return NV_ERR_NO_MEMORY;
+    alloc->refs = 1;
+    IOMemoryDescriptor *memory = nullptr;
+    if (multipleRuns) {
+        memory = allocateCompoundPages(options, bytes, alignment, mask);
     } else {
-        bmd = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, options, totalBytes, physMask);
+        if (contiguous)
+            options |= kIOMemoryPhysicallyContiguous;
+        auto *buffer = !contiguous && alignment == os_page_size && mask >= wideMask
+                           ? IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, options, bytes, alignment)
+                           : IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+                                 kernel_task, options, bytes, mask & ~(static_cast<uint64_t>(alignment) - 1));
+        if (buffer)
+            alloc->address = buffer->getBytesNoCopy();
+        memory = buffer;
     }
-    if (bmd == nullptr) {
+    if (!memory || memory->getLength() != bytes || memory->prepare(kIODirectionInOut) != kIOReturnSuccess) {
+        OSSafeReleaseNULL(memory);
+        alloc->release();
         return NV_ERR_NO_MEMORY;
     }
-
-    if (bmd->prepare(kIODirectionInOut) != kIOReturnSuccess) {
-        bmd->release();
+    alloc->memory = memory;
+    if (multipleRuns) {
+        alloc->mapping = memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere | (options & kIOMapCacheMask));
+        if (alloc->mapping)
+            alloc->address = reinterpret_cast<void *>(alloc->mapping->getVirtualAddress());
+    }
+    if (!alloc->address) {
+        alloc->release();
         return NV_ERR_NO_MEMORY;
     }
-
-    void *kaddr = bmd->getBytesNoCopy();
-    if (zeroed && kaddr != nullptr) {
-        memset(kaddr, 0, static_cast<size_t>(totalBytes));
+    const auto status = alloc->bind(nv, mask, alignment, pte_array, contiguous);
+    if (status != NV_OK) {
+        alloc->release();
+        return status;
     }
-    if (kaddr != nullptr && (cache_type == NV_MEMORY_UNCACHED || cache_type == NV_MEMORY_WRITECOMBINED)) {
-        auto *p = static_cast<uint8_t *>(kaddr);
-        for (uint64_t off = 0; off < totalBytes; off += 64ULL) {
-            __asm__ __volatile__("clflush (%0)" : : "r"(p + off) : "memory");
-        }
-        __asm__ __volatile__("mfence" ::: "memory");
-    }
-
-    const uint8_t addrBits = forceDma32 ? 32 : dmaAddressBitsFromMask(rawMask);
-    const uint64_t maxSegSize = contiguous ? totalBytes : os_page_size;
-    const UInt32 dmaAlign = static_cast<UInt32>(os_page_size);
-
-    IOMapper *mapper = nullptr;
-    if (nv != nullptr && nv->os_state != nullptr) {
-        auto *adapter = static_cast<NVRMOpenAdapter *>(nv->os_state);
-        if (adapter->pciDevice != nullptr) {
-            mapper = IOMapper::copyMapperForDevice(adapter->pciDevice);
-        }
-    }
-
-    IODMACommand *dmaCmd = IODMACommand::withSpecification(
-        kIODMACommandOutputHost64, addrBits, maxSegSize, IODMACommand::kMapped, 0, dmaAlign, mapper);
-    OSSafeReleaseNULL(mapper);
-    if (dmaCmd == nullptr) {
-        bmd->complete(kIODirectionInOut);
-        bmd->release();
-        return NV_ERR_NO_MEMORY;
-    }
-
-    if (dmaCmd->setMemoryDescriptor(bmd, true) != kIOReturnSuccess) {
-        dmaCmd->release();
-        bmd->complete(kIODirectionInOut);
-        bmd->release();
-        return NV_ERR_OPERATING_SYSTEM;
-    }
-
-    auto *alloc = static_cast<NVRMDmaAllocation *>(IOMalloc(sizeof(NVRMDmaAllocation)));
-    if (alloc == nullptr) {
-        dmaCmd->clearMemoryDescriptor(true);
-        dmaCmd->release();
-        bmd->complete(kIODirectionInOut);
-        bmd->release();
-        return NV_ERR_NO_MEMORY;
-    }
-    memset(alloc, 0, sizeof(*alloc));
-
-    const uint32_t outCount = contiguous ? 1U : page_count;
-    alloc->dmaAddrs = static_cast<uint64_t *>(IOMalloc(sizeof(uint64_t) * outCount));
-    if (alloc->dmaAddrs == nullptr) {
-        IOFree(alloc, sizeof(NVRMDmaAllocation));
-        dmaCmd->clearMemoryDescriptor(true);
-        dmaCmd->release();
-        bmd->complete(kIODirectionInOut);
-        bmd->release();
-        return NV_ERR_NO_MEMORY;
-    }
-
-    UInt64 offset = 0;
-    const uint64_t expectedSegLen = contiguous ? totalBytes : os_page_size;
-    for (uint32_t i = 0; i < outCount; ++i) {
-        IODMACommand::Segment64 seg {};
-        UInt32 numSegs = 1;
-        const IOReturn rc = dmaCmd->gen64IOVMSegments(&offset, &seg, &numSegs);
-        if (rc != kIOReturnSuccess || numSegs == 0 || seg.fLength != expectedSegLen) {
-            IOFree(alloc->dmaAddrs, sizeof(uint64_t) * outCount);
-            IOFree(alloc, sizeof(NVRMDmaAllocation));
-            dmaCmd->clearMemoryDescriptor(true);
-            dmaCmd->release();
-            bmd->complete(kIODirectionInOut);
-            bmd->release();
-            return NV_ERR_OPERATING_SYSTEM;
-        }
-        alloc->dmaAddrs[i] = seg.fIOVMAddr;
-        pte_array[i] = seg.fIOVMAddr;
-    }
-
-    alloc->memDesc = bmd;
-    alloc->dmaCmd = dmaCmd;
-    alloc->kernelAddr = kaddr;
-    alloc->pageCount = outCount;
-    alloc->cacheMode = cache_type;
-    alloc->contiguous = (contiguous != NV_FALSE);
-    alloc->mappedToDevice = true;
-    alloc->refCount = 1;
-
     *priv_data = alloc;
     return NV_OK;
 }
 
-NV_STATUS NV_API_CALL
-nv_free_pages(nv_state_t *nv, NvU32 page_count, NvBool contiguous, NvU32 cache_type, void *priv_data) {
-    (void)nv;
-    (void)page_count;
-    (void)contiguous;
-    (void)cache_type;
-    auto *alloc = static_cast<NVRMDmaAllocation *>(priv_data);
-    if (alloc == nullptr) {
-        return NV_OK;
-    }
-    if (OSDecrementAtomic(&alloc->refCount) > 1) {
-        return NV_OK;
-    }
-    if (alloc->dmaCmd != nullptr) {
-        alloc->dmaCmd->clearMemoryDescriptor(true);
-        alloc->dmaCmd->release();
-    }
-    if (alloc->memDesc != nullptr) {
-        alloc->memDesc->complete(kIODirectionInOut);
-        alloc->memDesc->release();
-    }
-    if (alloc->dmaAddrs != nullptr && alloc->pageCount > 0) {
-        IOFree(alloc->dmaAddrs, sizeof(uint64_t) * alloc->pageCount);
-    }
-    IOFree(alloc, sizeof(NVRMDmaAllocation));
+NV_STATUS NV_API_CALL nv_free_pages(nv_state_t *, NvU32, NvBool, NvU32, void *priv_data) {
+    if (auto *alloc = static_cast<NVRMDmaAllocation *>(priv_data))
+        alloc->release();
     return NV_OK;
 }
 
 void NV_API_CALL nv_inc_alloc_refcount(void *priv_data) {
-    auto *alloc = static_cast<NVRMDmaAllocation *>(priv_data);
-    if (alloc != nullptr) {
-        OSIncrementAtomic(&alloc->refCount);
-    }
+    if (auto *alloc = static_cast<NVRMDmaAllocation *>(priv_data))
+        OSIncrementAtomic(&alloc->refs);
 }
 
-void NV_API_CALL nv_dec_alloc_refcount(nv_state_t *nv, void *priv_data) {
-    auto *alloc = static_cast<NVRMDmaAllocation *>(priv_data);
-    if (alloc != nullptr) {
-        nv_free_pages(nv, alloc->pageCount, alloc->contiguous ? NV_TRUE : NV_FALSE, alloc->cacheMode, priv_data);
-    }
+void NV_API_CALL nv_dec_alloc_refcount(nv_state_t *, void *priv_data) {
+    if (auto *alloc = static_cast<NVRMDmaAllocation *>(priv_data))
+        alloc->release();
 }
 
 void *NV_API_CALL nv_alloc_kernel_mapping(
@@ -287,13 +286,13 @@ void *NV_API_CALL nv_alloc_kernel_mapping(
     (void)nv;
     (void)size;
     auto *alloc = static_cast<NVRMDmaAllocation *>(pAllocPrivate);
-    if (alloc == nullptr || alloc->kernelAddr == nullptr) {
+    if (alloc == nullptr || alloc->address == nullptr) {
         return nullptr;
     }
     if (pPrivate != nullptr) {
         *pPrivate = alloc;
     }
-    return static_cast<uint8_t *>(alloc->kernelAddr) + (pageIndex << os_page_shift) + pageOffset;
+    return static_cast<uint8_t *>(alloc->address) + (pageIndex << os_page_shift) + pageOffset;
 }
 
 void NV_API_CALL nv_free_kernel_mapping(nv_state_t *nv, void *pAllocPrivate, void *address, void *pPrivate) {
@@ -531,7 +530,7 @@ NvU64 NV_API_CALL nv_get_user_phys_address(NvU64 address) {
 }
 NV_STATUS NV_API_CALL nv_alias_pages(nv_state_t *nv,
                                      NvU32 page_cnt,
-                                     NvU64 page_size,
+                                     NvU64 requestedPageSize,
                                      NvU32 align,
                                      NvU32 cache,
                                      NvU64 guest_id,
@@ -540,7 +539,7 @@ NV_STATUS NV_API_CALL nv_alias_pages(nv_state_t *nv,
                                      void **priv) {
     (void)nv;
     (void)page_cnt;
-    (void)page_size;
+    (void)requestedPageSize;
     (void)align;
     (void)cache;
     (void)guest_id;
