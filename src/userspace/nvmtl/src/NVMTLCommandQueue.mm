@@ -398,6 +398,7 @@ static bool supportsRejectionCallbacks() {
 
 - (BOOL)emitQueuePrologueIntoSlice:(NVMTLGpuSlabAlloc)slice
                          candidate:(NVMTLSubmissionState &)candidate
+                        generation:(uint64_t)generation
                            scratch:(const NVMTLSlmAllocation &)slm
                 usedGraphicsEngine:(BOOL)usedGraphicsEngine
                           outEntry:(NVMTLGpfifoWireEntry *)outEntry {
@@ -411,11 +412,10 @@ static bool supportsRejectionCallbacks() {
     candidate.usedGraphics |= usedGraphicsEngine;
     const bool isComputeOnly = !candidate.usedGraphics;
     auto &state = isComputeOnly ? candidate.compute : candidate.graphics;
-    const uint64_t devResetGen = _nvDevice.liveChannelResetGeneration;
     const uint64_t devShaderGen = _nvDevice.shaderSlabGeneration;
     const uint64_t devTicGen = _nvDevice.ticPoolGeneration;
     const uint64_t devTscGen = _nvDevice.tscPoolGeneration;
-    const bool needInit = !state.init.matches(devResetGen);
+    const bool needInit = !state.init.matches(generation);
     const bool needIcache = needInit || !state.shader.matches(devShaderGen);
     const bool needTic = needInit || !state.tic.matches(devTicGen);
     const bool needTsc = needInit || !state.tsc.matches(devTscGen);
@@ -451,7 +451,7 @@ static bool supportsRejectionCallbacks() {
     candidate.updatesChannel |= needIcache || needTic || needTsc;
     if (needInit) {
         state.submittedSequence = 0;
-        state.init = NVMTLChannelField {devResetGen, candidate.sequence, true};
+        state.init = NVMTLChannelField {generation, candidate.sequence, true};
     }
     if (needIcache)
         state.shader = NVMTLChannelField {devShaderGen, candidate.sequence, true};
@@ -470,8 +470,7 @@ static bool supportsRejectionCallbacks() {
         return;
     const auto &channel = candidate.usedGraphics ? candidate.graphics : candidate.compute;
     auto &submitted = candidate.usedGraphics ? _channelState.graphics : _channelState.compute;
-    if (!channel.init.matches(_nvDevice.liveChannelResetGeneration) ||
-        candidate.sequence <= submitted.submittedSequence)
+    if (!channel.init.matches(_nvDevice.channelInitGeneration) || candidate.sequence <= submitted.submittedSequence)
         return;
     // A deferred completion cannot restore inherited state that failed while it was in flight.
     if (channel.init.pending != candidate.sequence && !submitted.init.matches(channel.init.generation))
@@ -2099,6 +2098,10 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
             uint8_t *destination;
             NVMTLGpfifoWireEntry value;
         };
+        // All packets share one INIT/REUSE decision.
+        const uint64_t generation = _nvDevice.channelInitGeneration;
+        if (generation & 1U)
+            return NO;
         std::vector<PreparedEntry> entries;
         for (const auto &packet : _generation->packets) {
             if (packet.type == NVMTL_KERNEL_CMD_REQUIRE_PTE_KINDS)
@@ -2109,6 +2112,7 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
             NVMTLGpfifoWireEntry entry {};
             if (![queue emitQueuePrologueIntoSlice:packet.prologue
                                          candidate:candidate
+                                        generation:generation
                                            scratch:packet.slm
                                 usedGraphicsEngine:_generation->usedGraphicsEngine
                                           outEntry:&entry]) {
@@ -2126,12 +2130,14 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
         if (_generation->needSysmemWrite) {
             submitFlags |= NVMTL_SUBMIT_FLAG_SYSMEM_WRITE;
         }
+        if (generation != _nvDevice.channelInitGeneration)
+            return NO;
         static constexpr uint64_t kInlineSmallBlitMaxBytes = 1ULL << 20;
         const auto &channel = candidate.usedGraphics ? candidate.graphics : candidate.compute;
         const BOOL inlineSmallBlit = !queue.isAsyncCopyQueue &&
                                      !_generation->usedNonCopyEngine() &&
                                      _generation->hasEncodedWork &&
-                                     channel.init.matches(_nvDevice.liveChannelResetGeneration) &&
+                                     channel.init.matches(generation) &&
                                      _generation->blitByteVolume < kInlineSmallBlitMaxBytes;
         if (queue.isAsyncCopyQueue ||
             (!_generation->usedNonCopyEngine() && _generation->hasEncodedWork && !inlineSmallBlit)) {

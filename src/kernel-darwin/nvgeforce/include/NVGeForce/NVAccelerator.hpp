@@ -76,7 +76,7 @@ struct NVSharedStatusPage {
     uint32_t channelResetGen;
     uint32_t reservedDisplayMask;
     uint32_t ptimerSeq;
-    uint32_t reserved;
+    uint32_t pmResumeGen;
     uint64_t ptimerCalibHostNs;
     uint64_t ptimerCalibGpuNs;
 };
@@ -254,6 +254,8 @@ private:
     uint32_t _totalChannelWaiters = 0;
     IOLock *_pmLock = nullptr;
     bool _pmQuiesced = false;
+    uint32_t _pmResumeGen = 0;
+    void advancePowerGeneration();
     uint32_t _vramLossGeneration = 0;
 
     uint64_t _ptimerCalibHostNs = 0;

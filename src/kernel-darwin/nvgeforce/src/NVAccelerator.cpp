@@ -3080,6 +3080,7 @@ void NVAccelerator::publishPropertyMirror() {
         "NVCompressionSupported",
         "NVZcullInfo",
         "NVChannelResetGen",
+        "NVPMResumeGen",
         "NVClassGpfifo",
         "NVClassEng3D",
         "NVClassCompute",
@@ -3179,6 +3180,7 @@ void NVAccelerator::applyAcceleratorProperties() {
     {
         NVScopedLock properties(_propertyLock);
         publishResetGenerationLocked();
+        setProperty("NVPMResumeGen", static_cast<uint64_t>(_pmResumeGen), 32);
     }
     setProperty("NVClassGpfifo", static_cast<uint64_t>(_gpuInfo.classes.clsGpfifo), 32);
     setProperty("NVClassEng3D", static_cast<uint64_t>(_gpuInfo.classes.clsEng3D), 32);
@@ -3296,6 +3298,16 @@ void NVAccelerator::pmPostResumeCallback(void *context, bool vramPreserved) {
     }
 }
 
+void NVAccelerator::advancePowerGeneration() {
+    // Odd generations close userspace admission until the channels and their mappings are ready.
+    ++_pmResumeGen;
+    if (_statusPage)
+        __atomic_store_n(&_statusPage->pmResumeGen, _pmResumeGen, __ATOMIC_RELEASE);
+    NVScopedLock properties(_propertyLock);
+    if (setProperty("NVPMResumeGen", static_cast<uint64_t>(_pmResumeGen), 32))
+        publishPropertyMirror();
+}
+
 void NVAccelerator::handlePreSuspend() {
     if (!_pmLock) {
         return;
@@ -3307,6 +3319,9 @@ void NVAccelerator::handlePreSuspend() {
     {
         NVScopedLock stampGuard(_stampAllocLock);
         __atomic_store_n(&_pmQuiesced, true, __ATOMIC_RELEASE);
+        stampGuard.unlock();
+        advancePowerGeneration();
+        stampGuard.lock();
         while (_gpuUsers > 1)
             IOLockSleep(_stampAllocLock, &_gpuUsers, THREAD_UNINT);
     }
@@ -3334,6 +3349,7 @@ void NVAccelerator::handlePostResume(bool vramPreserved) {
     setPtimerActive(true);
     forEachActiveChannel([](NVChannel *ch) { ch->resumeFromSleep(); });
     redirectBar1Mappings(false);
+    advancePowerGeneration();
     {
         NVScopedLock stampGuard(_stampAllocLock);
         __atomic_store_n(&_pmQuiesced, false, __ATOMIC_RELEASE);
