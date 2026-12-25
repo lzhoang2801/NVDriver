@@ -1168,18 +1168,23 @@ private:
     struct NvKmsKapiDevice *_dev;
 };
 
+static constexpr int32_t kCscOne = 1 << 16;
+
 static inline struct NvKmsCscMatrix makeIdentityCscMatrix() {
     struct NvKmsCscMatrix mat {};
-    mat.m[0][0] = 0x10000;
-    mat.m[1][1] = 0x10000;
-    mat.m[2][2] = 0x10000;
+    mat.m[0][0] = kCscOne;
+    mat.m[1][1] = kCscOne;
+    mat.m[2][2] = kCscOne;
     return mat;
 }
 
 static inline struct NvKmsCscMatrix makeSwapRbCscMatrix(bool extendedRange) {
-    // w30r encodes black at 384 and white at 895. Convert UNORM to (code - 384) / 511 before the ILUT.
-    const int32_t scale = extendedRange ? 0x20080 : 0x10000;
-    const int32_t bias = extendedRange ? -0xC060 : 0;
+    // The format matrix receives UNORM10. Round each XR coefficient to nearest S3.16 before the ILUT.
+    static constexpr int32_t kMaxCode = (1 << 10) - 1;
+    static constexpr int32_t kXrBlack = 384;
+    static constexpr int32_t kXrSpan = 510;
+    const int32_t scale = extendedRange ? (kMaxCode * kCscOne + kXrSpan / 2) / kXrSpan : kCscOne;
+    const int32_t bias = extendedRange ? -(kXrBlack * kCscOne + kXrSpan / 2) / kXrSpan : 0;
     struct NvKmsCscMatrix mat {};
     for (uint32_t i = 0; i < 3U; ++i) {
         mat.m[i][2U - i] = scale;

@@ -3576,7 +3576,9 @@ bool NVAccelerator::submitSwapCopy(IOAccelEvent *ev, IOAccelResource2 *src, IOAc
     const bool pitched = linear.storage->hasPitchLinearCache();
     const uint32_t pitch = pitched ? linear.storage->getPitch() : linear.storage->getLinearPitch();
     const uint64_t bytes = static_cast<uint64_t>(pitch) * height;
-    if ((!pitched && linear.storage->hasLinearShadow()) || pitch < lineBytes || bytes > linear.memory->getLength()) {
+    const bool validBacking =
+        pitched ? linear.vid && !linear.storage->isFallenBackToSysMem() : linear.storage->isLinearSwapBuffer();
+    if (!validBacking || pitch < lineBytes || bytes > linear.memory->getLength()) {
         return false;
     }
 
@@ -3589,7 +3591,9 @@ bool NVAccelerator::submitSwapCopy(IOAccelEvent *ev, IOAccelResource2 *src, IOAc
 
     if (const auto *shadow = other.storage->getLinearShadowInfo()) {
         const auto &level = shadow->levels[0];
-        if (shadow->bpp != bpp ||
+        if (!other.vid ||
+            other.storage->isFallenBackToSysMem() ||
+            shadow->bpp != bpp ||
             level.widthEl != width ||
             level.heightEl != height ||
             level.depthEl != 1U ||
@@ -3625,7 +3629,8 @@ bool NVAccelerator::submitSwapCopy(IOAccelEvent *ev, IOAccelResource2 *src, IOAc
             return false;
         }
     } else {
-        if (pitch != from.storage->getLinearPitch() ||
+        if (!from.storage->isLinearSwapBuffer() ||
+            pitch != from.storage->getLinearPitch() ||
             bytes > from.memory->getLength() ||
             !submitPagingCopyLinear(from.memory, from.vid, 0, to.memory, to.vid, 0, bytes, &waitEv, &swapEv)) {
             return false;
@@ -3638,7 +3643,9 @@ bool NVAccelerator::submitSwapCopy(IOAccelEvent *ev, IOAccelResource2 *src, IOAc
         _eventMachine->mergeEvent(&swapEv, ev);
     }
     dst->dirtyLevel(0U, 0U);
-    to.storage->markGpuVidWrite();
+    if (to.vid) {
+        to.storage->markGpuVidWrite();
+    }
     return true;
 }
 

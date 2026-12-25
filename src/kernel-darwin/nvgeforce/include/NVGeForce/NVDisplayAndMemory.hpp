@@ -64,6 +64,13 @@ private:
     void releaseScanoutPin(NVDisplayScanoutPin &pin);
     void unregisterHeadCallback();
     bool transactionsEnabled() const;
+    static IOReturn prepareLayer(NVRMOpenAdapter *adapter,
+                                 IOAccelDisplayPipeTransaction2 *txn,
+                                 uint32_t planeIdx,
+                                 IOAccelResource2 *planeRes,
+                                 const NVRMDisplayHeadInfo &headInfo,
+                                 NVRMDisplayFlipRequestEx &req,
+                                 NVDisplayScanoutPin &pin);
     IOReturn executeTransaction(IOAccelDisplayPipeTransaction2 *txn, bool commit, uint64_t *outFlipSeq);
     static void headEventCallback(void *context, uint32_t headIndex, uint32_t eventType, uint64_t data);
 
@@ -75,7 +82,6 @@ public:
     virtual void free() APPLE_KEXT_OVERRIDE;
     virtual OSObject *copyCapabilities() APPLE_KEXT_OVERRIDE;
     virtual IOAccelMemory *initFramebufferResource(unsigned int bufferIndex, IOAccelResource2 *res) APPLE_KEXT_OVERRIDE;
-    virtual void destroyFramebufferResource(unsigned int bufferIndex, IOAccelResource2 *res) APPLE_KEXT_OVERRIDE;
     virtual void displayModeWillChange() APPLE_KEXT_OVERRIDE;
     virtual void displayModeDidChange() APPLE_KEXT_OVERRIDE;
     virtual void enableTransactionInterrupt() APPLE_KEXT_OVERRIDE;
@@ -382,6 +388,7 @@ public:
     uint32_t getLinearPitch() const;
     bool hasPitchLinearCache() const;
     bool resolveDisplayPixelFormat(uint32_t *outFmt) const;
+    bool isLinearSwapBuffer() const;
     IOAccelMemory *preparedMemory() const;
     bool matchesPreparedKind(NVRMVASpaceHandle *vas, uint32_t expectedKind) const;
     NVVidMemory *retainDisplayMemory();

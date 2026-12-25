@@ -3555,7 +3555,7 @@ static void applyLayerFmtAndCsc(struct NvKmsKapiLayerRequestedConfig &lc,
     }
     *outNextFmtSwapActive = wantSwapRB;
 
-    // NVKMS copies config.csc whenever cscChanged or matrixOverridesChanged is set; keep it non-zero.
+    // A matrix override also reloads config.csc, even without cscChanged.
     lc.config.cscUseMain = NV_FALSE;
     if (hasCscMatrix && cscMatrix != nullptr) {
         memcpy(lc.config.csc.m, cscMatrix->m, sizeof(lc.config.csc.m));
@@ -4338,19 +4338,6 @@ IOReturn nvkmsDisplayFlipEx(NVRMOpenAdapter *adapter, const NVRMDisplayFlipReque
         hc.flags.olutChanged = NV_TRUE;
     }
 
-    struct NvKmsKapiSurface *preLutSurf = nullptr;
-    uint32_t preVssSegs = 0U;
-    uint32_t preLutEntries = 0U;
-    bool havePreLut = false;
-    if (req->commit && req->hasPreLut) {
-        havePreLut = nvkmsUploadLutSurface(
-            adapter, req->headIndex, false, req->preLut, &preLutSurf, &preVssSegs, &preLutEntries);
-        if (!havePreLut) {
-            IOLockUnlock(adapter->displayFlipLock);
-            return kIOReturnIOError;
-        }
-    }
-
     bool nextCscActive[NVRM_DISPLAY_MAX_FLIP_LAYERS] {};
     bool nextFmtSwapActive[NVRM_DISPLAY_MAX_FLIP_LAYERS] {};
     bool nextWasFp16[NVRM_DISPLAY_MAX_FLIP_LAYERS] {};
@@ -4417,35 +4404,25 @@ IOReturn nvkmsDisplayFlipEx(NVRMOpenAdapter *adapter, const NVRMDisplayFlipReque
             lc.flags.inputColorSpaceChanged = NV_TRUE;
             lc.flags.ilutChanged = NV_TRUE;
             nextWasFp16[lIdx] = true;
-        } else {
-            if (lIdx == NVKMS_KAPI_LAYER_PRIMARY_IDX && havePreLut) {
-                lc.config.ilut.enabled = (req->preLut.enabled != 0U && preLutSurf != nullptr) ? NV_TRUE : NV_FALSE;
-                lc.config.ilut.lutSurface = preLutSurf;
-                lc.config.ilut.offset = 0;
-                lc.config.ilut.vssSegments = preVssSegs;
-                lc.config.ilut.lutEntries = preLutEntries;
-                lc.flags.ilutChanged = NV_TRUE;
-            }
-            if (head.layer(lIdx).fp16) {
-                lc.config.inputTf = NVKMS_INPUT_TF_LINEAR;
-                lc.flags.inputTfChanged = NV_TRUE;
-                lc.config.inputColorSpace = NVKMS_INPUT_COLOR_SPACE_NONE;
-                lc.flags.inputColorSpaceChanged = NV_TRUE;
-                nextWasFp16[lIdx] = false;
-            }
+        } else if (head.layer(lIdx).fp16) {
+            lc.config.inputTf = NVKMS_INPUT_TF_LINEAR;
+            lc.flags.inputTfChanged = NV_TRUE;
+            lc.config.inputColorSpace = NVKMS_INPUT_COLOR_SPACE_NONE;
+            lc.flags.inputColorSpaceChanged = NV_TRUE;
+            nextWasFp16[lIdx] = false;
         }
     }
 
     bool primaryColorOnlyUpdated = false;
     if (!(changedLayers & (1U << NVKMS_KAPI_LAYER_PRIMARY_IDX)) &&
-        (req->hasCscMatrix || havePreLut || req->hasPostLut || hc.flags.vrrEnabledChanged)) {
+        (req->hasCscMatrix || req->hasPreLut || req->hasPostLut || hc.flags.vrrEnabledChanged)) {
         const uint32_t pIdx = NVKMS_KAPI_LAYER_PRIMARY_IDX;
         if (!nvkmsConfigurePrimary(head, hc, false)) {
             IOLockUnlock(adapter->displayFlipLock);
             return kIOReturnNotReady;
         }
         changedLayers |= 1U << pIdx;
-        if (req->hasCscMatrix || havePreLut) {
+        if (req->hasCscMatrix || req->hasPreLut) {
             auto &lc = hc.layerRequestedConfig[pIdx];
             auto *cachedPrimary = head.layer(pIdx).surface;
             const bool wantSwapRB = (cachedPrimary != nullptr)
@@ -4461,16 +4438,21 @@ IOReturn nvkmsDisplayFlipEx(NVRMOpenAdapter *adapter, const NVRMDisplayFlipReque
                                 &nextCscActive[pIdx],
                                 &nextFmtSwapActive[pIdx]);
 
-            if (havePreLut && !head.layer(pIdx).fp16) {
-                lc.config.ilut.enabled = (req->preLut.enabled != 0U && preLutSurf != nullptr) ? NV_TRUE : NV_FALSE;
-                lc.config.ilut.lutSurface = preLutSurf;
-                lc.config.ilut.offset = 0;
-                lc.config.ilut.vssSegments = preVssSegs;
-                lc.config.ilut.lutEntries = preLutEntries;
-                lc.flags.ilutChanged = NV_TRUE;
-            }
             primaryColorOnlyUpdated = true;
         }
+    }
+
+    if (req->hasPreLut && !nextWasFp16[NVKMS_KAPI_LAYER_PRIMARY_IDX] && (req->commit || !req->preLut.enabled)) {
+        auto &primary = hc.layerRequestedConfig[NVKMS_KAPI_LAYER_PRIMARY_IDX];
+        auto &ilut = primary.config.ilut;
+        if (req->preLut.enabled &&
+            !nvkmsUploadLutSurface(
+                adapter, req->headIndex, false, req->preLut, &ilut.lutSurface, &ilut.vssSegments, &ilut.lutEntries)) {
+            IOLockUnlock(adapter->displayFlipLock);
+            return kIOReturnIOError;
+        }
+        ilut.enabled = req->preLut.enabled;
+        primary.flags.ilutChanged = NV_TRUE;
     }
 
     // NVKMS signals the displaced layer, including disable. First activation has no previous reader.
