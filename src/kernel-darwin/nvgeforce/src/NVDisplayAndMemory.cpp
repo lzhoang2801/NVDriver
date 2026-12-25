@@ -4769,7 +4769,7 @@ bool NVMemoryMap::commitIntoGPUPageTable() {
         _accel->getRmAdapter(), vas, rmMem, gpuVa, 0, static_cast<uint64_t>(pageCount) << 12, 0, &mappedVa);
     if (mapRc != kIOReturnSuccess || mappedVa != gpuVa) {
         if (mapRc == kIOReturnSuccess && mappedVa != 0) {
-            nvrm_kpi_unmap_gpu_va(_accel->getRmAdapter(), vas, rmMem, mappedVa);
+            _detachFailed = !_accel->unmapImport(const_cast<IOAccelMemory *>(memObj), rmMem, vas, mappedVa);
         }
         NVGFX_LOG("NVMemoryMap: sysmem map_gpu_va failed (rc=0x%x pages=%u)", mapRc, pageCount);
         nvrm_kpi_free_memory(_accel->getRmAdapter(), rmMem);
@@ -4790,7 +4790,8 @@ void NVMemoryMap::releaseFromGPUPageTable() {
     if (_rmMem && _accel && _accel->getRmAdapter()) {
         auto *adapter = _accel->getRmAdapter();
         if (_mappedGpuVa &&
-            nvrm_kpi_unmap_gpu_va_checked(adapter, _boundVaspace, _rmMem, _mappedGpuVa) != kIOReturnSuccess) {
+            !_accel->unmapImport(
+                const_cast<IOAccelMemory *>(accelMemMapMemory(this)), _rmMem, _boundVaspace, _mappedGpuVa)) {
             _detachFailed = true;
         }
         nvrm_kpi_free_memory(adapter, _rmMem);

@@ -89,9 +89,17 @@ static inline void RusdCopyFunction(void *pDst, const void *pSrc, NvLength size)
 #pragma clang diagnostic pop
 }
 
+struct NVRMPendingUnmap {
+    NVRMPendingUnmap *next;
+    NVRMVASpaceHandle *vaspace;
+    NVRMMemoryHandle *memory;
+    uint64_t gpuVa;
+};
+
 struct NVRMVaReservation {
     uint64_t base;
     uint64_t length;
+    uint64_t mappedVa;
     NvHandle hVirtual;
     NvHandle hMapped;
 };
@@ -99,7 +107,9 @@ struct NVRMVaReservation {
 static constexpr uint32_t kVaReservationCount = 8;
 
 struct NVRMVASpaceHandle {
+    NVRMVASpaceHandle *nextDeferred;
     volatile SInt32 refCount;
+    volatile SInt32 mappings;
     NvHandle hVASpace;
     NvHandle hVirtMem;
     uint64_t vaBase;
@@ -130,6 +140,8 @@ struct NVRMDisplaySurfaceHandle {
 };
 
 struct NVRMMemoryHandle {
+    NVRMMemoryHandle *nextDeferred;
+    IODMACommand *dma;
     NvHandle hMemory;
     void *kernelCpuAddr;
     uint64_t sizeBytes;
@@ -140,6 +152,7 @@ struct NVRMMemoryHandle {
     uint32_t pageCount;
     uint32_t pteKind;
     volatile SInt32 refCount;
+    volatile SInt32 mappings;
     bool cpuMapped;
     bool imported;
     bool smallPages;
@@ -1387,11 +1400,10 @@ bool rmClientInit(NVRMOpenAdapter *adapter) {
 }
 
 void rmClientShutdown(NVRMOpenAdapter *adapter) {
-    if (adapter == nullptr) {
+    if (!adapter || !adapter->rmClient)
         return;
-    }
-    // Active channels are quiesced before RM releases their mappings.
-    rmMemoryFree(adapter, __atomic_exchange_n(&adapter->bar1Readback, nullptr, __ATOMIC_ACQ_REL));
+    RmReleaseGuard releases(adapter);
+    rmMemoryRelease(adapter, __atomic_exchange_n(&adapter->bar1Readback, nullptr, __ATOMIC_ACQ_REL));
     __atomic_store_n(&adapter->rmClientReady, false, __ATOMIC_RELEASE);
     void *rusdMap = nullptr;
     if (adapter->rmTelemetryLock != nullptr) {
@@ -1404,10 +1416,6 @@ void rmClientShutdown(NVRMOpenAdapter *adapter) {
         rusdMap = __atomic_exchange_n(&adapter->rmRusdMap, nullptr, __ATOMIC_ACQ_REL);
     }
     const NvHandle hClient = adapter->rmClient;
-    if (hClient == 0) {
-        return;
-    }
-
     if (adapter->rmRcErrorEvent != 0 && adapter->rmSubDevice != 0) {
         NV2080_CTRL_EVENT_SET_NOTIFICATION_PARAMS rcNotif {};
         rcNotif.event = NV2080_NOTIFIERS_RC_ERROR;
@@ -1458,31 +1466,17 @@ void rmClientShutdown(NVRMOpenAdapter *adapter) {
         rmFreeObj(hClient, adapter->rmSubDevice, adapter->rmUsermode);
         adapter->rmUsermode = 0;
     }
-    if (adapter->rmDefaultVirtMem != 0) {
-        rmFreeObj(hClient, adapter->rmDevice, adapter->rmDefaultVirtMem);
-        adapter->rmDefaultVirtMem = 0;
-    }
-    if (adapter->rmSubDevice != 0) {
-        rmFreeObj(hClient, adapter->rmDevice, adapter->rmSubDevice);
-        adapter->rmSubDevice = 0;
-    }
-    if (adapter->rmDevice != 0) {
-        rmFreeObj(hClient, hClient, adapter->rmDevice);
-        adapter->rmDevice = 0;
-    }
-    if (rmFreeObj(hClient, hClient, hClient) == NV_OK) {
-        auto *ch = __atomic_exchange_n(&adapter->deferredChannels, nullptr, __ATOMIC_ACQ_REL);
-        while (ch) {
-            auto *next = ch->nextDeferred;
-            rmMemoryRelease(adapter, ch->zcullMemory);
-            rmVaspaceFree(adapter, ch->vaspace);
-            IOFree(ch, sizeof(*ch));
-            ch = next;
-        }
-    } else {
+    // RM orders the remaining children, including any mapper with an unconfirmed detach.
+    if (rmFreeObj(hClient, hClient, hClient) != NV_OK) {
         NVRM_LOG("RM client teardown unconfirmed");
+        return;
     }
-    adapter->rmClient = 0;
+    __atomic_store_n(&adapter->rmClient, 0, __ATOMIC_RELEASE);
+    adapter->rmDevice = 0;
+    adapter->rmSubDevice = 0;
+    adapter->rmDefaultVirtMem = 0;
+    drainClientUnmaps(adapter);
+    drainClientReleases(adapter);
 }
 
 IOReturn rmVaspaceAlloc(NVRMOpenAdapter *adapter, uint64_t vaBase, uint64_t vaSize, NVRMVASpaceHandle **outVaspace) {
@@ -1557,6 +1551,14 @@ static bool rmDropReservation(NVRMOpenAdapter *adapter, NVRMVaReservation &slot)
 
 void rmVaspaceFree(NVRMOpenAdapter *adapter, NVRMVASpaceHandle *vaspace) {
     if (!adapter || !vaspace || OSDecrementAtomic(&vaspace->refCount) != 1) {
+        return;
+    }
+    RmReleaseGuard releases(adapter);
+    if (adapter->rmClient && (vaspace->mappings || adapter->suspended || !adapter->rmClientReady)) {
+        auto &queues = adapter->clientReleases;
+        auto &batch = vaspace->mappings || !adapter->rmClientReady ? queues.quarantined : queues.sleeping;
+        rmVaspaceRetain(vaspace);
+        batch.vaspaces.push(vaspace);
         return;
     }
 #ifdef DEBUG
@@ -2031,23 +2033,6 @@ static IOReturn rmMemoryImportPhysInternal(NVRMOpenAdapter *adapter,
     return kIOReturnSuccess;
 }
 
-IOReturn rmMemoryImportPhys(NVRMOpenAdapter *adapter,
-                            const uint64_t *pagePhysAddrs,
-                            uint32_t pageCount,
-                            uint32_t flags,
-                            NVRMMemoryHandle **outHandle) {
-    return rmMemoryImportPhysInternal(
-        adapter, const_cast<uint64_t *>(pagePhysAddrs), pageCount, false, flags, outHandle);
-}
-
-IOReturn rmMemoryImportPhysOwned(NVRMOpenAdapter *adapter,
-                                 uint64_t *pagePhysAddrs,
-                                 uint32_t pageCount,
-                                 uint32_t flags,
-                                 NVRMMemoryHandle **outHandle) {
-    return rmMemoryImportPhysInternal(adapter, pagePhysAddrs, pageCount, true, flags, outHandle);
-}
-
 void rmMemoryRetain(NVRMMemoryHandle *handle) {
     if (handle != nullptr) {
         OSIncrementAtomic(&handle->refCount);
@@ -2061,6 +2046,14 @@ void rmMemoryRelease(NVRMOpenAdapter *adapter, NVRMMemoryHandle *handle) {
     if (OSDecrementAtomic(&handle->refCount) > 1) {
         return;
     }
+    RmReleaseGuard releases(adapter);
+    if (adapter->rmClient && (handle->mappings || adapter->suspended || !adapter->rmClientReady)) {
+        auto &queues = adapter->clientReleases;
+        auto &batch = handle->mappings || !adapter->rmClientReady ? queues.quarantined : queues.sleeping;
+        rmMemoryRetain(handle);
+        batch.memory.push(handle);
+        return;
+    }
     if (adapter->rmClientReady) {
         if (handle->cpuMapped && handle->kernelCpuAddr != nullptr) {
             rmUnmapMem(adapter->rmClient, adapter->rmDevice, handle->hMemory, handle->kernelCpuAddr, 0);
@@ -2069,14 +2062,19 @@ void rmMemoryRelease(NVRMOpenAdapter *adapter, NVRMMemoryHandle *handle) {
             rmFreeObj(adapter->rmClient, adapter->rmDevice, handle->hMemory);
         }
     }
+    if (handle->dma) {
+        auto *descriptor = const_cast<IOMemoryDescriptor *>(handle->dma->getMemoryDescriptor());
+        handle->dma->clearMemoryDescriptor(true);
+        handle->dma->release();
+        descriptor->complete(kIODirectionInOut);
+        descriptor->release();
+    }
     if (handle->bar1AccountedBytes != 0) {
         releaseBar1WcBudget(adapter, handle->bar1AccountedBytes, handle->flags);
         handle->bar1AccountedBytes = 0;
     }
     IOFree(handle, sizeof(NVRMMemoryHandle));
 }
-
-void rmMemoryFree(NVRMOpenAdapter *adapter, NVRMMemoryHandle *handle) { rmMemoryRelease(adapter, handle); }
 
 static bool rmTryReserveSysmemVa(NVRMOpenAdapter *adapter, NVRMVASpaceHandle *vaspace, NVRMVaReservation &slot) {
     NV_MEMORY_ALLOCATION_PARAMS params {};
@@ -2230,17 +2228,9 @@ IOReturn rmMemoryMapGpuVa(NVRMOpenAdapter *adapter,
                                mapLen,
                                dmaFlags,
                                &gpuVa);
-    if (slot && slot->hVirtual && (st != NV_OK || gpuVa != fixedGpuVa)) {
-        if (st == NV_OK) {
-            st = rmUnmapMemDma(adapter->rmClient, adapter->rmDevice, slot->hVirtual, memory->hMemory, 0, gpuVa);
-            if (st != NV_OK) {
-                rmDropReservation(adapter, *slot);
-                return kIOReturnIOError;
-            }
-        }
-        if (!rmDropReservation(adapter, *slot)) {
+    if (slot && slot->hVirtual && st != NV_OK) {
+        if (!rmDropReservation(adapter, *slot))
             return kIOReturnIOError;
-        }
         slot = nullptr;
         gpuVa = fixedGpuVa;
         st = rmMapMemDma(
@@ -2261,7 +2251,9 @@ IOReturn rmMemoryMapGpuVa(NVRMOpenAdapter *adapter,
             adapter->rmClient, adapter->rmDevice, hDma, memory->hMemory, offsetBytes, mapLen, smallFlags, &gpuVa);
     }
     if (slot) {
-        if (st == NV_OK && gpuVa == fixedGpuVa) {
+        if (st == NV_OK) {
+            // The fixed-address caller must retire even a mismatched result through the original mapper.
+            slot->mappedVa = gpuVa;
             slot->hMapped = memory->hMemory;
 #ifdef DEBUG
             if (gDebugLogging && slot->hVirtual) {
@@ -2276,17 +2268,18 @@ IOReturn rmMemoryMapGpuVa(NVRMOpenAdapter *adapter,
         return kIOReturnIOError;
     }
 
+    // A last release cannot destroy either end of a translation that RM still owns.
+    OSIncrementAtomic(&memory->mappings);
+    if (vaspace)
+        OSIncrementAtomic(&vaspace->mappings);
     *outGpuVa = gpuVa;
     return kIOReturnSuccess;
 }
 
-IOReturn rmMemoryUnmapGpuVa(NVRMOpenAdapter *adapter,
-                            NVRMVASpaceHandle *vaspace,
-                            NVRMMemoryHandle *memory,
-                            uint64_t gpuVa) {
-    if (adapter == nullptr || memory == nullptr || gpuVa == 0 || !adapter->rmClientReady) {
-        return kIOReturnBadArgument;
-    }
+static IOReturn unmapGpuVa(NVRMOpenAdapter *adapter,
+                           NVRMVASpaceHandle *vaspace,
+                           NVRMMemoryHandle *memory,
+                           uint64_t gpuVa) {
     const NvHandle hDma = vaspace ? vaspace->hVirtMem : adapter->rmDefaultVirtMem;
     if (vaspace && !vaspace->hVASpace) {
         return kIOReturnIOError;
@@ -2295,7 +2288,7 @@ IOReturn rmMemoryUnmapGpuVa(NVRMOpenAdapter *adapter,
     NVRMVaReservation *mapped = nullptr;
     if (vaspace && vaspace->reservationLock) {
         for (auto &slot : vaspace->reservations) {
-            if (slot.base == gpuVa && slot.hMapped) {
+            if (slot.mappedVa == gpuVa && slot.hMapped) {
                 if (slot.hMapped != memory->hMemory) {
                     return kIOReturnBadArgument;
                 }
@@ -2310,14 +2303,39 @@ IOReturn rmMemoryUnmapGpuVa(NVRMOpenAdapter *adapter,
                                            memory->hMemory,
                                            0,
                                            gpuVa);
+    if (status != NV_OK)
+        return kIOReturnIOError;
     if (mapped) {
-        if (status == NV_OK) {
-            mapped->hMapped = 0;
-        } else {
+        mapped->hMapped = 0;
+        if (mapped->mappedVa != mapped->base)
             rmDropReservation(adapter, *mapped);
-        }
     }
-    return status == NV_OK ? kIOReturnSuccess : kIOReturnIOError;
+    OSDecrementAtomic(&memory->mappings);
+    if (vaspace)
+        OSDecrementAtomic(&vaspace->mappings);
+    return kIOReturnSuccess;
+}
+
+IOReturn rmMemoryUnmapGpuVa(NVRMOpenAdapter *adapter,
+                            NVRMVASpaceHandle *vaspace,
+                            NVRMMemoryHandle *memory,
+                            uint64_t gpuVa) {
+    if (!adapter || !memory || !gpuVa)
+        return kIOReturnBadArgument;
+    RmReleaseGuard guard(adapter);
+    if (!adapter->rmClientReady)
+        return kIOReturnNotReady;
+    if (!adapter->suspended)
+        return unmapGpuVa(adapter, vaspace, memory, gpuVa);
+
+    auto *entry = static_cast<NVRMPendingUnmap *>(IOMalloc(sizeof(NVRMPendingUnmap)));
+    if (!entry)
+        return kIOReturnNoMemory;
+    rmVaspaceRetain(vaspace);
+    rmMemoryRetain(memory);
+    *entry = NVRMPendingUnmap {adapter->clientReleases.unmaps, vaspace, memory, gpuVa};
+    adapter->clientReleases.unmaps = entry;
+    return kIOReturnSuccess;
 }
 
 static NvU32 translateEngineType(NVRMOpenAdapter *adapter, uint32_t engineType) {
@@ -2830,27 +2848,32 @@ void rmChannelFree(NVRMOpenAdapter *adapter, NVRMChannelHandle *ch) {
     ch->zcullReady = false;
     if (!adapter)
         adapter = ch->adapter;
-    const bool live = adapter && __atomic_load_n(&adapter->rmClientReady, __ATOMIC_ACQUIRE);
-    if (live ? !releaseChannelHwObjects(adapter, ch) : (adapter && adapter->rmClient && ch->zcullMemory)) {
-        // Preserve the VAS and save area until successful RM client destruction.
-        ch->nextDeferred = __atomic_load_n(&adapter->deferredChannels, __ATOMIC_RELAXED);
-        while (!__atomic_compare_exchange_n(
-            &adapter->deferredChannels, &ch->nextDeferred, ch, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
-        }
+    RmReleaseGuard guard(adapter);
+    const bool live = __atomic_load_n(&adapter->rmClientReady, __ATOMIC_ACQUIRE);
+    if (live && adapter->suspended) {
+        adapter->clientReleases.sleeping.channels.push(ch);
+        return;
+    }
+    const NvHandle hClient = adapter->rmClient;
+    const NvHandle hDevice = adapter->rmDevice;
+    auto detach = [&](NvHandle memory, NvU64 va) {
+        return !va || rmUnmapMemDma(hClient, hDevice, ch->hVirtCtx, memory, 0, va) == NV_OK;
+    };
+    if (hClient && (!live ||
+                    !releaseChannelHwObjects(adapter, ch) ||
+                    !detach(ch->hPushbufMem, ch->pushbufBaseGpuVa) ||
+                    !detach(ch->hErrorMem, ch->errorGpuVa))) {
+        // Partial teardown keeps the backing and VAS until confirmed client destruction.
+        adapter->clientReleases.quarantined.channels.push(ch);
         NVRM_LOG("Channel teardown unconfirmed, retaining channel mappings");
         return;
     }
     if (live) {
-        const NvHandle hClient = adapter->rmClient;
-        const NvHandle hDevice = adapter->rmDevice;
         if (ch->userdCpuAddr != nullptr) {
             rmUnmapMem(hClient, hDevice, ch->hUserdMem, const_cast<uint32_t *>(ch->userdCpuAddr), 0);
         }
         if (ch->hUserdMem != 0) {
             rmFreeObj(hClient, hDevice, ch->hUserdMem);
-        }
-        if (ch->pushbufBaseGpuVa != 0) {
-            rmUnmapMemDma(hClient, hDevice, ch->hVirtCtx, ch->hPushbufMem, 0, ch->pushbufBaseGpuVa);
         }
         if (ch->hPushbufVirt != 0) {
             rmFreeObj(hClient, hDevice, ch->hPushbufVirt);
@@ -2864,9 +2887,6 @@ void rmChannelFree(NVRMOpenAdapter *adapter, NVRMChannelHandle *ch) {
         if (ch->hErrorCtxDma != 0) {
             rmFreeObj(hClient, hClient, ch->hErrorCtxDma);
         }
-        if (ch->errorGpuVa != 0) {
-            rmUnmapMemDma(hClient, hDevice, ch->hVirtCtx, ch->hErrorMem, 0, ch->errorGpuVa);
-        }
         if (ch->errorCpuAddr != nullptr) {
             rmUnmapMem(hClient, hDevice, ch->hErrorMem, ch->errorCpuAddr, 0);
         }
@@ -2878,6 +2898,32 @@ void rmChannelFree(NVRMOpenAdapter *adapter, NVRMChannelHandle *ch) {
     }
     rmVaspaceFree(ch->adapter, ch->vaspace);
     IOFree(ch, sizeof(NVRMChannelHandle));
+}
+
+bool drainClientUnmaps(NVRMOpenAdapter *adapter) {
+    while (auto *entry = adapter->clientReleases.unmaps) {
+        if (adapter->rmClientReady &&
+            unmapGpuVa(adapter, entry->vaspace, entry->memory, entry->gpuVa) != kIOReturnSuccess) {
+            NVRM_LOG("Deferred GPU VA unmap failed, keeping adapter suspended");
+            return false;
+        }
+        adapter->clientReleases.unmaps = entry->next;
+        rmMemoryRelease(adapter, entry->memory);
+        rmVaspaceFree(adapter, entry->vaspace);
+        IOFree(entry, sizeof(*entry));
+    }
+    return true;
+}
+
+void drainClientReleases(NVRMOpenAdapter *adapter) {
+    auto drain = [adapter](NVRMClientReleases::Batch &batch) {
+        batch.channels.drain(adapter, rmChannelFree);
+        batch.memory.drain(adapter, rmMemoryRelease);
+        batch.vaspaces.drain(adapter, rmVaspaceFree);
+    };
+    drain(adapter->clientReleases.sleeping);
+    if (!adapter->rmClient)
+        drain(adapter->clientReleases.quarantined);
 }
 
 void rmChannelKickDoorbell(NVRMOpenAdapter *adapter, NVRMChannelHandle *ch, uint32_t gpPut) {
@@ -2929,7 +2975,8 @@ IOReturn rmChannelReset(NVRMOpenAdapter *adapter, NVRMChannelHandle *ch, uint32_
         ch->zcullReady = false;
     if (!adapter || !ch)
         return kIOReturnBadArgument;
-    if (!adapter->rmClientReady)
+    RmReleaseGuard guard(adapter);
+    if (!adapter->rmClientReady || adapter->suspended)
         return kIOReturnNotReady;
     const NvHandle hClient = adapter->rmClient;
 
@@ -3030,7 +3077,8 @@ IOReturn rmChannelSetPriority(NVRMOpenAdapter *adapter, NVRMChannelHandle *ch, u
     if (adapter == nullptr || ch == nullptr) {
         return kIOReturnBadArgument;
     }
-    if (!adapter->rmClientReady) {
+    RmReleaseGuard guard(adapter);
+    if (!adapter->rmClientReady || adapter->suspended) {
         return kIOReturnNotReady;
     }
     ch->priorityLevel = (priorityLevel <= NVRM_CHANNEL_PRIORITY_HIGH) ? priorityLevel : NVRM_CHANNEL_PRIORITY_MEDIUM;
@@ -4526,6 +4574,36 @@ IOReturn nvkmsDisplayFlipEx(NVRMOpenAdapter *adapter, const NVRMDisplayFlipReque
     return kIOReturnSuccess;
 }
 
+}
+
+extern "C" NVRM_EXPORT IOReturn nvrm_kpi_import_phys_memory_owned(NVRMOpenAdapter *adapter,
+                                                                  uint64_t *pagePhysAddrs,
+                                                                  uint32_t pageCount,
+                                                                  uint32_t flags,
+                                                                  NVRMMemoryHandle **outHandle) {
+    return NVRMOpenRegistry::rmMemoryImportPhysInternal(adapter, pagePhysAddrs, pageCount, true, flags, outHandle);
+}
+
+extern "C" NVRM_EXPORT IOReturn nvrm_kpi_import_dma_memory(NVRMOpenAdapter *adapter,
+                                                           IODMACommand *dma,
+                                                           uint64_t *pages,
+                                                           uint32_t pageCount,
+                                                           uint32_t flags,
+                                                           NVRMMemoryHandle **outHandle) {
+    if (!dma || !dma->getMemoryDescriptor())
+        return kIOReturnBadArgument;
+    const auto result =
+        NVRMOpenRegistry::rmMemoryImportPhysInternal(adapter, pages, pageCount, false, flags, outHandle);
+    if (result == kIOReturnSuccess)
+        (*outHandle)->dma = dma;
+    return result;
+}
+
+extern "C" NVRM_EXPORT bool nvrm_kpi_has_gpu_mappings(const NVRMOpenAdapter *adapter, const NVRMMemoryHandle *memory) {
+    return adapter &&
+           memory &&
+           __atomic_load_n(&memory->mappings, __ATOMIC_ACQUIRE) != 0 &&
+           __atomic_load_n(&adapter->rmClient, __ATOMIC_ACQUIRE) != 0;
 }
 
 extern "C" NVRM_EXPORT IOReturn nvrm_kpi_query_mapping_kind(

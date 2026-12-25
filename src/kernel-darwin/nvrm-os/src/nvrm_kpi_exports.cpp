@@ -66,22 +66,6 @@ NVRM_EXPORT IOReturn nvrm_kpi_alloc_memory(NVRMOpenAdapter *adapter,
     return NVRMOpenRegistry::rmMemoryAlloc(adapter, sizeBytes, flags, outHandle, outDesc);
 }
 
-NVRM_EXPORT IOReturn nvrm_kpi_import_phys_memory(NVRMOpenAdapter *adapter,
-                                                 const uint64_t *pagePhysAddrs,
-                                                 uint32_t pageCount,
-                                                 uint32_t flags,
-                                                 NVRMMemoryHandle **outHandle) {
-    return NVRMOpenRegistry::rmMemoryImportPhys(adapter, pagePhysAddrs, pageCount, flags, outHandle);
-}
-
-NVRM_EXPORT IOReturn nvrm_kpi_import_phys_memory_owned(NVRMOpenAdapter *adapter,
-                                                       uint64_t *pagePhysAddrs,
-                                                       uint32_t pageCount,
-                                                       uint32_t flags,
-                                                       NVRMMemoryHandle **outHandle) {
-    return NVRMOpenRegistry::rmMemoryImportPhysOwned(adapter, pagePhysAddrs, pageCount, flags, outHandle);
-}
-
 NVRM_EXPORT void nvrm_kpi_retain_memory(NVRMMemoryHandle *handle) { NVRMOpenRegistry::rmMemoryRetain(handle); }
 
 NVRM_EXPORT void nvrm_kpi_release_memory(NVRMOpenAdapter *adapter, NVRMMemoryHandle *handle) {
@@ -89,7 +73,7 @@ NVRM_EXPORT void nvrm_kpi_release_memory(NVRMOpenAdapter *adapter, NVRMMemoryHan
 }
 
 NVRM_EXPORT void nvrm_kpi_free_memory(NVRMOpenAdapter *adapter, NVRMMemoryHandle *handle) {
-    NVRMOpenRegistry::rmMemoryFree(adapter, handle);
+    NVRMOpenRegistry::rmMemoryRelease(adapter, handle);
 }
 
 NVRM_EXPORT IOReturn nvrm_kpi_map_gpu_va(NVRMOpenAdapter *adapter,

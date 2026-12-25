@@ -842,6 +842,11 @@ static void resumeDisplays(NVScopedLock &pmGuard) {
     }
 }
 
+static void suspendClientReleases(NVRMOpenAdapter *adapter) {
+    RmReleaseGuard releases(adapter);
+    __atomic_store_n(&adapter->suspended, true, __ATOMIC_RELEASE);
+}
+
 static void quiesceAdapter(NVRMOpenAdapter *adapter) {
     {
         NVScopedLock guard(adapter->pmHookLock);
@@ -849,7 +854,7 @@ static void quiesceAdapter(NVRMOpenAdapter *adapter) {
             adapter->preSuspendHook(adapter->pmHookContext);
         }
     }
-    __atomic_store_n(&adapter->suspended, true, __ATOMIC_RELEASE);
+    suspendClientReleases(adapter);
     {
         NVScopedLock bus(adapter->displayI2cLock);
     }
@@ -881,6 +886,26 @@ static void disableInterrupts(NVRMOpenAdapter *adapter) {
         adapter);
 }
 
+static bool restartClientChannels(NVRMOpenAdapter *adapter) {
+    // Retire translations closed during sleep before restarting FIFO.
+    RmReleaseGuard releases(adapter);
+    if (!drainClientUnmaps(adapter))
+        return false;
+    const NV_STATUS status = rm_restart_user_channels(nullptr, &adapter->nv);
+    if (status != NV_OK) {
+        NVRM_LOG("RM channel restart failed (0x%x)", status);
+        return false;
+    }
+    {
+        NVScopedLock mappings(adapter->mmapLock);
+        adapter->allMappingsRevoked = false;
+        adapter->safeToMmap = true;
+    }
+    __atomic_store_n(&adapter->suspended, false, __ATOMIC_RELEASE);
+    drainClientReleases(adapter);
+    return true;
+}
+
 static IOReturn resumeRm(NVRMOpenAdapter *adapter, NVScopedLock &pmGuard) {
     if (adapter->nv.flags & NV_FLAG_SUSPENDED) {
         const NV_STATUS status = restorePower(adapter);
@@ -892,18 +917,10 @@ static IOReturn resumeRm(NVRMOpenAdapter *adapter, NVScopedLock &pmGuard) {
         // A restart retry must not reprogram PCI decode or resume an already live RM.
         adapter->nv.flags &= ~NV_FLAG_SUSPENDED;
     }
-    const NV_STATUS restart = rm_restart_user_channels(nullptr, &adapter->nv);
-    if (restart != NV_OK) {
+    if (!restartClientChannels(adapter)) {
         disableInterrupts(adapter);
-        NVRM_LOG("RM channel restart failed (0x%x)", restart);
         return kIOReturnIOError;
     }
-    {
-        NVScopedLock guard(adapter->mmapLock);
-        adapter->allMappingsRevoked = false;
-        adapter->safeToMmap = true;
-    }
-    __atomic_store_n(&adapter->suspended, false, __ATOMIC_RELEASE);
     if (adapter->nv.rc_timer_enabled && adapter->rcTimer) {
         adapter->rcTimer->setTimeout(1, kSecondScale);
     }
@@ -1172,6 +1189,7 @@ bool NVRMOpen::start(IOService *provider) {
     _adapter->displayI2cLock = IOLockAlloc();
     _adapter->backlightLock = IOLockAlloc();
     _displayStartLock = IOLockAlloc();
+    _adapter->clientReleases.lock = IORecursiveLockAlloc();
     _adapter->rmTelemetryLock = IOLockAlloc();
     _adapter->eventLock = IOSimpleLockAlloc();
     _adapter->nvkmsDeviceLock = IOSimpleLockAlloc();
@@ -1185,6 +1203,7 @@ bool NVRMOpen::start(IOService *provider) {
         _adapter->displayI2cLock == nullptr ||
         _adapter->backlightLock == nullptr ||
         _displayStartLock == nullptr ||
+        _adapter->clientReleases.lock == nullptr ||
         _adapter->rmTelemetryLock == nullptr ||
         _adapter->eventLock == nullptr ||
         _adapter->nvkmsDeviceLock == nullptr ||
@@ -1428,6 +1447,10 @@ void NVRMOpen::teardown() {
         if (_adapter->eventLock != nullptr) {
             IOSimpleLockFree(_adapter->eventLock);
             _adapter->eventLock = nullptr;
+        }
+        if (_adapter->clientReleases.lock) {
+            IORecursiveLockFree(_adapter->clientReleases.lock);
+            _adapter->clientReleases.lock = nullptr;
         }
         if (_adapter->rmTelemetryLock != nullptr) {
             IOLockFree(_adapter->rmTelemetryLock);

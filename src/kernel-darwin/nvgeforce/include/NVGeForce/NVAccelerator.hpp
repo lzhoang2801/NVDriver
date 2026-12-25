@@ -112,12 +112,10 @@ private:
     NVRMOpenAdapter *_rmAdapter = nullptr;
     NVRMGpuInfo _gpuInfo {};
     IOBufferMemoryDescriptor *_stampMem = nullptr;
-    IODMACommand *_stampDmaCmd = nullptr;
     uint32_t _stampMemSize = 0;
     NVRMMemoryHandle *_stampRmMem = nullptr;
     uint64_t _stampGpuVa = 0;
     IOBufferMemoryDescriptor *_tsPoolMem = nullptr;
-    IODMACommand *_tsPoolDmaCmd = nullptr;
     NVRMMemoryHandle *_tsPoolRmMem = nullptr;
     uint64_t _tsPoolGpuVa = 0;
     IOBufferMemoryDescriptor *_statusPageMem = nullptr;
@@ -146,8 +144,6 @@ private:
     NVChannel *_pagingChannel = nullptr;
     IOLock *_pagingLock = nullptr;
     IOLock *_pagingUploadLock = nullptr;
-    IOBufferMemoryDescriptor *_pagingStageMem = nullptr;
-    IODMACommand *_pagingStageDma = nullptr;
     NVRMMemoryHandle *_pagingStageRm = nullptr;
     uint8_t *_pagingStageCpu = nullptr;
     uint8_t *_pagingStageBounce = nullptr;
@@ -238,6 +234,15 @@ private:
     uint64_t _pagingRetireHead = 0;
     uint64_t _pagingRetireTail = 0;
     uint64_t _lastPagingTag = 0;
+    struct PendingImport {
+        PendingImport *next;
+        IOAccelMemory *backing;
+        NVRMMemoryHandle *memory;
+        NVRMVASpaceHandle *vaspace;
+        uint64_t retryVa;
+    };
+    PendingImport *_pendingImports = nullptr;
+    bool drainImports();
     IOLock *_sysPagingCacheLock = nullptr;
     NVSysMemory *_sysPagingCacheHead = nullptr;
     NVSysMemory *_sysPagingCacheTail = nullptr;
@@ -273,9 +278,12 @@ private:
     void setPtimerActive(bool active);
     void calibratePtimerLocked();
     void publishPtimerLocked(uint64_t hostNs, uint64_t gpuNs);
-    bool mapStampMemoryToGpu();
-    void unmapStampMemoryFromGpu();
-    bool initTsPoolMemory();
+    NVRMMemoryHandle *importDmaMemory(IOBufferMemoryDescriptor *mem, uint32_t cache);
+    IOBufferMemoryDescriptor *allocateDmaBuffer(uint32_t bytes,
+                                                uint32_t cache,
+                                                NVRMMemoryHandle *&handle,
+                                                uint64_t &gpuVa);
+    void destroyStampMemory();
     void destroyTsPoolMemory();
     bool submitVramScrub(NVVramSlab &slab, const NVPagingZeroRange *ranges, uint32_t count, bool waitForSpace);
     enum class VramResult : uint8_t { Bypass, Ready, Failed };
@@ -291,7 +299,7 @@ private:
     void releaseStoppedResources();
     bool hasVramCapacity(uint64_t bytes) const;
     IOReturn allocateVramBacking(uint64_t bytes, uint32_t flags, NVRMMemoryHandle **rm, NVRMMemoryDesc *desc);
-    bool initPagingStageRing();
+    void initPagingStageRing();
     void destroyPagingStageRing();
     uint32_t collectRetiredPagingOpsLocked(NVPagingRetireOp *outOps, uint32_t maxOps);
     void releasePagingRetireEntries(NVPagingRetireOp *ops, uint32_t count);
@@ -371,7 +379,7 @@ public:
     const NVRMGpuInfo &getGpuInfo() const { return _gpuInfo; }
     NVEventMachine *getEventMachine() const { return _eventMachine; }
     NVChannel *getPagingChannel() const { return _pagingChannel; }
-    NVRMMemoryHandle *getStampRmMemory() const { return _stampRmMem; }
+    NVRMMemoryHandle *getStampRmMemory() const { return _stampGpuVa ? _stampRmMem : nullptr; }
     uint32_t getStampMemSize() const { return _stampMemSize; }
     uint64_t getStampBaseGpuVa() const { return _stampGpuVa; }
     NVRMMemoryHandle *getTsPoolRmMemory() const { return _tsPoolRmMem; }
@@ -452,6 +460,7 @@ public:
     virtual void unwireAllVidMemory() APPLE_KEXT_OVERRIDE;
     virtual void acceleratorDidLock(const char *caller, int line) APPLE_KEXT_OVERRIDE;
     virtual void acceleratorWillUnlock(const char *caller, int line) APPLE_KEXT_OVERRIDE;
+    bool unmapImport(IOAccelMemory *backing, NVRMMemoryHandle *memory, NVRMVASpaceHandle *vaspace, uint64_t va);
     bool beginExternalMapOperation();
     void endExternalMapOperation();
     bool redirectIdleMappings(IOAccelMemory *source,

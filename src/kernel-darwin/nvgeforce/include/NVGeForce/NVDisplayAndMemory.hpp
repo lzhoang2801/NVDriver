@@ -480,6 +480,7 @@ private:
     uint32_t _pagingTouchCount = 0;
     uint32_t _pagingCacheGen = 0;
     uint32_t _pagingActivePins = 0;
+    uint32_t _pendingUnmaps = 0;
     NVSysMemory *_pagingCachePrev = nullptr;
     NVSysMemory *_pagingCacheNext = nullptr;
     thread_t _pagingTeardownOwner = nullptr;

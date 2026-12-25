@@ -774,6 +774,37 @@ public:
     uint32_t headEventRefs;
 };
 
+struct NVRMPendingUnmap;
+
+struct NVRMClientReleases {
+    template <typename T> struct List {
+        T *head;
+
+        void push(T *entry) {
+            entry->nextDeferred = head;
+            head = entry;
+        }
+
+        template <typename Release> void drain(NVRMOpenAdapter *adapter, Release release) {
+            while (auto *entry = head) {
+                head = entry->nextDeferred;
+                release(adapter, entry);
+            }
+        }
+    };
+
+    struct Batch {
+        List<NVRMChannelHandle> channels;
+        List<NVRMMemoryHandle> memory;
+        List<NVRMVASpaceHandle> vaspaces;
+    };
+
+    IORecursiveLock *lock;
+    NVRMPendingUnmap *unmaps;
+    Batch sleeping;
+    Batch quarantined;
+};
+
 struct NVRMOpenAdapter {
     nv_state_t nv;
     nv_dma_device dmaDev;
@@ -834,7 +865,7 @@ struct NVRMOpenAdapter {
 
     // Kernel RMAPI client hierarchy owned by NVRMOpen.
     NvHandle rmClient;
-    NVRMChannelHandle *deferredChannels;
+    NVRMClientReleases clientReleases;
     NvHandle rmDevice;
     NvHandle rmSubDevice;
     NvHandle rmDisplayCommon;
@@ -967,6 +998,23 @@ bool updatePowerSourceCache(bool acPlugged, bool batteryPresent);
 
 bool rmClientInit(NVRMOpenAdapter *adapter);
 void rmClientShutdown(NVRMOpenAdapter *adapter);
+
+// Channel destruction can recursively drop ZCULL, mappings and the last VAS reference.
+class RmReleaseGuard {
+public:
+    explicit RmReleaseGuard(NVRMOpenAdapter *adapter) : lock(adapter->clientReleases.lock) {
+        IORecursiveLockLock(lock);
+    }
+    ~RmReleaseGuard() { IORecursiveLockUnlock(lock); }
+    RmReleaseGuard(const RmReleaseGuard &) = delete;
+    RmReleaseGuard &operator=(const RmReleaseGuard &) = delete;
+
+private:
+    IORecursiveLock *lock;
+};
+
+bool drainClientUnmaps(NVRMOpenAdapter *adapter);
+void drainClientReleases(NVRMOpenAdapter *adapter);
 NvHandle rmAllocHandle(NVRMOpenAdapter *adapter);
 
 IOReturn rmVaspaceAlloc(NVRMOpenAdapter *adapter, uint64_t vaBase, uint64_t vaSize, NVRMVASpaceHandle **outVaspace);
@@ -1041,19 +1089,8 @@ IOReturn rmMemoryAlloc(NVRMOpenAdapter *adapter,
                        uint32_t flags,
                        NVRMMemoryHandle **outHandle,
                        NVRMMemoryDesc *outDesc);
-IOReturn rmMemoryImportPhys(NVRMOpenAdapter *adapter,
-                            const uint64_t *pagePhysAddrs,
-                            uint32_t pageCount,
-                            uint32_t flags,
-                            NVRMMemoryHandle **outHandle);
-IOReturn rmMemoryImportPhysOwned(NVRMOpenAdapter *adapter,
-                                 uint64_t *pagePhysAddrs,
-                                 uint32_t pageCount,
-                                 uint32_t flags,
-                                 NVRMMemoryHandle **outHandle);
 void rmMemoryRetain(NVRMMemoryHandle *handle);
 void rmMemoryRelease(NVRMOpenAdapter *adapter, NVRMMemoryHandle *handle);
-void rmMemoryFree(NVRMOpenAdapter *adapter, NVRMMemoryHandle *handle);
 
 IOReturn rmMemoryMapGpuVa(NVRMOpenAdapter *adapter,
                           NVRMVASpaceHandle *vaspace,
