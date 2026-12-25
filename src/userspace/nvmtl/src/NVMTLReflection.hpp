@@ -12,6 +12,7 @@
 @optional
 - (nullable id)bitcodeData;
 - (nullable id)precompiledOutput;
+- (void)setPrecompiledOutput:(dispatch_data_t)data;
 - (nullable id)reflectionData;
 - (nullable id)functionConstantValues;
 @end
@@ -33,5 +34,5 @@ MTLComputePipelineReflection *computeReflectionFromAir(const NVAirShaderResult &
 MTLComputePipelineReflection *openCLReflection(id<MTLFunction> function,
                                                const NVAirShaderResult &result) NS_RETURNS_RETAINED;
 NSData *extractNSDataFromBitcodeObj(id obj);
-dispatch_data_t embeddedReflection(id<MTLFunction> function);
-dispatch_data_t reflectionFromBitcode(id bitcode, MTLFunctionType stage);
+NSData *extractLibraryContainerData(id<MTLLibrary> library);
+dispatch_data_t functionReflectionData(id<MTLFunction> function);

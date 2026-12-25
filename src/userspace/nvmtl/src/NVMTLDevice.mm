@@ -5,7 +5,7 @@
 // Copyright © 2026 lzhoang2801. All rights reserved.
 //
 
-#import "nvmtl_internal.hpp"
+#import "NVMTLReflection.hpp"
 #import <IOKit/IOKitKeys.h>
 #import <objc/message.h>
 
@@ -296,6 +296,11 @@ struct NVMTLShaderUpload {
     std::condition_variable completed;
     bool done = false;
 };
+
+@protocol NVMTLDynamicLibraryDescriptorSPI <NSObject>
+@property(nonatomic, readonly) id<MTLLibrary> library;
+@property(nonatomic, readonly) NSURL *url;
+@end
 
 @implementation NVMTLDevice {
     NVMTLDeviceInfo _hwInfo;
@@ -2559,7 +2564,7 @@ static bool copySurfaceRows(IOSurfaceRef surface,
                  stage:NVAIR_STAGE_UNKNOWN]);
 }
 
-static NSData *extractLibraryContainerData(id<MTLLibrary> library) {
+NSData *extractLibraryContainerData(id<MTLLibrary> library) {
     if (!library) {
         return nil;
     }
@@ -2569,31 +2574,26 @@ static NSData *extractLibraryContainerData(id<MTLLibrary> library) {
     SEL ldcSel = sel_registerName("libraryDataContents");
     if ([library respondsToSelector:ldcSel]) {
         id obj = reinterpret_cast<id (*)(id, SEL)>(objc_msgSend)(library, ldcSel);
-        if ([obj isKindOfClass:[NSData class]]) {
-            return static_cast<NSData *>(obj);
-        }
-        if (obj) {
-            dispatch_data_t dd = static_cast<dispatch_data_t>(obj);
-            size_t total = dispatch_data_get_size(dd);
-            if (total > 0u) {
-                NSMutableData *buf = [NSMutableData dataWithCapacity:total];
-                dispatch_data_apply(dd, ^bool(dispatch_data_t, size_t, const void *ptr, size_t sz) {
-                    [buf appendBytes:ptr length:sz];
-                    return true;
-                });
-                return buf;
-            }
-        }
+        return extractNSDataFromBitcodeObj(obj);
     }
     return nil;
 }
 
+- (nullable id<MTLDynamicLibrary>)_newDynamicLibraryWithDescriptor:(id<NVMTLDynamicLibraryDescriptorSPI>)descriptor
+                                                 computeDescriptor:(nullable MTLComputePipelineDescriptor *)compute
+                                                             error:(NSError *_Nullable *_Nullable)error {
+    if ([descriptor respondsToSelector:@selector(url)] && descriptor.url)
+        return [self newDynamicLibraryWithURL:descriptor.url error:error];
+    id<MTLLibrary> library = [descriptor respondsToSelector:@selector(library)] ? descriptor.library : nil;
+    return [self newDynamicLibrary:library computeDescriptor:compute error:error];
+}
+
 - (nullable id<MTLDynamicLibrary>)newDynamicLibrary:(id<MTLLibrary>)library error:(NSError *_Nullable *_Nullable)error {
-    if (!library) {
+    if (!library || library.device != static_cast<id<MTLDevice>>(self)) {
         if (error) {
             *error = [NSError errorWithDomain:MTLDynamicLibraryDomain
                                          code:MTLDynamicLibraryErrorInvalidFile
-                                     userInfo:@{NSLocalizedDescriptionKey : @"Library must not be nil"}];
+                                     userInfo:@{NSLocalizedDescriptionKey : @"Expected a library from this device"}];
         }
         return nil;
     }

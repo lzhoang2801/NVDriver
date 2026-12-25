@@ -1171,7 +1171,10 @@ template <class T> static bool appendCommandRecord(std::vector<T> &records, T va
 - (BOOL)serializeToURL:(NSURL *)url error:(NSError *_Nullable *_Nullable)error;
 - (BOOL)serializeToURL:(NSURL *)url options:(NSUInteger)options error:(NSError *_Nullable *_Nullable)error;
 - (NSArray<NSString *> *)keys;
+- (BOOL)addLibraryWithDescriptor:(MTLStitchedLibraryDescriptor *)descriptor error:(NSError *_Nullable *_Nullable)error;
 - (NSArray<NSString *> *)archiveFunctionIds;
+- (nullable dispatch_data_t)linkedFunctionForRecord:(NSData *)record payloadSize:(NSUInteger)size;
+- (void)storeLinkedFunctionRecord:(NSData *)record;
 - (NSString *)formattedDescription:(NSUInteger)indent;
 - (NVAirShaderResult *_Nullable)copyResultForKey:(const uint8_t[kNVMTLCacheKeyBytes])key;
 - (NVAirShaderResult *_Nullable)copyResultForName:(NSString *)name maxThreads:(uint16_t *)maxThreads;
@@ -1201,7 +1204,6 @@ template <class T> static bool appendCommandRecord(std::vector<T> &records, T va
 - (BOOL)addFunctionWithDescriptor:(MTLFunctionDescriptor *)descriptor
                           library:(id<MTLLibrary>)library
                             error:(NSError *_Nullable *_Nullable)error;
-- (BOOL)addLibraryWithDescriptor:(id)descriptor error:(NSError *_Nullable *_Nullable)error;
 @end
 
 @interface NVMTLPipelineLibrary : NSObject

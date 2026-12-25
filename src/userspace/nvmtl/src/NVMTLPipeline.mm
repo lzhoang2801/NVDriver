@@ -348,12 +348,13 @@ static void extractFunctionPayload(id<MTLFunction> fn,
         }
     } else {
         id<NVMTLFunctionBitcodeSPI> spi = static_cast<id<NVMTLFunctionBitcodeSPI>>(fn);
-        if ([fn respondsToSelector:@selector(bitcodeData)]) {
-            payload = extractNSDataFromBitcodeObj([spi bitcodeData]);
-        }
-        if ((!payload || payload.length == 0u) && [fn respondsToSelector:@selector(precompiledOutput)]) {
+        const bool linked = fn.functionType == MTLFunctionTypeVisible || fn.functionType == MTLFunctionTypeIntersection;
+        if (linked && [fn respondsToSelector:@selector(precompiledOutput)])
             payload = extractNSDataFromBitcodeObj([spi precompiledOutput]);
-        }
+        if (!payload.length && [fn respondsToSelector:@selector(bitcodeData)])
+            payload = extractNSDataFromBitcodeObj([spi bitcodeData]);
+        if (!linked && !payload.length && [fn respondsToSelector:@selector(precompiledOutput)])
+            payload = extractNSDataFromBitcodeObj([spi precompiledOutput]);
         if ([fn respondsToSelector:@selector(functionConstantValues)]) {
             id fcvObj = [spi functionConstantValues];
             if ([fcvObj isKindOfClass:[MTLFunctionConstantValues class]]) {
@@ -371,6 +372,111 @@ static void extractFunctionPayload(id<MTLFunction> fn,
     if (outEntryName)
         *outEntryName = entryName;
 }
+
+static NSError *linkedFunctionError(NSString *message) {
+    return [NSError errorWithDomain:MTLLibraryErrorDomain
+                               code:MTLLibraryErrorCompileFailure
+                           userInfo:@ {NSLocalizedDescriptionKey : message}];
+}
+
+static NSError *compileLinkedFunction(NVMTLDevice *device,
+                                      id<MTLFunction> fn,
+                                      MTLFunctionDescriptor *descriptor,
+                                      NVMTLBinaryArchive *destination) {
+    if (!descriptor.name.length ||
+        ![fn respondsToSelector:@selector(precompiledOutput)] ||
+        ![fn respondsToSelector:@selector(setPrecompiledOutput:)] ||
+        fn.device != static_cast<id<MTLDevice>>(device) ||
+        (fn.functionType != MTLFunctionTypeVisible && fn.functionType != MTLFunctionTypeIntersection) ||
+        ![fn.name isEqualToString:descriptor.specializedName ?: descriptor.name] ||
+        (destination && (![destination isKindOfClass:[NVMTLBinaryArchive class]] || destination.device != fn.device)))
+        return linkedFunctionError(@"Invalid linked function, descriptor or destination archive");
+    MTLFunctionOptions allowed = MTLFunctionOptionCompileToBinary;
+    bool strict = false;
+    if (@available(macOS 15.0, *)) {
+        allowed |= MTLFunctionOptionStoreFunctionInMetalPipelinesScript | MTLFunctionOptionFailOnBinaryArchiveMiss;
+        strict = (descriptor.options & MTLFunctionOptionFailOnBinaryArchiveMiss) && descriptor.binaryArchives.count;
+    } else if (@available(macOS 14.0, *)) {
+        allowed |= MTLFunctionOptionStoreFunctionInMetalScript;
+    }
+    if (@available(macOS 26.0, *)) {
+        if (descriptor.options & MTLFunctionOptionCompileToBinary)
+            allowed |= MTLFunctionOptionPipelineIndependent;
+    }
+    if (descriptor.options & ~allowed)
+        return linkedFunctionError(@"Unsupported linked function options");
+
+    NSData *payload = nil;
+    NSString *name = nil;
+    std::vector<NVAirFunctionConstant> constants;
+    extractFunctionPayload(fn, &payload, nullptr, &name, constants);
+    if (!payload.length || !name.length || constants.size() > UINT32_MAX)
+        return linkedFunctionError(@"Missing linked AIR or invalid function constants");
+
+    // A linked unit is specialized AIR. NAK emits its machine code with the consuming pipeline.
+    dispatch_data_t output = nil;
+    NSMutableData *record = nil;
+    if (destination || descriptor.binaryArchives.count) {
+        const uint32_t header[] {
+            NVAIR_CODEGEN_REVISION, static_cast<uint32_t>(fn.functionType), static_cast<uint32_t>(constants.size())};
+        record = [[NSMutableData alloc] initWithBytes:header length:sizeof(header)];
+        [record appendBytes:name.UTF8String length:strlen(name.UTF8String) + 1];
+        [record appendBytes:constants.data() length:constants.size() * sizeof(NVAirFunctionConstant)];
+        if (record.length > UINT32_MAX || payload.length > UINT32_MAX - record.length)
+            return linkedFunctionError(@"Linked function exceeds the archive record limit");
+        [record appendData:payload];
+        for (id<MTLBinaryArchive> archive in descriptor.binaryArchives) {
+            if (![archive isKindOfClass:[NVMTLBinaryArchive class]] || archive.device != fn.device)
+                return linkedFunctionError(@"Invalid linked function archive");
+            if (!output)
+                output = [static_cast<NVMTLBinaryArchive *>(archive) linkedFunctionForRecord:record
+                                                                                 payloadSize:payload.length];
+        }
+        if (!output && strict)
+            return [NSError
+                errorWithDomain:MTLBinaryArchiveDomain
+                           code:MTLBinaryArchiveErrorUnexpectedElement
+                       userInfo:@ {NSLocalizedDescriptionKey : @"Linked function missing from binary archive"}];
+    }
+    if (!nvair_visible_function_id(
+            name.UTF8String, payload.bytes, payload.length, constants.data(), static_cast<uint32_t>(constants.size())))
+        return linkedFunctionError(@"Invalid linked AIR definition or function constants");
+    if (!output)
+        output = dispatch_data_create(payload.bytes, payload.length, nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+    if (!output)
+        return linkedFunctionError(@"Unable to retain linked AIR");
+    if (destination)
+        [destination storeLinkedFunctionRecord:record];
+    id<NVMTLFunctionBitcodeSPI> spi = static_cast<id<NVMTLFunctionBitcodeSPI>>(fn);
+    if (![spi precompiledOutput])
+        [spi setPrecompiledOutput:output];
+    return nil;
+}
+
+@implementation NVMTLDevice (VisibleFunctions)
+- (void)compileVisibleFunction:(id<MTLFunction>)function
+                withDescriptor:(MTLFunctionDescriptor *)descriptor
+      destinationBinaryArchive:(NVMTLBinaryArchive *)archive
+                         error:(NSError **)error {
+    NSError *failure = compileLinkedFunction(self, function, descriptor, archive);
+    if (error)
+        *error = failure;
+}
+
+- (void)compileVisibleFunction:(id<MTLFunction>)function
+                withDescriptor:(MTLFunctionDescriptor *)descriptor
+                         error:(NSError **)error {
+    [self compileVisibleFunction:function withDescriptor:descriptor destinationBinaryArchive:nil error:error];
+}
+
+- (void)compileVisibleFunction:(id<MTLFunction>)function
+                withDescriptor:(MTLFunctionDescriptor *)descriptor
+             completionHandler:(void (^)(NSError *))completion {
+    NSError *failure = compileLinkedFunction(self, function, descriptor, nil);
+    if (completion)
+        completion(failure);
+}
+@end
 
 static NSData *extractDynamicLibraryMtlb(id<MTLDynamicLibrary> dylib) {
     if (!dylib) {
@@ -530,6 +636,18 @@ static bool prepareAirInput(NVMTLAirInput &input,
             [allLinked addObjectsFromArray:linkedFunctions.privateFunctions];
         }
         if (linkedFunctions.binaryFunctions.count > 0u) {
+            for (id<MTLFunction> binary in linkedFunctions.binaryFunctions) {
+                if (![binary respondsToSelector:@selector(options)] ||
+                    !(binary.options & MTLFunctionOptionCompileToBinary) ||
+                    (binary.functionType != MTLFunctionTypeVisible &&
+                     binary.functionType != MTLFunctionTypeIntersection) ||
+                    ![binary respondsToSelector:@selector(precompiledOutput)] ||
+                    ![static_cast<id<NVMTLFunctionBitcodeSPI>>(binary) precompiledOutput]) {
+                    if (error)
+                        *error = linkedFunctionError(@"Expected a compiled binary function");
+                    return false;
+                }
+            }
             [allLinked addObjectsFromArray:linkedFunctions.binaryFunctions];
         }
         if (linkedFunctions.groups.count > 0u) {
@@ -542,13 +660,13 @@ static bool prepareAirInput(NVMTLAirInput &input,
         }
         for (id<MTLFunction> lf in allLinked) {
             NSData *lpayload = nil;
-            BOOL lIsMetallib = NO;
             NSString *lname = nil;
             std::vector<NVAirFunctionConstant> lconsts;
-            extractFunctionPayload(lf, &lpayload, &lIsMetallib, &lname, lconsts);
-            (void)lIsMetallib;
-            if (!lpayload || lpayload.length == 0u) {
-                continue;
+            extractFunctionPayload(lf, &lpayload, nullptr, &lname, lconsts);
+            if (!lpayload.length || lf.device != fn.device) {
+                if (error)
+                    *error = linkedFunctionError(@"Invalid linked function payload or device");
+                return false;
             }
             const char *cname = lname.length > 0u ? lname.UTF8String : "";
             const uint64_t fid = nvair_linked_function_key(cname,
@@ -556,6 +674,11 @@ static bool prepareAirInput(NVMTLAirInput &input,
                                                            lpayload.length,
                                                            lconsts.empty() ? nullptr : lconsts.data(),
                                                            static_cast<uint32_t>(lconsts.size()));
+            if (!fid) {
+                if (error)
+                    *error = linkedFunctionError(@"Invalid linked function identity");
+                return false;
+            }
             if (lname.length > 0u && !seenFuncIds.insert(fid).second) {
                 continue;
             }
@@ -2641,6 +2764,7 @@ struct NVMTLComputeVariant {
 
 @implementation NVMTLComputePipelineState {
     NVMTLDevice *_nvDevice;
+    MTLComputePipelineDescriptor *_extensibleDescriptor;
     id<MTLFunction> _computeFunction;
     MTLStageInputOutputDescriptor *_stageInput;
     MTLLinkedFunctions *_linkedFunctions;
@@ -2956,6 +3080,8 @@ struct NVMTLComputeVariant {
     }
 
     _nvDevice = device;
+    if (desc.supportAddingBinaryFunctions)
+        _extensibleDescriptor = [desc copy];
     _computeFunction = function;
     _stageInput = [desc.stageInputDescriptor copy];
     _linkedFunctions = [desc.linkedFunctions copy];
@@ -3125,6 +3251,8 @@ struct NVMTLComputeVariant {
 }
 
 - (nullable id<MTLFunctionHandle>)functionHandleWithBinaryFunction:(id<MTLFunction>)function {
+    if (![function respondsToSelector:@selector(device)] || ![_linkedFunctions.binaryFunctions containsObject:function])
+        return nil;
     return [self functionHandleWithFunction:function];
 }
 
@@ -3156,26 +3284,26 @@ struct NVMTLComputeVariant {
 - (nullable id<MTLComputePipelineState>)
     newComputePipelineStateWithAdditionalBinaryFunctions:(NSArray<id<MTLFunction>> *)functions
                                                    error:(NSError *_Nullable *_Nullable)error {
-    MTLComputePipelineDescriptor *desc = [[MTLComputePipelineDescriptor alloc] init];
-    desc.computeFunction = _computeFunction;
-    desc.stageInputDescriptor = _stageInput;
-    desc.supportIndirectCommandBuffers = self.supportIndirectCommandBuffers;
-    desc.maxTotalThreadsPerThreadgroup = _maxTotalThreadsPerThreadgroup;
-    if (@available(macOS 26.0, *)) {
-        desc.requiredThreadsPerThreadgroup = self.requiredThreadsPerThreadgroup;
+    if (functions.count && !_extensibleDescriptor) {
+        if (error)
+            *error = linkedFunctionError(@"Pipeline does not support adding binary functions");
+        return nil;
     }
-    if (_preloadedLibraries.count > 0u) {
-        desc.preloadedLibraries = _preloadedLibraries;
+    MTLComputePipelineDescriptor *desc = [_extensibleDescriptor copy];
+    if (!desc) {
+        desc = [[MTLComputePipelineDescriptor alloc] init];
+        desc.computeFunction = _computeFunction;
+        desc.stageInputDescriptor = _stageInput;
+        desc.supportIndirectCommandBuffers = self.supportIndirectCommandBuffers;
+        desc.maxTotalThreadsPerThreadgroup = _requestedMaxThreads;
+        if (@available(macOS 26.0, *))
+            desc.requiredThreadsPerThreadgroup = self.requiredThreadsPerThreadgroup;
+        if (_preloadedLibraries.count)
+            desc.preloadedLibraries = _preloadedLibraries;
     }
     MTLLinkedFunctions *lf = _linkedFunctions ? [_linkedFunctions copy] : [[MTLLinkedFunctions alloc] init];
-    NSMutableArray<id<MTLFunction>> *merged = [NSMutableArray array];
-    if (lf.functions.count > 0u) {
-        [merged addObjectsFromArray:lf.functions];
-    }
-    if (functions.count > 0u) {
-        [merged addObjectsFromArray:functions];
-    }
-    lf.functions = merged;
+    lf.binaryFunctions =
+        lf.binaryFunctions.count ? [lf.binaryFunctions arrayByAddingObjectsFromArray:functions] : functions;
     desc.linkedFunctions = lf;
     return [_nvDevice newComputePipelineStateWithDescriptor:desc error:error];
 }
@@ -3187,6 +3315,12 @@ struct NVMTLComputeVariant {
     }
 }
 
+@end
+
+@protocol NVMTLLibraryArchiveSPI <NSObject>
+- (nullable id<MTLFunction>)newFunctionWithDescriptor:(MTLFunctionDescriptor *)descriptor
+                                   destinationArchive:(NVMTLBinaryArchive *)archive
+                                                error:(NSError **)error;
 @end
 
 @interface NVMTLBinaryArchive (CompiledEntries)
@@ -3487,7 +3621,7 @@ struct NVMTLComputeVariant {
 - (BOOL)addFunctionWithDescriptor:(MTLFunctionDescriptor *)descriptor
                           library:(id<MTLLibrary>)library
                             error:(NSError *_Nullable *_Nullable)error {
-    if (!descriptor || !library || !descriptor.name) {
+    if (!descriptor.name.length || library.device != self.device) {
         if (error) {
             *error = [NSError errorWithDomain:MTLBinaryArchiveDomain
                                          code:MTLBinaryArchiveErrorCompilationFailure
@@ -3496,20 +3630,28 @@ struct NVMTLComputeVariant {
         return NO;
     }
     id<MTLFunction> fn = nil;
-    if (descriptor.constantValues) {
+    if ([library isKindOfClass:[NVMTLLibrary class]]) {
         fn = [library newFunctionWithName:descriptor.name constantValues:descriptor.constantValues error:error];
+    } else if ([library respondsToSelector:@selector(newFunctionWithDescriptor:destinationArchive:error:)]) {
+        fn = [static_cast<id<NVMTLLibraryArchiveSPI>>(library) newFunctionWithDescriptor:descriptor
+                                                                      destinationArchive:self
+                                                                                   error:error];
     } else {
-        fn = [library newFunctionWithName:descriptor.name];
+        if (error)
+            *error = linkedFunctionError(@"Library cannot create archived functions");
+        return NO;
     }
-    if (!fn) {
-        if (error && !*error) {
-            *error = [NSError errorWithDomain:MTLBinaryArchiveDomain
-                                         code:MTLBinaryArchiveErrorCompilationFailure
-                                     userInfo:@{
-                                         NSLocalizedDescriptionKey : [NSString
-                                             stringWithFormat:@"Function '%@' not found in library", descriptor.name]
-                                     }];
-        }
+    if (!fn)
+        return NO;
+    if (fn.functionType == MTLFunctionTypeVisible || fn.functionType == MTLFunctionTypeIntersection) {
+        NSError *failure = compileLinkedFunction(static_cast<NVMTLDevice *>(self.device), fn, descriptor, self);
+        if (error)
+            *error = failure;
+        return failure == nil;
+    }
+    if (descriptor.options & MTLFunctionOptionCompileToBinary) {
+        if (error)
+            *error = linkedFunctionError(@"Binary compilation requires a visible or intersection function");
         return NO;
     }
     if (fn.functionType == MTLFunctionTypeKernel) {
@@ -3537,55 +3679,16 @@ struct NVMTLComputeVariant {
     return ok;
 }
 
-- (BOOL)addLibraryWithDescriptor:(id)descriptor error:(NSError *_Nullable *_Nullable)error {
-    if (!descriptor) {
-        if (error) {
-            *error = [NSError errorWithDomain:MTLBinaryArchiveDomain
-                                         code:MTLBinaryArchiveErrorCompilationFailure
-                                     userInfo:@{NSLocalizedDescriptionKey : @"Nil library descriptor"}];
-        }
-        return NO;
-    }
-    SEL funcsSel = sel_registerName("functions");
-    if ([descriptor respondsToSelector:funcsSel]) {
-        NSArray<id<MTLFunction>> *funcs = reinterpret_cast<id (*)(id, SEL)>(objc_msgSend)(descriptor, funcsSel);
-        for (id<MTLFunction> fn in funcs) {
-            if (fn.functionType == MTLFunctionTypeKernel) {
-                MTLComputePipelineDescriptor *compute = [[MTLComputePipelineDescriptor alloc] init];
-                compute.computeFunction = fn;
-                if (![self addComputePipelineFunctionsWithDescriptor:compute error:error]) {
-                    return NO;
-                }
-                continue;
-            }
-            uint8_t key[kNVMTLCacheKeyBytes] {};
-            NVAirShaderResult *res = compileFunctionToAir(static_cast<NVMTLDevice *>(self.device),
-                                                          fn,
-                                                          nil,
-                                                          nil,
-                                                          nil,
-                                                          MTLPipelineOptionNone,
-                                                          0u,
-                                                          nullptr,
-                                                          key,
-                                                          error);
-            if (!res) {
-                return NO;
-            }
-            BOOL ok = [self storeCompiledResult:res key:key name:fn.name error:error];
-            nvair_result_destroy(res);
-            if (!ok) {
-                return NO;
-            }
-        }
-    }
-    return YES;
-}
-
 @end
+
+typedef struct {
+    uint32_t first;
+    uint32_t second;
+} NVMTLCacheStats;
 
 @implementation NVMTLCompiler {
     __weak NVMTLDevice *_nvDevice;
+    std::atomic<uint64_t> _compilerFlags;
 }
 
 - (instancetype)initWithDevice:(NVMTLDevice *)device {
@@ -3597,21 +3700,25 @@ struct NVMTLComputeVariant {
 }
 
 - (uint64_t)compilerFlags {
-    return 0ull;
+    return _compilerFlags.load(std::memory_order_relaxed);
 }
 - (nullable NSString *)pluginPath {
     return nil;
 }
-- (BOOL)allowLibrariesFromOtherPlatforms {
-    return YES;
+- (void *)getShaderCacheKeys {
+    return nullptr;
+}
+- (void)allowLibrariesFromOtherPlatforms {
+    static constexpr uint64_t kAllowLibrariesFromOtherPlatforms = 1ull << 7;
+    _compilerFlags.fetch_or(kAllowLibrariesFromOtherPlatforms, std::memory_order_relaxed);
 }
 - (void)unloadShaderCaches {
 }
-- (NSDictionary *)pipelineCacheStats {
-    return @{};
+- (NVMTLCacheStats)pipelineCacheStats {
+    return {};
 }
-- (NSDictionary *)libraryCacheStats {
-    return @{};
+- (NVMTLCacheStats)libraryCacheStats {
+    return {};
 }
 
 - (BOOL)addComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor
@@ -3650,12 +3757,12 @@ struct NVMTLComputeVariant {
                                                                                               error:error];
 }
 
-- (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor
-                                      options:(MTLPipelineOption)options
-                                   reflection:(MTLAutoreleasedComputePipelineReflection *_Nullable)reflection
-                                        error:(NSError *_Nullable *_Nullable)error
-                            completionHandler:
-                                (MTLNewComputePipelineStateWithReflectionCompletionHandler)completionHandler {
+- (nullable id<MTLComputePipelineState>)
+    newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor
+                                  options:(MTLPipelineOption)options
+                               reflection:(MTLAutoreleasedComputePipelineReflection *_Nullable)reflection
+                                    error:(NSError *_Nullable *_Nullable)error
+                        completionHandler:(MTLNewComputePipelineStateWithReflectionCompletionHandler)completionHandler {
     NVMTLDevice *dev = _nvDevice;
     MTLComputePipelineReflection *refl = nil;
     NSError *err = nil;
@@ -3667,15 +3774,17 @@ struct NVMTLComputeVariant {
         *error = err;
     if (completionHandler) {
         completionHandler(pso, refl, err);
+        return nil;
     }
+    return pso;
 }
 
-- (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
-                                     options:(MTLPipelineOption)options
-                                  reflection:(MTLAutoreleasedRenderPipelineReflection *_Nullable)reflection
-                                       error:(NSError *_Nullable *_Nullable)error
-                           completionHandler:
-                               (MTLNewRenderPipelineStateWithReflectionCompletionHandler)completionHandler {
+- (nullable id<MTLRenderPipelineState>)
+    newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
+                                 options:(MTLPipelineOption)options
+                              reflection:(MTLAutoreleasedRenderPipelineReflection *_Nullable)reflection
+                                   error:(NSError *_Nullable *_Nullable)error
+                       completionHandler:(MTLNewRenderPipelineStateWithReflectionCompletionHandler)completionHandler {
     NVMTLDevice *dev = _nvDevice;
     MTLRenderPipelineReflection *refl = nil;
     NSError *err = nil;
@@ -3687,7 +3796,9 @@ struct NVMTLComputeVariant {
         *error = err;
     if (completionHandler) {
         completionHandler(pso, refl, err);
+        return nil;
     }
+    return pso;
 }
 
 - (void)newPrecompiledComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor
@@ -3734,14 +3845,7 @@ struct NVMTLComputeVariant {
     if (!completionHandler) {
         return;
     }
-    dispatch_data_t data = embeddedReflection(function);
-    // Only return generated AIRR to Metal.framework on macOS 14+ where _MTLFunctionInternal supports reflectionData.
-    if (!data &&
-        [function respondsToSelector:@selector(reflectionData)] &&
-        [function respondsToSelector:@selector(bitcodeData)]) {
-        data = reflectionFromBitcode([static_cast<id<NVMTLFunctionBitcodeSPI>>(function) bitcodeData],
-                                     function.functionType);
-    }
+    dispatch_data_t data = functionReflectionData(function);
     if (data) {
         completionHandler(0ull, data, nil);
     } else {
