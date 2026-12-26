@@ -146,7 +146,7 @@ void NVDADisplayFramebuffer::stop(IOService *provider) {
     OSSafeReleaseNULL(boot);
     OSSafeReleaseNULL(offline);
     NVNvkmsDeviceRef dev(_adapter);
-    NVRMOpenRegistry::drainScanoutBackings(_adapter, dev.get(), false);
+    NVRMOpenRegistry::drainScanoutBackings(_adapter, dev.get());
 }
 
 void NVDADisplayFramebuffer::prepareDisplay() {

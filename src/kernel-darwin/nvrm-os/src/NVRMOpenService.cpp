@@ -835,7 +835,7 @@ static void resumeDisplays(NVScopedLock &pmGuard) {
         if (!adapter || !hasNvkmsDevice(adapter)) {
             continue;
         }
-        drainScanoutBackings(adapter, adapter->nvkmsKapiDevice, false);
+        drainScanoutBackings(adapter, adapter->nvkmsKapiDevice);
         for (auto &head : adapter->heads) {
             if (auto *fb = head.framebuffer) {
                 fb->retain();
@@ -1052,7 +1052,7 @@ static void stopDisplayEvents(NVRMOpenAdapter *adapter) {
     }
 }
 
-static void teardownNvkmsDevice(NVRMOpenAdapter *adapter) {
+static bool teardownNvkmsDevice(NVRMOpenAdapter *adapter) {
     drainNvkmsDevice(adapter);
     nvkmsResetBacklight(adapter);
 
@@ -1061,12 +1061,10 @@ static void teardownNvkmsDevice(NVRMOpenAdapter *adapter) {
         if (dev) {
             detachSuspendedNvkmsDevice(adapter, dev);
         }
-        return;
+        return true;
     }
-    if (dev == nullptr) {
-        drainScanoutBackings(adapter, nullptr, true);
-        return;
-    }
+    if (!dev)
+        return drainScanoutBackings(adapter, nullptr);
     const struct NvKmsKapiFunctionsTable &kapi = adapter->nvkmsKapiTable;
     if (adapter->nvkmsOwnerHeld && kapi.releaseOwnership != nullptr) {
         kapi.releaseOwnership(dev);
@@ -1083,19 +1081,24 @@ static void teardownNvkmsDevice(NVRMOpenAdapter *adapter) {
         td.scanout.release(kapi, dev);
     }
 
+    adapter->firstModesetCommitted = false;
+    drainDeferredSurfaces(adapter, dev);
+    if (!drainScanoutBackings(adapter, dev)) {
+        // Remove EVO from global power walks but leave the RM client backing published descriptors alive.
+        __atomic_store_n(&adapter->nv.is_shutdown, NV_TRUE, __ATOMIC_RELEASE);
+        detachSuspendedNvkmsDevice(adapter, dev);
+        return false;
+    }
     {
         const auto state = IOSimpleLockLockDisableInterrupt(adapter->nvkmsDeviceLock);
         adapter->nvkmsKapiDevice = nullptr;
         IOSimpleLockUnlockEnableInterrupt(adapter->nvkmsDeviceLock, state);
     }
-    adapter->nvkmsKapiReady = false;
-    adapter->firstModesetCommitted = false;
-    drainDeferredSurfaces(adapter, dev);
-    drainScanoutBackings(adapter, dev, true);
     nvkmsFreeQueryClient(adapter);
     if (kapi.freeDevice != nullptr) {
         kapi.freeDevice(dev);
     }
+    return true;
 }
 
 static void shutdownGspRmCore(NVRMOpenAdapter *adapter) {
@@ -1431,7 +1434,7 @@ void NVRMOpen::teardown() {
         pmGuard.unlock();
         _pciDevice->setBusMasterEnable(false);
         _pciDevice->close(this);
-        NVRM_LOG("Suspended GPU removed without RM shutdown, reboot required to reclaim it");
+        NVRM_LOG("GPU removed without RM shutdown, reboot required to reclaim it");
         return;
     }
     const bool handedOff = _adapter && __atomic_load_n(&_adapter->consoleDisabled, __ATOMIC_ACQUIRE);
@@ -1558,8 +1561,11 @@ bool NVRMOpen::stopAdapter(NVScopedLock &pmGuard) {
     stopDisplayClients();
     pmGuard.lock();
 
-    NVRMOpenRegistry::teardownNvkmsDevice(_adapter);
-    if (!_adapter->nv.is_shutdown) {
+    if (!NVRMOpenRegistry::teardownNvkmsDevice(_adapter)) {
+        __atomic_store_n(&_adapter->nv.is_shutdown, NV_TRUE, __ATOMIC_RELEASE);
+        NVRMOpenRegistry::disableInterrupts(_adapter);
+        NVRM_LOG("Display mappings still retained at stop, preserving GPU backing until reboot");
+    } else if (!_adapter->nv.is_shutdown) {
         NVRMOpenRegistry::shutdownGspRmCore(_adapter);
         __atomic_store_n(&_adapter->nv.is_shutdown, NV_TRUE, __ATOMIC_RELEASE);
     }
@@ -1574,8 +1580,11 @@ void NVRMOpen::systemWillShutdown(IOOptionBits specifier) {
         if (stopAdapter(pmGuard)) {
             _pciDevice->setBusMasterEnable(false);
             IODelay(1);
-            bar1RestoreFirmware(_pciDevice, true, true);
-            _bar1Resized = false;
+            // A quarantined RM still owns the relocated window behind published descriptors.
+            if (!_adapter->rmAdapterInit) {
+                bar1RestoreFirmware(_pciDevice, true, true);
+                _bar1Resized = false;
+            }
         }
     }
     super::systemWillShutdown(specifier);

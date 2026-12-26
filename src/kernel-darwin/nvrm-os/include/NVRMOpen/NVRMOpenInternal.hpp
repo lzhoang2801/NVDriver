@@ -842,7 +842,7 @@ struct NVRMOpenAdapter {
     NVRMEventSlot eventSlots[kNVRMMaxEventCallbacks];
     struct NvKmsKapiFunctionsTable nvkmsKapiTable;
     struct NvKmsKapiDevice *nvkmsKapiDevice;
-    struct NVScanoutBacking *scanoutBackings;
+    struct NVFramebufferMapping *scanoutBackings;
     struct NvKmsKapiDeviceResourcesInfo *nvkmsResInfo;
     NVRMDisplayFlipScratch *displayFlipScratch;
     bool displayIsGpuL2Coherent;
@@ -965,7 +965,7 @@ bool lookupKernelMappingPhys(const void *virtualAddr,
                              uint64_t *outPhysAddr,
                              uint64_t *outLength,
                              bool requireWC = false);
-void drainScanoutBackings(NVRMOpenAdapter *adapter, struct NvKmsKapiDevice *dev, bool stopped);
+bool drainScanoutBackings(NVRMOpenAdapter *adapter, struct NvKmsKapiDevice *dev);
 os_work_queue *allocWorkQueue();
 void closeWorkQueue(os_work_queue *queue);
 void freeWorkQueue(os_work_queue *queue);

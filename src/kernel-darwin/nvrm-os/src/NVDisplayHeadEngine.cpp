@@ -6,7 +6,6 @@
 //
 
 #include <string.h>
-#include <kern/thread.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/graphics/IOGraphicsInterfaceTypes.h>
@@ -30,21 +29,21 @@ static __attribute__((noinline)) void initHeadLayerCscDefaults(struct NvKmsKapiH
     }
 }
 
-struct NVScanoutBacking {
-    NVScanoutBacking *next;
+struct NVFramebufferMapping {
+    NVFramebufferMapping *next;
     IODeviceMemory *range;
     struct NvKmsKapiMemory *memory;
     void *cpu;
     NVRMMemoryHandle *offline;
 };
 
-static IODeviceMemory *makeScanoutRange(NVRMOpenAdapter *adapter,
-                                        uint64_t base,
-                                        uint64_t bytes,
-                                        struct NvKmsKapiMemory *mem,
-                                        void *cpu,
-                                        NVRMMemoryHandle *offline) {
-    auto *entry = static_cast<NVScanoutBacking *>(IOMallocZero(sizeof(NVScanoutBacking)));
+static NVFramebufferMapping *createFramebufferMapping(NVRMOpenAdapter *adapter,
+                                                      uint64_t base,
+                                                      uint64_t bytes,
+                                                      struct NvKmsKapiMemory *mem,
+                                                      void *cpu,
+                                                      NVRMMemoryHandle *offline) {
+    auto *entry = static_cast<NVFramebufferMapping *>(IOMallocZero(sizeof(NVFramebufferMapping)));
     if (!entry) {
         return nullptr;
     }
@@ -61,17 +60,30 @@ static IODeviceMemory *makeScanoutRange(NVRMOpenAdapter *adapter,
     NVScopedLock guard(NVRMOpenRegistry::getKernelMapLock());
     entry->next = adapter->scanoutBackings;
     adapter->scanoutBackings = entry;
-    return range;
+    return entry;
 }
 
-void NVRMOpenRegistry::drainScanoutBackings(NVRMOpenAdapter *adapter, struct NvKmsKapiDevice *dev, bool stopped) {
-    NVScanoutBacking *drop = nullptr;
+static void freeScanoutBacking(NVRMOpenAdapter *adapter, NvKmsKapiDevice *dev, NVFramebufferMapping *entry) {
+    entry->range->release();
+    if (entry->offline) {
+        NVRMOpenRegistry::rmMemoryRelease(adapter, entry->offline);
+    } else {
+        const auto &kapi = adapter->nvkmsKapiTable;
+        kapi.unmapMemory(dev, entry->memory, NVKMS_KAPI_MAPPING_TYPE_KERNEL, entry->cpu);
+        kapi.freeMemory(dev, entry->memory);
+    }
+    IOFree(entry, sizeof(*entry));
+}
+
+bool NVRMOpenRegistry::drainScanoutBackings(NVRMOpenAdapter *adapter, struct NvKmsKapiDevice *dev) {
+    NVFramebufferMapping *drop = nullptr;
+    bool drained;
     {
         NVScopedLock guard(getKernelMapLock());
         for (auto **link = &adapter->scanoutBackings; *link;) {
             auto *entry = *link;
             // The list owns a reference. A published head, an in-flight caller or any map owns another.
-            if ((!entry->offline && !dev) || (!stopped && entry->range->getRetainCount() != 1)) {
+            if ((!entry->offline && !dev) || entry->range->getRetainCount() != 1) {
                 link = &entry->next;
                 continue;
             }
@@ -79,24 +91,14 @@ void NVRMOpenRegistry::drainScanoutBackings(NVRMOpenAdapter *adapter, struct NvK
             entry->next = drop;
             drop = entry;
         }
+        drained = !adapter->scanoutBackings;
     }
     while (drop) {
         auto *next = drop->next;
-        if (stopped && drop->range->getRetainCount() != 1) {
-            // IOFramebuffer has stopped and dropped its own kernel map. Revoke surviving client mappings.
-            drop->range->redirect(kernel_task, true);
-        }
-        drop->range->release();
-        if (drop->offline) {
-            rmMemoryRelease(adapter, drop->offline);
-        } else {
-            const auto &kapi = adapter->nvkmsKapiTable;
-            kapi.unmapMemory(dev, drop->memory, NVKMS_KAPI_MAPPING_TYPE_KERNEL, drop->cpu);
-            kapi.freeMemory(dev, drop->memory);
-        }
-        IOFree(drop, sizeof(*drop));
+        freeScanoutBacking(adapter, dev, drop);
         drop = next;
     }
+    return drained;
 }
 
 static bool depthSwitchClearSize(const NVRMHeadDisplayState::Committed &old, IOIndex depth, size_t &size) {
@@ -258,7 +260,8 @@ static __attribute__((noinline)) IOReturn allocAndMapScanoutSurface(NVRMOpenAdap
         scanoutRangeFits(
             adapter->info.bar1PhysAddr, adapter->info.bar1Length, base, length, (surfSize + 4095ULL) & ~4095ULL) &&
         (!boot || base - adapter->info.bar1PhysAddr >= surfSize)) {
-        range = makeScanoutRange(adapter, base, surfSize, newMem, cpu, nullptr);
+        if (auto *entry = createFramebufferMapping(adapter, base, surfSize, newMem, cpu, nullptr))
+            range = entry->range;
     }
     if (!range) {
         kapi.destroySurface(dev, newSurf);
@@ -298,8 +301,8 @@ void NVDisplayHeadController::prepareOfflineRange() {
         scanoutRangeFits(_adapter->info.bar1PhysAddr, _adapter->info.bar1Length, base, length, bytes)) {
         memset(desc.kernelCpuAddr, 0, bytes);
         __asm__ volatile("sfence" ::: "memory");
-        if (auto *range = makeScanoutRange(_adapter, base, bytes, nullptr, nullptr, mem)) {
-            _offlineRange = range;
+        if (auto *entry = createFramebufferMapping(_adapter, base, bytes, nullptr, nullptr, mem)) {
+            _offlineRange = entry->range;
             return;
         }
     }
@@ -317,7 +320,7 @@ void NVDisplayHeadController::destroy() {
     OSSafeReleaseNULL(_bootRange);
     if (_offlineRange) {
         OSSafeReleaseNULL(_offlineRange);
-        NVRMOpenRegistry::drainScanoutBackings(_adapter, nullptr, false);
+        NVRMOpenRegistry::drainScanoutBackings(_adapter, nullptr);
     }
     if (_cursorStaging) {
         IOFree(_cursorStaging, kCursorBytes);
@@ -471,7 +474,7 @@ void NVDisplayHeadController::releaseTeardown(const NVHeadTeardownHandles &td) {
         return;
     }
     td.scanout.release(_adapter->nvkmsKapiTable, dev);
-    NVRMOpenRegistry::drainScanoutBackings(_adapter, dev, false);
+    NVRMOpenRegistry::drainScanoutBackings(_adapter, dev);
     NVRMOpenRegistry::releaseNvkmsDevice(_adapter);
 }
 
