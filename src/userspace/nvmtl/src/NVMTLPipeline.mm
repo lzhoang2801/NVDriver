@@ -8,6 +8,7 @@
 #import "NVMTLReflection.hpp"
 #import <objc/message.h>
 
+#include <os/log.h>
 #include <algorithm>
 #include <cstring>
 #include <memory>
@@ -767,6 +768,15 @@ static bool prepareAirInput(NVMTLAirInput &input,
     }
 
     return true;
+}
+
+// Callers such as CoreDisplay read the error unconditionally when no pipeline is returned.
+static void setShaderUploadError(NSError **error) {
+    os_log_error(OS_LOG_DEFAULT, "NVMTL: cannot upload shader code, no pipeline returned");
+    if (error)
+        *error = [NSError errorWithDomain:@"NVMTLDriver"
+                                     code:NVAIR_ERR_OUT_OF_MEMORY
+                                 userInfo:@{NSLocalizedDescriptionKey : @"Cannot upload shader code"}];
 }
 
 static NVAirShaderResult *compileAirInput(NVMTLDevice *device,
@@ -1931,6 +1941,7 @@ static NVAirShaderResult *compileVertex(NVMTLDevice *device,
         NVMTLShaderCodeSlice slice = [device uploadShaderResult:vs includeSph:YES];
         nvair_result_destroy(vs);
         if (!slice.valid) {
+            setShaderUploadError(error);
             return nil;
         }
         _hwPipeline.vertex_shader.enabled = true;
@@ -2014,6 +2025,7 @@ static NVAirShaderResult *compileVertex(NVMTLDevice *device,
         NVMTLShaderCodeSlice slice = [device uploadShaderResult:fs includeSph:YES];
         nvair_result_destroy(fs);
         if (!slice.valid) {
+            setShaderUploadError(error);
             return nil;
         }
         _hwPipeline.fragment_shader.enabled = true;
@@ -2319,8 +2331,10 @@ static NVAirShaderResult *compileVertex(NVMTLDevice *device,
         if (os->crs_size > _maxCrsBytesPerWarp)
             _maxCrsBytesPerWarp = os->crs_size;
 
-        if (!uploadMeshStage(device, os, _hwPipeline.object_shader, _meshBindings.object))
+        if (!uploadMeshStage(device, os, _hwPipeline.object_shader, _meshBindings.object)) {
+            setShaderUploadError(error);
             return nil;
+        }
     }
 
     std::vector<NVAirStageIO> meshOutputs;
@@ -2385,8 +2399,10 @@ static NVAirShaderResult *compileVertex(NVMTLDevice *device,
             _reflectionUsageFlags |= kNVMTLRenderUsageVertWritesPointSize;
         }
 
-        if (!uploadMeshStage(device, ms, _hwPipeline.mesh_shader, _meshBindings.mesh))
+        if (!uploadMeshStage(device, ms, _hwPipeline.mesh_shader, _meshBindings.mesh)) {
+            setShaderUploadError(error);
             return nil;
+        }
     }
 
     if (descriptor.fragmentFunction) {
@@ -2442,6 +2458,7 @@ static NVAirShaderResult *compileVertex(NVMTLDevice *device,
         NVMTLShaderCodeSlice slice = [device uploadShaderResult:fs includeSph:YES];
         nvair_result_destroy(fs);
         if (!slice.valid) {
+            setShaderUploadError(error);
             return nil;
         }
         _hwPipeline.fragment_shader.enabled = true;

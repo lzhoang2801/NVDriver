@@ -18,6 +18,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
+#include <os/log.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -1503,11 +1504,43 @@ static bool copySurfaceRows(IOSurfaceRef surface,
 #endif
     std::atomic_thread_fence(std::memory_order_release);
 
-    const auto status = targetPrivate ? [self copyShaderFrom:stage to:targetSlab offset:targetOff length:totalBytes]
-                                      : MTLCommandBufferStatusCompleted;
+    auto status = targetPrivate ? [self copyShaderFrom:stage to:targetSlab offset:targetOff length:totalBytes]
+                                : MTLCommandBufferStatusCompleted;
     const bool retired = status == MTLCommandBufferStatusCompleted || status == MTLCommandBufferStatusError;
     if (stage && retired)
         [self recycleTransientSlab:stage];
+
+    // Shaders also run from system memory, so a failed copy to VRAM must not fail the pipeline.
+    const uint64_t liveGeneration = self.liveChannelResetGeneration;
+    if (status != MTLCommandBufferStatusCompleted || upload->generation != liveGeneration) {
+        os_log_error(OS_LOG_DEFAULT,
+                     "NVMTL: shader copy to VRAM failed (status %lu, private %d, channel reset %d), using system memory",
+                     static_cast<unsigned long>(status),
+                     targetPrivate,
+                     upload->generation != liveGeneration);
+        NVMTLBuffer *shared = [[NVMTLBuffer alloc] initWithDevice:self
+                                                           length:reserved
+                                                          options:MTLResourceStorageModeShared
+                                                            bytes:nullptr
+                                                           noCopy:NO
+                                                      deallocator:nil];
+        if (shared.contents && shared.gpuAddress) {
+            memcpy(shared.contents, upload->image.data(), totalBytes);
+#if defined(__x86_64__)
+            __builtin_ia32_sfence();
+#endif
+            std::atomic_thread_fence(std::memory_order_release);
+            std::lock_guard<std::mutex> lock(_poolLock);
+            if (retired)
+                [self reclaimShaderRangeLocked:NVMTLShaderRange {targetSlab, targetOff, reserved, targetPrivate}];
+            [_shaderSlabs addObject:shared];
+            targetSlab = shared;
+            targetOff = 0u;
+            targetPrivate = NO;
+            upload->generation = liveGeneration;
+            status = MTLCommandBufferStatusCompleted;
+        }
+    }
 
     {
         std::lock_guard<std::mutex> lock(_poolLock);
