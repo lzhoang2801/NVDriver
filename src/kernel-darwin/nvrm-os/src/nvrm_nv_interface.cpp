@@ -781,35 +781,27 @@ IOACPIPlatformDevice *findPciAcpiDevice(IOPCIDevice *pci) {
     if (!pci) {
         return nullptr;
     }
-    const IORegistryPlane *acpiPlane = IORegistryEntry::getPlane("IOACPIPlane");
-    if (acpiPlane) {
-        if (OSObject *prop = pci->copyProperty("acpi-path")) {
-            IOACPIPlatformDevice *found = nullptr;
-            if (auto *str = OSDynamicCast(OSString, prop)) {
-                const char *path = str->getCStringNoCopy();
-                if (path && *path) {
-                    if (IORegistryEntry *entry = IORegistryEntry::fromPath(path, acpiPlane)) {
-                        if (entry->metaCast("IOACPIPlatformDevice")) {
-                            found = static_cast<IOACPIPlatformDevice *>(entry);
-                        } else {
-                            entry->release();
-                        }
-                    }
-                }
-            }
-            prop->release();
-            if (found) {
-                return found;
-            }
+    const auto takeDevice = [](OSObject *object) {
+        if (object && !object->metaCast("IOACPIPlatformDevice")) {
+            OSSafeReleaseNULL(object);
         }
-    }
-    if (OSObject *prop = pci->copyProperty("acpi-device")) {
-        if (prop->metaCast("IOACPIPlatformDevice")) {
-            return static_cast<IOACPIPlatformDevice *>(prop);
+        return static_cast<IOACPIPlatformDevice *>(object);
+    };
+    auto *device = takeDevice(pci->copyProperty("acpi-device"));
+    if (!device) {
+        OSObject *prop = pci->copyProperty("acpi-path");
+        const auto *str = OSDynamicCast(OSString, prop);
+        const char *path = str ? str->getCStringNoCopy() : nullptr;
+        // fromPath consumes the plane prefix only when no explicit plane is supplied.
+        if (path && strprefix(path, "IOACPIPlane:")) {
+            device = takeDevice(IORegistryEntry::fromPath(path));
         }
-        prop->release();
+        OSSafeReleaseNULL(prop);
     }
-    return nullptr;
+    if (device && device->isInactive()) {
+        OSSafeReleaseNULL(device);
+    }
+    return device;
 }
 }
 
@@ -834,8 +826,8 @@ NV_STATUS NV_API_CALL nv_acpi_dsm_method(nv_state_t *nv,
     if (!nv || !pAcpiDsmGuid || !pInParams || inParamSize > 1024U || !pOutData || !pSize) {
         return NV_ERR_INVALID_ARGUMENT;
     }
-    if (memcmp(pAcpiDsmGuid, &NBCI_DSM_GUID, sizeof(GUID)) != 0 &&
-        memcmp(pAcpiDsmGuid, &NVHG_DSM_GUID, sizeof(GUID)) != 0) {
+    const bool nbci = memcmp(pAcpiDsmGuid, &NBCI_DSM_GUID, sizeof(GUID)) == 0;
+    if (!nbci && memcmp(pAcpiDsmGuid, &NVHG_DSM_GUID, sizeof(GUID)) != 0) {
         return NV_ERR_NOT_SUPPORTED;
     }
     // NBCI and NVHG share these query IDs. Keep power and policy controls out of the display path.
@@ -851,12 +843,19 @@ NV_STATUS NV_API_CALL nv_acpi_dsm_method(nv_state_t *nv,
     default:
         return NV_ERR_NOT_SUPPORTED;
     }
+#ifdef DEBUG
+    const bool trace = NVRMOpenRegistry::gDebugLogging &&
+                       (acpiDsmSubFunction == NV_NBCI_FUNC_SUPPORT || acpiDsmSubFunction == NV_NBCI_FUNC_GETBACKLIGHT);
+    const char *guid = nbci ? "NBCI" : "NVHG";
+#endif
     auto *adapter = static_cast<NVRMOpenAdapter *>(nv->os_state);
-    if (!adapter || !adapter->pciDevice) {
-        return NV_ERR_NOT_SUPPORTED;
-    }
-    IOACPIPlatformDevice *acpiDev = NVRMOpenRegistry::findPciAcpiDevice(adapter->pciDevice);
+    auto *acpiDev = adapter ? NVRMOpenRegistry::findPciAcpiDevice(adapter->pciDevice) : nullptr;
     if (!acpiDev) {
+#ifdef DEBUG
+        if (trace) {
+            NVRM_DBG("_DSM %s rev=0x%x func=0x%x: no PCI ACPI device", guid, acpiDsmRev, acpiDsmSubFunction);
+        }
+#endif
         return NV_ERR_NOT_SUPPORTED;
     }
     OSData *arg0 = OSData::withBytes(pAcpiDsmGuid, sizeof(GUID));
@@ -880,6 +879,16 @@ NV_STATUS NV_API_CALL nv_acpi_dsm_method(nv_state_t *nv,
     arg3->release();
     acpiDev->release();
     if (rc != kIOReturnSuccess || !result) {
+#ifdef DEBUG
+        if (trace) {
+            NVRM_DBG("_DSM %s rev=0x%x func=0x%x: evaluate=0x%x result=%s",
+                     guid,
+                     acpiDsmRev,
+                     acpiDsmSubFunction,
+                     rc,
+                     result ? "discarded" : "null");
+        }
+#endif
         OSSafeReleaseNULL(result);
         return NV_ERR_NOT_SUPPORTED;
     }
@@ -909,6 +918,29 @@ NV_STATUS NV_API_CALL nv_acpi_dsm_method(nv_state_t *nv,
         }
     }
     result->release();
+#ifdef DEBUG
+    if (trace) {
+        if (status != NV_OK && !*pSize) {
+            NVRM_DBG("_DSM %s rev=0x%x func=0x%x: rejected object extract=0x%x",
+                     guid,
+                     acpiDsmRev,
+                     acpiDsmSubFunction,
+                     status);
+        } else if (status == NV_OK && acpiDsmSubFunction == NV_NBCI_FUNC_SUPPORT) {
+            uint32_t low32 = 0;
+            memcpy(&low32, pOutData, *pSize < sizeof(low32) ? *pSize : sizeof(low32));
+            NVRM_DBG("_DSM %s rev=0x%x func=0x0: bytes=%u low32=0x%08x", guid, acpiDsmRev, *pSize, low32);
+        } else {
+            NVRM_DBG("_DSM %s rev=0x%x func=0x%x: extract=0x%x bytes=%u required=%u",
+                     guid,
+                     acpiDsmRev,
+                     acpiDsmSubFunction,
+                     status,
+                     status == NV_OK ? *pSize : 0U,
+                     *pSize);
+        }
+    }
+#endif
     return status;
 }
 
@@ -953,7 +985,8 @@ NV_STATUS NV_API_CALL nv_acpi_dod_method(nv_state_t *nv, NvU32 *pOut, NvU32 *pLe
     }
     const unsigned count = entries->getCount();
     for (unsigned i = 0; i < count; ++i) {
-        if (!OSDynamicCast(OSNumber, entries->getObject(i))) {
+        const auto *entry = OSDynamicCast(OSNumber, entries->getObject(i));
+        if (!entry || entry->unsigned64BitValue() > UINT32_MAX) {
             result->release();
             return NV_ERR_GENERIC;
         }
