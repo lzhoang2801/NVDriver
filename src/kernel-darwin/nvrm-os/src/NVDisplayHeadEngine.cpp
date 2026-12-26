@@ -337,21 +337,17 @@ void NVDisplayHeadController::detachRanges(IODeviceMemory *&boot, IODeviceMemory
 }
 
 void NVDisplayHeadController::probeBootConsole() {
-    PE_Video info {};
+    const auto &console = _adapter->bootConsole;
+    const auto &info = console.video;
+    const auto bytes = console.bytes;
     if (!ownsBootConsole() ||
-        !NVRMOpenRegistry::adapterOwnsBootConsole(_adapter, &info) ||
+        console.kind != BootConsole::Kind::EfiBar1Base ||
         info.v_width > UINT16_MAX ||
         info.v_height > UINT16_MAX ||
         info.v_depth != 32 ||
-        info.v_rowBytes < 4ULL * info.v_width ||
-        info.v_rowBytes > UINT32_MAX) {
+        (bytes & PAGE_MASK) ||
+        (info.v_baseAddr & PAGE_MASK))
         return;
-    }
-    const uint64_t bytes = static_cast<uint64_t>(info.v_rowBytes) * info.v_height;
-    if ((bytes & PAGE_MASK) ||
-        !scanoutRangeFits(_adapter->info.bar1PhysAddr, _adapter->info.bar1Length, info.v_baseAddr, bytes, bytes)) {
-        return;
-    }
     _bootRange = IODeviceMemory::withRange(info.v_baseAddr, bytes);
     _bootWidth = static_cast<uint16_t>(info.v_width);
     _bootHeight = static_cast<uint16_t>(info.v_height);

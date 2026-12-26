@@ -1104,11 +1104,13 @@ static __attribute__((noinline)) void rmClientProbeDeviceCaps(NVRMOpenAdapter *a
             adapter->info.bar1WcBudgetBytes = bar.staticBar1Size < heapBytes ? bar.staticBar1Size : heapBytes;
         }
     }
-    NVRM_DBG("BAR1 limits: valid=%u PCI=%llu KiB RM=%llu KiB heap=%llu KiB",
+    NVRM_DBG("BAR1 limits valid=%u PCI=%llu KiB RM=%llu KiB heap=%llu KiB static=%llu KiB dynamic=%llu KiB",
              limitsKnown ? 1U : 0U,
              adapter->info.bar1Length >> 10,
              rmBar1Bytes >> 10,
-             heapBytes >> 10);
+             heapBytes >> 10,
+             adapter->bar1StaticBytes >> 10,
+             adapter->bar1DynamicBytes >> 10);
     __atomic_store_n(&adapter->bar1WcAllocatedBytes, 0ULL, __ATOMIC_RELEASE);
 
     // Probe hardware lossless compression backing store (CBC) via GSP-RM across Turing through Blackwell.

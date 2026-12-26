@@ -805,6 +805,15 @@ struct NVRMClientReleases {
     Batch quarantined;
 };
 
+struct BootConsole {
+    enum class Kind { None, EfiBar1Base, LegacyVbiosBar2, InteriorBar1, Foreign };
+    Kind kind;
+    PE_Video video;
+    uint64_t bytes;
+
+    bool owned() const { return kind != Kind::None && kind != Kind::Foreign; }
+};
+
 struct NVRMOpenAdapter {
     nv_state_t nv;
     nv_dma_device dmaDev;
@@ -856,7 +865,7 @@ struct NVRMOpenAdapter {
     bool nvkmsKapiReady;
     bool nvkmsOwnerHeld;
     bool firstModesetCommitted;
-    bool ownsBootConsole;
+    BootConsole bootConsole;
     bool consoleDisabled;
     bool rmEventLocksInit;
     bool rmPrivateInit;
@@ -983,7 +992,6 @@ NVRMOpenAdapter *findByGpuId(uint32_t gpuId);
 uint32_t enumerateAdapters(nv_gpu_info_t *outInfo, uint32_t maxEntries);
 nv_state_t *getControlState();
 NV_STATUS restorePower(NVRMOpenAdapter *adapter);
-bool adapterOwnsBootConsole(const NVRMOpenAdapter *adapter, PE_Video *outConsoleInfo);
 #ifdef DEBUG
 void publishDisplayMask(NVRMOpenAdapter *adapter, uint32_t index, bool connected);
 #endif

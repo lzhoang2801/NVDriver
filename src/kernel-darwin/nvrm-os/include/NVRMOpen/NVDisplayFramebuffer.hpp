@@ -321,7 +321,7 @@ public:
     bool init(NVRMOpenAdapter *adapter, uint32_t headIndex);
     void destroy();
     void probeBootConsole();
-    bool ownsBootConsole() const { return _headIndex == 0 && _adapter && _adapter->ownsBootConsole; }
+    bool ownsBootConsole() const { return _headIndex == 0 && _adapter && _adapter->bootConsole.owned(); }
     bool hasBootRange() const { return _bootRange != nullptr; }
     bool usesFirmware() const { return current() && !current()->hasKapiMode; }
     void prepareOfflineRange();

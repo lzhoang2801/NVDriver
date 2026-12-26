@@ -30,6 +30,9 @@ extern "C" {
 #include <os-interface.h>
 }
 
+static constexpr uint32_t kBar1MiBShift = 20U;
+static constexpr uint64_t kBar1MiB = 1ULL << kBar1MiBShift;
+static constexpr uint64_t kBar1MiBMask = kBar1MiB - 1U;
 enum class Bar1Result { Skipped, Resized, ConsoleMoved, Failed };
 static Bar1Result bar1Resize(NVRMOpenAdapter *adapter);
 static bool bar1Reapply(const NVRMOpenAdapter *adapter);
@@ -499,32 +502,41 @@ IOPCIDevice *findPciDeviceByBDF(uint32_t domain, uint8_t bus, uint8_t dev, uint8
     return findIn(it);
 }
 
-bool adapterOwnsBootConsole(const NVRMOpenAdapter *adapter, PE_Video *outConsoleInfo) {
-    // A 3D-only controller cannot own the firmware GOP console.
-    if (!adapter || adapter->pciSubClass != 0x00) {
-        return false;
+static BootConsole classifyBootConsole(const NVRMOpenAdapter *adapter) {
+    BootConsole console {};
+    auto &info = console.video;
+    uint64_t phys = 0;
+    if (!readBootConsolePhysical(&info, &phys))
+        return console;
+    console.kind = BootConsole::Kind::Foreign;
+    if (adapter->pciSubClass ||
+        info.v_width > UINT32_MAX ||
+        info.v_height > UINT32_MAX ||
+        !info.v_depth ||
+        info.v_depth > 32 ||
+        !info.v_rowBytes ||
+        info.v_rowBytes > UINT32_MAX ||
+        info.v_width * info.v_depth > info.v_rowBytes * 8ULL)
+        return console;
+    const auto &fb = adapter->nv.bars[NV_GPU_BAR_INDEX_FB];
+    const auto &imem = adapter->nv.bars[NV_GPU_BAR_INDEX_IMEM];
+    constexpr uint64_t kLegacyVbiosConsoleOffset = 16ULL << 20;
+    const uint64_t bytes = info.v_rowBytes * info.v_height;
+    const auto fits = [phys, bytes](const auto &bar) {
+        return bar.cpu_address &&
+               phys >= bar.cpu_address &&
+               bytes <= bar.size &&
+               phys - bar.cpu_address <= bar.size - bytes &&
+               bytes - 1 <= UINT64_MAX - phys;
+    };
+    if (fits(fb)) {
+        console.kind = phys == fb.cpu_address ? BootConsole::Kind::EfiBar1Base : BootConsole::Kind::InteriorBar1;
+    } else if (fits(imem) && phys - imem.cpu_address == kLegacyVbiosConsoleOffset) {
+        console.kind = BootConsole::Kind::LegacyVbiosBar2;
     }
-    const uint64_t bar1 = adapter->nv.bars[NV_GPU_BAR_INDEX_FB].cpu_address;
-    const uint64_t bar1Len = adapter->nv.bars[NV_GPU_BAR_INDEX_FB].size;
-    const uint64_t bar2 = adapter->nv.bars[NV_GPU_BAR_INDEX_IMEM].cpu_address;
-    const uint64_t bar2Len = adapter->nv.bars[NV_GPU_BAR_INDEX_IMEM].size;
-
-    PE_Video info {};
-    uint64_t cBase = 0;
-    if (!readBootConsolePhysical(&info, &cBase)) {
-        return false;
-    }
-
-    constexpr uint64_t kGopOffset = 16ULL << 20;
-    const bool inBar1 = bar1 != 0 && bar1Len != 0 && cBase >= bar1 && cBase - bar1 < bar1Len;
-    const bool inBar2 = bar2 != 0 && bar2Len > kGopOffset && cBase >= bar2 && cBase - bar2 == kGopOffset;
-    if (!inBar1 && !inBar2) {
-        return false;
-    }
-    if (outConsoleInfo) {
-        *outConsoleInfo = info;
-    }
-    return true;
+    if (console.owned())
+        console.bytes = bytes;
+    return console;
 }
 
 #ifdef DEBUG
@@ -554,7 +566,7 @@ static bool anyAdapterOwnsBootConsole() {
     NVScopedLock guard(gRegistryLock);
     for (uint32_t i = 0; i < kNVRMMaxAdapters; ++i) {
         NVRMOpenAdapter *a = gAdapters[i];
-        if (a != nullptr && a->ownsBootConsole) {
+        if (a != nullptr && a->bootConsole.owned()) {
             return true;
         }
     }
@@ -601,7 +613,7 @@ bool isBootConsoleHandedOff() {
     for (uint32_t i = 0; i < kNVRMMaxAdapters; ++i) {
         NVRMOpenAdapter *a = gAdapters[i];
         if (a != nullptr &&
-            a->ownsBootConsole &&
+            a->bootConsole.owned() &&
             (__atomic_load_n(&a->consoleDisabled, __ATOMIC_ACQUIRE) ||
              __atomic_load_n(&a->nv.is_shutdown, __ATOMIC_ACQUIRE) != NV_FALSE)) {
             return true;
@@ -1308,11 +1320,14 @@ bool NVRMOpen::start(IOService *provider) {
             teardown();
             return false;
         }
+        NVRM_DBG("BAR1 relocated PCI=%llu MiB consoleMoved=%u",
+                 _adapter->info.bar1Length >> kBar1MiBShift,
+                 resize == Bar1Result::ConsoleMoved);
     }
-    const bool ownsConsole = NVRMOpenRegistry::adapterOwnsBootConsole(_adapter, nullptr);
+    const auto console = NVRMOpenRegistry::classifyBootConsole(_adapter);
     {
         NVScopedLock guard(NVRMOpenRegistry::gRegistryLock);
-        _adapter->ownsBootConsole = ownsConsole;
+        _adapter->bootConsole = console;
     }
 
     if (!setupInterrupts()) {
@@ -1375,14 +1390,12 @@ bool NVRMOpen::start(IOService *provider) {
     }
 
     registerService();
-    NVRM_DBG("Started %s at PCI %02x:%02x.%x (BAR0=0x%llx, BAR1=0x%llx [%llu MiB], GSP-RM=%u)",
+    NVRM_DBG("Started %s at PCI %02x:%02x.%x (BAR1=%llu MiB, GSP-RM=%u)",
              _adapter->info.chipName,
              bus,
              dev,
              fn,
-             _adapter->info.bar0PhysAddr,
-             _adapter->info.bar1PhysAddr,
-             _adapter->info.bar1Length >> 20,
+             _adapter->info.bar1Length >> kBar1MiBShift,
              _adapter->info.gspRmActive);
     return true;
 }
@@ -1788,6 +1801,9 @@ static Bar1State *bar1StateForLocked(IOPCIDevice *gpu, bool create) {
     return nullptr;
 }
 
+static constexpr uint32_t kBar1MaxSizeCode = 19U;
+static constexpr uint32_t kBar1AutoMaxSizeCode = 16U;
+
 static bool bar1ParseArg(uint32_t *mib, bool *useMax) {
     *mib = 0;
     *useMax = false;
@@ -1802,16 +1818,14 @@ static bool bar1ParseArg(uint32_t *mib, bool *useMax) {
     }
     uint64_t val = 0;
     memcpy(&val, buf, sizeof(val));
-    if (val > 0 && val < 0x100000ULL) {
+    if (val && val <= (1ULL << kBar1MaxSizeCode) && !(val & (val - 1)))
         *mib = static_cast<uint32_t>(val);
-        return true;
-    }
-    return false;
+    return true;
 }
 
 static Bar1HostWindow bar1Window(uint32_t range, uint32_t upperBase, uint32_t upperLimit) {
     return {(static_cast<uint64_t>(upperBase) << 32) | ((range & 0xFFF0U) << 16),
-            (static_cast<uint64_t>(upperLimit) << 32) | (range & 0xFFF00000U) | 0xFFFFFU};
+            (static_cast<uint64_t>(upperLimit) << 32) | (range & ~kBar1MiBMask) | kBar1MiBMask};
 }
 
 static bool bar1RangeBusy(const Bar1State &s, uint64_t lo, uint64_t hi, uint64_t *outConflictLo) {
@@ -1876,12 +1890,6 @@ static bool bar1RangeBusy(const Bar1State &s, uint64_t lo, uint64_t hi, uint64_t
         }
         if (busy) {
             *outConflictLo = conflictLo;
-            NVRM_DBG("BAR1: 0x%llx-0x%llx is used by %02x:%02x.%x",
-                     lo,
-                     hi,
-                     d->getBusNumber(),
-                     d->getDeviceNumber(),
-                     d->getFunctionNumber());
             break;
         }
     }
@@ -2010,8 +2018,12 @@ static bool bar1Rollback(Bar1State &s, bool handedOff, uint16_t *command, bool f
     return reacquireBootConsole(pe);
 }
 
+static Bar1Result bar1Reject(const char *reason, Bar1Result result = Bar1Result::Skipped) {
+    NVRM_LOG("nvrmbar1 rejected: %s", reason);
+    return result;
+}
+
 static Bar1Result bar1Commit(Bar1State &s, OSArray *replacement, bool ownsBootConsole) {
-    NVScopedLock consoleGuard(gConsoleAccessLock);
     IOPlatformExpert *pe = IOService::getPlatform();
     PE_Video con {};
     uint64_t phys = 0;
@@ -2028,27 +2040,28 @@ static Bar1Result bar1Commit(Bar1State &s, OSArray *replacement, bool ownsBootCo
                 !con.v_rowBytes ||
                 con.v_height > available / con.v_rowBytes ||
                 con.v_height > (UINT32_MAX - PAGE_MASK) / con.v_rowBytes) {
-                return Bar1Result::Skipped;
+                return bar1Reject("console ownership, hold or extent invalid");
             }
             s.oldConsolePhys = phys;
             s.newConsolePhys = m.newAddr + (phys - m.oldAddr);
             break;
         }
     } else if (ownsBootConsole) {
-        return Bar1Result::Skipped;
+        return bar1Reject("owned console no longer readable");
     }
 
     if (s.gpu->getDeviceMemory() != s.firmwareMemory || !bar1Matches(s, false)) {
-        return Bar1Result::Skipped;
+        return bar1Reject("PCI layout or descriptors changed");
     }
     if (s.oldConsolePhys) {
         // Release stops userspace progress updates while the old mapping is still valid.
         if (pe->setConsoleInfo(nullptr, kPEReleaseScreen) != kIOReturnSuccess) {
-            return Bar1Result::Skipped;
+            return bar1Reject("console release failed");
         }
         gBootConsoleHeld = true;
         if (pe->setConsoleInfo(nullptr, kPEDisableScreen) != kIOReturnSuccess) {
-            return reacquireBootConsole(pe) ? Bar1Result::Skipped : Bar1Result::Failed;
+            return reacquireBootConsole(pe) ? bar1Reject("console disable failed, reacquired")
+                                            : bar1Reject("console disable and reacquire failed", Bar1Result::Failed);
         }
         // Drain the last progress-meter writes before disabling PCI memory decode.
         __asm__ volatile("sfence" ::: "memory");
@@ -2068,36 +2081,55 @@ static Bar1Result bar1Commit(Bar1State &s, OSArray *replacement, bool ownsBootCo
         if (!restored && s.gpu->getDeviceMemory() != replacement && bar1Matches(s, true)) {
             s.gpu->setDeviceMemory(replacement);
         }
-        NVRM_LOG("BAR1: relocation failed, firmware restore %s", restored ? "verified" : "failed");
-        return restored ? Bar1Result::Skipped : Bar1Result::Failed;
+        return restored ? bar1Reject("relocation failed, firmware rollback verified")
+                        : bar1Reject("relocation and firmware rollback failed", Bar1Result::Failed);
     }
     return s.oldConsolePhys ? Bar1Result::ConsoleMoved : Bar1Result::Resized;
 }
 
-static bool bar1Plan(Bar1State &s, uint32_t mib, bool useMax) {
+static constexpr uint32_t kRebarCapability = 0x15U;
+static constexpr uint32_t kRebarEntryBytes = 2U * sizeof(uint32_t);
+static constexpr uint32_t kRebarFirstControl = kRebarEntryBytes;
+static constexpr uint32_t kRebarCountShift = 5U;
+static constexpr uint32_t kRebarIndexMask = 7U;
+static constexpr uint32_t kBarTypeMask = NVRM_PCICFG_BAR_REQTYPE_MASK | NVRM_PCICFG_BAR_MEMTYPE_MASK;
+static constexpr uint32_t kBarPrefetchable = 1U << 3;
+static constexpr uint32_t kBar1MaxHostWindows = 8;
+static constexpr uint32_t kBar1MaxPlacementAttempts = 64;
+static constexpr uint64_t kBar1PhysicalLimit = 1ULL << 52;
+static constexpr uint32_t kRebarSizeShift = 8U;
+static constexpr uint32_t kRebarSizeMask = 0x3FU;
+static constexpr uint32_t kRebarSupportedShift = 4U;
+static constexpr uint32_t kRebarSupportedMask = (1U << (kBar1MaxSizeCode + 1U)) - 1U;
+
+static const char *bar1Plan(Bar1State &s, uint32_t mib, bool useMax) {
     auto *gpu = s.gpu;
-    const uint32_t rebar = bar1FindExtCap(gpu, 0x15);
+    const uint32_t rebar = bar1FindExtCap(gpu, kRebarCapability);
     uint32_t capReg = 0;
     if (rebar) {
-        const uint32_t nbars = (gpu->extendedConfigRead32(rebar + 8) >> 5) & 7U;
-        for (uint32_t i = 0; i < nbars && i < 6; ++i) {
-            if ((gpu->extendedConfigRead32(rebar + 8 + 8 * i) & 7U) == 1) {
-                s.ctlOff = rebar + 8 + 8 * i;
-                capReg = gpu->extendedConfigRead32(rebar + 4 + 8 * i);
+        const auto first = rebar + kRebarFirstControl;
+        const auto nbars = (gpu->extendedConfigRead32(first) >> kRebarCountShift) & kRebarIndexMask;
+        for (uint32_t i = 0; i < nbars && i < NVRM_PCICFG_NUM_BARS; ++i) {
+            const auto offset = first + kRebarEntryBytes * i;
+            if ((gpu->extendedConfigRead32(offset) & kRebarIndexMask) == NV_GPU_BAR_INDEX_FB) {
+                s.ctlOff = offset;
+                capReg = gpu->extendedConfigRead32(offset - sizeof(uint32_t));
+                break;
             }
         }
     }
     if (!s.ctlOff) {
-        NVRM_LOG("BAR1: no Resizable BAR entry for BAR1");
-        return false;
+        return "no Resizable BAR entry for BAR1";
     }
     s.oldCtl = gpu->extendedConfigRead32(s.ctlOff);
-    const uint32_t curK = (s.oldCtl >> 8) & 0x3F;
-    const uint32_t sizes = (capReg >> 4) & 0xFFFFFU;
+    const uint32_t curK = (s.oldCtl >> kRebarSizeShift) & kRebarSizeMask;
+    const uint32_t sizes = (capReg >> kRebarSupportedShift) & kRebarSupportedMask;
+    if (!sizes || capReg == UINT32_MAX || curK > kBar1MaxSizeCode)
+        return "invalid Resizable BAR capability or control";
     uint32_t hiBit = 0;
     uint32_t loBit = 0;
     if (useMax) {
-        hiBit = 16U;
+        hiBit = kBar1AutoMaxSizeCode;
         loBit = curK + 1U;
         bool hasAny = false;
         for (uint32_t b = hiBit; b >= loBit; --b) {
@@ -2106,22 +2138,21 @@ static bool bar1Plan(Bar1State &s, uint32_t mib, bool useMax) {
                 break;
             }
         }
-        if (curK >= hiBit || !hasAny) {
-            NVRM_DBG("BAR1: nothing to do (current %llu MiB, supported sizes 0x%x)", 1ULL << curK, sizes);
-            return false;
-        }
+        if (!hasAny)
+            return nullptr;
     } else {
         const uint32_t reqK = static_cast<uint32_t>(__builtin_ctz(mib));
-        if (reqK <= curK || reqK > 19 || !(sizes & (1U << reqK))) {
-            NVRM_DBG("BAR1: nothing to do (current %llu MiB, supported sizes 0x%x)", 1ULL << curK, sizes);
-            return false;
-        }
+        if (reqK < curK)
+            return "shrinking an existing BAR1 window is unsupported";
+        if (reqK == curK)
+            return nullptr;
+        if (!(sizes & (1U << reqK)))
+            return "requested size unsupported by Resizable BAR capability";
         hiBit = reqK;
         loBit = reqK;
     }
-    if ((gpu->configRead32(kIOPCIConfigBaseAddress1) & 7U) != 4U) {
-        NVRM_LOG("BAR1: BAR1 is not a 64-bit memory BAR");
-        return false;
+    if ((gpu->configRead32(kIOPCIConfigBaseAddress1) & kBarTypeMask) != NVRM_PCICFG_BAR_MEMTYPE_64BIT) {
+        return "BAR1 is not a 64-bit memory BAR";
     }
 
     IORegistryEntry *bridge = gpu->getParentEntry(gIOServicePlane);
@@ -2131,112 +2162,111 @@ static bool bar1Plan(Bar1State &s, uint32_t mib, bool useMax) {
         !s.port->findPCICapability(static_cast<UInt8>(kIOPCICapabilityIDPCIExpress), &pcie) ||
         !pcie ||
         ((s.port->configRead16(pcie + 2) >> 4) & 0xFU) != 4U) {
-        NVRM_LOG("BAR1: parent is not a PCIe root port");
-        return false;
+        return "parent is not a PCIe root port";
     }
     const uint32_t buses = s.port->configRead32(kPCI2PCIPrimaryBus);
     if (((buses >> 8) & 0xFFU) != gpu->getBusNumber() || ((buses >> 16) & 0xFFU) != gpu->getBusNumber()) {
-        NVRM_LOG("BAR1: root port buses 0x%08x are shared", buses);
-        return false;
+        return "root port buses are shared";
     }
     s.oldPf[0] = s.port->configRead32(kPCI2PCIPrefetchMemoryRange);
     s.oldPf[1] = s.port->configRead32(kPCI2PCIPrefetchUpperBase);
     s.oldPf[2] = s.port->configRead32(kPCI2PCIPrefetchUpperLimit);
     if ((s.oldPf[0] & 0xFU) != 1U) {
-        NVRM_LOG("BAR1: root port prefetchable window is not 64-bit");
-        return false;
+        return "root port prefetchable window is not 64-bit";
     }
     const auto pf = bar1Window(s.oldPf[0], s.oldPf[1], s.oldPf[2]);
     const bool pfActive = pf.lo <= pf.hi;
     const auto window = pfActive ? pf : bar1Window(s.port->configRead32(kPCI2PCIMemoryRange), 0, 0);
 
-    Bar1HostWindow windows[8] {};
-    const uint32_t winCount = bar1HostWindows(gpu, windows, 8);
+    Bar1HostWindow windows[kBar1MaxHostWindows] {};
+    const uint32_t winCount = bar1HostWindows(gpu, windows, kBar1MaxHostWindows);
     if (winCount == 0) {
-        NVRM_LOG("BAR1: host bridge has no 64-bit window");
-        return false;
+        return "host bridge has no 64-bit window";
     }
 
-    bool unsafeLayout = false;
+    const char *unsafeLayout = nullptr;
     OSIterator *it = bridge->getChildIterator(gIOServicePlane);
-    if (it) {
-        while (OSObject *o = it->getNextObject()) {
-            IOPCIDevice *f = OSDynamicCast(IOPCIDevice, o);
-            if (!f) {
+    if (!it)
+        return "cannot enumerate sibling functions";
+    while (OSObject *o = it->getNextObject()) {
+        IOPCIDevice *f = OSDynamicCast(IOPCIDevice, o);
+        if (!f) {
+            continue;
+        }
+        // When UEFI left the 64-bit prefetchable window disabled, relocate only GPU 64-bit prefetchable BARs.
+        if (!pfActive && f != gpu) {
+            continue;
+        }
+        for (uint32_t reg = kIOPCIConfigBaseAddress0; reg <= kIOPCIConfigBaseAddress5; reg += sizeof(uint32_t)) {
+            const uint32_t lo = f->configRead32(reg);
+            if ((lo & kBarTypeMask) != NVRM_PCICFG_BAR_MEMTYPE_64BIT || reg == kIOPCIConfigBaseAddress5) {
+                // A 32-bit BAR would lose forwarding if we moved its bridge window above 4 GiB.
+                const uint32_t base32 = lo & NVRM_PCICFG_BAR_ADDR_MASK;
+                if (pfActive &&
+                    (lo & NVRM_PCICFG_BAR_REQTYPE_MASK) == NVRM_PCICFG_BAR_REQTYPE_MEMORY &&
+                    base32 &&
+                    base32 >= window.lo &&
+                    base32 <= window.hi) {
+                    unsafeLayout = "32-bit BAR would lose forwarding";
+                    break;
+                }
                 continue;
             }
-            // When UEFI left the 64-bit prefetchable window disabled, relocate only GPU 64-bit prefetchable BARs.
-            if (!pfActive && f != gpu) {
+            const uint32_t hi = f->configRead32(reg + sizeof(uint32_t));
+            const uint64_t addr = (static_cast<uint64_t>(hi) << 32) | (lo & NVRM_PCICFG_BAR_ADDR_MASK);
+            reg += sizeof(uint32_t);
+            if (addr < window.lo || addr > window.hi || (!pfActive && !(lo & kBarPrefetchable))) {
                 continue;
             }
-            for (uint32_t reg = kIOPCIConfigBaseAddress0; reg <= kIOPCIConfigBaseAddress5; reg += 4) {
-                const uint32_t lo = f->configRead32(reg);
-                if ((lo & 7U) != 4U || reg == kIOPCIConfigBaseAddress5) {
-                    // A 32-bit BAR would lose forwarding if we moved its bridge window above 4 GiB.
-                    const uint32_t base32 = lo & ~0xFU;
-                    if (pfActive && !(lo & 1U) && base32 && base32 >= window.lo && base32 <= window.hi) {
-                        unsafeLayout = true;
-                        break;
-                    }
-                    continue;
-                }
-                const uint32_t hi = f->configRead32(reg + 4);
-                const uint64_t addr = (static_cast<uint64_t>(hi) << 32) | (lo & ~0xFU);
-                reg += 4;
-                if (addr < window.lo || addr > window.hi || (!pfActive && !(lo & 8U))) {
-                    continue;
-                }
-                // Only our open GPU stays under driver ownership through firmware restore.
-                if (f != gpu) {
-                    unsafeLayout = true;
-                    break;
-                }
-                if (s.count == sizeof(s.moves) / sizeof(s.moves[0])) {
-                    unsafeLayout = true;
-                    break;
-                }
-                Bar1Move &m = s.moves[s.count];
-                m.reg = static_cast<uint8_t>(reg - 4);
-                m.oldLo = lo;
-                m.oldHi = hi;
-                m.oldAddr = addr;
-                m.memIndex = UINT32_MAX;
-                for (uint32_t i = 0; i < f->getDeviceMemoryCount(); ++i) {
-                    IODeviceMemory *mem = f->getDeviceMemoryWithIndex(i);
-                    if (mem && mem->getPhysicalAddress() == addr) {
-                        m.memIndex = i;
-                        m.oldSize = mem->getLength();
-                        m.newSize = m.oldSize;
-                    }
-                }
-                if (!m.oldSize ||
-                    (m.oldSize & (m.oldSize - 1)) ||
-                    m.oldSize - 1 > window.hi - addr ||
-                    m.oldSize > (1ULL << 52) ||
-                    (addr & (m.oldSize - 1))) {
-                    unsafeLayout = true;
-                    break;
-                }
-                ++s.count;
-            }
-            if (unsafeLayout) {
+            // Only our open GPU stays under driver ownership through firmware restore.
+            if (f != gpu) {
+                unsafeLayout = "sibling function would lose forwarding";
                 break;
             }
+            if (s.count == sizeof(s.moves) / sizeof(s.moves[0])) {
+                unsafeLayout = "too many GPU BARs to relocate";
+                break;
+            }
+            Bar1Move &m = s.moves[s.count];
+            m.reg = static_cast<uint8_t>(reg - sizeof(uint32_t));
+            m.oldLo = lo;
+            m.oldHi = hi;
+            m.oldAddr = addr;
+            m.memIndex = UINT32_MAX;
+            for (uint32_t i = 0; i < f->getDeviceMemoryCount(); ++i) {
+                IODeviceMemory *mem = f->getDeviceMemoryWithIndex(i);
+                if (mem && mem->getPhysicalAddress() == addr) {
+                    m.memIndex = i;
+                    m.oldSize = mem->getLength();
+                    m.newSize = m.oldSize;
+                }
+            }
+            if (!m.oldSize ||
+                (m.oldSize & (m.oldSize - 1)) ||
+                m.oldSize - 1 > window.hi - addr ||
+                m.oldSize > kBar1PhysicalLimit ||
+                (addr & (m.oldSize - 1))) {
+                unsafeLayout = "invalid BAR memory descriptor or extent";
+                break;
+            }
+            ++s.count;
         }
-        unsafeLayout |= !it->isValid();
-        it->release();
+        if (unsafeLayout) {
+            break;
+        }
     }
-    if (unsafeLayout) {
-        return false;
-    }
+    if (!it->isValid())
+        unsafeLayout = "sibling enumeration changed";
+    it->release();
+    if (unsafeLayout)
+        return unsafeLayout;
 
     bool haveBar1 = false;
     for (uint32_t i = 0; i < s.count; ++i) {
         haveBar1 |= s.moves[i].reg == kIOPCIConfigBaseAddress1;
     }
     if (!haveBar1) {
-        NVRM_LOG("BAR1: BAR1 is outside the root port window");
-        return false;
+        return "BAR1 is outside the root port window";
     }
     uint32_t k = 0;
     uint64_t span = 0;
@@ -2246,7 +2276,7 @@ static bool bar1Plan(Bar1State &s, uint32_t mib, bool useMax) {
         if (!(sizes & (1U << candK))) {
             continue;
         }
-        const uint64_t candSize = 1ULL << (20 + candK);
+        const uint64_t candSize = 1ULL << (kBar1MiBShift + candK);
         for (uint32_t i = 0; i < s.count; ++i) {
             if (s.moves[i].reg == kIOPCIConfigBaseAddress1) {
                 s.moves[i].newSize = candSize;
@@ -2265,8 +2295,8 @@ static bool bar1Plan(Bar1State &s, uint32_t mib, bool useMax) {
             s.moves[i].newAddr = candSpan;
             candSpan += s.moves[i].newSize;
         }
-        candSpan = (candSpan + 0xFFFFFULL) & ~0xFFFFFULL;
-        const uint64_t align = s.moves[0].newSize > 0x100000ULL ? s.moves[0].newSize : 0x100000ULL;
+        candSpan = (candSpan + kBar1MiBMask) & ~kBar1MiBMask;
+        const uint64_t align = s.moves[0].newSize > kBar1MiB ? s.moves[0].newSize : kBar1MiB;
 
         for (uint32_t w = 0; w < winCount && !placed; ++w) {
             const uint64_t wMin = windows[w].lo;
@@ -2275,7 +2305,7 @@ static bool bar1Plan(Bar1State &s, uint32_t mib, bool useMax) {
                 continue;
             }
             uint64_t candBase = ((wMax + 1 - candSpan) / align) * align;
-            for (int tries = 0; tries < 64 && candBase >= wMin; ++tries) {
+            for (uint32_t tries = 0; tries < kBar1MaxPlacementAttempts && candBase >= wMin; ++tries) {
                 uint64_t conflictLo = candBase;
                 if (!bar1RangeBusy(s, candBase, candBase + candSpan - 1, &conflictLo)) {
                     k = candK;
@@ -2287,15 +2317,7 @@ static bool bar1Plan(Bar1State &s, uint32_t mib, bool useMax) {
                 if (conflictLo < candSpan) {
                     break;
                 }
-                const uint64_t nextBase = ((conflictLo - candSpan) / align) * align;
-                if (nextBase >= candBase) {
-                    if (candBase < align) {
-                        break;
-                    }
-                    candBase -= align;
-                } else {
-                    candBase = nextBase;
-                }
+                candBase = ((conflictLo - candSpan) / align) * align;
             }
         }
         if (placed) {
@@ -2303,58 +2325,77 @@ static bool bar1Plan(Bar1State &s, uint32_t mib, bool useMax) {
         }
     }
     if (!placed) {
-        NVRM_LOG("BAR1: no free 64-bit host range fits requested BAR1 size");
-        return false;
+        return "no free 64-bit host range fits requested BAR1 size";
     }
 
-    s.newCtl = (s.oldCtl & ~0x3F00U) | (k << 8);
+    s.newCtl = (s.oldCtl & ~(kRebarSizeMask << kRebarSizeShift)) | (k << kRebarSizeShift);
     for (uint32_t i = 0; i < s.count; ++i) {
         Bar1Move &m = s.moves[i];
         m.newAddr += base;
-        m.newLo = static_cast<uint32_t>(m.newAddr & 0xFFFFFFF0U) | (m.oldLo & 0xFU);
+        m.newLo =
+            (static_cast<uint32_t>(m.newAddr) & NVRM_PCICFG_BAR_ADDR_MASK) | (m.oldLo & ~NVRM_PCICFG_BAR_ADDR_MASK);
         m.newHi = static_cast<uint32_t>(m.newAddr >> 32);
     }
     const uint64_t pfLimit = base + span - 1;
     s.newPf[0] = static_cast<uint32_t>((base >> 16) & 0xFFF0U) |
-                 static_cast<uint32_t>(pfLimit & 0xFFF00000U) |
+                 static_cast<uint32_t>(pfLimit & ~kBar1MiBMask) |
                  (s.oldPf[0] & 0x000F000FU);
     s.newPf[1] = static_cast<uint32_t>(base >> 32);
     s.newPf[2] = static_cast<uint32_t>(pfLimit >> 32);
 
-    return true;
+    return nullptr;
 }
 
 static Bar1Result bar1Resize(NVRMOpenAdapter *adapter) {
     uint32_t mib = 0;
     bool useMax = false;
-    if (!bar1ParseArg(&mib, &useMax) || (!useMax && (mib & (mib - 1))) || !gBar1Lock || !gConsoleAccessLock) {
+    if (!bar1ParseArg(&mib, &useMax))
         return Bar1Result::Skipped;
-    }
+    if (!useMax && !mib)
+        return bar1Reject("expected max or a power-of-two MiB value");
+    NVRM_DBG("BAR1 request max=%u MiB=%u original=%llu MiB", useMax, mib, adapter->info.bar1Length >> kBar1MiBShift);
+    if (!gBar1Lock || !gConsoleAccessLock)
+        return bar1Reject("relocation locks unavailable");
     NVScopedLock bar1Guard(gBar1Lock);
     auto *gpu = adapter->pciDevice;
     Bar1State *s = bar1StateForLocked(gpu, true);
-    if (!s) {
+    if (!s)
+        return bar1Reject("no free relocation state slot");
+    if (s->gpu)
+        return bar1Reject("previous firmware rollback incomplete", Bar1Result::Failed);
+    const uint64_t requested = static_cast<uint64_t>(mib) << kBar1MiBShift;
+    if (!useMax && adapter->info.bar1Length > requested)
+        return bar1Reject("shrinking an existing BAR1 window is unsupported");
+    if (!useMax && adapter->info.bar1Length == requested) {
+        NVRM_DBG("BAR1 request already satisfied");
         return Bar1Result::Skipped;
-    }
-    if (s->gpu) {
-        // A previous attach failed to restore this device.
-        return Bar1Result::Failed;
     }
     s->gpu = gpu;
-    if (bar1Plan(*s, mib, useMax)) {
-        s->firmwareMemory = gpu->getDeviceMemory();
+    const char *reason = bar1Plan(*s, mib, useMax);
+    if (!reason && !s->count) {
+        const auto current = 1ULL << (kBar1MiBShift + ((s->oldCtl >> kRebarSizeShift) & kRebarSizeMask));
+        memset(s, 0, sizeof(*s));
+        if (current != adapter->info.bar1Length)
+            return bar1Reject("current Resizable BAR size disagrees with PCI descriptor");
+        NVRM_DBG("BAR1 already at maximum supported size");
+        return Bar1Result::Skipped;
     }
+    if (!reason)
+        s->firmwareMemory = gpu->getDeviceMemory();
     if (!s->firmwareMemory) {
         memset(s, 0, sizeof(*s));
-        return Bar1Result::Skipped;
+        return bar1Reject(reason ? reason : "missing firmware memory descriptors");
     }
     gpu->retain();
     s->port->retain();
     s->firmwareMemory->retain();
     Bar1Result result = Bar1Result::Skipped;
     if (OSArray *replacement = bar1PrepareMemory(*s)) {
-        result = bar1Commit(*s, replacement, NVRMOpenRegistry::adapterOwnsBootConsole(adapter, nullptr));
+        NVScopedLock consoleGuard(gConsoleAccessLock);
+        result = bar1Commit(*s, replacement, NVRMOpenRegistry::classifyBootConsole(adapter).owned());
         replacement->release();
+    } else {
+        result = bar1Reject("replacement descriptor allocation or validation failed");
     }
     if (result == Bar1Result::Skipped) {
         bar1ReleaseState(*s);
