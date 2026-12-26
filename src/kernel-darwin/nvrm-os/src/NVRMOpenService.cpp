@@ -1128,7 +1128,7 @@ static bool teardownNvkmsDevice(NVRMOpenAdapter *adapter) {
         }
         nvkmsNotifyHeadEvent(adapter, h, NVRM_DISPLAY_EVENT_MODESET, td.sequence);
         nvkmsFreeHeadAuxSurfaces(adapter, h, dev, td);
-        td.scanout.release(kapi, dev);
+        td.scanout.release(adapter, dev);
     }
 
     adapter->firstModesetCommitted = false;

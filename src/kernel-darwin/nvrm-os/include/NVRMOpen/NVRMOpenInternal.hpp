@@ -255,26 +255,21 @@ struct NVRMFlipState {
 };
 
 struct NVHeadTeardownHandles {
-    struct Scanout {
+    struct Aperture {
         IODeviceMemory *range;
-        NvKmsKapiMemory *memory;
         void *cpu;
+    };
+    struct Scanout {
+        NvKmsKapiMemory *memory;
+        uint64_t capacityBytes;
         static constexpr uint32_t kViewCount = 2;
         NvKmsKapiSurface *views[kViewCount];
+        Aperture aperture;
+        bool knownBlack;
 
-        // Packed 8- and 10-bit views share the same pitch and lifetime. FP16 has its own allocation.
+        // Packed 8- and 10-bit views share storage. FP16 has a separate allocation.
         NvKmsKapiSurface *view(int32_t depth) const { return views[depth == 1]; }
-
-        void release(const NvKmsKapiFunctionsTable &kapi, NvKmsKapiDevice *device) const {
-            for (auto *surface : views) {
-                if (surface) {
-                    kapi.destroySurface(device, surface);
-                }
-            }
-            if (range) {
-                range->release();
-            }
-        }
+        void release(struct NVRMOpenAdapter *adapter, NvKmsKapiDevice *device) const;
     };
     bool notify = false;
     uint64_t sequence = 0;
@@ -528,8 +523,15 @@ public:
         resetCursor();
     }
 
+    uint64_t pendingApertureBytes;
+    bool cpuApertureOptional;
+    bool clearing;
     bool replayFailed;
 
+    void setAperture(NVHeadTeardownHandles::Aperture aperture) {
+        _state.scanout.aperture = aperture;
+        _state.scanout.knownBlack = false;
+    }
     void restoreViews(NVRMOpenAdapter *adapter);
     void restoreStorage(bool preserved) {
         if (_state.storage == Storage::Suspended || (!preserved && !_state.modeActive))
@@ -766,8 +768,7 @@ public:
                _state.scanout.memory &&
                _state.scanout.view(_state.scanoutDepth) &&
                _state.scanoutPitch >= alignPitch256(width, depth == 2 ? 8U : 4U) &&
-               _state.scanout.range &&
-               _state.scanout.range->getLength() >= static_cast<uint64_t>(_state.scanoutPitch) * height &&
+               _state.scanout.capacityBytes >= static_cast<uint64_t>(_state.scanoutPitch) * height &&
                _state.activeScanoutWidth == width &&
                _state.activeScanoutHeight == height &&
                (_state.scanoutDepth == 2) == (depth == 2);
@@ -871,6 +872,7 @@ struct NVRMOpenAdapter {
     struct NvKmsKapiFunctionsTable nvkmsKapiTable;
     struct NvKmsKapiDevice *nvkmsKapiDevice;
     struct NVFramebufferMapping *scanoutBackings;
+    IOMemoryMap *platformConsoleMap;
     struct NvKmsKapiDeviceResourcesInfo *nvkmsResInfo;
     NVRMDisplayFlipScratch *displayFlipScratch;
     bool displayIsGpuL2Coherent;
@@ -998,6 +1000,7 @@ enum class Bar1Owner { Scanout, Handback, Cursor, Lut, Readback, Offline, Metal 
 void logBar1Locked(NVRMOpenAdapter *adapter, Bar1Owner owner, uint64_t bytes, bool failed);
 uint32_t retiredScanoutsLocked(NVRMOpenAdapter *adapter);
 #endif
+void reclaimScanoutApertures(NVRMOpenAdapter *adapter, NvKmsKapiDevice *dev);
 bool drainScanoutBackings(NVRMOpenAdapter *adapter, struct NvKmsKapiDevice *dev);
 os_work_queue *allocWorkQueue();
 void closeWorkQueue(os_work_queue *queue);
@@ -1204,6 +1207,8 @@ void nvkmsDisplayUnregisterHeadCb(NVRMOpenAdapter *adapter,
 // A VSS header occupies four R16G16B16A16 pixels.
 static constexpr uint32_t kVssHeaderPixels = 4U;
 static constexpr uint32_t kLutPixelBytes = 4U * sizeof(uint16_t);
+bool nvkmsPrepareLutsLocked(
+    NVRMOpenAdapter *adapter, NvKmsKapiDevice *dev, uint32_t headIndex, bool output, bool input, IOLock *fbLock);
 bool nvkmsUploadLutSurface(NVRMOpenAdapter *adapter,
                            uint32_t headIndex,
                            bool isOlut,

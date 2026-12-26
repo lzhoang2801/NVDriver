@@ -846,11 +846,11 @@ struct Bar1Demand {
 static Bar1Demand displayApertureDemandLocked(const NVRMOpenAdapter *adapter) {
     Bar1Demand reserve {};
     for (const auto &head : adapter->heads) {
-        const auto &state = head.committed();
-        if (!state.scanout.range)
+        const auto &scanout = head.committed().scanout;
+        const auto handback = scanout.aperture.range ? 0ULL : scanout.capacityBytes;
+        const auto bytes = handback > head.pendingApertureBytes ? handback : head.pendingApertureBytes;
+        if (!bytes)
             continue;
-        const auto bytes =
-            scanoutCapacity(state.activeScanoutWidth, state.activeScanoutHeight, 8U, state.scanout.range->getLength());
         const auto required = (bytes + kBigPageMask) & ~kBigPageMask;
         reserve.total += required;
         auto i = reserve.count++;
@@ -906,7 +906,7 @@ void logBar1Locked(NVRMOpenAdapter *adapter, Bar1Owner owner, uint64_t bytes, bo
     uint32_t active = 0, mapped = 0;
     for (const auto &head : adapter->heads) {
         active += head.committed().scanout.memory != nullptr;
-        mapped += head.committed().scanout.range != nullptr;
+        mapped += head.committed().scanout.aperture.range != nullptr;
     }
     uint64_t available = 0, largest = 0;
     const bool known = adapter->rmClientReady &&
@@ -1993,7 +1993,10 @@ IOReturn rmMemoryAlloc(NVRMOpenAdapter *adapter,
 
         if (wantBar1Cpu) {
             NVNvkmsDeviceRef dev(adapter);
-            drainScanoutBackings(adapter, dev.get());
+            if (dev.get())
+                reclaimScanoutApertures(adapter, dev.get());
+            else
+                drainScanoutBackings(adapter, nullptr);
             NVScopedLock aperture(adapter->bar1MapLock);
             if (!drainBar1ReleasesLocked(adapter))
                 return denyAperture(memParams.size, reservedBar1);
@@ -4200,12 +4203,6 @@ bool nvkmsUploadLutSurface(NVRMOpenAdapter *adapter,
     *outVssSegments = 0U;
     *outLutEntries = 0U;
 
-    NVNvkmsDeviceRef nvkmsDev(adapter);
-    struct NvKmsKapiDevice *dev = nvkmsDev.get();
-    if (dev == nullptr) {
-        return false;
-    }
-
     const struct NvKmsLUTCaps &caps = isOlut ? adapter->nvkmsResInfo->lutCaps.olut
                                              : adapter->nvkmsResInfo->lutCaps.layer[NVKMS_KAPI_LAYER_PRIMARY_IDX].ilut;
     if (!caps.supported || caps.lutEntries == 0U) {
@@ -4218,77 +4215,36 @@ bool nvkmsUploadLutSurface(NVRMOpenAdapter *adapter,
         return false;
     }
 
-    const struct NvKmsKapiFunctionsTable &kapi = adapter->nvkmsKapiTable;
-
-    NVRMHeadDisplayState &head = adapter->heads[headIndex];
-    const uint32_t nextSlot = isOlut ? head.nextOlutSlot() : (head.ilutSlot ^ 1U);
-    struct NvKmsKapiMemory *&slotMem = isOlut ? head.olutMem[nextSlot] : head.ilutMem[nextSlot];
-    struct NvKmsKapiSurface *&slotSurf = isOlut ? head.olutSurf[nextSlot] : head.ilutSurf[nextSlot];
-    void *&slotCpu = isOlut ? head.olutCpu[nextSlot] : head.ilutCpu[nextSlot];
-
-    // EVO3/EVO4 LUT surfaces reserve 32 bytes (4 R16G16B16A16 pixels) at offset 0 for VSS metadata.
-    const uint32_t headerPixels = caps.vssSupport ? 4U : 0U;
-    const uint32_t totalPixels = headerPixels + caps.lutEntries;
-    const uint32_t pitchBytes = ((totalPixels * 8U) + 255U) & ~255U;
-    const uint64_t allocBytes = (static_cast<uint64_t>(pitchBytes) + 4095ULL) & ~4095ULL;
-
-    if (slotSurf == nullptr) {
-        NvU8 compressible = 0;
-        struct NvKmsKapiAllocateMemoryParams memParams {};
-        memParams.layout = NvKmsSurfaceMemoryLayoutPitch;
-        memParams.type = NVKMS_KAPI_ALLOCATION_TYPE_SCANOUT;
-        memParams.size = allocBytes;
-        memParams.noDisplayCaching = NV_FALSE;
-        memParams.useVideoMemory = NV_TRUE;
-        memParams.compressible = &compressible;
-        slotMem = kapi.allocateMemory(dev, &memParams);
-        if (slotMem == nullptr) {
-            return false;
-        }
-        if (!kapi.mapMemory(dev, slotMem, NVKMS_KAPI_MAPPING_TYPE_KERNEL, &slotCpu) || slotCpu == nullptr) {
-            kapi.freeMemory(dev, slotMem);
-            slotMem = nullptr;
-            slotCpu = nullptr;
-            return false;
-        }
-        struct NvKmsKapiCreateSurfaceParams surfParams {};
-        surfParams.planes[0].memory = slotMem;
-        surfParams.planes[0].offset = 0;
-        surfParams.planes[0].pitch = pitchBytes;
-        surfParams.width = totalPixels;
-        surfParams.height = 1U;
-        surfParams.format = NvKmsSurfaceMemoryFormatR16G16B16A16;
-        surfParams.explicit_layout = NV_TRUE;
-        surfParams.layout = NvKmsSurfaceMemoryLayoutPitch;
-        slotSurf = kapi.createSurface(dev, &surfParams);
-        if (slotSurf == nullptr) {
-            kapi.unmapMemory(dev, slotMem, NVKMS_KAPI_MAPPING_TYPE_KERNEL, slotCpu);
-            kapi.freeMemory(dev, slotMem);
-            slotMem = nullptr;
-            slotCpu = nullptr;
-            return false;
-        }
-    }
-
+    auto &head = adapter->heads[headIndex];
+    const uint32_t slot = isOlut ? head.nextOlutSlot() : (head.ilutSlot ^ 1U);
+    auto *slotSurf = isOlut ? head.olutSurf[slot] : head.ilutSurf[slot];
+    auto *slotCpu = isOlut ? head.olutCpu[slot] : head.ilutCpu[slot];
+    if (!slotSurf || !slotCpu)
+        return false;
+    constexpr uint32_t kComponentsPerPixel = kLutPixelBytes / sizeof(uint16_t);
+    constexpr uint32_t kDirect10Samples = 1U << 10;
+    const auto headerPixels = caps.vssSupport ? kVssHeaderPixels : 0U;
     auto *dst = static_cast<uint16_t *>(slotCpu);
     if (headerPixels > 0U) {
-        memset(dst, 0, headerPixels * 8U);
-        dst += headerPixels * 4U;
+        memset(dst, 0, headerPixels * kLutPixelBytes);
+        dst += headerPixels * kComponentsPerPixel;
     }
 
-    // DIRECT10 (1025 entries, vssSegments=0) indexes 0..1023 uniformly over [0..1.0] and replicates entry 1024.
-    const bool direct10 = (caps.lutEntries == 1025U);
-    const uint32_t activeEntries = direct10 ? 1024U : caps.lutEntries;
+    // DIRECT10 appends a duplicate of the last sample for interpolation at the upper endpoint.
+    const bool direct10 = caps.lutEntries == kDirect10Samples + 1U;
+    const uint32_t activeEntries = direct10 ? kDirect10Samples : caps.lutEntries;
     const uint16_t *channels[] {lut.red, lut.green ? lut.green : lut.red, lut.blue ? lut.blue : lut.red};
     for (uint32_t i = 0; i < activeEntries; ++i) {
-        for (unsigned c = 0; c < 3; ++c) {
+        auto *pixel = dst + i * kComponentsPerPixel;
+        for (unsigned c = 0; c < sizeof(channels) / sizeof(channels[0]); ++c) {
             const auto value = sampleLutInterpolated(channels[c], lut, i, activeEntries);
-            dst[i * 4U + c] = isOlut || lut.isFp16 ? value : unorm16ToFp16(value);
+            pixel[c] = isOlut || lut.isFp16 ? value : unorm16ToFp16(value);
         }
-        dst[i * 4U + 3U] = 0U;
+        pixel[kComponentsPerPixel - 1U] = 0;
     }
     if (direct10) {
-        memcpy(&dst[1024U * 4U], &dst[1023U * 4U], 4U * sizeof(uint16_t));
+        auto *end = dst + kDirect10Samples * kComponentsPerPixel;
+        memcpy(end, end - kComponentsPerPixel, kLutPixelBytes);
     }
     __asm__ __volatile__("sfence" ::: "memory");
 
@@ -4593,7 +4549,7 @@ IOReturn nvkmsDisplayFlipEx(NVRMOpenAdapter *adapter, const NVRMDisplayFlipReque
             (req->commit && head.readerOwner && req->readerOwner != head.readerOwner) ||
             (req->hasPostLut && !(head.activeLayers() & (1U << NVKMS_KAPI_LAYER_PRIMARY_IDX))))
             return kIOReturnNotReady;
-        if (req->commit && head.flip.busy())
+        if (head.clearing || (req->commit && head.flip.busy()))
             return kIOReturnBusy;
         changedLayers = 0;
         return validateFlipLayers(*adapter, *req, head, changedLayers) ? kIOReturnSuccess : kIOReturnUnsupported;
@@ -4620,6 +4576,13 @@ IOReturn nvkmsDisplayFlipEx(NVRMOpenAdapter *adapter, const NVRMDisplayFlipReque
             IOLockLock(adapter->displayFlipLock);
         }
         status = handle->generation == adapter->surfaceGeneration ? validate() : kIOReturnNoResources;
+    }
+    const bool output = req->commit && req->hasPostLut && req->postLut.enabled;
+    const bool input = req->commit && req->hasPreLut && req->preLut.enabled;
+    if (status == kIOReturnSuccess && (output || input)) {
+        // Preparation can drop the flip gate. Recheck the owner, active primary and pending work.
+        status = nvkmsPrepareLutsLocked(adapter, dev, req->headIndex, output, input, nullptr) ? validate()
+                                                                                              : kIOReturnNoResources;
     }
     if (status != kIOReturnSuccess) {
         IOLockUnlock(adapter->displayFlipLock);
