@@ -394,7 +394,8 @@ private:
     IOReturn applyHeadUpdate(NvKmsKapiDevice *dev,
                              const NVDisplayModeEntry &entry,
                              Transition transition,
-                             bool limited);
+                             bool limited,
+                             bool replayingPreservedScanout);
     IOReturn reconcile(NVDisplaySink sink,
                        const NVDisplayModeEntry &entry,
                        IOIndex depth,
@@ -497,7 +498,7 @@ public:
     static void syncPeerVblanks(NVRMOpenAdapter *adapter, uint32_t changedHead);
     void clearTopologyAssignment();
     void suspendDisplay();
-    void handleSystemWake();
+    IOReturn handleSystemWake();
 
     bool isDisplayConnected() const;
     uint32_t cursorDimension() const { return _head.cursorDimension(); }

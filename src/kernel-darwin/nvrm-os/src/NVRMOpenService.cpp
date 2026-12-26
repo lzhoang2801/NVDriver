@@ -299,7 +299,9 @@ bool waitForNvkmsResume(const bool *canceled) {
 }
 
 struct NvKmsKapiDevice *retainNvkmsDeviceLocked(NVRMOpenAdapter *adapter) {
-    if (adapter->nvkmsKapiReady && !adapter->nvkmsKapiDraining && adapter->nvkmsKapiDevice != nullptr) {
+    if (__atomic_load_n(&adapter->nvkmsKapiReady, __ATOMIC_ACQUIRE) &&
+        !adapter->nvkmsKapiDraining &&
+        adapter->nvkmsKapiDevice != nullptr) {
         ++adapter->nvkmsKapiRefCount;
         return adapter->nvkmsKapiDevice;
     }
@@ -334,7 +336,7 @@ void drainNvkmsDevice(NVRMOpenAdapter *adapter) {
     }
     IOInterruptState s = IOSimpleLockLockDisableInterrupt(adapter->nvkmsDeviceLock);
     adapter->nvkmsKapiDraining = true;
-    adapter->nvkmsKapiReady = false;
+    __atomic_store_n(&adapter->nvkmsKapiReady, false, __ATOMIC_RELEASE);
     while (adapter->nvkmsKapiRefCount) {
         assert_wait(&adapter->nvkmsKapiRefCount, THREAD_UNINT);
         IOSimpleLockUnlockEnableInterrupt(adapter->nvkmsDeviceLock, s);
@@ -346,7 +348,7 @@ void drainNvkmsDevice(NVRMOpenAdapter *adapter) {
 
 static void markNvkmsDeviceReady(NVRMOpenAdapter *adapter) {
     const auto state = IOSimpleLockLockDisableInterrupt(adapter->nvkmsDeviceLock);
-    adapter->nvkmsKapiReady = adapter->nvkmsKapiDevice != nullptr;
+    __atomic_store_n(&adapter->nvkmsKapiReady, adapter->nvkmsKapiDevice != nullptr, __ATOMIC_RELEASE);
     adapter->nvkmsKapiDraining = false;
     IOSimpleLockUnlockEnableInterrupt(adapter->nvkmsDeviceLock, state);
     drainDeferredSurfaces(adapter, adapter->nvkmsKapiDevice);
@@ -773,6 +775,9 @@ static void suspendDisplays() {
         if (!adapter || !hasNvkmsDevice(adapter)) {
             continue;
         }
+        // A peer that never enters RM suspend retains its VRAM through the global display barrier.
+        if (!adapter->suspended)
+            adapter->vramPreserved = true;
         active = true;
         stopNvkmsEvents(adapter->nvkmsKapiDevice, false);
         drainNvkmsDevice(adapter);
@@ -811,14 +816,40 @@ static void suspendDisplays() {
     }
 }
 
-static void resumeDisplays(NVScopedLock &pmGuard) {
+static bool validateResumedDisplayResources(NVRMOpenAdapter *adapter) {
+    if (!adapter->numHwHeads)
+        return true;
+    auto *info = static_cast<NvKmsKapiDeviceResourcesInfo *>(IOMallocZero(sizeof(NvKmsKapiDeviceResourcesInfo)));
+    if (!info)
+        return false;
+    const bool restored = adapter->nvkmsOwnerHeld &&
+                          adapter->nvkmsKapiTable.getDeviceResourcesInfo(adapter->nvkmsKapiDevice, info) &&
+                          info->numHeads == adapter->numHwHeads;
+    IOFree(info, sizeof(*info));
+    return restored;
+}
+
+static IOReturn displayResumeStatus(NVRMOpenAdapter *adapter) {
+    if (gNvkmsSuspended || !hasNvkmsDevice(adapter))
+        return kIOReturnSuccess;
+    if (!__atomic_load_n(&adapter->nvkmsKapiReady, __ATOMIC_ACQUIRE))
+        return kIOReturnIOError;
+    NVScopedLock flip(adapter->displayFlipLock);
+    for (const auto &head : adapter->heads) {
+        if (head.replayFailed)
+            return kIOReturnIOError;
+    }
+    return kIOReturnSuccess;
+}
+
+static IOReturn resumeDisplays(NVScopedLock &pmGuard, NVRMOpenAdapter *requester = nullptr) {
     if (!gNvkmsSuspended) {
-        return;
+        return kIOReturnSuccess;
     }
     // The final resume allocates a core channel on every remaining device, including failed peers.
     for (auto *adapter : gAdapters) {
         if (adapter && adapter->suspended && hasNvkmsDevice(adapter)) {
-            return;
+            return kIOReturnSuccess;
         }
     }
     {
@@ -835,8 +866,17 @@ static void resumeDisplays(NVScopedLock &pmGuard) {
         if (!adapter || !hasNvkmsDevice(adapter)) {
             continue;
         }
+        if (!validateResumedDisplayResources(adapter)) {
+            NVScopedLock guard(adapter->displayFlipLock);
+            for (auto &head : adapter->heads)
+                head.restoreStorage(false);
+            NVRM_LOG("NVKMS resource query failed on GPU %u, keeping display offline", adapter->info.gpuIndex);
+            continue;
+        }
         drainScanoutBackings(adapter, adapter->nvkmsKapiDevice);
+        ++adapter->surfaceGeneration;
         for (auto &head : adapter->heads) {
+            head.restoreViews(adapter);
             if (auto *fb = head.framebuffer) {
                 fb->retain();
                 heads[count++] = fb;
@@ -849,9 +889,20 @@ static void resumeDisplays(NVScopedLock &pmGuard) {
     pmGuard.unlock();
     // A sibling may already have received its On request while the other PCI devices were asleep.
     for (uint32_t i = 0; i < count; ++i) {
-        heads[i]->handleSystemWake();
+        const auto rc = heads[i]->handleSystemWake();
+        if (rc != kIOReturnSuccess) {
+            NVRM_LOG("Display wake recommit failed (0x%x)", rc);
+        }
         heads[i]->release();
     }
+    if (!requester)
+        return kIOReturnSuccess;
+    pmGuard.lock();
+    for (auto *adapter : gAdapters) {
+        if (adapter == requester)
+            return displayResumeStatus(adapter);
+    }
+    return kIOReturnNotReady;
 }
 
 static void suspendClientReleases(NVRMOpenAdapter *adapter) {
@@ -950,8 +1001,7 @@ static IOReturn resumeRm(NVRMOpenAdapter *adapter, NVScopedLock &pmGuard) {
             rm_power_source_change_event(nullptr, !acPlugged);
         }
     }
-    resumeDisplays(pmGuard);
-    return kIOReturnSuccess;
+    return resumeDisplays(pmGuard, adapter);
 }
 
 static bool systemHibernating() {
@@ -1008,9 +1058,8 @@ IOReturn resumeAdapter(NVRMOpenAdapter *adapter) {
     if (!adapter || !registered || !adapter->rmAdapterInit || adapter->stopping || adapter->nv.is_shutdown) {
         return kIOReturnNotReady;
     }
-    if (!adapter->suspended) {
-        return kIOReturnSuccess;
-    }
+    if (!adapter->suspended)
+        return displayResumeStatus(adapter);
     if (!bar1Reapply(adapter)) {
         NVRM_LOG("PCI configuration invalid after sleep, keeping adapter suspended");
         return kIOReturnIOError;
@@ -2819,7 +2868,7 @@ void NVRMOpen::nvkmsEventCallback(const struct NvKmsKapiEvent *event) {
 
 void NVRMOpen::populateConnectorTopology() {
     if (_adapter == nullptr ||
-        !_adapter->nvkmsKapiReady ||
+        !__atomic_load_n(&_adapter->nvkmsKapiReady, __ATOMIC_ACQUIRE) ||
         _adapter->nvkmsKapiDevice == nullptr ||
         _adapter->nvkmsResInfo == nullptr) {
         return;
@@ -2916,7 +2965,7 @@ bool NVRMOpen::bringupNvkmsAndDisplay() {
             _adapter->nvkmsKapiDevice = _adapter->nvkmsKapiTable.allocateDevice(&devParams);
             NVRMOpenRegistry::markNvkmsDeviceReady(_adapter);
 
-            if (_adapter->nvkmsKapiReady) {
+            if (__atomic_load_n(&_adapter->nvkmsKapiReady, __ATOMIC_ACQUIRE)) {
                 const struct NvKmsKapiFunctionsTable &kapi = _adapter->nvkmsKapiTable;
                 struct NvKmsKapiDevice *dev = _adapter->nvkmsKapiDevice;
 
@@ -2958,7 +3007,7 @@ bool NVRMOpen::bringupNvkmsAndDisplay() {
     __atomic_store_n(&_adapter->numHwHeads, hwHeadCount, __ATOMIC_RELEASE);
 
     if (hwHeadCount > 0 &&
-        _adapter->nvkmsKapiReady &&
+        __atomic_load_n(&_adapter->nvkmsKapiReady, __ATOMIC_ACQUIRE) &&
         _adapter->nvkmsKapiDevice != nullptr &&
         _adapter->nvkmsKapiTable.declareEventInterest != nullptr) {
         const NvU32 mask = (1U << NVKMS_EVENT_TYPE_DPY_CHANGED) |

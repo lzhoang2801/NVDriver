@@ -259,7 +259,8 @@ struct NVHeadTeardownHandles {
         IODeviceMemory *range;
         NvKmsKapiMemory *memory;
         void *cpu;
-        NvKmsKapiSurface *views[2];
+        static constexpr uint32_t kViewCount = 2;
+        NvKmsKapiSurface *views[kViewCount];
 
         // Packed 8- and 10-bit views share the same pitch and lifetime. FP16 has its own allocation.
         NvKmsKapiSurface *view(int32_t depth) const { return views[depth == 1]; }
@@ -345,13 +346,15 @@ public:
         NvKmsInputColorRange inputColorRange;
     };
 
+    enum class Storage : uint8_t { Invalid, Suspended, Ready };
+
     struct Committed {
         NvKmsKapiDisplay activeDisplay;
         struct NvKmsKapiDisplayMode activeMode;
         NVHeadTeardownHandles::Scanout scanout;
         uint32_t scanoutPitch;
         int32_t scanoutDepth;
-        int32_t apertureDepth; // A retained pipe primary can defer reinterpreting the backing.
+        int32_t backingDepth; // A retained pipe primary can defer reinterpreting the backing.
         uint32_t activeScanoutWidth;
         uint32_t activeScanoutHeight;
         bool hdrEnabled;
@@ -360,6 +363,7 @@ public:
         uint32_t colorFormat;
         bool limitedRgb;
         bool vrrEnabled;
+        Storage storage;
         bool modeActive;
         bool dpmsOff;
     };
@@ -519,11 +523,22 @@ public:
         retireLayers(td);
         td.scanout = _state.scanout;
         _state = Committed {};
+        replayFailed = false;
         vrrMinHz = 0;
         resetCursor();
     }
 
+    bool replayFailed;
+
+    void restoreViews(NVRMOpenAdapter *adapter);
+    void restoreStorage(bool preserved) {
+        if (_state.storage == Storage::Suspended || (!preserved && !_state.modeActive))
+            _state.storage = preserved ? Storage::Ready : Storage::Invalid;
+    }
+
     void invalidateHardware() {
+        if (_state.storage == Storage::Ready)
+            _state.storage = Storage::Suspended;
         _validatedPrimary.valid = false;
         flip.quiesce();
         _state.modeActive = false;
@@ -534,6 +549,7 @@ public:
         // Retain the last scanout and its slot until hardware quiesces, but never replay its display profile.
         _validatedPrimary.valid = false;
         _sinkDetached = true;
+        replayFailed = false;
         _pipeOlut = false;
         pendingOlut = decltype(pendingOlut) {};
         olut.enabled = false;
@@ -712,7 +728,7 @@ public:
         }
         selectScanoutDepth(depth);
         if (!keepPrimary) {
-            _state.apertureDepth = depth;
+            _state.backingDepth = depth;
             if (hc.flags.modeChanged) {
                 retireLayers(td);
             }
@@ -732,20 +748,26 @@ public:
         _state.colorBpc = cfg.colorBpc;
         _state.colorFormat = cfg.colorFormat;
         _state.limitedRgb = limitedRgb;
+        _state.storage = Storage::Ready;
         _state.modeActive = true;
+        replayFailed = false;
         _state.dpmsOff = false;
         _validatedPrimary.valid = false;
     }
 
     bool hasScanout(NvKmsKapiDisplay display, uint32_t width, uint32_t height, int32_t depth) const {
-        return _state.scanoutDepth == depth && canReuseScanout(display, width, height, depth);
+        return _state.modeActive && _state.scanoutDepth == depth && canReuseScanout(display, width, height, depth);
     }
 
     bool canReuseScanout(NvKmsKapiDisplay display, uint32_t width, uint32_t height, int32_t depth) const {
-        return _state.modeActive &&
+        return _state.storage == Storage::Ready &&
+               !_sinkDetached &&
                _state.activeDisplay == display &&
+               _state.scanout.memory &&
                _state.scanout.view(_state.scanoutDepth) &&
+               _state.scanoutPitch >= alignPitch256(width, depth == 2 ? 8U : 4U) &&
                _state.scanout.range &&
+               _state.scanout.range->getLength() >= static_cast<uint64_t>(_state.scanoutPitch) * height &&
                _state.activeScanoutWidth == width &&
                _state.activeScanoutHeight == height &&
                (_state.scanoutDepth == 2) == (depth == 2);
@@ -843,6 +865,7 @@ struct NVRMOpenAdapter {
     IOSimpleLock *nvkmsDeviceLock;
     uint32_t nvkmsKapiRefCount;
     bool nvkmsKapiDraining;
+    uint64_t surfaceGeneration;
     NVRMDisplaySurfaceHandle *deferredSurfaces;
     NVRMEventSlot eventSlots[kNVRMMaxEventCallbacks];
     struct NvKmsKapiFunctionsTable nvkmsKapiTable;
@@ -1066,7 +1089,8 @@ bool nvkmsApplyHead(NVRMOpenAdapter *adapter,
                     NvKmsKapiDevice *device,
                     uint32_t head,
                     bool limited,
-                    const NVRMDisplayViewport &viewport);
+                    const NVRMDisplayViewport &viewport,
+                    bool validate);
 bool nvkmsValidateHdr(NvKmsKapiDevice *device,
                       NvKmsKapiDisplay display,
                       const NvKmsKapiDisplayModeTimings &timing,
@@ -1177,6 +1201,9 @@ void nvkmsDisplayUnregisterHeadCb(NVRMOpenAdapter *adapter,
                                   uint32_t headIndex,
                                   NVRMDisplayHeadEventFn callback,
                                   void *context);
+// A VSS header occupies four R16G16B16A16 pixels.
+static constexpr uint32_t kVssHeaderPixels = 4U;
+static constexpr uint32_t kLutPixelBytes = 4U * sizeof(uint16_t);
 bool nvkmsUploadLutSurface(NVRMOpenAdapter *adapter,
                            uint32_t headIndex,
                            bool isOlut,

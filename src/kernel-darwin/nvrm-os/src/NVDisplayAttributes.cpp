@@ -142,7 +142,9 @@ NVDisplayOutput::Choice NVDisplayOutput::choose(NvKmsKapiDevice *dev,
 
 IOReturn NVDADisplayFramebuffer::changePower(bool off) {
     if (!off) {
-        return replayHead();
+        const auto rc = replayHead();
+        // A rejected preserved scanout can be retried with fresh storage.
+        return rc == kIOReturnIOError ? replayHead() : rc;
     }
     auto refresh = _topology.serializeRefresh();
     return transition([&](NVHeadTeardownHandles &td) {
@@ -160,7 +162,12 @@ IOReturn NVDADisplayFramebuffer::setSystemPowerState(unsigned long state) {
         NVScopedLock guard(_fbLock);
         previous = _powerState;
         if (previous == state) {
-            return kIOReturnSuccess;
+            NVScopedLock flip(_adapter->displayFlipLock);
+            if (state != On || !_adapter->heads[_headIndex].replayFailed)
+                return kIOReturnSuccess;
+            flip.unlock();
+            guard.unlock();
+            return changePower(false);
         }
     }
 

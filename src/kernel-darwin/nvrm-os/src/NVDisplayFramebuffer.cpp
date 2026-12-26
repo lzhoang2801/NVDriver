@@ -332,12 +332,13 @@ void NVDADisplayFramebuffer::suspendDisplay() {
     _panel.setOutput(0, true);
 }
 
-void NVDADisplayFramebuffer::handleSystemWake() {
+IOReturn NVDADisplayFramebuffer::handleSystemWake() {
     NVScopedLock guard(_fbLock);
     if (_powerState == On && !_head.dpmsOff()) {
         guard.unlock();
-        replayHead();
+        return changePower(false);
     }
+    return kIOReturnSuccess;
 }
 
 IOReturn NVDADisplayFramebuffer::replayHead() {

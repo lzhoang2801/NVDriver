@@ -126,6 +126,7 @@ struct NVRMVASpaceHandle {
 
 struct NVRMDisplaySurfaceHandle {
     NVRMDisplaySurfaceHandle *nextDeferred;
+    uint64_t generation;
     struct NvKmsKapiMemory *mem;
     struct NvKmsKapiSurface *surf;
     NVRMMemoryHandle *backingRmMem;
@@ -3840,7 +3841,7 @@ IOReturn nvkmsDisplayGetHeadInfo(NVRMOpenAdapter *adapter, uint32_t headIndex, N
     if (adapter == nullptr || outInfo == nullptr || headIndex >= NVKMS_KAPI_MAX_HEADS) {
         return kIOReturnBadArgument;
     }
-    if (!adapter->nvkmsKapiReady || headIndex >= adapter->numHwHeads) {
+    if (!__atomic_load_n(&adapter->nvkmsKapiReady, __ATOMIC_ACQUIRE) || headIndex >= adapter->numHwHeads) {
         return kIOReturnNotReady;
     }
 
@@ -4032,6 +4033,23 @@ NvKmsKapiMemory *nvkmsImportConsole(NVRMOpenAdapter *adapter, NvKmsKapiDevice *d
     return memory;
 }
 
+static NvKmsKapiSurface *createDisplayView(const NvKmsKapiFunctionsTable &kapi,
+                                           NvKmsKapiDevice *dev,
+                                           const NVRMDisplaySurfaceHandle &handle,
+                                           NvKmsSurfaceMemoryFormat format) {
+    NvKmsKapiCreateSurfaceParams params {};
+    params.planes[0].memory = handle.mem;
+    params.planes[0].pitch = handle.pitch;
+    params.width = handle.width;
+    params.height = handle.height;
+    params.format = format;
+    params.explicit_layout = NV_TRUE;
+    params.layout = handle.blockLinear ? NvKmsSurfaceMemoryLayoutBlockLinear : NvKmsSurfaceMemoryLayoutPitch;
+    if (handle.blockLinear)
+        params.log2GobsPerBlockY = handle.log2GobsPerBlockY;
+    return kapi.createSurface(dev, &params);
+}
+
 IOReturn nvkmsDisplaySurfaceCreate(NVRMOpenAdapter *adapter,
                                    const NVRMDisplaySurfaceDesc *desc,
                                    NVRMDisplaySurfaceHandle **outSurface) {
@@ -4056,9 +4074,6 @@ IOReturn nvkmsDisplaySurfaceCreate(NVRMOpenAdapter *adapter,
         !nvrmDisplaySurfaceFits(desc, rm->flags, rm->sizeBytes)) {
         return kIOReturnUnsupported;
     }
-    bool swapRB = false;
-    bool isFp16 = false;
-    const enum NvKmsSurfaceMemoryFormat kmsFmt = translatePixelFormat(desc->pixelFormat, &swapRB, &isFp16);
 
     NvKmsKapiPrivSurfaceParams layout {};
     layout.layout = desc->blockLinear ? NvKmsSurfaceMemoryLayoutBlockLinear : NvKmsSurfaceMemoryLayoutPitch;
@@ -4072,42 +4087,28 @@ IOReturn nvkmsDisplaySurfaceCreate(NVRMOpenAdapter *adapter,
         return kIOReturnNoResources;
     }
 
-    struct NvKmsKapiCreateSurfaceParams surfParams {};
-    surfParams.planes[0].memory = kapiMem;
-    surfParams.planes[0].pitch = desc->pitch;
-    surfParams.width = desc->width;
-    surfParams.height = desc->height;
-    surfParams.format = kmsFmt;
-    surfParams.explicit_layout = NV_TRUE;
-    surfParams.layout = layout.layout;
-    if (surfParams.layout == NvKmsSurfaceMemoryLayoutBlockLinear) {
-        surfParams.log2GobsPerBlockY = desc->log2GobsPerBlockY;
-    }
-
-    struct NvKmsKapiSurface *kapiSurf = kapi.createSurface(dev, &surfParams);
-    if (kapiSurf == nullptr) {
-        kapi.freeMemory(dev, kapiMem);
-        return kIOReturnNoResources;
-    }
-
     auto *handle = static_cast<NVRMDisplaySurfaceHandle *>(IOMallocZero(sizeof(NVRMDisplaySurfaceHandle)));
     if (handle == nullptr) {
-        kapi.destroySurface(dev, kapiSurf);
         kapi.freeMemory(dev, kapiMem);
         return kIOReturnNoMemory;
     }
     handle->mem = kapiMem;
-    handle->surf = kapiSurf;
-    rmMemoryRetain(rm);
-    handle->backingRmMem = rm;
+    handle->generation = adapter->surfaceGeneration;
     handle->width = desc->width;
     handle->height = desc->height;
     handle->pitch = desc->pitch;
     handle->pixelFormat = desc->pixelFormat;
     handle->blockLinear = desc->blockLinear;
     handle->log2GobsPerBlockY = desc->log2GobsPerBlockY;
-    handle->swapRB = swapRB;
-    handle->isFp16 = isFp16;
+    const auto format = translatePixelFormat(handle->pixelFormat, &handle->swapRB, &handle->isFp16);
+    handle->surf = createDisplayView(kapi, dev, *handle, format);
+    if (!handle->surf) {
+        kapi.freeMemory(dev, kapiMem);
+        IOFree(handle, sizeof(*handle));
+        return kIOReturnNoResources;
+    }
+    rmMemoryRetain(rm);
+    handle->backingRmMem = rm;
     handle->refCount = 1;
     *outSurface = handle;
     return kIOReturnSuccess;
@@ -4582,32 +4583,47 @@ IOReturn nvkmsDisplayFlipEx(NVRMOpenAdapter *adapter, const NVRMDisplayFlipReque
     uint64_t flipSeq = 0ULL;
 
     IOLockLock(adapter->displayFlipLock);
-    if (__atomic_load_n(&adapter->suspended, __ATOMIC_ACQUIRE)) {
+    auto &head = adapter->heads[req->headIndex];
+    uint32_t changedLayers = 0;
+    const auto validate = [&]() -> IOReturn {
+        if (!__atomic_load_n(&adapter->nvkmsKapiReady, __ATOMIC_ACQUIRE) ||
+            __atomic_load_n(&adapter->suspended, __ATOMIC_ACQUIRE) ||
+            !adapter->flipEventsEnabled ||
+            !head.hasActiveSink() ||
+            (req->commit && head.readerOwner && req->readerOwner != head.readerOwner) ||
+            (req->hasPostLut && !(head.activeLayers() & (1U << NVKMS_KAPI_LAYER_PRIMARY_IDX))))
+            return kIOReturnNotReady;
+        if (req->commit && head.flip.busy())
+            return kIOReturnBusy;
+        changedLayers = 0;
+        return validateFlipLayers(*adapter, *req, head, changedLayers) ? kIOReturnSuccess : kIOReturnUnsupported;
+    };
+    auto status = validate();
+    // A resource cache can retain the imported memory through sleep and share it across heads.
+    for (uint32_t i = 0; status == kIOReturnSuccess && i < req->layerCount; ++i) {
+        const auto &layer = req->layers[i];
+        auto *handle = layer.surface;
+        if (!layer.enabled || handle->generation == adapter->surfaceGeneration)
+            continue;
         IOLockUnlock(adapter->displayFlipLock);
-        return kIOReturnNotReady;
+        auto *view = createDisplayView(kapi, dev, *handle, translatePixelFormat(handle->pixelFormat, nullptr, nullptr));
+        IOLockLock(adapter->displayFlipLock);
+        if (view && handle->generation != adapter->surfaceGeneration) {
+            auto *prior = handle->surf;
+            handle->surf = view;
+            handle->generation = adapter->surfaceGeneration;
+            view = prior;
+        }
+        if (view) {
+            IOLockUnlock(adapter->displayFlipLock);
+            kapi.destroySurface(dev, view);
+            IOLockLock(adapter->displayFlipLock);
+        }
+        status = handle->generation == adapter->surfaceGeneration ? validate() : kIOReturnNoResources;
     }
-    NVRMHeadDisplayState &head = adapter->heads[req->headIndex];
-    if (!adapter->flipEventsEnabled || !head.hasActiveSink()) {
+    if (status != kIOReturnSuccess) {
         IOLockUnlock(adapter->displayFlipLock);
-        return kIOReturnNotReady;
-    }
-
-    if (req->commit && head.readerOwner && req->readerOwner != head.readerOwner) {
-        IOLockUnlock(adapter->displayFlipLock);
-        return kIOReturnNotReady;
-    }
-    if (req->commit && head.flip.busy()) {
-        IOLockUnlock(adapter->displayFlipLock);
-        return kIOReturnBusy;
-    }
-    if (req->hasPostLut && !(head.activeLayers() & (1U << NVKMS_KAPI_LAYER_PRIMARY_IDX))) {
-        IOLockUnlock(adapter->displayFlipLock);
-        return kIOReturnNotReady;
-    }
-    uint32_t changedLayers = 0U;
-    if (!validateFlipLayers(*adapter, *req, head, changedLayers)) {
-        IOLockUnlock(adapter->displayFlipLock);
-        return kIOReturnUnsupported;
+        return status;
     }
 
     const NVRMDisplaySurfaceHandle *fastSurf = nullptr;
