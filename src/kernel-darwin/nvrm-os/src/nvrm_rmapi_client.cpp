@@ -1190,6 +1190,8 @@ static __attribute__((noinline)) void rmClientProbeDeviceCaps(NVRMOpenAdapter *a
         IOFree(fbInfo, sizeof(NV2080_CTRL_FB_GET_INFO_V2_PARAMS));
     }
 
+    if (!adapter->info.vramSizeBytes)
+        adapter->info.vramSizeBytes = heapBytes;
     adapter->bar1StaticBytes = 0;
     adapter->bar1StaticOffset = 0;
     adapter->bar1DynamicBytes = 0;

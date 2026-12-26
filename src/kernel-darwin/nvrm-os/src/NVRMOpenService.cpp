@@ -2597,7 +2597,6 @@ bool NVRMOpen::probePciBars(uint32_t *outPmcBoot0, uint32_t *outPmcBoot42) {
     _adapter->info.bar1Length = _adapter->nv.bars[NV_GPU_BAR_INDEX_FB].size;
     _adapter->info.bar2PhysAddr = _adapter->nv.bars[NV_GPU_BAR_INDEX_IMEM].cpu_address;
     _adapter->info.bar2Length = _adapter->nv.bars[NV_GPU_BAR_INDEX_IMEM].size;
-    _adapter->info.vramSizeBytes = _adapter->info.bar1Length;
 
     if (outPmcBoot0 != nullptr || outPmcBoot42 != nullptr) {
         if (outPmcBoot0 != nullptr)

@@ -851,6 +851,9 @@ bool NVAccelerator::hasVramCapacity(uint64_t bytes) const {
             return (tel.freeVramBytes > kLiveReserveBytes) && (bytes <= tel.freeVramBytes - kLiveReserveBytes);
         }
     }
+    // Without a RAM or heap measurement, let RM decide whether the allocation fits.
+    if (!_gpuInfo.vramSizeBytes)
+        return true;
     if (_gpuInfo.vramSizeBytes <= kVramReserveBytes) {
         return false;
     }
