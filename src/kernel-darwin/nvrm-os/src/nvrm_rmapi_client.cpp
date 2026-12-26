@@ -18,7 +18,6 @@
 #include "NVRMOpen/NVRMOpenInternal.hpp"
 
 extern "C" {
-extern NvBool NV_API_CALL os_is_administrator(void);
 #include <os/nv_memory_type.h>
 #include <nvos.h>
 #include <nv-kernel-rmapi-ops.h>
@@ -2558,12 +2557,10 @@ static void applyTsgInterleaveLevel(NVRMOpenAdapter *adapter, NVRMChannelHandle 
     }
     NVA06C_CTRL_SET_INTERLEAVE_LEVEL_PARAMS ilParams {};
     ilParams.tsgInterleaveLevel = translatePriorityToInterleave(ch->priorityLevel);
-    if (ilParams.tsgInterleaveLevel == NVA06C_CTRL_INTERLEAVE_LEVEL_HIGH && !os_is_administrator()) {
-        ilParams.tsgInterleaveLevel = NVA06C_CTRL_INTERLEAVE_LEVEL_MEDIUM;
-    }
     NV_STATUS st =
         rmControl(adapter->rmClient, ch->hTsg, NVA06C_CTRL_CMD_SET_INTERLEAVE_LEVEL, &ilParams, sizeof(ilParams));
     if (st != NV_OK && ilParams.tsgInterleaveLevel == NVA06C_CTRL_INTERLEAVE_LEVEL_HIGH) {
+        NVRM_LOG("Channel 0x%x high priority refused (0x%x)", ch->hChannel, st);
         ilParams.tsgInterleaveLevel = NVA06C_CTRL_INTERLEAVE_LEVEL_MEDIUM;
         (void)rmControl(adapter->rmClient, ch->hTsg, NVA06C_CTRL_CMD_SET_INTERLEAVE_LEVEL, &ilParams, sizeof(ilParams));
     }

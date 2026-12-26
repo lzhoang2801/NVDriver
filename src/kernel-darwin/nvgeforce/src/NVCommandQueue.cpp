@@ -8,7 +8,9 @@
 #include <stdint.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
+#include <IOKit/IOUserClient.h>
 #include <kern/clock.h>
+#include <kern/task.h>
 #ifdef DEBUG
 #include <pexpert/pexpert.h>
 #endif
@@ -2727,12 +2729,24 @@ static uint32_t mapQueuePriorityToRm(eIOAccelCommandQueuePriority priority) {
     }
 }
 
+// macOS grants this entitlement to the compositor and other processes trusted to outrank ordinary GPU work.
+static bool currentTaskMayRaisePriority() {
+    OSObject *value =
+        IOUserClient::copyClientEntitlement(current_task(), "com.apple.private.allow-explicit-graphics-priority");
+    const bool allowed = value == kOSBooleanTrue;
+    OSSafeReleaseNULL(value);
+    return allowed;
+}
+
 IOReturn NVCommandQueue::setPriority(eIOAccelCommandQueuePriority priority) {
     NVAccelerator::GpuUse use(_accel);
     if (!use)
         return kIOReturnNotReady;
     const IOReturn rc = super::setPriority(priority);
-    _priorityLevel = mapQueuePriorityToRm(priority);
+    const uint32_t level = mapQueuePriorityToRm(priority);
+    // The family stores any requested priority without checking who asked.
+    _priorityLevel =
+        level == NVRM_CHANNEL_PRIORITY_HIGH && !currentTaskMayRaisePriority() ? NVRM_CHANNEL_PRIORITY_MEDIUM : level;
     if (_channel != nullptr && !_channelIsShared) {
         _channel->setPriority(_priorityLevel);
     }

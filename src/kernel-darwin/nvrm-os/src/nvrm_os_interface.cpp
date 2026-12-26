@@ -338,8 +338,8 @@ NvU32 NV_API_CALL os_get_current_process_flags(void) {
 NvBool NV_API_CALL os_is_administrator(void) { return (kauth_cred_getuid(kauth_cred_get()) == 0) ? NV_TRUE : NV_FALSE; }
 
 NvBool NV_API_CALL os_check_access(RsAccessRight accessRight) {
-    (void)accessRight;
-    return os_is_administrator();
+    // RM serves kernel clients only, and those authorize the requesting task before raising a channel's priority.
+    return accessRight == RS_ACCESS_NICE || os_is_administrator();
 }
 
 NV_STATUS NV_API_CALL os_get_euid(NvU32 *pSecToken) {
