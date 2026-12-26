@@ -174,10 +174,11 @@ static inline uint32_t alignPitch256(uint32_t width, uint32_t bytesPerPixel) {
     return ((width * bytesPerPixel) + 255U) & ~255U;
 }
 
-static inline uint64_t scanoutCapacity(uint32_t width, uint32_t height, uint32_t bytesPerPixel) {
+static inline uint64_t scanoutCapacity(uint32_t width, uint32_t height, uint32_t bytesPerPixel, uint64_t logical) {
     const auto normal = static_cast<uint64_t>(alignPitch256(width, bytesPerPixel)) * height;
     const auto rotated = static_cast<uint64_t>(alignPitch256(height, bytesPerPixel)) * width;
-    return normal > rotated ? normal : rotated;
+    const auto physical = normal > rotated ? normal : rotated;
+    return physical > logical ? physical : logical;
 }
 
 struct NVRMDisplayViewport {
@@ -827,6 +828,10 @@ struct NVRMOpenAdapter {
     IOLock *pmHookLock;
     IOLock *mmapLock;
     IOLock *displayFlipLock;
+    IOLock *bar1MapLock;
+    NvHandle bar1ProbeVaSpace;
+    NvHandle bar1ProbeHandles[NVKMS_KAPI_MAX_HEADS];
+    NVRMClientReleases::List<NVRMMemoryHandle> pendingBar1Releases;
     IOLock *displayTopologyLock;
     IOLock *displayI2cLock;
     NVRMPmHookFn preSuspendHook;
@@ -927,7 +932,7 @@ struct NVRMOpenAdapter {
     uint64_t bar1StaticBytes;
     uint64_t bar1DynamicBytes;
 #ifdef DEBUG
-    uint64_t bar1LastTransitionBytes;
+    uint32_t bar1Failures;
 #endif
     char vbiosVersion[32];
 };
@@ -965,6 +970,11 @@ bool lookupKernelMappingPhys(const void *virtualAddr,
                              uint64_t *outPhysAddr,
                              uint64_t *outLength,
                              bool requireWC = false);
+#ifdef DEBUG
+enum class Bar1Owner { Scanout, Handback, Cursor, Lut, Readback, Offline, Metal };
+void logBar1Locked(NVRMOpenAdapter *adapter, Bar1Owner owner, uint64_t bytes, bool failed);
+uint32_t retiredScanoutsLocked(NVRMOpenAdapter *adapter);
+#endif
 bool drainScanoutBackings(NVRMOpenAdapter *adapter, struct NvKmsKapiDevice *dev);
 os_work_queue *allocWorkQueue();
 void closeWorkQueue(os_work_queue *queue);
@@ -1092,6 +1102,7 @@ IOReturn rmDisplayDpAuxI2c(NVRMOpenAdapter *adapter,
                            uint8_t *buffer,
                            uint32_t *inOutLength);
 
+static constexpr uint64_t kOfflineRangeBytes = 64U * 1024U;
 IOReturn rmMemoryAlloc(NVRMOpenAdapter *adapter,
                        uint64_t sizeBytes,
                        uint32_t flags,
@@ -1140,6 +1151,7 @@ IOReturn resumeAdapter(NVRMOpenAdapter *adapter);
 
 IOReturn nvkmsDisplayGetHeadForFramebuffer(NVRMOpenAdapter *adapter, const void *ioFramebuffer, uint32_t *outHeadIndex);
 IOReturn nvkmsDisplayGetHeadInfo(NVRMOpenAdapter *adapter, uint32_t headIndex, NVRMDisplayHeadInfo *outInfo);
+NvKmsKapiMemory *nvkmsAllocateBlackScanout(NVRMOpenAdapter *adapter, NvKmsKapiDevice *dev, uint64_t size);
 NvKmsKapiMemory *nvkmsImportConsole(NVRMOpenAdapter *adapter, NvKmsKapiDevice *dev, uint64_t size);
 IOReturn nvkmsDisplaySurfaceCreate(NVRMOpenAdapter *adapter,
                                    const NVRMDisplaySurfaceDesc *desc,

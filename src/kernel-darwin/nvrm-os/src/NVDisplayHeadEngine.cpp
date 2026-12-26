@@ -37,6 +37,23 @@ struct NVFramebufferMapping {
     NVRMMemoryHandle *offline;
 };
 
+#ifdef DEBUG
+uint32_t NVRMOpenRegistry::retiredScanoutsLocked(NVRMOpenAdapter *adapter) {
+    NVScopedLock guard(getKernelMapLock());
+    uint32_t retired = 0;
+    for (auto *entry = adapter->scanoutBackings; entry; entry = entry->next) {
+        if (entry->offline)
+            continue;
+        bool active = false;
+        for (const auto &head : adapter->heads)
+            active |= head.committed().scanout.range == entry->range;
+        if (!active)
+            ++retired;
+    }
+    return retired;
+}
+#endif
+
 static NVFramebufferMapping *createFramebufferMapping(NVRMOpenAdapter *adapter,
                                                       uint64_t base,
                                                       uint64_t bytes,
@@ -240,11 +257,11 @@ static __attribute__((noinline)) IOReturn allocAndMapScanoutSurface(NVRMOpenAdap
     if ((pitch >> 6) > 8191U) {
         return kIOReturnUnsupported;
     }
-    // Reserve both orientations without extending the firmware mapping.
-    const uint64_t physicalBytes =
-        boot ? static_cast<uint64_t>(pitch) * height : scanoutCapacity(width, height, bytesPerPixel);
-    const uint64_t logicalBytes = apertureBytes(mode, depth);
-    const uint64_t surfSize = physicalBytes > logicalBytes ? physicalBytes : logicalBytes;
+    const auto logical = apertureBytes(mode, depth);
+    const uint64_t surfSize =
+        boot ? static_cast<uint64_t>(pitch) * height : scanoutCapacity(width, height, bytesPerPixel, logical);
+    if (logical > surfSize)
+        return kIOReturnBadArgument;
     NvKmsKapiMemory *newMem = nullptr;
     NvKmsKapiSurface *newSurf = nullptr;
     void *cpu = nullptr;
@@ -287,21 +304,19 @@ static __attribute__((noinline)) IOReturn allocAndMapScanoutSurface(NVRMOpenAdap
 }
 
 void NVDisplayHeadController::prepareOfflineRange() {
-    constexpr uint64_t bytes = 65536ULL;
+    using NVRMOpenRegistry::kOfflineRangeBytes;
     constexpr uint32_t flags = NVRM_MEM_FLAG_VIDMEM | NVRM_MEM_FLAG_CPU_VISIBLE | NVRM_MEM_FLAG_CONTIGUOUS;
     NVRMMemoryDesc desc {};
     NVRMMemoryHandle *mem = nullptr;
-    if (NVRMOpenRegistry::rmMemoryAlloc(_adapter, bytes, flags, &mem, &desc) != kIOReturnSuccess || !mem) {
+    if (NVRMOpenRegistry::rmMemoryAlloc(_adapter, kOfflineRangeBytes, flags, &mem, &desc) != kIOReturnSuccess || !mem) {
         return;
     }
     uint64_t base = 0, length = 0;
-    if (desc.sizeBytes >= bytes &&
+    if (desc.sizeBytes >= kOfflineRangeBytes &&
         NVRMOpenRegistry::lookupKernelMappingPhys(desc.kernelCpuAddr, &base, &length, true) &&
         base == desc.bar1BusAddr &&
-        scanoutRangeFits(_adapter->info.bar1PhysAddr, _adapter->info.bar1Length, base, length, bytes)) {
-        memset(desc.kernelCpuAddr, 0, bytes);
-        __asm__ volatile("sfence" ::: "memory");
-        if (auto *entry = createFramebufferMapping(_adapter, base, bytes, nullptr, nullptr, mem)) {
+        scanoutRangeFits(_adapter->info.bar1PhysAddr, _adapter->info.bar1Length, base, length, kOfflineRangeBytes)) {
+        if (auto *entry = createFramebufferMapping(_adapter, base, kOfflineRangeBytes, nullptr, nullptr, mem)) {
             _offlineRange = entry->range;
             return;
         }
