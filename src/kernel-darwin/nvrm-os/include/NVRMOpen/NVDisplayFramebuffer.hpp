@@ -318,12 +318,15 @@ private:
 class NVDisplayHeadController {
 public:
     static constexpr uint32_t kMaxGammaEntries = 1025U;
-    bool init(NVRMOpenAdapter *adapter, uint32_t headIndex);
+    bool init(NVRMOpenAdapter *adapter, uint32_t headIndex, IOLock *fbLock);
     void destroy();
     void probeBootConsole();
-    bool ownsBootConsole() const { return _headIndex == 0 && _adapter && _adapter->ownsBootConsole; }
-    bool hasBootRange() const { return _bootRange != nullptr; }
+    bool ownsBootConsole() const { return _headIndex == 0 && _adapter && _adapter->bootConsole.owned(); }
+    bool hasBootRange() const { return _boot != nullptr; }
     bool usesFirmware() const { return current() && !current()->hasKapiMode; }
+    bool online(bool connected) const {
+        return usesFirmware() ? _boot && !__atomic_load_n(&_adapter->consoleDisabled, __ATOMIC_ACQUIRE) : connected;
+    }
     void prepareOfflineRange();
     void detachRanges(IODeviceMemory *&boot, IODeviceMemory *&offline);
     void onSinkReset();
@@ -364,9 +367,12 @@ public:
     IOReturn replay(NVDisplaySink sink, NVHeadTeardownHandles &td);
     bool disable(NVHeadTeardownHandles &td, bool blank = false);
     void releaseTeardown(const NVHeadTeardownHandles &td);
-    bool hasActiveScanout(NvKmsKapiDisplay display) const;
-    IODeviceMemory *copyActiveScanout(NvKmsKapiDisplay display) const;
-    IODeviceMemory *copyVRAMRange(NvKmsKapiDisplay display) const;
+    uint32_t wsaaState() const { return _wsaaState; }
+    bool wsaaAccelerated() const { return (_wsaaState & kIOWSAA_StateMask) == kIOWSAA_Accelerated; }
+    IOReturn setWsaaState(NvKmsKapiDisplay display, uint32_t state);
+    bool hasActiveScanout(NvKmsKapiDisplay display, bool requireAperture) const;
+    IODeviceMemory *copyActiveAperture(NvKmsKapiDisplay display) const;
+    IODeviceMemory *copyVRAMRange(NvKmsKapiDisplay display);
     bool hasAcceleratorBacking(NvKmsKapiDisplay display) const;
     void applyScanoutPitch(NvKmsKapiDisplay display,
                            const NVDisplayModeEntry &mode,
@@ -389,12 +395,13 @@ private:
                               const NVDisplayModeEntry &entry,
                               IOIndex depth,
                               HeadChange change,
-                              bool keepAperture,
+                              bool reuseStorage,
                               bool linkChanged) const;
     IOReturn applyHeadUpdate(NvKmsKapiDevice *dev,
                              const NVDisplayModeEntry &entry,
                              Transition transition,
-                             bool limited);
+                             bool limited,
+                             bool replayingPreservedScanout);
     IOReturn reconcile(NVDisplaySink sink,
                        const NVDisplayModeEntry &entry,
                        IOIndex depth,
@@ -404,13 +411,16 @@ private:
     IOReturn commitOlutUpdate();
     void refreshLinkColor(NvKmsKapiDisplay display);
     bool uploadCachedOlut(decltype(NvKmsKapiHeadModeSetConfig::olut) &lut);
-    IODeviceMemory *activeScanoutLocked(NvKmsKapiDisplay display) const;
+    IOReturn attachAperture(NvKmsKapiDevice *dev, NVScopedLock &guard);
+    IOReturn ensureAperture(NvKmsKapiDisplay display, NvKmsKapiDevice *dev, NVScopedLock &guard);
+    bool activeScanoutLocked(NvKmsKapiDisplay display, IODeviceMemory *&range) const;
     uint32_t bootConsolePitch(uint32_t width, uint32_t height) const;
     NVRMOpenAdapter *_adapter = nullptr;
     uint32_t _headIndex = 0;
     // Replay the selected timing by value even if a later catalog reuses its ID.
     NVDetailedModeEntry _selected {{NVDisplayModeCatalog::kOfflineModeId}, {}};
     bool _detailed = false;
+    uint32_t _wsaaState = kIOWSAA_Unaccelerated;
     IOIndex _depth = 0;
     bool _dpmsOff = false;
     HdrState _hdr {};
@@ -423,11 +433,9 @@ private:
     };
     GammaTable *_gammaCache = nullptr;
     uint32_t _gammaSlot = 0;
-    IODeviceMemory *_bootRange = nullptr;
+    IOLock *_fbLock = nullptr;
+    NVFramebufferMapping *_boot = nullptr;
     IODeviceMemory *_offlineRange = nullptr;
-    uint16_t _bootWidth = 0;
-    uint16_t _bootHeight = 0;
-    uint32_t _bootPitch = 0;
     NVDisplayOutput _output {};
     bool _limitedRange = false;
     uint32_t _colorBpc = 8U;
@@ -446,9 +454,10 @@ private:
     IOLock *_fbLock = nullptr;
     bool _stopping = false;
     bool _pmRegistered = false;
+    bool _bootConsolePublished = false;
     enum : unsigned long { Sleep, Doze, On };
     unsigned long _powerState = On;
-    uint32_t _wsaaState = 0U;
+
     NVDisplayTopologyController _topology;
     NVDisplayModeCatalog _catalog;
     NVDisplayHeadController _head;
@@ -466,7 +475,7 @@ private:
     void stopControllers();
     IOReturn replayHead();
     bool finishTransition(const NVHeadTeardownHandles &td);
-    template <typename Apply> IOReturn transition(Apply apply) {
+    template <typename Apply> IOReturn transition(NVScopedLock &refresh, Apply apply) {
         NVHeadTeardownHandles td {};
         NVScopedLock guard(_fbLock);
         if (_stopping) {
@@ -475,6 +484,7 @@ private:
         const auto rc = apply(td);
         const bool restore = rc == kIOReturnSuccess && finishTransition(td);
         guard.unlock();
+        refresh.unlock();
         _head.releaseTeardown(td);
         if (restore) {
             _panel.restore();
@@ -482,6 +492,12 @@ private:
         return rc;
     }
 
+    uint32_t _pendingHandback = kIOWSAA_DriverOpen;
+    IODeviceMemory *_bindingHandback = nullptr;
+    void retireFirmwareConsole();
+    void retireApertureMap(IOMemoryMap *map);
+    bool boundToAperture(IODeviceMemory *range) const;
+    IOReturn bindHandback(bool willChangeSent);
     IOReturn changePower(bool off);
     IOReturn setSystemPowerState(unsigned long state);
 
@@ -497,7 +513,7 @@ public:
     static void syncPeerVblanks(NVRMOpenAdapter *adapter, uint32_t changedHead);
     void clearTopologyAssignment();
     void suspendDisplay();
-    void handleSystemWake();
+    IOReturn handleSystemWake();
 
     bool isDisplayConnected() const;
     uint32_t cursorDimension() const { return _head.cursorDimension(); }
@@ -513,8 +529,10 @@ public:
     virtual unsigned long powerStateForDomainState(IOPMPowerFlags capabilities) APPLE_KEXT_OVERRIDE;
 
     virtual IOReturn enableController() APPLE_KEXT_OVERRIDE;
+    virtual void close() APPLE_KEXT_OVERRIDE;
     virtual bool isConsoleDevice() APPLE_KEXT_OVERRIDE;
     virtual IODeviceMemory *getApertureRange(IOPixelAperture aperture) APPLE_KEXT_OVERRIDE;
+    virtual IOReturn setupForCurrentConfig() APPLE_KEXT_OVERRIDE;
     virtual IODeviceMemory *getVRAMRange() APPLE_KEXT_OVERRIDE;
     virtual const char *getPixelFormats() APPLE_KEXT_OVERRIDE;
     virtual IOItemCount getDisplayModeCount() APPLE_KEXT_OVERRIDE;

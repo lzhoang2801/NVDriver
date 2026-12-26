@@ -5,6 +5,8 @@
 // Copyright © 2026 lzhoang2801. All rights reserved.
 //
 
+#include <IOKit/IOPlatformExpert.h>
+#include <pexpert/pexpert.h>
 #include <IOKit/graphics/IOGraphicsInterfaceTypes.h>
 #include <IOKit/graphics/IODisplay.h>
 #include <IOKit/ndrvsupport/IOMacOSVideo.h>
@@ -142,13 +144,12 @@ NVDisplayOutput::Choice NVDisplayOutput::choose(NvKmsKapiDevice *dev,
 
 IOReturn NVDADisplayFramebuffer::changePower(bool off) {
     if (!off) {
-        return replayHead();
+        const auto rc = replayHead();
+        // A rejected preserved scanout can be retried with fresh storage.
+        return rc == kIOReturnIOError ? replayHead() : rc;
     }
     auto refresh = _topology.serializeRefresh();
-    return transition([&](NVHeadTeardownHandles &td) {
-        refresh.unlock();
-        return _head.applyDpms(sink(), true, td);
-    });
+    return transition(refresh, [&](NVHeadTeardownHandles &td) { return _head.applyDpms(sink(), true, td); });
 }
 
 IOReturn NVDADisplayFramebuffer::setSystemPowerState(unsigned long state) {
@@ -160,7 +161,12 @@ IOReturn NVDADisplayFramebuffer::setSystemPowerState(unsigned long state) {
         NVScopedLock guard(_fbLock);
         previous = _powerState;
         if (previous == state) {
-            return kIOReturnSuccess;
+            NVScopedLock flip(_adapter->displayFlipLock);
+            if (state != On || !_adapter->heads[_headIndex].replayFailed)
+                return kIOReturnSuccess;
+            flip.unlock();
+            guard.unlock();
+            return changePower(false);
         }
     }
 
@@ -209,9 +215,9 @@ IOReturn NVDADisplayFramebuffer::getAttribute(IOSelect attribute, uintptr_t *val
     case kIOVRAMSaveAttribute:
     case kIOFBDisplayState: {
         NVScopedLock fbGuard(_fbLock);
-        const bool active = _head.hasActiveScanout(_topology.displayHandle());
+        const bool active = _head.hasActiveScanout(_topology.displayHandle(), attribute == kIOVRAMSaveAttribute);
         *value = attribute == kIOVRAMSaveAttribute
-                     ? active
+                     ? active && (!_bindingHandback || boundToAperture(_bindingHandback))
                      : (active && !_head.dpmsOff() ? kIOFBDisplayState_AlreadyActive : 0U);
         return kIOReturnSuccess;
     }
@@ -221,7 +227,7 @@ IOReturn NVDADisplayFramebuffer::getAttribute(IOSelect attribute, uintptr_t *val
     }
     case kIOWindowServerActiveAttribute: {
         NVScopedLock fbGuard(_fbLock);
-        *value = _wsaaState;
+        *value = _head.wsaaState();
         return kIOReturnSuccess;
     }
     case kIOPowerStateAttribute:
@@ -235,22 +241,180 @@ IOReturn NVDADisplayFramebuffer::getAttribute(IOSelect attribute, uintptr_t *val
     }
 }
 
+IOReturn NVDADisplayFramebuffer::setupForCurrentConfig() {
+    // Close ignores a failed WSAA dispatch. A subsequent gated setup can finish the same handback.
+    if (_pendingHandback != kIOWSAA_DriverOpen)
+        return bindHandback(true);
+    auto *previous = fVramMap;
+    if (previous)
+        previous->retain();
+    const auto rc = super::setupForCurrentConfig();
+    retireApertureMap(previous);
+    return rc;
+}
+
+void NVDADisplayFramebuffer::retireApertureMap(IOMemoryMap *map) {
+    // findConsole publishes a virtual address without retaining its map and can keep it across a rejected setup.
+    PE_Video video {};
+    const bool known = getPlatform()->getConsoleInfo(&video) == kIOReturnSuccess;
+    IOMemoryMap *displaced = nullptr;
+    {
+        NVScopedLock guard(NVRMOpenRegistry::getKernelMapLock());
+        auto *&held = _adapter->platformConsoleMap;
+        if (known && held && held->getVirtualAddress() != video.v_baseAddr) {
+            displaced = held;
+            held = nullptr;
+        }
+        if (!held && map && (!known || map->getVirtualAddress() == video.v_baseAddr)) {
+            held = map;
+            map = nullptr;
+        }
+    }
+    OSSafeReleaseNULL(displaced);
+    OSSafeReleaseNULL(map);
+}
+
+bool NVDADisplayFramebuffer::boundToAperture(IODeviceMemory *range) const {
+    return fVramMap &&
+           fVramMap->getMemoryDescriptor() == range &&
+           fVramMap->getLength() >= range->getLength() &&
+           fFrameBuffer &&
+           reinterpret_cast<uintptr_t>(fFrameBuffer) == fVramMap->getVirtualAddress() &&
+           !fVramMapOffset &&
+           userAccessRanges &&
+           userAccessRanges->getObject(kIOFBSystemAperture) == range;
+}
+
+IOReturn NVDADisplayFramebuffer::bindHandback(bool willChangeSent) {
+    auto refresh = _topology.serializeRefresh();
+    NVScopedLock guard(_fbLock);
+    const auto display = _topology.displayHandle();
+    const auto state = _pendingHandback;
+    const bool active = !_stopping && _head.hasActiveScanout(display, false);
+    auto *range = active ? _head.copyVRAMRange(display) : nullptr;
+    IOReturn rc = _stopping ? kIOReturnNotReady : kIOReturnSuccess;
+    if (active && !range)
+        rc = kIOReturnNoResources;
+    IOMemoryMap *retiring = nullptr;
+    if (willChangeSent || (range && !boundToAperture(range))) {
+        guard.unlock();
+        // Pin a validated WC map before letting doSetup release its previous binding.
+        auto *map = range ? range->map(kIOMapWriteCombineCache) : nullptr;
+        const bool valid = map &&
+                           map->getMemoryDescriptor() == range &&
+                           map->getVirtualAddress() &&
+                           map->getLength() >= range->getLength() &&
+                           userAccessRanges;
+        // Keep the prior publication alive until the new binding survives Darwin setup.
+        auto *oldRange = userAccessRanges ? userAccessRanges->getObject(kIOFBSystemAperture) : nullptr;
+        auto *oldMap = fVramMap;
+        const auto oldBase = fFrameBuffer;
+        const auto oldOffset = fVramMapOffset;
+        if (oldRange)
+            oldRange->retain();
+        if (oldMap)
+            oldMap->retain();
+        guard.lock();
+        _bindingHandback = valid ? range : nullptr;
+        guard.unlock();
+        refresh.unlock();
+        if (valid || willChangeSent) {
+            if (!willChangeSent)
+                deliverFramebufferNotification(kIOFBNotifyDisplayModeWillChange);
+            const auto setup = super::setupForCurrentConfig();
+            if (setup != kIOReturnSuccess)
+                rc = setup;
+        }
+        OSSafeReleaseNULL(map);
+        refresh.lock();
+        guard.lock();
+        _bindingHandback = nullptr;
+        if (active && (!valid || !boundToAperture(range)))
+            rc = kIOReturnNoResources;
+        if (_stopping || display != _topology.displayHandle() || state != _pendingHandback)
+            rc = kIOReturnNotReady;
+        if (rc == kIOReturnSuccess && range) {
+            auto *current = _head.copyActiveAperture(display);
+            if (current != range)
+                rc = kIOReturnNotReady;
+            OSSafeReleaseNULL(current);
+        }
+        // A deferred setup selects the console after the server close has already skipped screen acquisition.
+        if (rc == kIOReturnSuccess && willChangeSent && range && !_head.current()->compositorBacked()) {
+            const auto base = reinterpret_cast<uintptr_t>(fFrameBuffer);
+            guard.unlock();
+            if (getPowerState()) {
+                static constexpr uint32_t kMaxConsoleDepth = 32U;
+                PE_Video video {};
+                auto *platform = getPlatform();
+                rc = platform->getConsoleInfo(&video);
+                if (rc == kIOReturnSuccess &&
+                    video.v_baseAddr == base &&
+                    video.v_depth &&
+                    video.v_depth <= kMaxConsoleDepth)
+                    rc = platform->setConsoleInfo(nullptr, kPEAcquireScreen);
+            }
+            guard.lock();
+        }
+        if (rc != kIOReturnSuccess && !_stopping && (valid || willChangeSent)) {
+            retiring = fVramMap;
+            fVramMap = oldMap;
+            fFrameBuffer = oldBase;
+            fVramMapOffset = oldOffset;
+            if (userAccessRanges) {
+                userAccessRanges->removeObject(kIOFBSystemAperture);
+                if (oldRange)
+                    userAccessRanges->setObject(kIOFBSystemAperture, oldRange);
+            }
+        } else {
+            retiring = oldMap;
+        }
+        OSSafeReleaseNULL(oldRange);
+    }
+    if (rc == kIOReturnSuccess) {
+        rc = _head.setWsaaState(display, state);
+        if (rc == kIOReturnSuccess)
+            _pendingHandback = kIOWSAA_DriverOpen;
+    }
+    OSSafeReleaseNULL(range);
+    guard.unlock();
+    refresh.unlock();
+    retireApertureMap(retiring);
+    return rc;
+}
+
 IOReturn NVDADisplayFramebuffer::setAttribute(IOSelect attribute, uintptr_t value) {
     switch (attribute) {
     case kIOWindowServerActiveAttribute: {
-        NVScopedLock fbGuard(_fbLock);
-        _wsaaState = static_cast<uint32_t>(value);
-        return kIOReturnSuccess;
+        if ((value & kIOWSAA_StateMask) == kIOWSAA_Unaccelerated) {
+            _pendingHandback = static_cast<uint32_t>(value);
+            auto rc = bindHandback(false);
+            if (rc == kIOReturnNoResources)
+                rc = bindHandback(false);
+            if (rc != kIOReturnSuccess)
+                NVRM_LOG("Failed to bind the CPU framebuffer on server close (0x%x)", rc);
+            return rc;
+        }
+        auto refresh = _topology.serializeRefresh();
+        NVScopedLock guard(_fbLock);
+        if (_stopping)
+            return kIOReturnNotReady;
+        const auto rc = _head.setWsaaState(_topology.displayHandle(), static_cast<uint32_t>(value));
+        if (rc == kIOReturnSuccess)
+            _pendingHandback = kIOWSAA_DriverOpen;
+        return rc;
     }
 
     case kIOFBVariableRefreshRate: {
         NVScopedLock guard(_fbLock);
         return _stopping ? kIOReturnNotReady : _head.setVrrRequested(value != 0);
     }
-    case kIOFBHDRMetaDataAttribute:
-        return transition([&](NVHeadTeardownHandles &td) {
+    case kIOFBHDRMetaDataAttribute: {
+        auto refresh = _topology.serializeRefresh();
+        return transition(refresh, [&](NVHeadTeardownHandles &td) {
             return _head.applyHdr(sink(), reinterpret_cast<const IOFBHDRMetaData *>(value), td);
         });
+    }
     case kIOPowerAttribute:
         return setSystemPowerState(value);
     case kIOSystemPowerAttribute:
@@ -277,8 +441,8 @@ bool NVDADisplayFramebuffer::hasExternalDisplay(NVRMOpenAdapter *adapter) {
 bool NVDADisplayFramebuffer::connectionEnabled() {
     {
         NVScopedLock guard(_fbLock);
-        if (!_topology.connected() || !_panel.internal())
-            return _topology.connected() || _head.usesFirmware();
+        if (_head.usesFirmware() || !_topology.connected() || !_panel.internal())
+            return _head.online(_topology.connected());
     }
     // IOGraphics supplies the effective lid state after applying desktop-mode policy.
     uintptr_t closed = 0;
@@ -380,6 +544,7 @@ IOReturn NVDADisplayFramebuffer::setAttributeForConnection(IOIndex connectIndex,
     case kConnectionColorMode:
     case kConnectionColorDepthsSupported:
     case kConnectionControllerColorDepth: {
+        auto refresh = _topology.serializeRefresh();
         NVScopedLock guard(_fbLock);
         return _head.requestColor(attribute, value);
     }

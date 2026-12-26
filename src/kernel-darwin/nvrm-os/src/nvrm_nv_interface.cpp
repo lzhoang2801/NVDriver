@@ -390,34 +390,20 @@ void NV_API_CALL nv_get_screen_info(nv_state_t *nv,
                                     NvU32 *pFbPitch,
                                     NvU64 *pFbSize) {
     const auto *adapter = (nv != nullptr) ? static_cast<const NVRMOpenAdapter *>(nv->os_state) : nullptr;
-    PE_Video consoleInfo {};
-    if (adapter != nullptr && NVRMOpenRegistry::adapterOwnsBootConsole(adapter, &consoleInfo)) {
-        if (pPhysicalAddress)
-            *pPhysicalAddress = static_cast<NvU64>(consoleInfo.v_baseAddr);
-        if (pFbWidth)
-            *pFbWidth = static_cast<NvU32>(consoleInfo.v_width);
-        if (pFbHeight)
-            *pFbHeight = static_cast<NvU32>(consoleInfo.v_height);
-        if (pFbDepth)
-            *pFbDepth = static_cast<NvU32>(consoleInfo.v_depth);
-        if (pFbPitch)
-            *pFbPitch = static_cast<NvU32>(consoleInfo.v_rowBytes);
-        if (pFbSize)
-            *pFbSize = static_cast<NvU64>(consoleInfo.v_height) * static_cast<NvU64>(consoleInfo.v_rowBytes);
-        return;
-    }
+    const auto *console = adapter && adapter->bootConsole.owned() ? &adapter->bootConsole : nullptr;
+    // RM preserves BAR1 only when the physical base is exactly the start of the aperture.
     if (pPhysicalAddress)
-        *pPhysicalAddress = 0;
+        *pPhysicalAddress = console ? console->video.v_baseAddr : 0;
     if (pFbWidth)
-        *pFbWidth = 0;
+        *pFbWidth = console ? static_cast<NvU32>(console->video.v_width) : 0;
     if (pFbHeight)
-        *pFbHeight = 0;
+        *pFbHeight = console ? static_cast<NvU32>(console->video.v_height) : 0;
     if (pFbDepth)
-        *pFbDepth = 0;
+        *pFbDepth = console ? static_cast<NvU32>(console->video.v_depth) : 0;
     if (pFbPitch)
-        *pFbPitch = 0;
+        *pFbPitch = console ? static_cast<NvU32>(console->video.v_rowBytes) : 0;
     if (pFbSize)
-        *pFbSize = 0;
+        *pFbSize = console ? console->bytes : 0;
 }
 
 NV_STATUS NV_API_CALL nv_log_error(nv_state_t *nv, NvU32 error_number, const char *format, va_list ap) {

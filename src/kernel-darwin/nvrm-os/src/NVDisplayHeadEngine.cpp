@@ -6,7 +6,6 @@
 //
 
 #include <string.h>
-#include <kern/thread.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/graphics/IOGraphicsInterfaceTypes.h>
@@ -16,6 +15,7 @@
 
 extern "C" {
 #include <os-interface.h>
+#include <class/clc57e.h>
 }
 
 static __attribute__((noinline)) void initHeadLayerCscDefaults(struct NvKmsKapiHeadRequestedConfig &hc,
@@ -30,21 +30,50 @@ static __attribute__((noinline)) void initHeadLayerCscDefaults(struct NvKmsKapiH
     }
 }
 
-struct NVScanoutBacking {
-    NVScanoutBacking *next;
+void NVHeadTeardownHandles::Scanout::release(NVRMOpenAdapter *adapter, NvKmsKapiDevice *device) const {
+    const auto &kapi = adapter->nvkmsKapiTable;
+    for (auto *surface : views) {
+        if (surface)
+            kapi.destroySurface(device, surface);
+    }
+    if (memory)
+        kapi.freeMemory(device, memory);
+    if (aperture.range)
+        aperture.range->release();
+}
+
+struct NVFramebufferMapping {
+    NVFramebufferMapping *next;
     IODeviceMemory *range;
     struct NvKmsKapiMemory *memory;
     void *cpu;
     NVRMMemoryHandle *offline;
 };
 
-static IODeviceMemory *makeScanoutRange(NVRMOpenAdapter *adapter,
-                                        uint64_t base,
-                                        uint64_t bytes,
-                                        struct NvKmsKapiMemory *mem,
-                                        void *cpu,
-                                        NVRMMemoryHandle *offline) {
-    auto *entry = static_cast<NVScanoutBacking *>(IOMallocZero(sizeof(NVScanoutBacking)));
+#ifdef DEBUG
+uint32_t NVRMOpenRegistry::retiredScanoutsLocked(NVRMOpenAdapter *adapter) {
+    NVScopedLock guard(getKernelMapLock());
+    uint32_t retired = 0;
+    for (auto *entry = adapter->scanoutBackings; entry; entry = entry->next) {
+        if (entry->offline)
+            continue;
+        bool active = false;
+        for (const auto &head : adapter->heads)
+            active |= head.committed().scanout.aperture.range == entry->range;
+        if (!active)
+            ++retired;
+    }
+    return retired;
+}
+#endif
+
+static NVFramebufferMapping *createFramebufferMapping(NVRMOpenAdapter *adapter,
+                                                      uint64_t base,
+                                                      uint64_t bytes,
+                                                      struct NvKmsKapiMemory *mem,
+                                                      void *cpu,
+                                                      NVRMMemoryHandle *offline) {
+    auto *entry = static_cast<NVFramebufferMapping *>(IOMallocZero(sizeof(NVFramebufferMapping)));
     if (!entry) {
         return nullptr;
     }
@@ -61,17 +90,30 @@ static IODeviceMemory *makeScanoutRange(NVRMOpenAdapter *adapter,
     NVScopedLock guard(NVRMOpenRegistry::getKernelMapLock());
     entry->next = adapter->scanoutBackings;
     adapter->scanoutBackings = entry;
-    return range;
+    return entry;
 }
 
-void NVRMOpenRegistry::drainScanoutBackings(NVRMOpenAdapter *adapter, struct NvKmsKapiDevice *dev, bool stopped) {
-    NVScanoutBacking *drop = nullptr;
+static void freeScanoutBacking(NVRMOpenAdapter *adapter, NvKmsKapiDevice *dev, NVFramebufferMapping *entry) {
+    entry->range->release();
+    if (entry->offline) {
+        NVRMOpenRegistry::rmMemoryRelease(adapter, entry->offline);
+    } else {
+        const auto &kapi = adapter->nvkmsKapiTable;
+        kapi.unmapMemory(dev, entry->memory, NVKMS_KAPI_MAPPING_TYPE_KERNEL, entry->cpu);
+        kapi.freeMemory(dev, entry->memory);
+    }
+    IOFree(entry, sizeof(*entry));
+}
+
+bool NVRMOpenRegistry::drainScanoutBackings(NVRMOpenAdapter *adapter, struct NvKmsKapiDevice *dev) {
+    NVFramebufferMapping *drop = nullptr;
+    bool drained;
     {
         NVScopedLock guard(getKernelMapLock());
         for (auto **link = &adapter->scanoutBackings; *link;) {
             auto *entry = *link;
             // The list owns a reference. A published head, an in-flight caller or any map owns another.
-            if ((!entry->offline && !dev) || (!stopped && entry->range->getRetainCount() != 1)) {
+            if ((!entry->offline && !dev) || entry->range->getRetainCount() != 1) {
                 link = &entry->next;
                 continue;
             }
@@ -79,42 +121,33 @@ void NVRMOpenRegistry::drainScanoutBackings(NVRMOpenAdapter *adapter, struct NvK
             entry->next = drop;
             drop = entry;
         }
+        drained = !adapter->scanoutBackings;
     }
     while (drop) {
         auto *next = drop->next;
-        if (stopped && drop->range->getRetainCount() != 1) {
-            // IOFramebuffer has stopped and dropped its own kernel map. Revoke surviving client mappings.
-            drop->range->redirect(kernel_task, true);
-        }
-        drop->range->release();
-        if (drop->offline) {
-            rmMemoryRelease(adapter, drop->offline);
-        } else {
-            const auto &kapi = adapter->nvkmsKapiTable;
-            kapi.unmapMemory(dev, drop->memory, NVKMS_KAPI_MAPPING_TYPE_KERNEL, drop->cpu);
-            kapi.freeMemory(dev, drop->memory);
-        }
-        IOFree(drop, sizeof(*drop));
+        freeScanoutBacking(adapter, dev, drop);
         drop = next;
     }
+    return drained;
 }
 
 static bool depthSwitchClearSize(const NVRMHeadDisplayState::Committed &old, IOIndex depth, size_t &size) {
-    if (old.apertureDepth == depth) {
+    if (old.backingDepth == depth) {
         return true;
     }
     const uint64_t bytes = static_cast<uint64_t>(old.scanoutPitch) * old.activeScanoutHeight;
-    if (old.apertureDepth > 1 ||
+    if (old.backingDepth > 1 ||
         depth > 1 ||
-        !old.scanout.cpu ||
-        !old.scanout.range ||
         !old.activeScanoutWidth ||
         !bytes ||
         old.activeScanoutWidth > old.scanoutPitch / sizeof(uint32_t) ||
-        bytes > old.scanout.range->getLength()) {
+        bytes > old.scanout.capacityBytes ||
+        (old.scanout.aperture.range &&
+         (!old.scanout.aperture.cpu || old.scanout.capacityBytes > old.scanout.aperture.range->getLength()))) {
         return false;
     }
-    size = static_cast<size_t>(bytes);
+    // A HiDPI CPU frame can extend beyond the physical scanout.
+    size = old.scanout.aperture.range ? static_cast<size_t>(old.scanout.capacityBytes) : 0;
     return true;
 }
 
@@ -129,20 +162,24 @@ static bool scanoutRangeFits(uint64_t bar, uint64_t capacity, uint64_t base, uin
            bytes - 1ULL <= UINT64_MAX - base;
 }
 
+static constexpr uint32_t kPitchUnitBytes = 64U;
+static constexpr uint32_t kMaxScanoutPitch = DRF_MASK(NVC57E_SET_PLANAR_STORAGE_PITCH) * kPitchUnitBytes;
+
 uint32_t NVDisplayHeadController::bootConsolePitch(uint32_t width, uint32_t height) const {
     const auto *info = _adapter->nvkmsResInfo;
-    if (!_bootRange ||
-        !info ||
-        _bootWidth != width ||
-        _bootHeight != height ||
-        (_bootPitch & 255U) ||
-        (_bootPitch >> 6) > 8191U ||
+    const auto &video = _adapter->bootConsole.video;
+    const auto pitch = static_cast<uint32_t>(video.v_rowBytes);
+    if (!info ||
+        video.v_width != width ||
+        video.v_height != height ||
+        pitch != alignPitch256(pitch, 1U) ||
+        pitch > kMaxScanoutPitch ||
         info->vtFbBaseAddress != _adapter->info.bar1PhysAddr ||
-        info->vtFbBaseAddress != _bootRange->getPhysicalSegment(0, nullptr) ||
-        info->vtFbSize != _bootRange->getLength()) {
+        info->vtFbBaseAddress != video.v_baseAddr ||
+        info->vtFbSize != _boot->range->getLength()) {
         return 0;
     }
-    return _bootPitch;
+    return pitch;
 }
 
 static NvKmsSurfaceMemoryFormat scanoutFormat(IOIndex depth) {
@@ -170,143 +207,345 @@ static NvKmsKapiSurface *createPitchView(const NvKmsKapiFunctionsTable &kapi,
     return kapi.createSurface(dev, &surfParams);
 }
 
-static __attribute__((noinline)) IOReturn allocMappedPitchSurface(NVRMOpenAdapter *adapter,
-                                                                  NvKmsKapiDevice *dev,
-                                                                  NvKmsSurfaceMemoryFormat format,
-                                                                  uint32_t width,
-                                                                  uint32_t height,
-                                                                  uint32_t pitch,
-                                                                  uint64_t surfSize,
-                                                                  bool boot,
-                                                                  NvKmsKapiMemory *&mem,
-                                                                  NvKmsKapiSurface *&surf,
-                                                                  void *&mapping) {
-    const auto &kapi = adapter->nvkmsKapiTable;
-    if (surfSize < static_cast<uint64_t>(pitch) * height) {
-        return kIOReturnBadArgument;
-    }
+static NvKmsKapiMemory *allocatePitchMemory(NVRMOpenAdapter *adapter, NvKmsKapiDevice *dev, uint64_t bytes) {
     NvU8 compressible = 0;
-    struct NvKmsKapiAllocateMemoryParams memParams {};
-    memParams.layout = NvKmsSurfaceMemoryLayoutPitch;
-    memParams.type = NVKMS_KAPI_ALLOCATION_TYPE_SCANOUT;
-    memParams.size = (surfSize + 4095ULL) & ~4095ULL;
-    memParams.useVideoMemory = NV_TRUE;
-    memParams.compressible = &compressible;
+    NvKmsKapiAllocateMemoryParams params {};
+    params.layout = NvKmsSurfaceMemoryLayoutPitch;
+    params.type = NVKMS_KAPI_ALLOCATION_TYPE_SCANOUT;
+    params.size = round_page(bytes);
+    params.useVideoMemory = NV_TRUE;
+    params.compressible = &compressible;
+    return adapter->nvkmsKapiTable.allocateMemory(dev, &params);
+}
 
-    struct NvKmsKapiMemory *newMem =
-        boot ? NVRMOpenRegistry::nvkmsImportConsole(adapter, dev, surfSize) : kapi.allocateMemory(dev, &memParams);
-    if (newMem == nullptr) {
+struct MappedPitchView {
+    NvKmsKapiMemory *memory;
+    NvKmsKapiSurface *surface;
+    void *cpu;
+
+    bool allocate(NVRMOpenAdapter *adapter,
+                  NvKmsKapiDevice *dev,
+                  NvKmsSurfaceMemoryFormat format,
+                  uint32_t width,
+                  uint32_t height,
+                  uint32_t pitch) {
+        const auto &kapi = adapter->nvkmsKapiTable;
+        memory = allocatePitchMemory(adapter, dev, static_cast<uint64_t>(pitch) * height);
+        if (!memory)
+            return false;
+        surface = createPitchView(kapi, dev, memory, format, width, height, pitch);
+        if (!surface)
+            return false;
+        NVScopedLock aperture(adapter->bar1MapLock);
+        return kapi.mapMemory(dev, memory, NVKMS_KAPI_MAPPING_TYPE_KERNEL, &cpu) && cpu;
+    }
+
+    void release(const NvKmsKapiFunctionsTable &kapi, NvKmsKapiDevice *dev) const {
+        if (surface)
+            kapi.destroySurface(dev, surface);
+        if (cpu)
+            kapi.unmapMemory(dev, memory, NVKMS_KAPI_MAPPING_TYPE_KERNEL, cpu);
+        if (memory)
+            kapi.freeMemory(dev, memory);
+    }
+};
+
+static uint32_t cursorWidth(const NvKmsKapiDeviceResourcesInfo &info) {
+    const uint32_t width = info.caps.maxCursorSizeInPixels;
+    static constexpr uint32_t kMinCursorWidth = 64U;
+    if (width < kMinCursorWidth || (width & (width - 1U)))
+        return 0;
+    return width > kIOFBMaxCursorWidth ? kIOFBMaxCursorWidth : width;
+}
+
+// The device is drained. A surviving surface handle does not establish that its DMA descriptor was rebound.
+void NVRMHeadDisplayState::restoreViews(NVRMOpenAdapter *adapter) {
+    const auto &kapi = adapter->nvkmsKapiTable;
+    auto *dev = adapter->nvkmsKapiDevice;
+    if (!adapter->nvkmsResInfo)
+        return;
+    const auto &info = *adapter->nvkmsResInfo;
+    const bool preserved = adapter->vramPreserved;
+    NVScopedLock guard(adapter->displayFlipLock);
+    auto &scanout = _state.scanout;
+    for (uint32_t i = 0; i < scanout.kViewCount; ++i) {
+        auto *old = scanout.views[i];
+        if (!old)
+            continue;
+        const auto depth = _state.scanoutDepth == 2 ? 2 : static_cast<int32_t>(i);
+        const bool reusable = preserved && _state.storage == Storage::Suspended;
+        guard.unlock();
+        NvKmsKapiSurface *view = nullptr;
+        if (reusable)
+            view = createPitchView(kapi,
+                                   dev,
+                                   scanout.memory,
+                                   scanoutFormat(depth),
+                                   _state.activeScanoutWidth,
+                                   _state.activeScanoutHeight,
+                                   _state.scanoutPitch);
+        guard.lock();
+        scanout.views[i] = view;
+        guard.unlock();
+        kapi.destroySurface(dev, old);
+        guard.lock();
+    }
+    restoreStorage(preserved && scanout.view(_state.scanoutDepth));
+    resetCursorLatches();
+    retiringOlut = nullptr;
+    const auto renew = [&](NvKmsKapiSurface *&slot,
+                           NvKmsKapiMemory *&memory,
+                           void *&cpu,
+                           NvKmsSurfaceMemoryFormat format,
+                           uint32_t width,
+                           uint32_t height,
+                           uint32_t pitch) {
+        if (!slot)
+            return;
+        MappedPitchView prior {memory, slot, cpu};
+        guard.unlock();
+        MappedPitchView next {};
+        if (preserved) {
+            next.surface = createPitchView(kapi, dev, prior.memory, format, width, height, pitch);
+            if (next.surface) {
+                next.memory = prior.memory;
+                next.cpu = prior.cpu;
+                prior.memory = nullptr;
+                prior.cpu = nullptr;
+            } else if (next.allocate(adapter, dev, format, width, height, pitch)) {
+                memcpy(next.cpu, prior.cpu, static_cast<size_t>(pitch) * height);
+                __asm__ volatile("sfence" ::: "memory");
+            } else {
+                next.release(kapi, dev);
+                next = MappedPitchView {};
+            }
+        }
+        guard.lock();
+        memory = next.memory;
+        slot = next.surface;
+        cpu = next.cpu;
+        if (olut.lutSurface == prior.surface) {
+            olut.lutSurface = slot;
+            if (!slot) {
+                olut.enabled = false;
+                _pipeOlut = false;
+            }
+        }
+        if (pendingOlut.lutSurface == prior.surface) {
+            pendingOlut.lutSurface = slot;
+            if (!slot)
+                pendingOlut.enabled = false;
+        }
+        guard.unlock();
+        prior.release(kapi, dev);
+        guard.lock();
+    };
+    const auto dim = cursorWidth(info);
+    for (uint32_t i = 0; i < kCursorSlots; ++i)
+        renew(cursorSurf[i],
+              cursorMem[i],
+              cursorCpu[i],
+              NvKmsSurfaceMemoryFormatA8R8G8B8,
+              dim,
+              dim,
+              alignPitch256(dim, sizeof(uint32_t)));
+    if (!cursorSurf[requestedCursor.slot])
+        resetCursor();
+    const auto renewLuts = [&](const auto &caps, auto &surfaces, auto &memories, auto &addresses) {
+        const auto pixels = caps.lutEntries + (caps.vssSupport ? NVRMOpenRegistry::kVssHeaderPixels : 0U);
+        const auto pitch = alignPitch256(pixels, NVRMOpenRegistry::kLutPixelBytes);
+        for (size_t i = 0; i < sizeof(surfaces) / sizeof(surfaces[0]); ++i)
+            renew(surfaces[i], memories[i], addresses[i], NvKmsSurfaceMemoryFormatR16G16B16A16, pixels, 1, pitch);
+    };
+    renewLuts(info.lutCaps.olut, olutSurf, olutMem, olutCpu);
+    renewLuts(info.lutCaps.layer[NVKMS_KAPI_LAYER_PRIMARY_IDX].ilut, ilutSurf, ilutMem, ilutCpu);
+    if (!ilutSurf[ilutSlot])
+        ilutEnabled = false;
+}
+
+bool NVRMOpenRegistry::nvkmsPrepareLutsLocked(
+    NVRMOpenAdapter *adapter, NvKmsKapiDevice *dev, uint32_t headIndex, bool output, bool input, IOLock *fbLock) {
+    auto &head = adapter->heads[headIndex];
+    const auto &kapi = adapter->nvkmsKapiTable;
+    if (!adapter->nvkmsResInfo)
+        return false;
+    const auto &caps = adapter->nvkmsResInfo->lutCaps;
+    const auto unlock = [&] {
+        IOLockUnlock(adapter->displayFlipLock);
+        if (fbLock)
+            IOLockUnlock(fbLock);
+    };
+    const auto lock = [&] {
+        if (fbLock)
+            IOLockLock(fbLock);
+        IOLockLock(adapter->displayFlipLock);
+    };
+    // Slots only accumulate while the device reference is held. Reselect after each unlocked allocation.
+    while (__atomic_load_n(&adapter->nvkmsKapiReady, __ATOMIC_ACQUIRE) &&
+           !__atomic_load_n(&adapter->suspended, __ATOMIC_ACQUIRE)) {
+        const auto out = head.nextOlutSlot();
+        const auto in = head.ilutSlot ^ 1U;
+        const bool isOlut = output && !head.olutSurf[out];
+        if (!isOlut && (!input || head.ilutSurf[in]))
+            return true;
+        const auto &lut = isOlut ? caps.olut : caps.layer[NVKMS_KAPI_LAYER_PRIMARY_IDX].ilut;
+        if (!lut.supported || !lut.lutEntries)
+            return false;
+        const auto pixels = lut.lutEntries + (lut.vssSupport ? kVssHeaderPixels : 0U);
+        const auto pitch = alignPitch256(pixels, kLutPixelBytes);
+        unlock();
+        drainScanoutBackings(adapter, dev);
+        MappedPitchView image {};
+        const bool mapped = image.allocate(adapter, dev, NvKmsSurfaceMemoryFormatR16G16B16A16, pixels, 1, pitch);
+        lock();
+#ifdef DEBUG
+        if (image.surface)
+            logBar1Locked(adapter, Bar1Owner::Lut, round_page(pitch), !mapped);
+#endif
+        auto &slot = isOlut ? head.olutSurf[out] : head.ilutSurf[in];
+        if (mapped &&
+            !slot &&
+            __atomic_load_n(&adapter->nvkmsKapiReady, __ATOMIC_ACQUIRE) &&
+            !__atomic_load_n(&adapter->suspended, __ATOMIC_ACQUIRE)) {
+            slot = image.surface;
+            (isOlut ? head.olutMem[out] : head.ilutMem[in]) = image.memory;
+            (isOlut ? head.olutCpu[out] : head.ilutCpu[in]) = image.cpu;
+            continue;
+        }
+        unlock();
+        image.release(kapi, dev);
+        lock();
+        if (!slot)
+            return false;
+    }
+    return false;
+}
+
+static uint64_t frameBytes(const NVDisplayModeEntry &mode, IOIndex depth) {
+    const auto pitch = depth == 0 ? mode.strideBytes : alignPitch256(mode.width, depth == 2 ? 8U : 4U);
+    return static_cast<uint64_t>(pitch) * mode.height;
+}
+
+static NVFramebufferMapping *mapAperture(NVRMOpenAdapter *adapter,
+                                         NvKmsKapiDevice *dev,
+                                         const NVHeadTeardownHandles::Scanout &scanout,
+                                         bool boot) {
+    const auto &kapi = adapter->nvkmsKapiTable;
+    // A Darwin descriptor can outlive every view and the head's own RM handle.
+    auto *alias = kapi.dupMemory(dev, dev, scanout.memory);
+    if (!alias)
+        return nullptr;
+    void *cpu = nullptr;
+    const auto bytes = scanout.capacityBytes;
+    if (kapi.mapMemory(dev, alias, NVKMS_KAPI_MAPPING_TYPE_KERNEL, &cpu) && cpu) {
+        uint64_t base = 0, length = 0;
+        if (NVRMOpenRegistry::lookupKernelMappingPhys(cpu, &base, &length, true) &&
+            scanoutRangeFits(adapter->info.bar1PhysAddr, adapter->info.bar1Length, base, length, round_page(bytes)) &&
+            (!boot || base - adapter->info.bar1PhysAddr >= bytes)) {
+            if (auto *entry = createFramebufferMapping(adapter, base, bytes, alias, cpu, nullptr)) {
+                return entry;
+            }
+        }
+        kapi.unmapMemory(dev, alias, NVKMS_KAPI_MAPPING_TYPE_KERNEL, cpu);
+    }
+    kapi.freeMemory(dev, alias);
+    return nullptr;
+}
+
+void NVRMOpenRegistry::reclaimScanoutApertures(NVRMOpenAdapter *adapter, NvKmsKapiDevice *dev) {
+    NVScopedLock guard(adapter->displayFlipLock);
+    for (auto &head : adapter->heads) {
+        const auto &scanout = head.committed().scanout;
+        auto *range = scanout.aperture.range;
+        // The head and retirement list are the last two owners after a transient CPU consumer exits.
+        constexpr int kDriverReferences = 2;
+        if (!head.cpuApertureOptional ||
+            head.clearing ||
+            head.pendingApertureBytes ||
+            !range ||
+            range->getRetainCount() != kDriverReferences)
+            continue;
+        head.setAperture({});
+        range->release();
+    }
+    guard.unlock();
+    drainScanoutBackings(adapter, dev);
+}
+
+static __attribute__((noinline)) IOReturn prepareScanout(NVRMOpenAdapter *adapter,
+                                                         NvKmsKapiDevice *dev,
+                                                         const NVDisplayModeEntry &mode,
+                                                         IOIndex depth,
+                                                         uint32_t pitch,
+                                                         const NVFramebufferMapping *boot,
+                                                         bool gpuOnly,
+                                                         NVHeadTeardownHandles::Scanout &out) {
+    const auto width = mode.scanoutWidth();
+    const auto height = mode.scanoutHeight();
+    const auto capacity = boot ? static_cast<uint64_t>(pitch) * height
+                               : scanoutCapacity(width, height, depth == 2 ? 8U : 4U, frameBytes(mode, depth));
+    auto *memory = boot      ? adapter->nvkmsKapiTable.dupMemory(dev, dev, boot->memory)
+                   : gpuOnly ? NVRMOpenRegistry::nvkmsAllocateBlackScanout(adapter, dev, round_page(capacity))
+                             : allocatePitchMemory(adapter, dev, capacity);
+    if (!memory)
         return kIOReturnNoMemory;
-    }
-
-    auto *newSurf = createPitchView(kapi, dev, newMem, format, width, height, pitch);
-    void *cpu = nullptr;
-    if (!newSurf || !kapi.mapMemory(dev, newMem, NVKMS_KAPI_MAPPING_TYPE_KERNEL, &cpu) || !cpu) {
-        if (newSurf) {
-            kapi.destroySurface(dev, newSurf);
-        }
-        kapi.freeMemory(dev, newMem);
+    const auto &kapi = adapter->nvkmsKapiTable;
+    out.memory = memory;
+    out.capacityBytes = capacity;
+    auto *view = createPitchView(kapi, dev, memory, scanoutFormat(depth), width, height, pitch);
+    if (!view)
         return kIOReturnNoResources;
+    out.views[depth == 1] = view;
+    if (gpuOnly) {
+        out.knownBlack = true;
+        return kIOReturnSuccess;
     }
-    mem = newMem;
-    surf = newSurf;
-    mapping = cpu;
-    return kIOReturnSuccess;
-}
-
-static uint64_t apertureBytes(const NVDisplayModeEntry &mode, IOIndex depth) {
-    return static_cast<uint64_t>(alignPitch256(mode.width, depth == 2 ? 8U : 4U)) * mode.height;
-}
-
-static __attribute__((noinline)) IOReturn allocAndMapScanoutSurface(NVRMOpenAdapter *adapter,
-                                                                    struct NvKmsKapiDevice *dev,
-                                                                    const NVDisplayModeEntry &mode,
-                                                                    IOIndex depth,
-                                                                    NVHeadTeardownHandles::Scanout &out,
-                                                                    uint32_t &pitch) {
-    const struct NvKmsKapiFunctionsTable &kapi = adapter->nvkmsKapiTable;
-    const uint32_t width = mode.scanoutWidth();
-    const uint32_t height = mode.scanoutHeight();
-    const uint32_t bytesPerPixel = (depth == 2) ? 8U : 4U;
-    if (width == 0U || height == 0U || width > UINT16_MAX || height > UINT16_MAX) {
-        return kIOReturnBadArgument;
+    if (boot) {
+        boot->range->retain();
+        out.aperture = NVHeadTeardownHandles::Aperture {boot->range, boot->cpu};
+    } else {
+        NVScopedLock lock(adapter->bar1MapLock);
+        auto *entry = mapAperture(adapter, dev, out, false);
+        if (!entry)
+            return kIOReturnNoResources;
+        out.aperture = NVHeadTeardownHandles::Aperture {entry->range, entry->cpu};
     }
-    const bool boot = pitch != 0;
+    auto *cpu = static_cast<uint8_t *>(out.aperture.cpu);
     if (!boot) {
-        pitch = alignPitch256(width, bytesPerPixel);
-    }
-    if ((pitch >> 6) > 8191U) {
-        return kIOReturnUnsupported;
-    }
-    // Reserve both orientations without extending the firmware mapping.
-    const uint64_t physicalBytes =
-        boot ? static_cast<uint64_t>(pitch) * height : scanoutCapacity(width, height, bytesPerPixel);
-    const uint64_t logicalBytes = apertureBytes(mode, depth);
-    const uint64_t surfSize = physicalBytes > logicalBytes ? physicalBytes : logicalBytes;
-    NvKmsKapiMemory *newMem = nullptr;
-    NvKmsKapiSurface *newSurf = nullptr;
-    void *cpu = nullptr;
-    const IOReturn rc = allocMappedPitchSurface(
-        adapter, dev, scanoutFormat(depth), width, height, pitch, surfSize, boot, newMem, newSurf, cpu);
-    if (rc != kIOReturnSuccess) {
-        return rc;
-    }
-    uint64_t base = 0;
-    uint64_t length = 0;
-    IODeviceMemory *range = nullptr;
-    if (NVRMOpenRegistry::lookupKernelMappingPhys(cpu, &base, &length, true) &&
-        scanoutRangeFits(
-            adapter->info.bar1PhysAddr, adapter->info.bar1Length, base, length, (surfSize + 4095ULL) & ~4095ULL) &&
-        (!boot || base - adapter->info.bar1PhysAddr >= surfSize)) {
-        range = makeScanoutRange(adapter, base, surfSize, newMem, cpu, nullptr);
-    }
-    if (!range) {
-        kapi.destroySurface(dev, newSurf);
-        kapi.unmapMemory(dev, newMem, NVKMS_KAPI_MAPPING_TYPE_KERNEL, cpu);
-        kapi.freeMemory(dev, newMem);
-        return kIOReturnNoResources;
-    }
-    if (!boot) {
-        memset(cpu, 0, static_cast<size_t>((surfSize + 4095ULL) & ~4095ULL));
-    } else if (pitch > width * 4U) {
-        // Keep the visible GOP pixels in VRAM and clear only firmware padding before exposing the aperture.
-        auto *padding = static_cast<uint8_t *>(cpu) + width * 4U;
-        for (uint32_t y = 0; y < height; ++y) {
-            memset(padding + static_cast<uint64_t>(y) * pitch, 0, pitch - width * 4U);
-        }
+        memset(cpu, 0, round_page(capacity));
+    } else if (pitch > width * sizeof(uint32_t)) {
+        // Preserve visible GOP pixels while removing firmware padding.
+        const auto visible = width * sizeof(uint32_t);
+        for (uint32_t y = 0; y < height; ++y)
+            memset(cpu + static_cast<uint64_t>(y) * pitch + visible, 0, pitch - visible);
     }
     __asm__ volatile("sfence" ::: "memory");
-    out.range = range;
-    out.memory = newMem;
-    out.cpu = cpu;
-    out.views[depth == 1] = newSurf;
     return kIOReturnSuccess;
 }
 
 void NVDisplayHeadController::prepareOfflineRange() {
-    constexpr uint64_t bytes = 65536ULL;
+    using NVRMOpenRegistry::kOfflineRangeBytes;
     constexpr uint32_t flags = NVRM_MEM_FLAG_VIDMEM | NVRM_MEM_FLAG_CPU_VISIBLE | NVRM_MEM_FLAG_CONTIGUOUS;
     NVRMMemoryDesc desc {};
     NVRMMemoryHandle *mem = nullptr;
-    if (NVRMOpenRegistry::rmMemoryAlloc(_adapter, bytes, flags, &mem, &desc) != kIOReturnSuccess || !mem) {
+    if (NVRMOpenRegistry::rmMemoryAlloc(_adapter, kOfflineRangeBytes, flags, &mem, &desc) != kIOReturnSuccess || !mem) {
         return;
     }
     uint64_t base = 0, length = 0;
-    if (desc.sizeBytes >= bytes &&
+    if (desc.sizeBytes >= kOfflineRangeBytes &&
         NVRMOpenRegistry::lookupKernelMappingPhys(desc.kernelCpuAddr, &base, &length, true) &&
         base == desc.bar1BusAddr &&
-        scanoutRangeFits(_adapter->info.bar1PhysAddr, _adapter->info.bar1Length, base, length, bytes)) {
-        memset(desc.kernelCpuAddr, 0, bytes);
-        __asm__ volatile("sfence" ::: "memory");
-        if (auto *range = makeScanoutRange(_adapter, base, bytes, nullptr, nullptr, mem)) {
-            _offlineRange = range;
+        scanoutRangeFits(_adapter->info.bar1PhysAddr, _adapter->info.bar1Length, base, length, kOfflineRangeBytes)) {
+        if (auto *entry = createFramebufferMapping(_adapter, base, kOfflineRangeBytes, nullptr, nullptr, mem)) {
+            _offlineRange = entry->range;
             return;
         }
     }
     NVRMOpenRegistry::rmMemoryRelease(_adapter, mem);
 }
 
-bool NVDisplayHeadController::init(NVRMOpenAdapter *adapter, uint32_t headIndex) {
+bool NVDisplayHeadController::init(NVRMOpenAdapter *adapter, uint32_t headIndex, IOLock *fbLock) {
+    _fbLock = fbLock;
     _adapter = adapter;
     _headIndex = headIndex;
     _gammaCache = static_cast<GammaTable *>(IOMallocZero(2U * sizeof(GammaTable)));
@@ -314,10 +553,13 @@ bool NVDisplayHeadController::init(NVRMOpenAdapter *adapter, uint32_t headIndex)
 }
 
 void NVDisplayHeadController::destroy() {
-    OSSafeReleaseNULL(_bootRange);
-    if (_offlineRange) {
+    if (_boot || _offlineRange) {
+        if (_boot)
+            _boot->range->release();
+        _boot = nullptr;
         OSSafeReleaseNULL(_offlineRange);
-        NVRMOpenRegistry::drainScanoutBackings(_adapter, nullptr, false);
+        NVNvkmsDeviceRef dev(_adapter);
+        NVRMOpenRegistry::drainScanoutBackings(_adapter, dev.get());
     }
     if (_cursorStaging) {
         IOFree(_cursorStaging, kCursorBytes);
@@ -330,32 +572,39 @@ void NVDisplayHeadController::destroy() {
 }
 
 void NVDisplayHeadController::detachRanges(IODeviceMemory *&boot, IODeviceMemory *&offline) {
-    boot = _bootRange;
+    boot = _boot ? _boot->range : nullptr;
     offline = _offlineRange;
-    _bootRange = nullptr;
+    _boot = nullptr;
     _offlineRange = nullptr;
 }
 
 void NVDisplayHeadController::probeBootConsole() {
-    PE_Video info {};
+    const auto &console = _adapter->bootConsole;
+    const auto &info = console.video;
+    const auto bytes = console.bytes;
     if (!ownsBootConsole() ||
-        !NVRMOpenRegistry::adapterOwnsBootConsole(_adapter, &info) ||
+        console.kind != BootConsole::Kind::EfiBar1Base ||
         info.v_width > UINT16_MAX ||
         info.v_height > UINT16_MAX ||
         info.v_depth != 32 ||
-        info.v_rowBytes < 4ULL * info.v_width ||
-        info.v_rowBytes > UINT32_MAX) {
+        (bytes & PAGE_MASK) ||
+        (info.v_baseAddr & PAGE_MASK))
         return;
-    }
-    const uint64_t bytes = static_cast<uint64_t>(info.v_rowBytes) * info.v_height;
-    if ((bytes & PAGE_MASK) ||
-        !scanoutRangeFits(_adapter->info.bar1PhysAddr, _adapter->info.bar1Length, info.v_baseAddr, bytes, bytes)) {
+    NVNvkmsDeviceRef device(_adapter);
+    auto *dev = device.get();
+    if (!dev || __atomic_load_n(&_adapter->consoleDisabled, __ATOMIC_ACQUIRE))
         return;
-    }
-    _bootRange = IODeviceMemory::withRange(info.v_baseAddr, bytes);
-    _bootWidth = static_cast<uint16_t>(info.v_width);
-    _bootHeight = static_cast<uint16_t>(info.v_height);
-    _bootPitch = static_cast<uint32_t>(info.v_rowBytes);
+    NVHeadTeardownHandles::Scanout consoleImage {};
+    consoleImage.memory = NVRMOpenRegistry::nvkmsImportConsole(_adapter, dev, bytes);
+    if (!consoleImage.memory)
+        return;
+    consoleImage.capacityBytes = bytes;
+    // The first modeset on any head revokes the original firmware window.
+    NVRMOpenRegistry::drainScanoutBackings(_adapter, dev);
+    NVScopedLock lock(_adapter->bar1MapLock);
+    _boot = mapAperture(_adapter, dev, consoleImage, true);
+    lock.unlock();
+    consoleImage.release(_adapter, dev);
 }
 
 void NVDisplayHeadController::onSinkReset() {
@@ -373,12 +622,13 @@ void NVDisplayHeadController::onSinkReset() {
 }
 
 void NVDisplayHeadController::syncFallbackAndDefaultSelection(NVDisplayModeCatalog &catalog) {
-    if (!catalog.count() && _bootRange && !__atomic_load_n(&_adapter->consoleDisabled, __ATOMIC_ACQUIRE)) {
+    if (!catalog.count() && _boot && !__atomic_load_n(&_adapter->consoleDisabled, __ATOMIC_ACQUIRE)) {
+        const auto &video = _adapter->bootConsole.video;
         NVDisplayModeEntry m {};
         m.modeId = 1;
-        m.width = _bootWidth;
-        m.height = _bootHeight;
-        m.strideBytes = _bootPitch;
+        m.width = static_cast<uint16_t>(video.v_width);
+        m.height = static_cast<uint16_t>(video.v_height);
+        m.strideBytes = static_cast<uint32_t>(video.v_rowBytes);
         m.preferred = true;
         catalog.replaceStandard(&m, 1);
     }
@@ -392,6 +642,10 @@ void NVDisplayHeadController::syncFallbackAndDefaultSelection(NVDisplayModeCatal
         }
         _detailed = false;
         _depth = 0;
+    }
+    if (_boot && !usesFirmware() && __atomic_load_n(&_adapter->consoleDisabled, __ATOMIC_ACQUIRE)) {
+        _boot->range->release();
+        _boot = nullptr;
     }
 }
 
@@ -413,6 +667,8 @@ bool NVDisplayHeadController::disable(NVHeadTeardownHandles &td, bool blank) {
     const struct NvKmsKapiFunctionsTable &kapi = _adapter->nvkmsKapiTable;
     {
         NVScopedLock flipGuard(_adapter->displayFlipLock);
+        if (!dev && head.committed().scanout.memory)
+            return false;
         if (blank && (!head.committed().modeActive || head.committed().dpmsOff)) {
             return true;
         }
@@ -474,8 +730,8 @@ void NVDisplayHeadController::releaseTeardown(const NVHeadTeardownHandles &td) {
     if (!dev) {
         return;
     }
-    td.scanout.release(_adapter->nvkmsKapiTable, dev);
-    NVRMOpenRegistry::drainScanoutBackings(_adapter, dev, false);
+    td.scanout.release(_adapter, dev);
+    NVRMOpenRegistry::drainScanoutBackings(_adapter, dev);
     NVRMOpenRegistry::releaseNvkmsDevice(_adapter);
 }
 
@@ -484,7 +740,7 @@ NVDisplayHeadController::Transition NVDisplayHeadController::planTransition(cons
                                                                             const NVDisplayModeEntry &entry,
                                                                             IOIndex depth,
                                                                             HeadChange change,
-                                                                            bool keepAperture,
+                                                                            bool reuseStorage,
                                                                             bool linkChanged) const {
     const bool active = head.drives(display);
     const bool hdr = hdrEnabled(entry);
@@ -498,7 +754,7 @@ NVDisplayHeadController::Transition NVDisplayHeadController::planTransition(cons
     }
     const auto &wire = entry.kapiMode.timings;
     if (!active ||
-        !keepAperture ||
+        !reuseStorage ||
         (_gammaDirty && !head.pipeOwnsOlut()) ||
         head.committed().activeMode.timings.hVisible != wire.hVisible ||
         head.committed().activeMode.timings.vVisible != wire.vVisible ||
@@ -567,7 +823,8 @@ static void configureScanoutPrimary(NvKmsKapiHeadRequestedConfig &hc,
 IOReturn NVDisplayHeadController::applyHeadUpdate(NvKmsKapiDevice *dev,
                                                   const NVDisplayModeEntry &entry,
                                                   Transition transition,
-                                                  bool limited) {
+                                                  bool limited,
+                                                  bool replayingPreservedScanout) {
     auto &head = _adapter->heads[_headIndex];
     auto &scratch = *_adapter->displayFlipScratch;
     auto &hc = scratch.cfg.headRequestedConfig[_headIndex];
@@ -627,8 +884,11 @@ IOReturn NVDisplayHeadController::applyHeadUpdate(NvKmsKapiDevice *dev,
             return kIOReturnNotReady;
         }
     }
-    if (!NVRMOpenRegistry::nvkmsApplyHead(_adapter, dev, _headIndex, !flipOnly && limited, entry.viewport) ||
+    if (!NVRMOpenRegistry::nvkmsApplyHead(
+            _adapter, dev, _headIndex, !flipOnly && limited, entry.viewport, replayingPreservedScanout) ||
         scratch.reply.flipResult != NV_KMS_FLIP_RESULT_SUCCESS) {
+        if (replayingPreservedScanout)
+            head.restoreStorage(false);
         NVRM_DBG("head[%u]: apply %ux%u failed", _headIndex, entry.width, entry.height);
         return kIOReturnIOError;
     }
@@ -645,10 +905,8 @@ IOReturn NVDisplayHeadController::reconcile(
     }
     if (!entry.hasKapiMode) {
         // Firmware can only keep its original 32-bit scanout until the first real modeset.
-        const bool available = usesFirmware() &&
-                               _bootRange &&
-                               depth == 0 &&
-                               !__atomic_load_n(&_adapter->consoleDisabled, __ATOMIC_ACQUIRE);
+        const bool available =
+            usesFirmware() && _boot && depth == 0 && !__atomic_load_n(&_adapter->consoleDisabled, __ATOMIC_ACQUIRE);
         return available ? kIOReturnSuccess : kIOReturnUnsupported;
     }
     if (_dpmsOff) {
@@ -667,40 +925,71 @@ IOReturn NVDisplayHeadController::reconcile(
         return kIOReturnNotReady;
     }
     NVScopedLock flipGuard(_adapter->displayFlipLock);
-    if (!_adapter->nvkmsKapiReady || __atomic_load_n(&_adapter->suspended, __ATOMIC_ACQUIRE)) {
-        return kIOReturnNotReady;
-    }
     auto &head = _adapter->heads[_headIndex];
+    if (!__atomic_load_n(&_adapter->nvkmsKapiReady, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&_adapter->suspended, __ATOMIC_ACQUIRE))
+        return kIOReturnNotReady;
     const auto &old = head.committed();
-    const bool keepAperture = head.canReuseScanout(sink.display, entry.scanoutWidth(), entry.scanoutHeight(), depth) &&
-                              old.scanout.range->getLength() >= apertureBytes(entry, depth);
+    const auto width = entry.scanoutWidth();
+    const auto height = entry.scanoutHeight();
+    const auto pixelBytes = depth == 2 ? 8U : 4U;
+    const auto standardPitch = alignPitch256(width, pixelBytes);
+    if (depth < 0 ||
+        depth > 2 ||
+        !width ||
+        !height ||
+        width > UINT16_MAX ||
+        height > UINT16_MAX ||
+        standardPitch > kMaxScanoutPitch ||
+        !entry.width ||
+        !entry.height ||
+        entry.width > UINT16_MAX ||
+        entry.height > UINT16_MAX ||
+        (!depth && entry.strideBytes < entry.width * pixelBytes))
+        return kIOReturnBadArgument;
+    // A previously writable, unmapped image needs fresh black storage on a format change.
+    const bool reuseStorage = head.canReuseScanout(sink.display, width, height, depth) &&
+                              old.scanout.capacityBytes >= frameBytes(entry, depth) &&
+                              (old.backingDepth == depth || old.scanout.knownBlack || old.scanout.aperture.range);
     const auto color = _output.choose(dev, sink.display, entry.kapiMode.timings, hdrEnabled(entry));
     const bool formatChanged = !old.modeActive || color.format != old.colorFormat || color.limited != old.limitedRgb;
     const bool bpcChanged = !old.modeActive || color.bpc != old.colorBpc;
     if (!color.bpc && color.format != NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_UNKNOWN) {
         return kIOReturnUnsupported;
     }
+    const bool gpuOnly = head.cpuApertureOptional;
+    if (reuseStorage && !old.scanout.aperture.range && !gpuOnly) {
+        const auto rc = attachAperture(dev, flipGuard);
+        if (rc != kIOReturnSuccess)
+            return rc;
+    }
+    if (reuseStorage && !old.scanout.view(depth)) {
+        head.pendingApertureBytes = old.scanout.capacityBytes;
+        flipGuard.unlock();
+        IOLockUnlock(_fbLock);
+        auto *view = createPitchView(
+            _adapter->nvkmsKapiTable, dev, old.scanout.memory, scanoutFormat(depth), width, height, old.scanoutPitch);
+        IOLockLock(_fbLock);
+        flipGuard.lock();
+        head.pendingApertureBytes = 0;
+        if (!view)
+            return kIOReturnNoResources;
+        if (!__atomic_load_n(&_adapter->nvkmsKapiReady, __ATOMIC_ACQUIRE) ||
+            __atomic_load_n(&_adapter->suspended, __ATOMIC_ACQUIRE)) {
+            td.dev = devRef.detach();
+            td.scanout.views[depth == 1] = view;
+            return kIOReturnNotReady;
+        }
+        head.cacheScanoutView(depth, view);
+    }
     const auto transition =
-        planTransition(head, sink.display, entry, depth, change, keepAperture, formatChanged || bpcChanged);
+        planTransition(head, sink.display, entry, depth, change, reuseStorage, formatChanged || bpcChanged);
     const bool colorOnly = transition == Transition::ColorUpdate;
-    if (colorOnly && (!keepAperture ||
+    if (colorOnly && (!reuseStorage ||
                       head.flip.busy() ||
                       head.hasPendingAux() ||
                       (head.activeLayers() & ~(1U << NVKMS_KAPI_LAYER_PRIMARY_IDX)))) {
         return kIOReturnBusy;
-    }
-    if (keepAperture && !old.scanout.view(depth)) {
-        auto *view = createPitchView(_adapter->nvkmsKapiTable,
-                                     dev,
-                                     old.scanout.memory,
-                                     scanoutFormat(depth),
-                                     entry.scanoutWidth(),
-                                     entry.scanoutHeight(),
-                                     old.scanoutPitch);
-        if (!view) {
-            return kIOReturnNoResources;
-        }
-        head.cacheScanoutView(depth, view);
     }
     if (transition == Transition::NoOp) {
         const auto previous = head.vrrMaxStretch();
@@ -712,39 +1001,60 @@ IOReturn NVDisplayHeadController::reconcile(
                 return rc;
             }
         }
-        if (keepAperture) {
+        if (reuseStorage) {
             head.selectScanoutDepth(depth);
         }
         return kIOReturnSuccess;
     }
     uint32_t pitch = 0;
-    if (!keepAperture) {
-        if (_bootRange &&
+    if (!reuseStorage) {
+        td.dev = devRef.detach();
+        head.pendingApertureBytes = scanoutCapacity(width, height, pixelBytes, frameBytes(entry, depth));
+        if (!gpuOnly &&
+            _boot &&
             !entry.compositorBacked() &&
             depth == 0 &&
             !_adapter->firstModesetCommitted &&
-            (NVRMOpenRegistry::getNvkmsBootDisplays(dev) & sink.display) != 0U) {
+            (NVRMOpenRegistry::getNvkmsBootDisplays(dev) & sink.display))
             pitch = bootConsolePitch(entry.width, entry.height);
-        }
-        // NVKMS releases the firmware mapping at first commit. Serialize the import with that handoff.
-        if (pitch && allocAndMapScanoutSurface(_adapter, dev, entry, depth, td.scanout, pitch) != kIOReturnSuccess) {
+        // Refresh serialization pins the catalog, selection and storage while both display gates are open.
+        flipGuard.unlock();
+        IOLockUnlock(_fbLock);
+        NVRMOpenRegistry::drainScanoutBackings(_adapter, dev);
+        IOReturn prepared = kIOReturnSuccess;
+        if (pitch && prepareScanout(_adapter, dev, entry, depth, pitch, _boot, false, td.scanout) != kIOReturnSuccess) {
+            td.scanout.release(_adapter, dev);
+            td.scanout = NVHeadTeardownHandles::Scanout {};
             pitch = 0;
         }
         if (!pitch) {
-            flipGuard.unlock();
-            const IOReturn rc = allocAndMapScanoutSurface(_adapter, dev, entry, depth, td.scanout, pitch);
-            if (rc != kIOReturnSuccess) {
-                return rc;
-            }
-            flipGuard.lock();
+            pitch = standardPitch;
+            prepared = prepareScanout(_adapter, dev, entry, depth, pitch, nullptr, gpuOnly, td.scanout);
         }
-        td.dev = devRef.detach();
-        if (!_adapter->nvkmsKapiReady || __atomic_load_n(&_adapter->suspended, __ATOMIC_ACQUIRE)) {
+        IOLockLock(_fbLock);
+        flipGuard.lock();
+        head.pendingApertureBytes = 0;
+        if (prepared != kIOReturnSuccess) {
+#ifdef DEBUG
+            if (prepared == kIOReturnNoResources && td.scanout.view(depth))
+                NVRMOpenRegistry::logBar1Locked(
+                    _adapter, NVRMOpenRegistry::Bar1Owner::Scanout, td.scanout.capacityBytes, true);
+#endif
+            return prepared;
+        }
+        if (!__atomic_load_n(&_adapter->nvkmsKapiReady, __ATOMIC_ACQUIRE) ||
+            __atomic_load_n(&_adapter->suspended, __ATOMIC_ACQUIRE))
             return kIOReturnNotReady;
-        }
     }
 
     const bool keepPrimary = colorOnly || transition == Transition::RetimeKeepPrimary;
+    if (_gammaDirty && transition == Transition::FullModeset) {
+        head.pendingApertureBytes = pitch ? td.scanout.capacityBytes : old.scanout.capacityBytes;
+        const bool ready = NVRMOpenRegistry::nvkmsPrepareLutsLocked(_adapter, dev, _headIndex, true, false, _fbLock);
+        head.pendingApertureBytes = 0;
+        if (!ready)
+            return kIOReturnNoResources;
+    }
     NVRMDisplayFlipScratch *scratch = _adapter->displayFlipScratch;
     memset(scratch, 0, sizeof(*scratch));
 
@@ -765,19 +1075,18 @@ IOReturn NVDisplayHeadController::reconcile(
     hc.flags.colorBpcChanged = bpcChanged;
     size_t clearBytes = 0;
     if (!keepPrimary) {
-        if (keepAperture && !depthSwitchClearSize(old, depth, clearBytes)) {
+        if (reuseStorage && !depthSwitchClearSize(old, depth, clearBytes)) {
             return kIOReturnBadArgument;
         }
-        configureScanoutPrimary(hc, entry, depth, (keepAperture ? old.scanout : td.scanout).view(depth));
+        configureScanoutPrimary(hc, entry, depth, (reuseStorage ? old.scanout : td.scanout).view(depth));
     }
-    const auto rc = applyHeadUpdate(dev, entry, transition, color.limited);
+    const auto rc = applyHeadUpdate(dev, entry, transition, color.limited, reuseStorage && !old.modeActive);
     if (rc != kIOReturnSuccess) {
         return rc;
     }
-    if (clearBytes) {
-        // A rejected update must preserve the old image. The head still pins the accepted aperture here.
-        memset(old.scanout.cpu, 0, clearBytes);
-        __asm__ volatile("sfence" ::: "memory");
+    if (_boot) {
+        _boot->range->release();
+        _boot = nullptr;
     }
     _adapter->firstModesetCommitted = true;
     const bool needDisableConsole = !__atomic_exchange_n(&_adapter->consoleDisabled, true, __ATOMIC_ACQ_REL);
@@ -792,8 +1101,24 @@ IOReturn NVDisplayHeadController::reconcile(
     } else {
         head.flip.accept(1U << NVKMS_KAPI_LAYER_PRIMARY_IDX);
     }
+#ifdef DEBUG
+    if (hc.flags.modeChanged)
+        NVRMOpenRegistry::logBar1Locked(
+            _adapter, NVRMOpenRegistry::Bar1Owner::Scanout, head.committed().scanout.capacityBytes, false);
+#endif
     td.syncRouting = hc.flags.modeChanged;
     td.restorePanel = hc.flags.modeChanged;
+    if (clearBytes) {
+        // Finish consuming shared scratch before opening the gates. Reject flips until the accepted depth is black.
+        head.clearing = true;
+        flipGuard.unlock();
+        IOLockUnlock(_fbLock);
+        memset(old.scanout.aperture.cpu, 0, clearBytes);
+        __asm__ volatile("sfence" ::: "memory");
+        IOLockLock(_fbLock);
+        flipGuard.lock();
+        head.clearing = false;
+    }
     flipGuard.unlock();
     if (needDisableConsole && _adapter->nvkmsKapiTable.framebufferConsoleDisabled) {
         _adapter->nvkmsKapiTable.framebufferConsoleDisabled(dev);
@@ -888,13 +1213,18 @@ IOReturn NVDisplayHeadController::commitOlutUpdate() {
         return kIOReturnSuccess;
     }
     NVScopedLock flipGuard(_adapter->displayFlipLock);
-    if (!_adapter->nvkmsKapiReady || __atomic_load_n(&_adapter->suspended, __ATOMIC_ACQUIRE)) {
+    if (!__atomic_load_n(&_adapter->nvkmsKapiReady, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&_adapter->suspended, __ATOMIC_ACQUIRE)) {
         return kIOReturnSuccess;
     }
     NVRMHeadDisplayState &head = _adapter->heads[_headIndex];
     if (!head.hasActiveSink() || head.pipeOwnsOlut()) {
         return kIOReturnSuccess;
     }
+    if (!NVRMOpenRegistry::nvkmsPrepareLutsLocked(_adapter, dev, _headIndex, true, false, _fbLock))
+        return kIOReturnNoResources;
+    if (!head.hasActiveSink() || head.pipeOwnsOlut())
+        return kIOReturnSuccess;
     decltype(NvKmsKapiHeadModeSetConfig::olut) lut {};
     if (!uploadCachedOlut(lut)) {
         return kIOReturnUnsupported;
@@ -960,7 +1290,12 @@ IOReturn NVDisplayHeadController::applyDpms(NVDisplaySink sink, bool dpmsOff, NV
     if (!sink.display || !mode) {
         return kIOReturnSuccess;
     }
-    return reconcile(sink, *mode, _depth, td, HeadChange::Power);
+    const auto rc = reconcile(sink, *mode, _depth, td, HeadChange::Power);
+    if (!dpmsOff && rc != kIOReturnSuccess) {
+        NVScopedLock guard(_adapter->displayFlipLock);
+        _adapter->heads[_headIndex].replayFailed = true;
+    }
+    return rc;
 }
 
 IOReturn NVDisplayHeadController::applyHdr(NVDisplaySink sink, const IOFBHDRMetaData *hdr, NVHeadTeardownHandles &td) {
@@ -996,51 +1331,130 @@ IOReturn NVDisplayHeadController::applyHdr(NVDisplaySink sink, const IOFBHDRMeta
     return rc;
 }
 
-IODeviceMemory *NVDisplayHeadController::activeScanoutLocked(NvKmsKapiDisplay display) const {
+bool NVDisplayHeadController::activeScanoutLocked(NvKmsKapiDisplay display, IODeviceMemory *&range) const {
     const auto *mode = current();
-    if (!mode) {
-        return nullptr;
-    }
+    range = nullptr;
+    if (!mode)
+        return false;
     if (!mode->hasKapiMode) {
-        return !_depth && !__atomic_load_n(&_adapter->consoleDisabled, __ATOMIC_ACQUIRE) ? _bootRange : nullptr;
+        if (!_depth && _boot && _boot->range->getLength() >= frameBytes(*mode, _depth))
+            range = _boot->range;
+        return range && !__atomic_load_n(&_adapter->consoleDisabled, __ATOMIC_ACQUIRE);
     }
-    if (!display || _headIndex >= _adapter->numHwHeads) {
-        return nullptr;
-    }
+    if (!display || _headIndex >= _adapter->numHwHeads)
+        return false;
     const auto &head = _adapter->heads[_headIndex];
-    return head.hasScanout(display, mode->scanoutWidth(), mode->scanoutHeight(), _depth)
-               ? head.committed().scanout.range
-               : nullptr;
+    if (!head.hasScanout(display, mode->scanoutWidth(), mode->scanoutHeight(), _depth))
+        return false;
+    const auto &scanout = head.committed().scanout;
+    if (scanout.aperture.range && scanout.aperture.range->getLength() >= frameBytes(*mode, _depth))
+        range = scanout.aperture.range;
+    return true;
 }
 
-bool NVDisplayHeadController::hasActiveScanout(NvKmsKapiDisplay display) const {
-    NVScopedLock flipGuard(_adapter->displayFlipLock);
-    return activeScanoutLocked(display) != nullptr;
+bool NVDisplayHeadController::hasActiveScanout(NvKmsKapiDisplay display, bool requireAperture) const {
+    NVScopedLock guard(_adapter->displayFlipLock);
+    IODeviceMemory *range;
+    const bool active = activeScanoutLocked(display, range);
+    return active && (!requireAperture || range);
 }
 
-IODeviceMemory *NVDisplayHeadController::copyActiveScanout(NvKmsKapiDisplay display) const {
-    NVScopedLock flipGuard(_adapter->displayFlipLock);
-    auto *range = activeScanoutLocked(display);
-    if (range) {
+IODeviceMemory *NVDisplayHeadController::copyActiveAperture(NvKmsKapiDisplay display) const {
+    NVScopedLock guard(_adapter->displayFlipLock);
+    IODeviceMemory *range;
+    if (!activeScanoutLocked(display, range))
+        return nullptr;
+    if (range)
         range->retain();
-    }
     return range;
 }
 
-bool NVDisplayHeadController::hasAcceleratorBacking(NvKmsKapiDisplay display) const {
-    // Accelerator matching can precede the first open, even when every connector is occupied.
-    return _offlineRange || hasActiveScanout(display);
+IOReturn NVDisplayHeadController::ensureAperture(NvKmsKapiDisplay display, NvKmsKapiDevice *dev, NVScopedLock &guard) {
+    auto &head = _adapter->heads[_headIndex];
+    IODeviceMemory *range;
+    if (!activeScanoutLocked(display, range) || range)
+        return kIOReturnSuccess;
+    if (!dev || __atomic_load_n(&_adapter->suspended, __ATOMIC_ACQUIRE))
+        return kIOReturnNotReady;
+    const auto &scanout = head.committed().scanout;
+    if (scanout.aperture.range || scanout.capacityBytes < frameBytes(*current(), _depth))
+        return kIOReturnNoResources;
+    return attachAperture(dev, guard);
 }
 
-IODeviceMemory *NVDisplayHeadController::copyVRAMRange(NvKmsKapiDisplay display) const {
-    if (auto *range = copyActiveScanout(display)) {
-        return range;
+IOReturn NVDisplayHeadController::attachAperture(NvKmsKapiDevice *dev, NVScopedLock &guard) {
+    auto &head = _adapter->heads[_headIndex];
+    const auto &scanout = head.committed().scanout;
+    head.pendingApertureBytes = scanout.capacityBytes;
+    guard.unlock();
+    IOLockUnlock(_fbLock);
+    NVRMOpenRegistry::drainScanoutBackings(_adapter, dev);
+    NVScopedLock lock(_adapter->bar1MapLock);
+    auto *entry = mapAperture(_adapter, dev, scanout, false);
+    lock.unlock();
+    IOLockLock(_fbLock);
+    guard.lock();
+    head.pendingApertureBytes = 0;
+    const bool ready = __atomic_load_n(&_adapter->nvkmsKapiReady, __ATOMIC_ACQUIRE) &&
+                       !__atomic_load_n(&_adapter->suspended, __ATOMIC_ACQUIRE);
+    if (entry && ready)
+        head.setAperture({entry->range, entry->cpu});
+    else if (entry)
+        entry->range->release();
+#ifdef DEBUG
+    NVRMOpenRegistry::logBar1Locked(_adapter, NVRMOpenRegistry::Bar1Owner::Handback, scanout.capacityBytes, !entry);
+#endif
+    if (!ready)
+        return kIOReturnNotReady;
+    return entry ? kIOReturnSuccess : kIOReturnNoResources;
+}
+
+IOReturn NVDisplayHeadController::setWsaaState(NvKmsKapiDisplay display, uint32_t state) {
+    NVNvkmsDeviceRef dev(_adapter);
+    NVScopedLock guard(_adapter->displayFlipLock);
+    switch (state & kIOWSAA_StateMask) {
+    case kIOWSAA_From_Accelerated:
+    case kIOWSAA_Unaccelerated: {
+        const auto rc = ensureAperture(display, dev.get(), guard);
+        if (rc != kIOReturnSuccess)
+            return rc;
+        break;
     }
-    // Matching can race the first hotplug before the selected mode has a scanout.
-    if (_offlineRange) {
-        _offlineRange->retain();
+    case kIOWSAA_Accelerated:
+    case kIOWSAA_To_Accelerated:
+    case kIOWSAA_Sleep:
+        break;
+    default:
+        return kIOReturnUnsupported;
     }
-    return _offlineRange;
+    _wsaaState = state;
+    // Sleep changes dispatch state without transferring ownership to a CPU consumer.
+    if ((state & kIOWSAA_StateMask) != kIOWSAA_Sleep)
+        _adapter->heads[_headIndex].cpuApertureOptional = wsaaAccelerated();
+    if (wsaaAccelerated() && dev.get()) {
+        guard.unlock();
+        IOLockUnlock(_fbLock);
+        NVRMOpenRegistry::reclaimScanoutApertures(_adapter, dev.get());
+        IOLockLock(_fbLock);
+    }
+    return kIOReturnSuccess;
+}
+
+bool NVDisplayHeadController::hasAcceleratorBacking(NvKmsKapiDisplay display) const {
+    return _offlineRange || hasActiveScanout(display, true);
+}
+
+IODeviceMemory *NVDisplayHeadController::copyVRAMRange(NvKmsKapiDisplay display) {
+    NVNvkmsDeviceRef dev(_adapter);
+    NVScopedLock guard(_adapter->displayFlipLock);
+    if (ensureAperture(display, dev.get(), guard) != kIOReturnSuccess)
+        return nullptr;
+    IODeviceMemory *range;
+    if (!activeScanoutLocked(display, range) && !current() && !_adapter->heads[_headIndex].committed().scanout.memory)
+        range = _offlineRange;
+    if (range)
+        range->retain();
+    return range;
 }
 
 void NVDisplayHeadController::applyScanoutPitch(NvKmsKapiDisplay display,
@@ -1076,7 +1490,9 @@ IOReturn NVDisplayHeadController::setVrrRequested(bool requested) {
     if (!head.vrrPending() || !head.hasActiveSink()) {
         return kIOReturnSuccess;
     }
-    if (!dev.get() || !_adapter->nvkmsKapiReady || __atomic_load_n(&_adapter->suspended, __ATOMIC_ACQUIRE)) {
+    if (!dev.get() ||
+        !__atomic_load_n(&_adapter->nvkmsKapiReady, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&_adapter->suspended, __ATOMIC_ACQUIRE)) {
         head.requestVrr(previous);
         return kIOReturnNotReady;
     }
@@ -1090,7 +1506,7 @@ IOReturn NVDisplayHeadController::setVrrRequested(bool requested) {
 NVDisplayLinkState NVDisplayHeadController::copyLinkState(NvKmsKapiDisplay display) const {
     NVDisplayLinkState link {};
     link.display = display;
-    link.online = display || usesFirmware();
+    link.online = online(display != 0);
     link.modeId = link.online ? modeId() : -1;
     link.depths = _output.depths();
     link.colorBpc = _colorBpc;
@@ -1100,7 +1516,7 @@ NVDisplayLinkState NVDisplayHeadController::copyLinkState(NvKmsKapiDisplay displ
         return link;
     }
     if (usesFirmware()) {
-        link.active = !_dpmsOff && !__atomic_load_n(&_adapter->consoleDisabled, __ATOMIC_ACQUIRE);
+        link.active = !_dpmsOff;
         return link;
     }
     NVScopedLock flipGuard(_adapter->displayFlipLock);
@@ -1169,18 +1585,12 @@ static inline NvS16 clampToS16(int64_t v) {
 uint32_t NVDisplayHeadController::cursorDimension() const {
     if (_adapter == nullptr ||
         _headIndex >= _adapter->numHwHeads ||
-        !_adapter->nvkmsKapiReady ||
+        !__atomic_load_n(&_adapter->nvkmsKapiReady, __ATOMIC_ACQUIRE) ||
         _adapter->nvkmsKapiDevice == nullptr ||
         _adapter->nvkmsResInfo == nullptr) {
         return 0;
     }
-    const uint32_t cursorDim = _adapter->nvkmsResInfo->caps.maxCursorSizeInPixels;
-
-    static constexpr uint32_t kMinCursorWidth = 64U;
-    if (cursorDim < kMinCursorWidth || (cursorDim & (cursorDim - 1U))) {
-        return 0;
-    }
-    return cursorDim > kIOFBMaxCursorWidth ? kIOFBMaxCursorWidth : cursorDim;
+    return cursorWidth(*_adapter->nvkmsResInfo);
 }
 
 uint8_t *NVDisplayHeadController::cursorStaging() {
@@ -1216,7 +1626,7 @@ IOReturn NVDisplayHeadController::setCursorImage(
     NVRMHeadDisplayState &head = _adapter->heads[_headIndex];
     NVScopedLock flipGuard(_adapter->displayFlipLock);
     if (!_adapter->displayFlipScratch ||
-        !_adapter->nvkmsKapiReady ||
+        !__atomic_load_n(&_adapter->nvkmsKapiReady, __ATOMIC_ACQUIRE) ||
         __atomic_load_n(&_adapter->suspended, __ATOMIC_ACQUIRE)) {
         return kIOReturnNotReady;
     }
@@ -1225,20 +1635,38 @@ IOReturn NVDisplayHeadController::setCursorImage(
         return kIOReturnBusy;
     }
     if (!head.cursorSurf[nextSlot]) {
-        const auto rc = allocMappedPitchSurface(_adapter,
-                                                dev,
-                                                NvKmsSurfaceMemoryFormatA8R8G8B8,
-                                                cursorDim,
-                                                cursorDim,
-                                                pitchBytes,
-                                                static_cast<uint64_t>(pitchBytes) * cursorDim,
-                                                false,
-                                                head.cursorMem[nextSlot],
-                                                head.cursorSurf[nextSlot],
-                                                head.cursorCpu[nextSlot]);
-        if (rc != kIOReturnSuccess) {
-            return rc;
+        flipGuard.unlock();
+        IOLockUnlock(_fbLock);
+        NVRMOpenRegistry::drainScanoutBackings(_adapter, dev);
+        MappedPitchView image {};
+        const bool mapped =
+            image.allocate(_adapter, dev, NvKmsSurfaceMemoryFormatA8R8G8B8, cursorDim, cursorDim, pitchBytes);
+        IOLockLock(_fbLock);
+        flipGuard.lock();
+        const bool ready = __atomic_load_n(&_adapter->nvkmsKapiReady, __ATOMIC_ACQUIRE) &&
+                           !__atomic_load_n(&_adapter->suspended, __ATOMIC_ACQUIRE);
+#ifdef DEBUG
+        if (image.surface)
+            NVRMOpenRegistry::logBar1Locked(
+                _adapter, NVRMOpenRegistry::Bar1Owner::Cursor, static_cast<uint64_t>(pitchBytes) * cursorDim, !mapped);
+#endif
+        if (!mapped ||
+            !ready ||
+            head.cursorSurf[nextSlot] ||
+            head.nextCursorSlot(os_get_monotonic_time_ns()) != nextSlot) {
+            flipGuard.unlock();
+            IOLockUnlock(_fbLock);
+            const auto error = !ready          ? kIOReturnNotReady
+                               : !image.memory ? kIOReturnNoMemory
+                               : mapped        ? kIOReturnBusy
+                                               : kIOReturnNoResources;
+            image.release(_adapter->nvkmsKapiTable, dev);
+            IOLockLock(_fbLock);
+            return error;
         }
+        head.cursorMem[nextSlot] = image.memory;
+        head.cursorSurf[nextSlot] = image.surface;
+        head.cursorCpu[nextSlot] = image.cpu;
     }
 
     auto *dst = static_cast<uint8_t *>(head.cursorCpu[nextSlot]);
@@ -1272,7 +1700,9 @@ IOReturn NVDisplayHeadController::setCursorState(SInt32 x, SInt32 y, bool visibl
     }
     NVNvkmsDeviceRef devRef(_adapter);
     NVScopedLock flipGuard(_adapter->displayFlipLock);
-    if (!devRef.get() || !_adapter->nvkmsKapiReady || __atomic_load_n(&_adapter->suspended, __ATOMIC_ACQUIRE)) {
+    if (!devRef.get() ||
+        !__atomic_load_n(&_adapter->nvkmsKapiReady, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&_adapter->suspended, __ATOMIC_ACQUIRE)) {
         return kIOReturnNotReady;
     }
     auto next = _adapter->heads[_headIndex].requestedCursor;

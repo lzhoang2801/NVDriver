@@ -682,7 +682,7 @@ void clearKernelKapiCopyinRange() {
 }
 
 bool nvkmsAllocQueryClient(NVRMOpenAdapter *adapter) {
-    if (adapter == nullptr || !adapter->nvkmsKapiReady) {
+    if (adapter == nullptr || !__atomic_load_n(&adapter->nvkmsKapiReady, __ATOMIC_ACQUIRE)) {
         return false;
     }
     IOLock *kmsLock = getNvkmsLock();
@@ -1012,10 +1012,21 @@ bool nvkmsApplyHead(NVRMOpenAdapter *adapter,
                     NvKmsKapiDevice *device,
                     uint32_t head,
                     bool limited,
-                    const NVRMDisplayViewport &viewport) {
+                    const NVRMDisplayViewport &viewport,
+                    bool validate) {
     auto &scratch = *adapter->displayFlipScratch;
+    const auto apply = [&] {
+        const auto modeset = adapter->nvkmsKapiTable.applyModeSetConfig;
+        if (validate) {
+            if (!modeset(device, &scratch.cfg, &scratch.reply, NV_FALSE) ||
+                scratch.reply.flipResult != NV_KMS_FLIP_RESULT_SUCCESS)
+                return false;
+            memset(&scratch.reply, 0, sizeof(scratch.reply));
+        }
+        return modeset(device, &scratch.cfg, &scratch.reply, NV_TRUE) != NV_FALSE;
+    };
     if (!limited && (!viewport.input.width || !scratch.cfg.headRequestedConfig[head].flags.modeChanged)) {
-        return adapter->nvkmsKapiTable.applyModeSetConfig(device, &scratch.cfg, &scratch.reply, NV_TRUE);
+        return apply();
     }
     // KAPI omits range and fixes the input viewport to the raster. Scope both to this serialized modeset.
     NVScopedLock guard(getNvkmsLock());
@@ -1025,7 +1036,7 @@ bool nvkmsApplyHead(NVRMOpenAdapter *adapter,
     }
     open->modeset = decltype(open->modeset) {1U << head, limited, viewport};
     guard.unlock();
-    const bool ok = adapter->nvkmsKapiTable.applyModeSetConfig(device, &scratch.cfg, &scratch.reply, NV_TRUE);
+    const bool ok = apply();
     guard.lock();
     open->modeset = decltype(open->modeset) {};
     return ok;
@@ -1688,7 +1699,7 @@ void nvkms_inc_ref(struct nvkms_ref_ptr *ref_ptr) {
     if (ref_ptr == nullptr) {
         return;
     }
-    // Called from primary hard ISR (non-stall / VBlank / completion callbacks); must remain lock-free.
+    // Primary interrupt callbacks require lock-free retention.
     __atomic_fetch_add(&ref_ptr->refCount, 1, __ATOMIC_RELAXED);
 }
 

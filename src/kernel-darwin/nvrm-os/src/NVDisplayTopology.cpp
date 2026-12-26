@@ -158,7 +158,8 @@ bool NVDisplayTopologyController::probe(NVRMOpenAdapter *adapter,
     bool probed = false;
     do {
         NVScopedLock topoGuard(adapter->displayTopologyLock);
-        if (!adapter->nvkmsKapiReady || __atomic_load_n(&adapter->suspended, __ATOMIC_ACQUIRE)) {
+        if (!__atomic_load_n(&adapter->nvkmsKapiReady, __ATOMIC_ACQUIRE) ||
+            __atomic_load_n(&adapter->suspended, __ATOMIC_ACQUIRE)) {
             break;
         }
         const auto &binding = adapter->bindings[headIndex];
