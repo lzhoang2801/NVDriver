@@ -1245,7 +1245,7 @@ IOReturn NVDisplayHeadController::selectMode(NVDisplaySink sink,
                                              IODisplayModeID displayMode,
                                              IOIndex depth,
                                              NVHeadTeardownHandles &td) {
-    if (depth < 0 || depth > 2 || displayMode == 0 || displayMode == -1) {
+    if (depth < 0 || depth > catalog.maxDepthIndex() || displayMode == 0 || displayMode == -1) {
         return kIOReturnBadArgument;
     }
     if (displayMode == NVDisplayModeCatalog::kOfflineModeId) {
@@ -1422,6 +1422,9 @@ IOReturn NVDisplayHeadController::setWsaaState(NvKmsKapiDisplay display, uint32_
     }
     case kIOWSAA_Accelerated:
     case kIOWSAA_To_Accelerated:
+        if (_adapter->displayOnly)
+            return kIOReturnUnsupported;
+        break;
     case kIOWSAA_Sleep:
         break;
     default:

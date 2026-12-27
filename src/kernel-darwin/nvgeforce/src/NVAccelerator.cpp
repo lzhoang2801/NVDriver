@@ -12,7 +12,6 @@
 #include <IOKit/IOMapper.h>
 #include <kern/clock.h>
 #include <kern/sched_prim.h>
-#include <pexpert/pexpert.h>
 
 #include "../../../NVGpuCapabilities.h"
 #include "NVGeForce/NVAccelerator.hpp"
@@ -3086,18 +3085,6 @@ void NVAccelerator::applyAcceleratorProperties() {
         OSSafeReleaseNULL(count);
     }
     updateDisplayProperties();
-
-    int disableMetal = (_pciDevice != nullptr && _pciDevice->getProperty("disable-metal") != nullptr) ? 1 : 0;
-    PE_parse_boot_argn("-nvnomtl", &disableMetal, sizeof(disableMetal));
-    if (disableMetal) {
-        removeProperty("IOGLBundleName");
-        removeProperty("MetalPluginClassName");
-        removeProperty("MetalPluginName");
-    } else {
-        setProperty("IOGLBundleName", "AppleMetalOpenGLRenderer");
-        setProperty("MetalPluginName", "NVMTLDriver");
-        setProperty("MetalPluginClassName", "NVMTLDevice");
-    }
 }
 
 uint32_t NVAccelerator::tmpTotalVRAM() {

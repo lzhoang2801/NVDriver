@@ -892,6 +892,7 @@ struct NVRMOpenAdapter {
     uint32_t numHeads;
     uint32_t numHwHeads;
     uint8_t pciSubClass;
+    bool displayOnly;
     bool nvkmsKapiReady;
     bool nvkmsOwnerHeld;
     bool firstModesetCommitted;

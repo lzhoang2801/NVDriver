@@ -1293,6 +1293,7 @@ bool NVRMOpen::start(IOService *provider) {
     _adapter->dmaDev.adapter = _adapter;
     _adapter->dmaDev.addressBits = 47;
     _adapter->info.kpiVersion = NVRM_OPEN_KPI_VERSION;
+    _adapter->displayOnly = PE_parse_boot_argn("-nvnomtl", nullptr, 0) || _pciDevice->getProperty("disable-metal");
     _adapter->info.pciVendorId = vendorId;
     _adapter->info.pciDeviceId = deviceId;
     _adapter->info.pciSubVendorId = subVendorId;
@@ -1426,22 +1427,27 @@ bool NVRMOpen::start(IOService *provider) {
         NVRM_LOG("NVKMS display initialization failed, continuing without modesetting");
     }
 
-    NVRMOpenRegistry::rmSetUploadBudget(_adapter);
     publishGpuRegistryProperties();
 
-    // With registered framebuffers IOAccelerator needs a VRAM descriptor to reenable clients after a mode change.
-    NVScopedLock startGuard(_displayStartLock);
-    bool canMatch = _fbCount == 0;
-    for (uint32_t i = 0; i < _fbCount && !canMatch; ++i) {
-        canMatch = _framebuffers[i]->hasAcceleratorBacking();
-    }
-    startGuard.unlock();
-    if (canMatch) {
-        _pciDevice->setProperty("LoadAccelerator", kOSBooleanTrue);
-        _pciDevice->registerService();
+    if (!_adapter->displayOnly) {
+        NVRMOpenRegistry::rmSetUploadBudget(_adapter);
+
+        // With registered framebuffers IOAccelerator needs a VRAM descriptor to reenable clients after a mode change.
+        NVScopedLock startGuard(_displayStartLock);
+        bool canMatch = _fbCount == 0;
+        for (uint32_t i = 0; i < _fbCount && !canMatch; ++i) {
+            canMatch = _framebuffers[i]->hasAcceleratorBacking();
+        }
+        startGuard.unlock();
+        if (!canMatch) {
+            NVRM_LOG("No framebuffer VRAM descriptor available, withholding accelerator matching");
+        } else if (_pciDevice->setProperty("LoadAccelerator", kOSBooleanTrue)) {
+            _pciDevice->registerService();
+        } else {
+            NVRM_LOG("Failed to publish LoadAccelerator");
+        }
     } else {
-        _pciDevice->removeProperty("LoadAccelerator");
-        NVRM_LOG("No framebuffer VRAM descriptor available, withholding accelerator matching");
+        NVRM_LOG("Disabling GPU acceleration for %s at PCI %02x:%02x.%x", _adapter->info.chipName, bus, dev, fn);
     }
 
     registerService();
@@ -3027,7 +3033,9 @@ bool NVRMOpen::bringupNvkmsAndDisplay() {
 void NVRMOpen::startDisplayClients(bool initial) {
     NVScopedLock guard(_displayStartLock);
     const uint32_t hwHeadCount = __atomic_load_n(&_adapter->numHwHeads, __ATOMIC_ACQUIRE);
-    if (_adapter->numHeads || (!initial && !hwHeadCount) || __atomic_load_n(&_adapter->suspended, __ATOMIC_ACQUIRE)) {
+    if (_adapter->numHeads ||
+        (!hwHeadCount && (!initial || _adapter->displayOnly)) ||
+        __atomic_load_n(&_adapter->suspended, __ATOMIC_ACQUIRE)) {
         return;
     }
 

@@ -88,7 +88,7 @@ public:
                                     NvKmsKapiDevice *dev,
                                     NvKmsKapiDisplay display,
                                     StandardModes &modes);
-    bool init(bool compositeScaling);
+    bool init(bool accelerated);
     void destroy();
     void replaceStandard(const NVDisplayModeEntry *modes, uint32_t count);
     IOReturn replaceDetailed(OSArray *array, const NvKmsKapiDeviceResourcesInfo *resources, const NVRMOutputCaps &caps);
@@ -109,19 +109,22 @@ public:
                             void *description,
                             IOByteCount size,
                             const NVRMOutputCaps &caps) const;
-    static IOReturn describeMode(IODisplayModeID id, const NVDisplayModeEntry *mode, IODisplayModeInformation *info);
-    static IOReturn pixelInfo(IODisplayModeID id,
-                              const NVDisplayModeEntry *mode,
-                              IOIndex depth,
-                              IOPixelAperture aperture,
-                              IOPixelInformation *info);
+    IOIndex maxDepthIndex() const { return _accelerated ? kFloat16Depth : 0; }
+    IOReturn describeMode(IODisplayModeID id, const NVDisplayModeEntry *mode, IODisplayModeInformation *info) const;
+    IOReturn pixelInfo(IODisplayModeID id,
+                       const NVDisplayModeEntry *mode,
+                       IOIndex depth,
+                       IOPixelAperture aperture,
+                       IOPixelInformation *info) const;
     static IOReturn buildTimingInfo(
         IODisplayModeID id, NVDisplayModeRef mode, uint16_t encoding, uint32_t bpc, IOTimingInformation *info);
-    static void publishLimits(IOService *provider, const NvKmsKapiDeviceResourcesInfo *resources, bool vrr, bool hdr);
+    void publishLimits(IOService *provider, const NvKmsKapiDeviceResourcesInfo *resources, bool vrr, bool hdr) const;
 
 private:
     static constexpr uint32_t kMaxDetailedModes = 1024;
-    bool _compositeScaling = false;
+    static constexpr IOIndex kFloat16Depth = 2;
+    void describeDisplayMode(const NVDisplayModeEntry &mode, IODisplayModeInformation *info) const;
+    bool _accelerated = false;
     NVDisplayModeEntry *_standard = nullptr;
     uint32_t _count = 0;
     NVDetailedModeEntry *_detailed = nullptr;

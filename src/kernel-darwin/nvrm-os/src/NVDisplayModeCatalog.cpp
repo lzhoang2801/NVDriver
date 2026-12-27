@@ -15,8 +15,8 @@
 
 #include "NVRMOpen/NVDisplayFramebuffer.hpp"
 
-bool NVDisplayModeCatalog::init(bool compositeScaling) {
-    _compositeScaling = compositeScaling;
+bool NVDisplayModeCatalog::init(bool accelerated) {
+    _accelerated = accelerated;
     _standard = static_cast<NVDisplayModeEntry *>(IOMallocZero(sizeof(*_standard) * kMaxDisplayModes));
     return _standard != nullptr;
 }
@@ -162,12 +162,12 @@ IOReturn NVDisplayModeCatalog::copyModeIds(IODisplayModeID *allDisplayModes) con
     return kIOReturnSuccess;
 }
 
-static void describeDisplayMode(const NVDisplayModeEntry &mode, IODisplayModeInformation *info) {
+void NVDisplayModeCatalog::describeDisplayMode(const NVDisplayModeEntry &mode, IODisplayModeInformation *info) const {
     memset(info, 0, sizeof(*info));
     info->nominalWidth = mode.width;
     info->nominalHeight = mode.height;
     info->refreshRate = mode.refreshHz16_16;
-    info->maxDepthIndex = mode.hasKapiMode ? 2 : 0;
+    info->maxDepthIndex = mode.hasKapiMode ? maxDepthIndex() : 0;
     info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag;
     if (mode.preferred) {
         info->flags |= kDisplayModeDefaultFlag | kDisplayModeNativeFlag;
@@ -182,7 +182,7 @@ static void describeDisplayMode(const NVDisplayModeEntry &mode, IODisplayModeInf
 
 IOReturn NVDisplayModeCatalog::describeMode(IODisplayModeID displayMode,
                                             const NVDisplayModeEntry *m,
-                                            IODisplayModeInformation *info) {
+                                            IODisplayModeInformation *info) const {
     if (!info || displayMode == 0 || displayMode == -1) {
         return kIOReturnBadArgument;
     }
@@ -201,8 +201,8 @@ IOReturn NVDisplayModeCatalog::pixelInfo(IODisplayModeID displayMode,
                                          const NVDisplayModeEntry *m,
                                          IOIndex depth,
                                          IOPixelAperture aperture,
-                                         IOPixelInformation *pixelInfo) {
-    if (!pixelInfo || depth < 0 || depth > 2 || displayMode == 0 || displayMode == -1) {
+                                         IOPixelInformation *pixelInfo) const {
+    if (!pixelInfo || depth < 0 || depth > maxDepthIndex() || displayMode == 0 || displayMode == -1) {
         return kIOReturnBadArgument;
     }
     if (aperture != kIOFBSystemAperture) {
@@ -336,6 +336,11 @@ bool NVDisplayModeCatalog::decodeTiming(const IODetailedTimingInformationV2 &dt,
                                         const NvKmsKapiDeviceResourcesInfo *resources,
                                         const NVRMOutputCaps &caps) const {
     const auto rotation = dt.scalerFlags & kIOScaleRotateFlags;
+    if (!_accelerated && (rotation != kIOScaleRotate0 ||
+                          dt.verticalBlankingExtension ||
+                          (dt.dynamicRange && dt.dynamicRange != kIODynamicRangeSDR))) {
+        return false;
+    }
     if ((rotation != kIOScaleRotate0 &&
          rotation != kIOScaleRotate90 &&
          rotation != kIOScaleRotate180 &&
@@ -368,7 +373,7 @@ bool NVDisplayModeCatalog::decodeTiming(const IODetailedTimingInformationV2 &dt,
     }
     mode.viewport = NVRMDisplayViewport {};
     // Exact-aspect composition keeps the primary at wire size in both scaling directions.
-    const bool composite = _compositeScaling &&
+    const bool composite = _accelerated &&
                            logicalW != dt.horizontalActive &&
                            logicalW * dt.verticalActive == logicalH * dt.horizontalActive &&
                            !dt.horizontalScaledInset &&
@@ -549,7 +554,7 @@ IOReturn NVDisplayModeCatalog::replaceDetailed(OSArray *array,
 void NVDisplayModeCatalog::publishLimits(IOService *provider,
                                          const NvKmsKapiDeviceResourcesInfo *resources,
                                          bool vrr,
-                                         bool hdr) {
+                                         bool hdr) const {
     const uint32_t maxW =
         (resources != nullptr && resources->caps.maxWidthInPixels > 0U) ? resources->caps.maxWidthInPixels : 7680U;
     const uint32_t maxH =
@@ -627,7 +632,7 @@ void NVDisplayModeCatalog::publishLimits(IOService *provider,
 
     IODisplayScalerInformation scaler {};
     scaler.scalerFeatures = kIOScaleCanUpSamplePixels | kIOScaleCanDownSamplePixels | kIOScaleCanSupportInset;
-    if (resources && resources->numHeads) {
+    if (_accelerated && resources && resources->numHeads) {
         scaler.scalerFeatures |= kIOScaleCanRotate;
     }
     scaler.maxHorizontalPixels = maxW;

@@ -6,7 +6,6 @@
 //
 
 #include <string.h>
-#include <pexpert/pexpert.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/graphics/IOGraphicsInterfaceTypes.h>
 #include <IOKit/graphics/IODisplay.h>
@@ -62,12 +61,10 @@ NVDADisplayFramebuffer *NVDADisplayFramebuffer::withAdapter(NVRMOpenAdapter *ada
 
     fb->_adapter = adapter;
     fb->_headIndex = headIndex;
-    int disableMetal = adapter->pciDevice && adapter->pciDevice->getProperty("disable-metal");
-    PE_parse_boot_argn("-nvnomtl", &disableMetal, sizeof(disableMetal));
     fb->_fbLock = IOLockAlloc();
     if (!fb->_fbLock ||
         !fb->_topology.init() ||
-        !fb->_catalog.init(!disableMetal) ||
+        !fb->_catalog.init(!adapter->displayOnly) ||
         !fb->_head.init(adapter, headIndex, fb->_fbLock) ||
         !fb->_vblank.init(adapter, headIndex)) {
         fb->release();
@@ -209,6 +206,11 @@ bool NVDADisplayFramebuffer::refreshDisplayState(NvKmsKapiDisplay filterDisplay,
         _catalog.clearDetailed();
         _head.onSinkReset();
     }
+    if (_adapter->displayOnly) {
+        snap->vrrSupported = false;
+        snap->output.vrr = NVRMVrrRange {};
+        snap->output.hdrDepths = 0;
+    }
     _head.updateOutput(snap->output);
     _catalog.replaceStandard(snap->modes, snap->modeCount);
     _head.syncFallbackAndDefaultSelection(_catalog);
@@ -222,8 +224,7 @@ bool NVDADisplayFramebuffer::refreshDisplayState(NvKmsKapiDisplay filterDisplay,
 
     if (delta.changed) {
         if (_pmRegistered) {
-            NVDisplayModeCatalog::publishLimits(
-                this, _adapter->nvkmsResInfo, snap->vrrSupported, snap->output.hdrDepths);
+            _catalog.publishLimits(this, _adapter->nvkmsResInfo, snap->vrrSupported, snap->output.hdrDepths);
         }
         setProperty(kIOFBAVSignalTypeKey, static_cast<uint64_t>(snap->avSignalType), 32);
     }
@@ -432,16 +433,15 @@ IOReturn NVDADisplayFramebuffer::enableController() {
     setProperty(kIOFBGammaWidthKey, 12ULL, 32);
     setProperty(kIOFBGammaCountKey, 256ULL, 32);
     constexpr uint32_t kSetTransform = 0x400U;
-    setProperty(
-        kIOFBProbeOptionsKey, _adapter->info.displayCapability == NVRM_DISPLAY_CAPABLE ? kSetTransform : 0U, 32);
+    const bool rotate = !_adapter->displayOnly && _adapter->info.displayCapability == NVRM_DISPLAY_CAPABLE;
+    setProperty(kIOFBProbeOptionsKey, rotate ? kSetTransform : 0U, 32);
 
     const auto replay = [&](NVHeadTeardownHandles &td) { return _head.replay(sink(), td); };
     {
         auto refresh = _topology.serializeRefresh();
         if (_pmRegistered)
             return transition(refresh, replay);
-        NVDisplayModeCatalog::publishLimits(
-            this, _adapter->nvkmsResInfo, isVrrSupported(), _head.output().caps().hdrDepths);
+        _catalog.publishLimits(this, _adapter->nvkmsResInfo, isVrrSupported(), _head.output().caps().hdrDepths);
         NVDisplayTopologyController::publishBus(this, _topology.signalFormat());
         _pmRegistered = true;
     }
@@ -531,7 +531,10 @@ IODeviceMemory *NVDADisplayFramebuffer::getVRAMRange() {
     return _stopping ? nullptr : _head.copyVRAMRange(_topology.displayHandle());
 }
 
-const char *NVDADisplayFramebuffer::getPixelFormats() { return kNVPixelFormats; }
+const char *NVDADisplayFramebuffer::getPixelFormats() {
+    return _adapter->displayOnly ? IO32BitDirectPixels "\0" : kNVPixelFormats;
+}
+
 IOItemCount NVDADisplayFramebuffer::getDisplayModeCount() {
     NVScopedLock guard(_fbLock);
     return _catalog.count() + (!_catalog.count() || _panel.internal());
