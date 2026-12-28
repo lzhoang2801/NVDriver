@@ -7,6 +7,7 @@
 
 #import "NVMTLReflection.hpp"
 #import <objc/message.h>
+#import <os/log.h>
 
 #include "clc797sph.h"
 #include "drf.h"
@@ -3975,7 +3976,6 @@ typedef struct {
                   compilerTask:(nullable id)compilerTask
              completionHandler:(void (^)(uint64_t status, dispatch_data_t _Nullable data, NSString *_Nullable error))
                                    completionHandler {
-    (void)options;
     (void)sync;
     (void)pipelineLibrary;
     (void)binaryArchives;
@@ -3983,8 +3983,12 @@ typedef struct {
     if (!completionHandler) {
         return;
     }
-    dispatch_data_t data = functionReflectionData(function);
-    if (data) {
+    NSString *error = nil;
+    dispatch_data_t data = functionReflectionData(function, options, &error);
+    if (error) {
+        os_log_error(OS_LOG_DEFAULT, "NVMTL: %{public}@ for function %{private}@", error, function.name);
+        completionHandler(1ull, data, error);
+    } else if (data) {
         completionHandler(0ull, data, nil);
     } else {
         completionHandler(1ull, nil, @"Function has no reflection metadata");

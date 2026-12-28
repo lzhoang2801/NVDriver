@@ -1222,6 +1222,7 @@ static dispatch_data_t legacyReflection(dispatch_data_t data, MTLFunctionType st
 }
 
 static dispatch_data_t reflectionFromBitcode(id bitcode, MTLFunctionType stage);
+static dispatch_data_t stitchingReflectionFromBitcode(id bitcode, NSString *name, NSString **error);
 
 static dispatch_data_t embeddedReflection(id<MTLFunction> function) {
     if ([function isKindOfClass:[NVMTLFunction class]] || ![function respondsToSelector:@selector(reflectionData)]) {
@@ -1238,7 +1239,11 @@ static id reflectionBitcode(id<MTLFunction> function) {
     return [static_cast<id<NVMTLFunctionBitcodeSPI>>(function) bitcodeData];
 }
 
-dispatch_data_t functionReflectionData(id<MTLFunction> function) {
+dispatch_data_t functionReflectionData(id<MTLFunction> function, NSUInteger options, NSString **error) {
+    constexpr NSUInteger kStitchingReflection = 0x20000000u;
+    if (options & kStitchingReflection)
+        return stitchingReflectionFromBitcode(reflectionBitcode(function), function.name, error);
+
     if (dispatch_data_t data = embeddedReflection(function)) {
         return data;
     }
@@ -1263,7 +1268,7 @@ dispatch_data_t functionReflectionData(id<MTLFunction> function) {
 
 static NSArray *functionArguments(id<MTLFunction> function, dispatch_data_t data) NS_RETURNS_RETAINED {
     if (!data) {
-        data = functionReflectionData(function);
+        data = functionReflectionData(function, 0, nullptr);
     }
     Class cls = objc_lookUpClass("MTLFunctionReflectionInternal");
     if (!data || ![cls instancesRespondToSelector:@selector(initWithDevice:reflectionData:functionType:options:)]) {
@@ -1374,18 +1379,24 @@ struct NVMTLAirReflectionWriter {
     void *(*isString)(void *) = resolve<decltype(isString)>("LLVMIsAMDString");
     const char *(*string)(void *, unsigned *) = resolve<decltype(string)>("LLVMGetMDString");
 
+    unsigned (*namedCount)(void *, const char *) = resolve<decltype(namedCount)>("LLVMGetNamedMetadataNumOperands");
+    void (*namedOperands)(void *,
+                          const char *,
+                          void **) = resolve<decltype(namedOperands)>("LLVMGetNamedMetadataOperands");
+    void *(*isNode)(void *) = resolve<decltype(isNode)>("LLVMIsAMDNode");
+    void *(*isInt)(void *) = resolve<decltype(isInt)>("LLVMIsAConstantInt");
+    void *(*typeOf)(void *) = resolve<decltype(typeOf)>("LLVMTypeOf");
+    unsigned (*intWidth)(void *) = resolve<decltype(intWidth)>("LLVMGetIntTypeWidth");
+    uint64_t (*intValue)(void *) = resolve<decltype(intValue)>("LLVMConstIntGetZExtValue");
+    bool hasMetadataNodes = findFunction && operandCount && operands && isString && string;
+    bool hasStitching =
+        hasMetadataNodes && namedCount && namedOperands && isNode && isInt && typeOf && intWidth && intValue;
+
     // Older LLVM exports GlobalObject::getMetadata(unsigned) but no C API for global attachments.
     bool hasEntries = copyMetadata && disposeMetadata && kind && metadata;
     void *(*globalMetadata)(const void *, unsigned) =
         hasEntries ? nullptr : resolve<decltype(globalMetadata)>("_ZNK4llvm12GlobalObject11getMetadataEj");
-    bool hasMetadata = findFunction &&
-                       (hasEntries || globalMetadata) &&
-                       kindID &&
-                       asValue &&
-                       operandCount &&
-                       operands &&
-                       isString &&
-                       string;
+    bool hasMetadata = hasMetadataNodes && (hasEntries || globalMetadata) && kindID && asValue;
     bool ready = createContext &&
                  disposeContext &&
                  createBuffer &&
@@ -1416,14 +1427,15 @@ template <typename F> static void withAirModule(id bitcode, F consume) {
     }
     static std::mutex sAirReflLock;
     std::lock_guard<std::mutex> lock(sAirReflLock);
-    using Handle = std::unique_ptr<void, void (*)(void *)>;
-    Handle context(writer.createContext(), writer.disposeContext);
-    Handle input(writer.createBuffer(static_cast<const char *>(data.bytes), data.length, "AIR"), writer.disposeBuffer);
+    using AirHandle = std::unique_ptr<void, void (*)(void *)>;
+    AirHandle context(writer.createContext(), writer.disposeContext);
+    AirHandle input(writer.createBuffer(static_cast<const char *>(data.bytes), data.length, "AIR"),
+                    writer.disposeBuffer);
     void *module = nullptr;
     if (!context || !input || writer.parse(context.get(), input.get(), &module, nullptr) != 0 || !module) {
         return;
     }
-    Handle parsed(module, writer.disposeModule);
+    AirHandle parsed(module, writer.disposeModule);
     if (!writer.verify(parsed.get())) {
         return;
     }
@@ -1445,6 +1457,357 @@ static dispatch_data_t reflectionFromBitcode(id bitcode, MTLFunctionType stage) 
         }
     });
     return result;
+}
+
+// Stitching describes logical arguments. One struct can span several physical AIR inputs.
+struct NVMTLStitchingWriter {
+    const NVMTLAirReflectionWriter &api;
+    NSMutableData *data = [[NSMutableData alloc] init];
+
+    std::vector<void *> children(void *value) const {
+        const unsigned count = value && api.isNode(value) ? api.operandCount(value) : 0;
+        // Metal materializes member arrays on the reader's stack.
+        constexpr unsigned kMaxOperands = 1024;
+        if (count > kMaxOperands)
+            return {};
+        std::vector<void *> items(count);
+        if (count)
+            api.operands(value, items.data());
+        return items;
+    }
+
+    std::string_view string(void *value) const {
+        unsigned length = 0;
+        const char *bytes = value && api.isString(value) ? api.string(value, &length) : nullptr;
+        return bytes ? std::string_view(bytes, length) : std::string_view();
+    }
+
+    uint32_t number(void *value) const {
+        if (!value || !api.isInt(value) || api.intWidth(api.typeOf(value)) != 32)
+            return UINT32_MAX;
+        return static_cast<uint32_t>(api.intValue(value));
+    }
+
+    void word(uint32_t value) { [data appendBytes:&value length:sizeof(value)]; }
+
+    bool label(void *value) {
+        if (value) {
+            const auto name = string(value);
+            if (!name.data() || name.find('\0') != std::string_view::npos)
+                return false;
+            [data appendBytes:name.data() length:name.size()];
+        }
+        [data appendBytes:"" length:1];
+        return true;
+    }
+
+    static MTLDataType integral(std::string_view tag) {
+        if (tag == "air.int_type")
+            return MTLDataTypeInt;
+        if (tag == "air.uint_type")
+            return MTLDataTypeUInt;
+        if (tag == "air.long_type")
+            return MTLDataTypeLong;
+        if (tag == "air.ulong_type")
+            return MTLDataTypeULong;
+        if (tag == "air.short_type")
+            return MTLDataTypeShort;
+        if (tag == "air.ushort_type")
+            return MTLDataTypeUShort;
+        if (tag == "air.char_type")
+            return MTLDataTypeChar;
+        if (tag == "air.uchar_type")
+            return MTLDataTypeUChar;
+        if (tag == "air.bool_type")
+            return MTLDataTypeBool;
+        return MTLDataTypeNone;
+    }
+
+    static MTLDataType scalar(std::string_view tag) {
+        if (tag == "air.float_type")
+            return MTLDataTypeFloat;
+        if (tag == "air.half_type")
+            return MTLDataTypeHalf;
+        if (@available(macOS 14.0, *)) {
+            if (tag == "air.bfloat_type")
+                return MTLDataTypeBFloat;
+        }
+        return integral(tag);
+    }
+
+    MTLDataType valueType(const std::vector<void *> &type) const {
+        if (type.size() < 4)
+            return MTLDataTypeNone;
+        const auto tag = string(type[0]);
+        if (tag != "air.vector_type" && tag != "air.packed_vector_type" && tag != "air.matrix_type")
+            return scalar(tag);
+        if (type.size() < 6)
+            return MTLDataTypeNone;
+        const auto base = children(type[4]);
+        const auto element = base.empty() ? MTLDataTypeNone : scalar(string(base[0]));
+        const uint32_t columns = number(type[5]);
+        if (!element || columns < 2 || columns > 4)
+            return MTLDataTypeNone;
+        if (tag != "air.matrix_type")
+            return static_cast<MTLDataType>(element + columns - 1);
+        if (type.size() < 7 || (element != MTLDataTypeFloat && element != MTLDataTypeHalf))
+            return MTLDataTypeNone;
+        const uint32_t rows = number(type[6]);
+        if (rows < 2 || rows > 4)
+            return MTLDataTypeNone;
+        const auto first = element == MTLDataTypeFloat ? MTLDataTypeFloat2x2 : MTLDataTypeHalf2x2;
+        return static_cast<MTLDataType>(first + (columns - 2) * 3 + rows - 2);
+    }
+
+    struct TypeRecord {
+        uint32_t kind;
+        uint32_t size;
+        uint32_t alignment;
+        uint32_t element;
+        uint32_t textureType;
+        uint32_t arrayElement;
+        uint32_t access;
+        uint32_t arrayLength;
+    };
+
+    static constexpr unsigned kMaxTypeDepth = 16;
+
+    bool describe(const std::vector<void *> &type, TypeRecord &record, unsigned depth) const {
+        if (depth >= kMaxTypeDepth || type.size() < 4)
+            return false;
+        record.size = number(type[1]);
+        record.alignment = number(type[2]);
+        if (!record.size ||
+            record.size == UINT32_MAX ||
+            !record.alignment ||
+            (record.alignment & (record.alignment - 1)) ||
+            record.size % record.alignment)
+            return false;
+        const auto tag = string(type[0]);
+        if (tag == "air.enum_type") {
+            if (type.size() != 6)
+                return false;
+            const auto base = children(type[5]);
+            // Enums have storage in AIR but an empty stitching type.
+            return base.size() == 4 &&
+                   integral(string(base[0])) != MTLDataTypeNone &&
+                   number(base[1]) == record.size &&
+                   number(base[2]) == record.alignment;
+        }
+        if (tag == "air.sampler_type") {
+            record.kind = MTLDataTypeSampler;
+            return true;
+        }
+        if ((tag.starts_with("air.texture_") || tag.starts_with("air.depth_")) && type.size() >= 6) {
+            constexpr uint32_t kDepth = 1u << 16;
+            static constexpr struct {
+                std::string_view tag;
+                uint32_t dimension;
+            } textures[] {
+                {"air.texture_1d_type", MTLTextureType1D},
+                {"air.texture_1d_array_type", MTLTextureType1DArray},
+                {"air.texture_2d_type", MTLTextureType2D},
+                {"air.texture_2d_array_type", MTLTextureType2DArray},
+                {"air.texture_2d_ms_type", MTLTextureType2DMultisample},
+                {"air.texture_2d_ms_array_type", MTLTextureType2DMultisampleArray},
+                {"air.texture_3d_type", MTLTextureType3D},
+                {"air.texture_cube_type", MTLTextureTypeCube},
+                {"air.texture_cube_array_type", MTLTextureTypeCubeArray},
+                {"air.texture_buffer_1d_type", MTLTextureTypeTextureBuffer},
+                {"air.depth_2d_type", kDepth | MTLTextureType2D},
+                {"air.depth_2d_array_type", kDepth | MTLTextureType2DArray},
+                {"air.depth_2d_ms_type", kDepth | MTLTextureType2DMultisample},
+                {"air.depth_2d_ms_array_type", kDepth | MTLTextureType2DMultisampleArray},
+                {"air.depth_cube_type", kDepth | MTLTextureTypeCube},
+                {"air.depth_cube_array_type", kDepth | MTLTextureTypeCubeArray},
+            };
+            const auto *match = std::find_if(
+                std::begin(textures), std::end(textures), [tag](const auto &entry) { return tag == entry.tag; });
+            if (match == std::end(textures))
+                return false;
+            record.kind = MTLDataTypeTexture;
+            record.textureType = match->dimension;
+            const auto access = string(type[5]);
+            if (access == "write")
+                record.access = MTLBindingAccessWriteOnly;
+            else if (access == "read_write")
+                record.access = MTLBindingAccessReadWrite;
+            else if (access != "read" && access != "sample")
+                return false;
+            record.element = static_cast<uint32_t>(valueType(children(type[4])));
+            return record.element != 0;
+        }
+        if (tag == "air.array_type" || tag == "air.array_of_type") {
+            if (type.size() != 6)
+                return false;
+            TypeRecord element {};
+            const auto item = children(type[4]);
+            record.arrayLength = number(type[5]);
+            if (!record.arrayLength ||
+                !describe(item, element, depth + 1) ||
+                element.alignment != record.alignment ||
+                uint64_t(element.size) * record.arrayLength != record.size)
+                return false;
+            // C arrays carry the immediate type category, independent of vector width or matrix dimensions.
+            constexpr uint32_t kMatrixElement = 136;
+            constexpr uint32_t kVectorElement = 137;
+            const auto elementTag = string(item[0]);
+            record.kind = tag == "air.array_type" ? MTLDataTypeArray : MTLDataTypeNone;
+            if (elementTag == "air.vector_type" || elementTag == "air.packed_vector_type")
+                record.element = kVectorElement;
+            else if (elementTag == "air.matrix_type")
+                record.element = kMatrixElement;
+            else
+                record.element = element.kind;
+            return true;
+        }
+        record.kind = static_cast<uint32_t>(tag == "air.struct_type" ? MTLDataTypeStruct : valueType(type));
+        return record.kind != 0;
+    }
+
+    bool writeType(void *node, unsigned depth = 0, uint32_t available = UINT32_MAX) {
+        auto type = children(node);
+        if (type.size() < 4 || number(type[1]) > available)
+            return false;
+        const auto tag = string(type[0]);
+        const bool reference = tag == "air.lvalue_reference_type" || tag == "air.pointer_type";
+        if (reference) {
+            if (type.size() != 5)
+                return false;
+            type = children(type[4]);
+        }
+        TypeRecord record {};
+        if (!describe(type, record, depth))
+            return false;
+        if (record.kind == MTLDataTypeNone)
+            record = TypeRecord {};
+        // Resource handles contribute to AIR array extents but have no inline data in Metal.
+        if (record.kind == MTLDataTypeTexture || record.kind == MTLDataTypeSampler) {
+            record.size = 0;
+            record.alignment = 0;
+        }
+        const bool structure = record.kind == MTLDataTypeStruct;
+        if (reference) {
+            // References encode the pointee's AIR address space in the access word.
+            record.access = 0;
+            record.textureType = 0;
+            for (auto *qualifier : children(type[3])) {
+                const auto attr = children(qualifier);
+                if (attr.size() == 2 && string(attr[0]) == "air.address_space") {
+                    record.access = number(attr[1]);
+                    if (record.access > NVAIR_ADDRESS_SPACE_THREADGROUP)
+                        return false;
+                }
+            }
+            record.arrayElement = record.element;
+            record.arrayLength = 0;
+            record.element = record.kind;
+            record.kind = MTLDataTypePointer;
+        }
+        [data appendBytes:&record length:sizeof(record)];
+        if (!structure)
+            return true;
+        if (type.size() < 6)
+            return false;
+        const auto members = children(type[5]);
+        // Metal omits the type name for nested struct members.
+        if (members.empty() || !label(depth ? nullptr : type[4]))
+            return false;
+        word(static_cast<uint32_t>(members.size()));
+        for (void *field : members) {
+            const auto m = children(field);
+            if (m.size() < 5 || string(m[0]) != "air.record_field" || !label(m[4]))
+                return false;
+            const uint32_t offset = number(m[1]);
+            if (offset >= record.size)
+                return false;
+            word(offset);
+            word(UINT32_MAX);
+            if (!writeType(m[3], depth + 1, record.size - offset))
+                return false;
+        }
+        return true;
+    }
+
+    dispatch_data_t signature(void *info) {
+        const auto sig = children(info);
+        if (sig.size() < 2 || string(sig[0]) != "air.stitching_info")
+            return nil;
+        constexpr uint32_t kArgumentTag = 0x14;
+        constexpr uint32_t kVoidType = 61;
+        word(0);
+        word(0);
+        word(static_cast<uint32_t>(sig.size() - 1));
+        // AIR puts the return type first. Metal consumes it as the last, unnamed record.
+        for (size_t i = 0; i < sig.size() - 1; ++i) {
+            const bool output = i == sig.size() - 2;
+            void *infoNode = sig[1];
+            void *name = nullptr;
+            if (!output) {
+                const auto arg = children(sig[i + 2]);
+                if (arg.size() < 2 || string(arg[0]) != "air.stitching_argument")
+                    return nil;
+                infoNode = arg[1];
+                if (arg.size() > 2)
+                    name = arg[2];
+            }
+            if (!label(name))
+                return nil;
+            word(kArgumentTag);
+            word(0);
+            word(0);
+            if (output && !infoNode) {
+                TypeRecord result {};
+                result.kind = kVoidType;
+                [data appendBytes:&result length:sizeof(result)];
+            } else {
+                const auto arg = children(infoNode);
+                if (arg.size() < 2 || string(arg[0]) != "air.stitching_type" || !writeType(arg[1]))
+                    return nil;
+            }
+            if (data.length > UINT32_MAX)
+                return nil;
+        }
+        const uint32_t end = static_cast<uint32_t>(data.length);
+        [data replaceBytesInRange:NSMakeRange(sizeof(end), sizeof(end)) withBytes:&end];
+        word(0);
+        return dispatch_data_create(data.bytes, data.length, nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+    }
+};
+
+static dispatch_data_t stitchingReflectionFromBitcode(id bitcode, NSString *name, NSString **error) {
+    dispatch_data_t result = nil;
+    NSString *failure = bitcode ? @"Unable to read stitching AIR" : nil;
+    withAirModule(bitcode, [&](const NVMTLAirReflectionWriter &api, void *, void *module) {
+        if (!api.hasStitching) {
+            failure = @"Stitching metadata API unavailable";
+            return;
+        }
+        failure = nil;
+        void *fn = name.UTF8String ? api.findFunction(module, name.UTF8String) : nullptr;
+        const unsigned count = api.namedCount(module, "air.visible");
+        if (!fn || !count)
+            return;
+        std::vector<void *> entries(count);
+        api.namedOperands(module, "air.visible", entries.data());
+        NVMTLStitchingWriter writer {api};
+        for (void *entry : entries) {
+            const auto fields = writer.children(entry);
+            if (fields.size() >= 4 && fields[0] == fn && fields[3]) {
+                result = writer.signature(fields[3]);
+                if (!result)
+                    failure = @"Cannot serialize stitching signature";
+                return;
+            }
+        }
+    });
+    if (result)
+        return result;
+    if (error)
+        *error = failure;
+    // Metal reads the stream even on error. An empty signature has no records and a trailing zero.
+    static constexpr uint32_t kEmpty[] {0, 3 * sizeof(uint32_t), 0, 0};
+    return dispatch_data_create(kEmpty, sizeof(kEmpty), nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
 }
 
 static NSData *openCLMetadata(id<MTLFunction> function, const NVAirReflection &refl, NSUInteger count) {

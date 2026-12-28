@@ -38,4 +38,4 @@ MTLComputePipelineReflection *openCLReflection(NVMTLDevice *device,
                                                const NVAirShaderResult &result) NS_RETURNS_RETAINED;
 NSData *extractNSDataFromBitcodeObj(id obj);
 NSData *extractLibraryContainerData(id<MTLLibrary> library);
-dispatch_data_t functionReflectionData(id<MTLFunction> function);
+dispatch_data_t functionReflectionData(id<MTLFunction> function, NSUInteger options, NSString **error);
