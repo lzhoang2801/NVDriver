@@ -389,9 +389,17 @@ bool NVAccelerator::start(IOService *provider) {
         _gpuInfo.nvdecEngineCount = 0;
         _gpuInfo.nvencEngineCount = 0;
     }
-    if (!super::start(provider)) {
+    const bool started = super::start(provider);
+    if (started) {
+        _pagingChannel =
+            NVChannel::withAccelerator(this, NVRM_ENGINE_COPY, 1024U, nullptr, _stampGpuVa, true, _tsPoolGpuVa);
+        if (!_pagingChannel)
+            _pagingChannel =
+                NVChannel::withAccelerator(this, NVRM_ENGINE_GR, 1024U, nullptr, _stampGpuVa, true, _tsPoolGpuVa);
+    }
+    if (!started || !_pagingChannel) {
         nvrm_kpi_unregister_event_cb(_rmAdapter, &NVAccelerator::rmCompletionCallback, this);
-        NVGFX_LOG("IOGraphicsAccelerator2::start() returned false");
+        NVGFX_LOG("Failed to start %s", started ? "paging channel" : "IOGraphicsAccelerator2");
         if (_rcEventSource != nullptr) {
             _rcEventSource->disable();
             if (_rcWorkLoop != nullptr) {
@@ -401,14 +409,12 @@ bool NVAccelerator::start(IOService *provider) {
         }
         OSSafeReleaseNULL(_rcWorkLoop);
         _sysPagingCacheEnabled = false;
+        if (started)
+            super::stop(provider);
         rollback();
         return false;
     }
 
-    _pagingChannel = NVChannel::withAccelerator(this, 1U, 1024U, nullptr, _stampGpuVa, true, _tsPoolGpuVa);
-    if (_pagingChannel == nullptr) {
-        _pagingChannel = NVChannel::withAccelerator(this, 0U, 1024U, nullptr, _stampGpuVa, true, _tsPoolGpuVa);
-    }
     initPagingStageRing();
     setPtimerActive(true);
 

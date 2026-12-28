@@ -1954,7 +1954,7 @@ bool NVResource::initialize(IOAccelNewResourceArgs *args, unsigned long long arg
         }
     }
     if ((_nvResFlags & kNVResFlagBar1CpuVisible) != 0) {
-        // BAR1 CPU-visible buffers are populated via MMIO before first prepare(). Never zero-fill them.
+        // RM clears BAR1 before publication. A later clear would overwrite CPU writes.
         accelResFlags1(this) &= static_cast<uint8_t>(~0x08U);
     } else if ((accelResType(this) & 0x40U) != 0 && accelDevCacheSurface(this) == nullptr) {
         // Preserve IOSurface displayable non-evictable flags. Allow other VRAM resources to fall back under pressure.
@@ -1964,6 +1964,15 @@ bool NVResource::initialize(IOAccelNewResourceArgs *args, unsigned long long arg
 }
 
 void *NVResource::getMemoryAllocParameter() { return reinterpret_cast<void *>(static_cast<uintptr_t>(_nvResFlags)); }
+
+static IOMemoryDescriptor *createBar1Descriptor(NVVidMemory *vidMem) {
+    uint64_t length = 0;
+    const uint64_t address = vidMem->getPhysicalSegment(0, &length);
+    const auto bytes = vidMem->getLength();
+    if (!address || !bytes || length < bytes)
+        return nullptr;
+    return IOMemoryDescriptor::withPhysicalAddress(address, bytes, kIODirectionInOut);
+}
 
 bool NVResource::allocMemory(IOAccelShared2 *shared) {
     if (!super::allocMemory(shared)) {
@@ -2021,14 +2030,7 @@ bool NVResource::allocMemory(IOAccelShared2 *shared) {
     if (!use || !userTask || !vidMem->prepare()) {
         return false;
     }
-    uint64_t mapLen = 0;
-    const uint64_t bar1Phys = vidMem->getPhysicalSegment(0, &mapLen);
-    if (!bar1Phys || !mapLen || mapLen < vidMem->getLength()) {
-        vidMem->complete();
-        return false;
-    }
-    IOMemoryDescriptor *desc = IOMemoryDescriptor::withPhysicalAddress(
-        static_cast<IOPhysicalAddress>(bar1Phys), static_cast<IOByteCount>(vidMem->getLength()), kIODirectionInOut);
+    auto *desc = createBar1Descriptor(vidMem);
     if (!desc) {
         vidMem->complete();
         return false;
@@ -3646,12 +3648,7 @@ bool NVResource::addToAperture() {
     if (!vidMem || !vidMem->isBar1CpuVisible() || !vidMem->prepare()) {
         return false;
     }
-    uint64_t length = 0;
-    const uint64_t address = vidMem->getPhysicalSegment(0, &length);
-    if (address && length >= vidMem->getLength() && vidMem->getLength()) {
-        setBar1Range(_apertureDesc,
-                     IOMemoryDescriptor::withPhysicalAddress(address, vidMem->getLength(), kIODirectionInOut));
-    }
+    setBar1Range(_apertureDesc, createBar1Descriptor(vidMem));
     if (!_apertureDesc) {
         vidMem->complete();
         return false;

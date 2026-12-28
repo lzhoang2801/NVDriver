@@ -458,13 +458,8 @@ static uint64_t addressAtOffset(uint64_t base, NSUInteger offset) {
     _isVramBacked = YES;
     _isBar1Vram = YES;
     _bar1CpuPtr = reinterpret_cast<void *>(static_cast<uintptr_t>(info.bar1UserVa));
-    if (managed) {
-        // Mapped VRAM skips kernel zero-fill. Initialize the entire exposed page span before publication.
-        const NSUInteger copied = bytes ? length : 0u;
-        if (bytes)
-            memcpy(_bar1CpuPtr, bytes, length);
-        if (alignedLen > copied)
-            memset(static_cast<uint8_t *>(_bar1CpuPtr) + copied, 0, alignedLen - copied);
+    if (managed && bytes) {
+        memcpy(_bar1CpuPtr, bytes, length);
         __builtin_ia32_sfence();
     }
     return self;

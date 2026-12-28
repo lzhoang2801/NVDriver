@@ -418,9 +418,6 @@ bool rmGetBar1Usage(
         uint64_t freeBytes = 0, extent = 0;
         if (queryDynamicBar1(adapter, freeBytes, extent) && extent <= freeBytes) {
             *largest = extent;
-            *total = adapter->bar1DynamicBytes;
-            *available = freeBytes;
-            return true;
         }
     }
     auto *rusd = static_cast<NV00DE_SHARED_DATA *>(__atomic_load_n(&adapter->rmRusdMap, __ATOMIC_ACQUIRE));
@@ -910,6 +907,7 @@ void logBar1Locked(NVRMOpenAdapter *adapter, Bar1Owner owner, uint64_t bytes, bo
     }
     uint64_t available = 0, largest = 0;
     const bool known = adapter->rmClientReady &&
+                       adapter->bar1DynamicBytes &&
                        !__atomic_load_n(&adapter->suspended, __ATOMIC_ACQUIRE) &&
                        queryDynamicBar1(adapter, available, largest);
     const auto reserve = displayApertureDemandLocked(adapter);
@@ -1710,10 +1708,6 @@ static bool chargeBar1(volatile uint64_t *counter, uint64_t bytes, uint64_t limi
 }
 
 static bool reserveBar1WcBudget(NVRMOpenAdapter *adapter, uint64_t bytes, uint32_t flags, uint64_t reserved = 0) {
-    // The offline framebuffer is required before display discovery and cannot consume the optional upload allowance.
-    if (flags & NVRM_MEM_FLAG_CONTIGUOUS) {
-        return !reserved && bytes <= kOfflineRangeBytes;
-    }
     // Across clients, leave half the aperture for multi-page command and descriptor slabs.
     uint64_t limit = adapter->info.bar1WcBudgetBytes;
     const uint64_t request = reserved ? reserved : bytes;
@@ -1723,8 +1717,8 @@ static bool reserveBar1WcBudget(NVRMOpenAdapter *adapter, uint64_t bytes, uint32
     return bytes > reserved && chargeBar1(&adapter->bar1WcAllocatedBytes, bytes - reserved, limit);
 }
 
-static void releaseBar1WcBudget(NVRMOpenAdapter *adapter, uint64_t bytes, uint32_t flags) {
-    if (!(flags & NVRM_MEM_FLAG_CONTIGUOUS)) {
+static void releaseBar1WcBudget(NVRMOpenAdapter *adapter, uint64_t bytes) {
+    if (bytes) {
         __atomic_fetch_sub(&adapter->bar1WcAllocatedBytes, bytes, __ATOMIC_RELEASE);
     }
 }
@@ -1742,7 +1736,7 @@ static bool releaseBar1MemoryLocked(NVRMOpenAdapter *adapter, NVRMMemoryHandle *
         if (rmFreeObj(adapter->rmClient, adapter->rmDevice, handle->hMemory) != NV_OK)
             return false;
     }
-    releaseBar1WcBudget(adapter, handle->bar1AccountedBytes, handle->flags);
+    releaseBar1WcBudget(adapter, handle->bar1AccountedBytes);
     IOFree(handle, sizeof(*handle));
     return true;
 }
@@ -1910,42 +1904,40 @@ IOReturn rmMemoryAlloc(NVRMOpenAdapter *adapter,
             return kIOReturnNotReady;
         }
 
-        const auto denyAperture = [&](uint64_t requested, uint64_t reserved, void *mapping = nullptr) {
+        // Only the offline framebuffer needs a mapping before the upload budget exists.
+        const bool offline = sizeBytes == kOfflineRangeBytes &&
+                             flags == (NVRM_MEM_FLAG_VIDMEM | NVRM_MEM_FLAG_CPU_VISIBLE | NVRM_MEM_FLAG_CONTIGUOUS);
+        const auto denyAperture = [&](uint64_t requested, void *mapping = nullptr) {
 #ifdef DEBUG
             {
                 NVScopedLock guard(adapter->displayFlipLock);
                 // The readback page is the first budgeted allocation, before clients are published.
                 const bool readback =
                     adapter->info.bar1WcBudgetBytes && !__atomic_load_n(&adapter->bar1Readback, __ATOMIC_ACQUIRE);
-                const auto owner = flags & NVRM_MEM_FLAG_CONTIGUOUS ? Bar1Owner::Offline
-                                   : readback                       ? Bar1Owner::Readback
-                                                                    : Bar1Owner::Metal;
+                const auto owner = offline ? Bar1Owner::Offline : readback ? Bar1Owner::Readback : Bar1Owner::Metal;
                 logBar1Locked(adapter, owner, requested, true);
             }
 #else
             (void)requested;
 #endif
-            if (reserved) {
+            if (handle->hMemory) {
                 handle->kernelCpuAddr = mapping;
-                handle->hMemory = hMem;
-                handle->flags = flags;
-                handle->bar1AccountedBytes = reserved;
                 retireBar1MemoryLocked(adapter, handle);
             } else {
                 IOFree(handle, sizeof(*handle));
             }
             return kIOReturnNoResources;
         };
-        uint64_t reservedBar1 = 0;
+        const uint64_t bar1Reserve = (alignedSize + kBigPageMask) & ~kBigPageMask;
         if (wantBar1Cpu) {
             NVScopedLock aperture(adapter->bar1MapLock);
             if (!drainBar1ReleasesLocked(adapter))
-                return denyAperture(alignedSize, 0);
-            const uint64_t bar1Reserve = (alignedSize + kBigPageMask) & ~kBigPageMask;
-            if (!bar1Reserve || !reserveBar1WcBudget(adapter, bar1Reserve, flags)) {
-                return denyAperture(bar1Reserve, 0);
+                return denyAperture(alignedSize);
+            if (!offline) {
+                if (!reserveBar1WcBudget(adapter, bar1Reserve, flags))
+                    return denyAperture(bar1Reserve);
+                handle->bar1AccountedBytes = bar1Reserve;
             }
-            reservedBar1 = bar1Reserve;
         }
 
         NV_MEMORY_ALLOCATION_PARAMS memParams {};
@@ -1977,12 +1969,11 @@ IOReturn rmMemoryAlloc(NVRMOpenAdapter *adapter,
             st = allocate(kSmallPageSizeBytes);
 
         if (st != NV_OK) {
-            if (reservedBar1 != 0) {
-                releaseBar1WcBudget(adapter, reservedBar1, flags);
-            }
+            releaseBar1WcBudget(adapter, handle->bar1AccountedBytes);
             IOFree(handle, sizeof(NVRMMemoryHandle));
             return kIOReturnNoMemory;
         }
+        handle->hMemory = hMem;
 
         const uint32_t page = DRF_VAL(OS32, _ATTR, _PAGE_SIZE, memParams.attr);
         if (page != NVOS32_ATTR_PAGE_SIZE_HUGE)
@@ -2001,18 +1992,18 @@ IOReturn rmMemoryAlloc(NVRMOpenAdapter *adapter,
                 drainScanoutBackings(adapter, nullptr);
             NVScopedLock aperture(adapter->bar1MapLock);
             if (!drainBar1ReleasesLocked(adapter))
-                return denyAperture(memParams.size, reservedBar1);
+                return denyAperture(memParams.size);
             const uint64_t charge = (memParams.size + kBigPageMask) & ~kBigPageMask;
             if (charge < memParams.size || memParams.size < alignedSize)
-                return denyAperture(charge, reservedBar1);
-            if (charge > reservedBar1) {
-                if (!reserveBar1WcBudget(adapter, charge, flags, reservedBar1))
-                    return denyAperture(charge, reservedBar1);
-                reservedBar1 = charge;
+                return denyAperture(charge);
+            if (charge > bar1Reserve) {
+                if (offline || !reserveBar1WcBudget(adapter, charge, flags, bar1Reserve))
+                    return denyAperture(charge);
+                handle->bar1AccountedBytes = charge;
             }
-            const bool optionalDynamic = !(flags & NVRM_MEM_FLAG_CONTIGUOUS) && !adapter->bar1StaticBytes;
+            const bool optionalDynamic = !offline && !adapter->bar1StaticBytes;
             if (optionalDynamic && !preservesDisplayCapacity(adapter, charge))
-                return denyAperture(charge, reservedBar1);
+                return denyAperture(charge);
 
             // Map BAR1 in kernel space (bKernel=TRUE) so RM guarantees a single contiguous BAR1 range
             // and cross-PID rmUnmapMem succeeds without osAttachToProcess.
@@ -2029,23 +2020,21 @@ IOReturn rmMemoryAlloc(NVRMOpenAdapter *adapter,
                 bar1Len >= memParams.size &&
                 coversBar1Mapping(adapter->info.bar1PhysAddr, adapter->info.bar1Length, bar1Phys, memParams.size) &&
                 (!adapter->bar1StaticBytes ||
-                 (flags & NVRM_MEM_FLAG_CONTIGUOUS) ||
+                 offline ||
                  coversBar1Mapping(adapter->info.bar1PhysAddr + adapter->bar1StaticOffset,
                                    adapter->bar1StaticBytes,
                                    bar1Phys,
                                    memParams.size));
             if (!validBar1 || (optionalDynamic && !preservesDisplayCapacity(adapter, 0)))
-                return denyAperture(charge, reservedBar1, mapSt == NV_OK ? bar1CpuPtr : nullptr);
+                return denyAperture(charge, mapSt == NV_OK ? bar1CpuPtr : nullptr);
             aperture.unlock();
             // Initialize every task-visible mapping before any CPU alias can be published.
             memset(bar1CpuPtr, 0, static_cast<size_t>(memParams.size));
             __asm__ volatile("sfence" ::: "memory");
             handle->kernelCpuAddr = bar1CpuPtr;
             handle->bar1BusAddr = bar1Phys;
-            handle->bar1AccountedBytes = reservedBar1;
         }
 
-        handle->hMemory = hMem;
         handle->sizeBytes = memParams.size;
         handle->physOrDmaAddr = memParams.offset;
         handle->flags = effectiveFlags;
@@ -2231,7 +2220,7 @@ void rmMemoryRelease(NVRMOpenAdapter *adapter, NVRMMemoryHandle *handle) {
         batch.memory.push(handle);
         return;
     }
-    if (handle->bar1AccountedBytes) {
+    if (handle->bar1BusAddr) {
         NVScopedLock aperture(adapter->bar1MapLock);
         retireBar1MemoryLocked(adapter, handle);
         return;
@@ -2819,7 +2808,7 @@ IOReturn rmChannelAlloc(NVRMOpenAdapter *adapter,
     *outChannel = nullptr;
     memset(outInfo, 0, sizeof(*outInfo));
 
-    if (!adapter->rmClientReady) {
+    if (!adapter->rmClientReady || !adapter->rmUsermodeMap) {
         return kIOReturnNotReady;
     }
     if (params->engineType == NVRM_ENGINE_COPY && (!adapter->asyncCopyEngineCount || !adapter->info.classes.clsCopy)) {
@@ -2991,9 +2980,9 @@ IOReturn rmChannelAlloc(NVRMOpenAdapter *adapter,
     ch->userdCpuAddr = static_cast<volatile uint32_t *>(userdCpu);
 
     const IOReturn bindRc = bindChannelHwObjects(adapter, ch);
-    if (bindRc != kIOReturnSuccess) {
+    if (bindRc != kIOReturnSuccess || !ch->doorbellCpuAddr) {
         rmChannelFree(adapter, ch);
-        return bindRc;
+        return bindRc != kIOReturnSuccess ? bindRc : kIOReturnNotReady;
     }
 
     outInfo->gpfifoGpuVa = ch->gpfifoGpuVa;

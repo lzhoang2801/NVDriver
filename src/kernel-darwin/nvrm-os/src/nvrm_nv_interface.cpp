@@ -390,8 +390,12 @@ void NV_API_CALL nv_get_screen_info(nv_state_t *nv,
                                     NvU32 *pFbPitch,
                                     NvU64 *pFbSize) {
     const auto *adapter = (nv != nullptr) ? static_cast<const NVRMOpenAdapter *>(nv->os_state) : nullptr;
-    const auto *console = adapter && adapter->bootConsole.owned() ? &adapter->bootConsole : nullptr;
-    // RM preserves BAR1 only when the physical base is exactly the start of the aperture.
+    const auto *console = adapter ? &adapter->bootConsole : nullptr;
+    // NV_IS_CONSOLE_MAPPED accepts only the EFI BAR1 base and the legacy VBIOS window in BAR2.
+    if (console &&
+        console->kind != BootConsole::Kind::EfiBar1Base &&
+        console->kind != BootConsole::Kind::LegacyVbiosBar2)
+        console = nullptr;
     if (pPhysicalAddress)
         *pPhysicalAddress = console ? console->video.v_baseAddr : 0;
     if (pFbWidth)

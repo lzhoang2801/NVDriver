@@ -36,7 +36,7 @@ static constexpr size_t kIdleBar1Bytes = 2u * kTransientBar1SlabBytes;
 static constexpr size_t kActiveBar1PoolBytes = 8u * 1024u * 1024u;
 static constexpr size_t kTransientBar1MaxSlabBytes = 0x00400000u;
 static constexpr size_t kTransientPoolMaxBytes = 0x04000000u;
-static constexpr size_t kPersistentSlabAlignment = 64u * 1024u;
+static constexpr size_t kVramSlabAlignment = 64u * 1024u;
 static constexpr size_t kPersistentSlabBytes = 256u * 1024u;
 static constexpr NSUInteger kSupportedFPConfig = 0x7eu;
 static constexpr uint32_t kGpuCompilerCpuType = 0x100004Eu;
@@ -731,7 +731,8 @@ struct NVMTLShaderUpload {
     _descriptorBuffer = buffer;
     _descriptorCpu = static_cast<uint8_t *>(buffer.contents);
     _descriptorGpu = buffer.gpuAddress;
-    memset(_descriptorCpu, 0, kDescPoolBytes);
+    if (!buffer.isBar1Vram)
+        memset(_descriptorCpu, 0, kDescPoolBytes);
 
     // Reserve slot 0 for null TIC and default nearest-clamp TSC.
     NVMTLTicDesc nullTic {};
@@ -1644,12 +1645,12 @@ static bool copySurfaceRows(IOSurfaceRef surface,
     }
     if ((align & (align - 1u)) ||
         _persistentCursor > SIZE_MAX - (align - 1u) ||
-        size > SIZE_MAX - (kPersistentSlabAlignment - 1u)) {
+        size > SIZE_MAX - (kVramSlabAlignment - 1u)) {
         return out;
     }
     size_t off = alignUp(_persistentCursor, align);
     if (!_activePersistentSlab || off > _persistentCap || size > _persistentCap - off) {
-        size_t slabBytes = alignUp(size > kPersistentSlabBytes ? size : kPersistentSlabBytes, kPersistentSlabAlignment);
+        size_t slabBytes = alignUp(size > kPersistentSlabBytes ? size : kPersistentSlabBytes, kVramSlabAlignment);
         NVMTLBuffer *slab = nil;
         if (_staticBar1) {
             slab = [[NVMTLBuffer alloc] initBar1VramWithDevice:self
@@ -1801,8 +1802,9 @@ static bool copySurfaceRows(IOSurfaceRef surface,
     if (_bar1WcRingCap > 0u && wantBytes <= kTransientBar1MaxSlabBytes) {
         if (NVMTLBuffer *cached = [self takeTransientSlab:wantBytes allowShared:NO])
             return cached;
+        // The free pool counts slab lengths, so expose the full BIG-page charge on local slabs.
         NVMTLBuffer *bar1Slab = [[NVMTLBuffer alloc] initBar1VramWithDevice:self
-                                                                     length:wantBytes
+                                                                     length:alignUp(wantBytes, kVramSlabAlignment)
                                                                     options:MTLResourceStorageModePrivate
                                                                       bytes:nullptr];
         if (bar1Slab) {
