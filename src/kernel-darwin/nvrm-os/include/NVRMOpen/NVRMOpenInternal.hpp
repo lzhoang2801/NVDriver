@@ -272,6 +272,7 @@ struct NVHeadTeardownHandles {
         void release(struct NVRMOpenAdapter *adapter, NvKmsKapiDevice *device) const;
     };
     bool notify = false;
+    bool apertureFailed = false;
     uint64_t sequence = 0;
     struct NvKmsKapiDevice *dev = nullptr;
     Scanout scanout {};
@@ -524,6 +525,7 @@ public:
     }
 
     uint64_t pendingApertureBytes;
+    bool preparingScanout;
     bool cpuApertureOptional;
     bool clearing;
     bool replayFailed;
@@ -899,6 +901,9 @@ struct NVRMOpenAdapter {
     bool firstModesetCommitted;
     BootConsole bootConsole;
     bool consoleDisabled;
+    enum class ConsoleWindow : uint8_t { Preserved, Borrowed, Released };
+    ConsoleWindow consoleWindow;
+    bool smallBarNotified;
     bool rmEventLocksInit;
     bool rmPrivateInit;
     bool rmAdapterInit;
@@ -974,6 +979,8 @@ bool retainGlobalNvkms();
 void releaseGlobalNvkms();
 
 IOLock *getKernelMapLock();
+IOLock *getConsoleAccessLock();
+bool bootConsoleHeldLocked();
 IOLock *getNvkmsLock();
 void finishNvkmsPreflight(NvKmsKapiDevice *device);
 #ifdef DEBUG

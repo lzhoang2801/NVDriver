@@ -241,6 +241,75 @@ IOReturn NVDADisplayFramebuffer::getAttribute(IOSelect attribute, uintptr_t *val
     }
 }
 
+// PE retains a bare KVA even if the last framebuffer stops without a successor.
+static IOBufferMemoryDescriptor *gWiredConsole;
+
+void NVDADisplayFramebuffer::protectConsoleAtStop() {
+    // IOFramebuffer::stop has already offered the console to the remaining framebuffers.
+    auto *system = getGraphicsSystemWorkLoop();
+    auto *platform = IOService::getPlatform();
+    PE_Video video {};
+    NVScopedLock access(NVRMOpenRegistry::getConsoleAccessLock());
+    if (!system ||
+        !platform ||
+        platform->getConsoleInfo(&video) != kIOReturnSuccess ||
+        !video.v_baseAddr ||
+        !video.v_rowBytes ||
+        !video.v_height)
+        return;
+    const auto &boot = _adapter->bootConsole;
+    auto *held = _adapter->platformConsoleMap;
+    uint64_t length = 0;
+    if (fVramMap && fVramMap->getVirtualAddress() == video.v_baseAddr)
+        length = fVramMap->getLength();
+    else if (held && held->getVirtualAddress() == video.v_baseAddr)
+        length = held->getLength();
+    else if (_head.ownsBootConsole() &&
+             boot.kind == BootConsole::Kind::EfiBar1Base &&
+             __atomic_load_n(&_adapter->consoleDisabled, __ATOMIC_ACQUIRE) &&
+             (video.v_baseAddr & ~3ULL) == boot.video.v_baseAddr)
+        length = boot.bytes;
+    if (video.v_height > length / video.v_rowBytes)
+        return;
+    access.unlock();
+    const uint64_t bytes = static_cast<uint64_t>(video.v_height) * video.v_rowBytes;
+    auto *buffer = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut, bytes, PAGE_SIZE);
+    if (!buffer)
+        return;
+    system->runAction(
+        [](OSObject *, void *context, void *previous, void *, void *) -> IOReturn {
+            auto *pe = IOService::getPlatform();
+            auto *&backing = *static_cast<IOBufferMemoryDescriptor **>(context);
+            const auto address = reinterpret_cast<uintptr_t>(backing->getBytesNoCopy());
+            const auto base = static_cast<PE_Video *>(previous)->v_baseAddr;
+            NVScopedLock guard(NVRMOpenRegistry::getConsoleAccessLock());
+            PE_Video current {};
+            if (!address ||
+                pe->getConsoleInfo(&current) != kIOReturnSuccess ||
+                current.v_baseAddr != base ||
+                !current.v_rowBytes ||
+                !current.v_height ||
+                current.v_height > backing->getLength() / current.v_rowBytes ||
+                pe->setConsoleInfo(nullptr, kPEReleaseScreen) != kIOReturnSuccess)
+                return kIOReturnNotReady;
+            current.v_baseAddr = address;
+            const auto rc = pe->setConsoleInfo(&current, kPEBaseAddressChange);
+            if (pe->getConsoleInfo(&current) != kIOReturnSuccess || current.v_baseAddr == address) {
+                auto *old = gWiredConsole;
+                gWiredConsole = backing;
+                backing = old;
+            } else if (current.v_baseAddr == base && !NVRMOpenRegistry::bootConsoleHeldLocked()) {
+                pe->setConsoleInfo(nullptr, kPEEnableScreen);
+                pe->setConsoleInfo(nullptr, kPEAcquireScreen);
+            }
+            return rc;
+        },
+        nullptr,
+        &buffer,
+        &video);
+    OSSafeReleaseNULL(buffer);
+}
+
 IOReturn NVDADisplayFramebuffer::setupForCurrentConfig() {
     // Close ignores a failed WSAA dispatch. A subsequent gated setup can finish the same handback.
     if (_pendingHandback != kIOWSAA_DriverOpen)
@@ -255,11 +324,22 @@ IOReturn NVDADisplayFramebuffer::setupForCurrentConfig() {
 
 void NVDADisplayFramebuffer::retireApertureMap(IOMemoryMap *map) {
     // findConsole publishes a virtual address without retaining its map and can keep it across a rejected setup.
-    PE_Video video {};
-    const bool known = getPlatform()->getConsoleInfo(&video) == kIOReturnSuccess;
     IOMemoryMap *displaced = nullptr;
+    IOBufferMemoryDescriptor *wired = nullptr;
+    bool firmwareDisplaced = false;
     {
-        NVScopedLock guard(NVRMOpenRegistry::getKernelMapLock());
+        NVScopedLock guard(NVRMOpenRegistry::getConsoleAccessLock());
+        PE_Video video {};
+        const bool known = getPlatform()->getConsoleInfo(&video) == kIOReturnSuccess && video.v_baseAddr;
+        firmwareDisplaced = known &&
+                            _adapter->bootConsole.kind == BootConsole::Kind::EfiBar1Base &&
+                            (video.v_baseAddr & ~3ULL) != _adapter->bootConsole.video.v_baseAddr;
+        if (known &&
+            gWiredConsole &&
+            reinterpret_cast<uintptr_t>(gWiredConsole->getBytesNoCopy()) != video.v_baseAddr) {
+            wired = gWiredConsole;
+            gWiredConsole = nullptr;
+        }
         auto *&held = _adapter->platformConsoleMap;
         if (known && held && held->getVirtualAddress() != video.v_baseAddr) {
             displaced = held;
@@ -270,8 +350,13 @@ void NVDADisplayFramebuffer::retireApertureMap(IOMemoryMap *map) {
             map = nullptr;
         }
     }
+    OSSafeReleaseNULL(wired);
     OSSafeReleaseNULL(displaced);
     OSSafeReleaseNULL(map);
+    if (firmwareDisplaced && __atomic_load_n(&_adapter->consoleDisabled, __ATOMIC_ACQUIRE)) {
+        NVNvkmsDeviceRef dev(_adapter);
+        NVRMOpenRegistry::drainScanoutBackings(_adapter, dev.get());
+    }
 }
 
 bool NVDADisplayFramebuffer::boundToAperture(IODeviceMemory *range) const {
@@ -388,9 +473,7 @@ IOReturn NVDADisplayFramebuffer::setAttribute(IOSelect attribute, uintptr_t valu
     case kIOWindowServerActiveAttribute: {
         if ((value & kIOWSAA_StateMask) == kIOWSAA_Unaccelerated) {
             _pendingHandback = static_cast<uint32_t>(value);
-            auto rc = bindHandback(false);
-            if (rc == kIOReturnNoResources)
-                rc = bindHandback(false);
+            const auto rc = bindHandback(false);
             if (rc != kIOReturnSuccess)
                 NVRM_LOG("Failed to bind the CPU framebuffer on server close (0x%x)", rc);
             return rc;

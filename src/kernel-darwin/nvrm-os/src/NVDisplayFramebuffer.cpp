@@ -64,7 +64,7 @@ NVDADisplayFramebuffer *NVDADisplayFramebuffer::withAdapter(NVRMOpenAdapter *ada
     fb->_fbLock = IOLockAlloc();
     if (!fb->_fbLock ||
         !fb->_topology.init() ||
-        !fb->_catalog.init(!adapter->displayOnly) ||
+        !fb->_catalog.init(*adapter) ||
         !fb->_head.init(adapter, headIndex, fb->_fbLock) ||
         !fb->_vblank.init(adapter, headIndex)) {
         fb->release();
@@ -132,6 +132,7 @@ void NVDADisplayFramebuffer::stopControllers() {
 void NVDADisplayFramebuffer::stop(IOService *provider) {
     stopControllers();
     super::stop(provider);
+    protectConsoleAtStop();
     fFrameBuffer = nullptr;
     auto *map = fVramMap;
     fVramMap = nullptr;
@@ -149,7 +150,13 @@ void NVDADisplayFramebuffer::stop(IOService *provider) {
 }
 
 void NVDADisplayFramebuffer::prepareDisplay() {
-    _head.probeBootConsole();
+    constexpr uint64_t kBaselineBar1 = 256ULL << 20;
+    if (!_adapter->smallBarNotified && _adapter->info.bar1Length < kBaselineBar1) {
+        _adapter->smallBarNotified = true;
+        NVRM_LOG("BAR1 is only %llu MiB. For at least 256 MiB, set OpenCore ResizeGpuBars = -1 and "
+                 "ResizeAppleGpuBars = 8 or 10",
+                 _adapter->info.bar1Length >> 20);
+    }
     refreshDisplayState(0, false);
 }
 
@@ -179,6 +186,8 @@ bool NVDADisplayFramebuffer::refreshDisplayState(NvKmsKapiDisplay filterDisplay,
     }
 
     const bool probed = _topology.probe(_adapter, _headIndex, _head.ownsBootConsole(), filterDisplay, snap, scan);
+    if (!notifyListeners && !snap->modeCount)
+        _head.probeBootConsole();
     if (!probed && (notifyListeners || !_head.hasBootRange())) {
         IOFree(snap, sizeof(*snap));
         return false;
@@ -456,19 +465,30 @@ IOReturn NVDADisplayFramebuffer::enableController() {
     IOTimingInformation timing;
     const bool saved = _topology.connected() && readStartupTiming(this, _topology, _adapter->pciDevice, timing);
     bool restoring = false;
-    const auto rc = transition(refresh, [&](NVHeadTeardownHandles &td) {
-        const auto *mode = saved ? _catalog.startupMode(timing, _head.current()) : nullptr;
-        if (!mode) {
-            return replay(td);
-        }
-        restoring = true;
-        return _head.selectMode(sink(), _catalog, mode->modeId, _head.depth(), td);
-    });
-    // A valid per-sink timing can still exceed the shared link budget. Retire the rejected attempt first.
-    if (!restoring || rc != kIOReturnIOError)
+    IODisplayModeID failedMode = 0;
+    const auto start = [&](NVHeadTeardownHandles &td) {
+        const auto *mode = saved && !restoring ? _catalog.startupMode(timing, _head.current()) : nullptr;
+        restoring = mode != nullptr;
+        const auto rc = mode ? _head.selectMode(sink(), _catalog, mode->modeId, _head.depth(), td) : replay(td);
+        if (td.apertureFailed)
+            failedMode = mode ? mode->modeId : _head.modeId();
         return rc;
+    };
+    auto rc = transition(refresh, start);
+    if (restoring && rc == kIOReturnIOError) {
+        auto retry = _topology.serializeRefresh();
+        rc = transition(retry, start);
+    }
+    if (!failedMode)
+        return rc;
+    // Fragmentation can still reject a full frame. Retire that attempt before requesting the smallest mode.
     auto retry = _topology.serializeRefresh();
-    return transition(retry, replay);
+    return transition(retry, [&](NVHeadTeardownHandles &td) {
+        const auto *mode = _catalog.smallestMode();
+        return mode && mode->hasKapiMode && mode->modeId != failedMode
+                   ? _head.selectMode(sink(), _catalog, mode->modeId, 0, td)
+                   : rc;
+    });
 }
 
 bool NVDADisplayFramebuffer::isConsoleDevice() {

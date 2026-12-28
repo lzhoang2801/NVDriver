@@ -285,6 +285,10 @@ void releaseGlobalNvkms() {
 
 IOLock *getKernelMapLock() { return gKernelMapLock; }
 
+IOLock *getConsoleAccessLock() { return gConsoleAccessLock; }
+
+bool bootConsoleHeldLocked() { return gBootConsoleHeld || gRmConsoleDisableDepth; }
+
 IOLock *getNvkmsLock() { return gNvkmsLock; }
 
 static bool gNvkmsSuspended = false;

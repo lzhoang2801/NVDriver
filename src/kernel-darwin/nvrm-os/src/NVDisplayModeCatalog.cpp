@@ -15,8 +15,15 @@
 
 #include "NVRMOpen/NVDisplayFramebuffer.hpp"
 
-bool NVDisplayModeCatalog::init(bool accelerated) {
-    _accelerated = accelerated;
+extern "C" {
+#include <nvos.h>
+}
+
+bool NVDisplayModeCatalog::init(const NVRMOpenAdapter &adapter) {
+    _accelerated = !adapter.displayOnly;
+    const uint64_t window = adapter.info.bar1Length;
+    const uint64_t rm = adapter.bar1StaticBytes ? adapter.bar1StaticBytes : adapter.bar1DynamicBytes;
+    _cpuFrameLimit = rm && rm < window ? rm : window;
     _standard = static_cast<NVDisplayModeEntry *>(IOMallocZero(sizeof(*_standard) * kMaxDisplayModes));
     return _standard != nullptr;
 }
@@ -69,10 +76,31 @@ uint32_t NVDisplayModeCatalog::collectStandard(const NvKmsKapiFunctionsTable &ka
     return count;
 }
 
+static uint64_t cpuFrameBytes(const NVDisplayModeEntry &mode) {
+    const auto logical = static_cast<uint64_t>(mode.strideBytes) * mode.height;
+    const auto bytes = scanoutCapacity(mode.scanoutWidth(), mode.scanoutHeight(), sizeof(uint32_t), logical);
+    constexpr uint64_t kMask = NV_VASPACE_BIG_PAGE_SIZE_64K - 1;
+    return (bytes + kMask) & ~kMask;
+}
+
 void NVDisplayModeCatalog::replaceStandard(const NVDisplayModeEntry *modes, uint32_t count) {
-    _count = count < kMaxDisplayModes ? count : kMaxDisplayModes;
-    if (_count) {
-        memcpy(_standard, modes, sizeof(*_standard) * _count);
+    _count = 0;
+    const NVDisplayModeEntry *smallest = nullptr;
+    for (uint32_t i = 0; i < count && i < kMaxDisplayModes; ++i) {
+        const auto &mode = modes[i];
+        if (!_accelerated && mode.hasKapiMode && cpuFrameBytes(mode) > _cpuFrameLimit) {
+            if (!smallest || cpuFrameBytes(mode) < cpuFrameBytes(*smallest))
+                smallest = &mode;
+            continue;
+        }
+        _standard[_count] = mode;
+        _standard[_count].modeId = static_cast<IODisplayModeID>(_count + 1);
+        ++_count;
+    }
+    if (!_count && smallest) {
+        _standard[0] = *smallest;
+        _standard[0].modeId = 1;
+        _count = 1;
     }
 }
 
@@ -83,6 +111,15 @@ const NVDisplayModeEntry *NVDisplayModeCatalog::preferredMode() const {
         }
     }
     return _count ? _standard : nullptr;
+}
+
+const NVDisplayModeEntry *NVDisplayModeCatalog::smallestMode() const {
+    const NVDisplayModeEntry *smallest = nullptr;
+    for (uint32_t i = 0; i < _count; ++i) {
+        if (!smallest || cpuFrameBytes(_standard[i]) < cpuFrameBytes(*smallest))
+            smallest = &_standard[i];
+    }
+    return smallest;
 }
 
 bool NVDisplayModeCatalog::sameSignalTimings(const NvKmsKapiDisplayModeTimings &a,
@@ -420,6 +457,8 @@ bool NVDisplayModeCatalog::decodeTiming(const IODetailedTimingInformationV2 &dt,
     t.hSyncEnd = t.hSyncStart + dt.horizontalSyncPulseWidth;
     t.hTotal = dt.horizontalActive + dt.horizontalBlanking;
     t.vVisible = dt.verticalActive;
+    if (!_accelerated && cpuFrameBytes(mode) > _cpuFrameLimit)
+        return false;
     t.vSyncStart = dt.verticalActive + dt.verticalSyncOffset;
     t.vSyncEnd = t.vSyncStart + dt.verticalSyncPulseWidth;
     t.vTotal = dt.verticalActive + dt.verticalBlanking;

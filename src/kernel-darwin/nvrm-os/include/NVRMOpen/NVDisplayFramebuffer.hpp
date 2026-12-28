@@ -88,7 +88,7 @@ public:
                                     NvKmsKapiDevice *dev,
                                     NvKmsKapiDisplay display,
                                     StandardModes &modes);
-    bool init(bool accelerated);
+    bool init(const NVRMOpenAdapter &adapter);
     void destroy();
     void replaceStandard(const NVDisplayModeEntry *modes, uint32_t count);
     IOReturn replaceDetailed(OSArray *array, const NvKmsKapiDeviceResourcesInfo *resources, const NVRMOutputCaps &caps);
@@ -96,6 +96,7 @@ public:
     uint32_t count() const { return _count; }
     IOReturn copyModeIds(IODisplayModeID *ids) const;
     const NVDisplayModeEntry *preferredMode() const;
+    const NVDisplayModeEntry *smallestMode() const;
     const NVDisplayModeEntry *startupMode(const IOTimingInformation &timing, const NVDisplayModeEntry *initial) const;
     static bool sameSignalTimings(const NvKmsKapiDisplayModeTimings &a, const NvKmsKapiDisplayModeTimings &b);
     NVDisplayModeRef find(IODisplayModeID id) const;
@@ -125,6 +126,7 @@ private:
     static constexpr IOIndex kFloat16Depth = 2;
     void describeDisplayMode(const NVDisplayModeEntry &mode, IODisplayModeInformation *info) const;
     bool _accelerated = false;
+    uint64_t _cpuFrameLimit = 0;
     NVDisplayModeEntry *_standard = nullptr;
     uint32_t _count = 0;
     NVDetailedModeEntry *_detailed = nullptr;
@@ -498,6 +500,7 @@ private:
     uint32_t _pendingHandback = kIOWSAA_DriverOpen;
     IODeviceMemory *_bindingHandback = nullptr;
     void retireFirmwareConsole();
+    void protectConsoleAtStop();
     void retireApertureMap(IOMemoryMap *map);
     bool boundToAperture(IODeviceMemory *range) const;
     IOReturn bindHandback(bool willChangeSent);
