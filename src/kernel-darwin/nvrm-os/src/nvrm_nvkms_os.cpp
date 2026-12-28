@@ -23,6 +23,7 @@
 #include <kern/thread.h>
 #include <kern/thread_call.h>
 #include <kern/sched_prim.h>
+#include <sys/queue.h>
 
 #include "NVRMOpen/NVRMOpenInternal.hpp"
 
@@ -37,12 +38,9 @@ extern "C" {
 #include <class/clc670.h>
 #include <class/clc770.h>
 void NVT_TIMINGtoNvModeTimings(const NVT_TIMING *, NvModeTimingsPtr);
+nvkms_timer_proc_t nvKmsServiceNonStallInterrupt;
+nvkms_timer_proc_t nvHandleHotplugEventDeferredWork;
 }
-
-struct nvkms_ref_ptr {
-    void *ptr;
-    int32_t refCount;
-};
 
 struct nvkms_timer_t {
     thread_call_t call;
@@ -348,15 +346,29 @@ struct NVKMSDeferredTimerItem {
     NvU64 usec;
 };
 
+struct NVKMSDeferredNode {
+    NVKMSDeferredTimerItem item;
+    STAILQ_ENTRY(NVKMSDeferredNode) link;
+};
+
+struct nvkms_ref_ptr {
+    void *ptr;
+    int32_t refCount;
+    // Device references own non-stall work and display references own overflow hotplug work.
+    NVKMSDeferredNode pending;
+};
+
+STAILQ_HEAD(NVKMSDeferredQueue, NVKMSDeferredNode);
 static constexpr uint32_t kNVKMSDeferredQueueCap = 512U;
 static IOSimpleLock *gDeferredLock = nullptr;
 static IOWorkLoop *gDeferredLoop = nullptr;
 static IOInterruptEventSource *gDeferredInterrupt = nullptr;
 static IOTimerEventSource *gDeferredTimer = nullptr;
-static NVKMSDeferredTimerItem gDeferredRing[kNVKMSDeferredQueueCap] {};
-static uint32_t gDeferredHead = 0;
+static NVKMSDeferredQueue gDeferredQueue STAILQ_HEAD_INITIALIZER(gDeferredQueue);
+static NVKMSDeferredNode gDeferredRing[kNVKMSDeferredQueueCap] {};
 static uint32_t gDeferredTail = 0;
-static uint32_t gDeferredCount = 0;
+static uint64_t gDeferredDrops = 0;
+static uint64_t gHotplugDrops = 0;
 static bool gDeferredDraining = false;
 // Pin the queue before taking its interrupt lock, which shutdown also frees.
 static constexpr uint32_t kDeferredClosed = 1U << 31;
@@ -412,10 +424,12 @@ static void drainDelayedTimers(bool cancel) {
 }
 
 static void nvkmsDeferredTimerWorker(OSObject *, IOInterruptEventSource *, int) {
+    static uint64_t reportedDrops = 0;
+    static uint64_t nextReportNs = 0;
     for (;;) {
-        NVKMSDeferredTimerItem item {};
         const IOInterruptState s = IOSimpleLockLockDisableInterrupt(gDeferredLock);
-        if (gDeferredCount == 0U) {
+        auto *node = STAILQ_FIRST(&gDeferredQueue);
+        if (!node) {
             gDeferredDraining = false;
             const bool closing = __atomic_load_n(&gDeferredUsers, __ATOMIC_RELAXED) & kDeferredClosed;
             IOSimpleLockUnlockEnableInterrupt(gDeferredLock, s);
@@ -424,11 +438,22 @@ static void nvkmsDeferredTimerWorker(OSObject *, IOInterruptEventSource *, int) 
             }
             return;
         }
-        item = gDeferredRing[gDeferredHead];
-        gDeferredRing[gDeferredHead] = NVKMSDeferredTimerItem {};
-        gDeferredHead = (gDeferredHead + 1U) % kNVKMSDeferredQueueCap;
-        gDeferredCount--;
+        STAILQ_REMOVE_HEAD(&gDeferredQueue, link);
+        const auto item = node->item;
+        // An interrupt during dispatch must schedule another pass, even on the same reference.
+        node->item = NVKMSDeferredTimerItem {};
+        const uint64_t drops = gDeferredDrops;
+        const uint64_t hotplugDrops = gHotplugDrops;
         IOSimpleLockUnlockEnableInterrupt(gDeferredLock, s);
+
+        if (drops != reportedDrops) {
+            const uint64_t now = os_get_monotonic_time_ns();
+            if (now >= nextReportNs) {
+                NVRM_LOG("NVKMS deferred queue full, dropped %llu callbacks (%llu hotplug)", drops, hotplugDrops);
+                reportedDrops = drops;
+                nextReportNs = now + NSEC_PER_SEC;
+            }
+        }
 
         if (!item.usec) {
             dispatchTimer(item, false);
@@ -1678,7 +1703,7 @@ void nvkms_log(const int level, const char *gpuPrefix, const char *msg) {
 }
 
 struct nvkms_ref_ptr *nvkms_alloc_ref_ptr(void *ptr) {
-    auto *rp = static_cast<nvkms_ref_ptr *>(IOMalloc(sizeof(nvkms_ref_ptr)));
+    auto *rp = static_cast<nvkms_ref_ptr *>(IOMallocZero(sizeof(nvkms_ref_ptr)));
     if (rp == nullptr) {
         return nullptr;
     }
@@ -1761,21 +1786,33 @@ NvBool nvkms_alloc_timer_with_ref_ptr(nvkms_timer_proc_t *proc,
         return NV_FALSE;
     }
     const uint64_t epoch = __atomic_load_n(&gDeferredEpoch, __ATOMIC_ACQUIRE);
-    if (gDeferredCount >= kNVKMSDeferredQueueCap) {
+    const bool immediate = ref_ptr && !dataU32 && !usec;
+    NVKMSDeferredNode *node = nullptr;
+    if (immediate && proc == nvKmsServiceNonStallInterrupt) {
+        // One queued pass samples all request FIFOs and viewport semaphores on this device.
+        node = &ref_ptr->pending;
+        if (node->item.proc == proc) {
+            IOSimpleLockUnlockEnableInterrupt(gDeferredLock, s);
+            return NV_TRUE;
+        }
+    } else if (!gDeferredRing[gDeferredTail].item.proc) {
+        node = &gDeferredRing[gDeferredTail];
+        gDeferredTail = (gDeferredTail + 1U) % kNVKMSDeferredQueueCap;
+    } else if (immediate && proc == nvHandleHotplugEventDeferredWork) {
+        // Keep separate hotplug reads whenever the ring has space. A later read can recover a failed one.
+        node = &ref_ptr->pending;
+    }
+    if (!node || node->item.proc) {
+        ++gDeferredDrops;
+        if (proc == nvHandleHotplugEventDeferredWork) {
+            ++gHotplugDrops;
+        }
         IOSimpleLockUnlockEnableInterrupt(gDeferredLock, s);
         return NV_FALSE;
     }
-    if (ref_ptr != nullptr) {
-        nvkms_inc_ref(ref_ptr);
-    }
-    NVKMSDeferredTimerItem &slot = gDeferredRing[gDeferredTail];
-    slot.epoch = epoch;
-    slot.proc = proc;
-    slot.refPtr = ref_ptr;
-    slot.dataU32 = dataU32;
-    slot.usec = usec;
-    gDeferredTail = (gDeferredTail + 1U) % kNVKMSDeferredQueueCap;
-    gDeferredCount++;
+    nvkms_inc_ref(ref_ptr);
+    node->item = NVKMSDeferredTimerItem {epoch, proc, ref_ptr, dataU32, usec};
+    STAILQ_INSERT_TAIL(&gDeferredQueue, node, link);
     if (!gDeferredDraining) {
         gDeferredDraining = true;
         gDeferredInterrupt->interruptOccurred(nullptr, nullptr, 0);
