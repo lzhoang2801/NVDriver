@@ -843,6 +843,7 @@ struct NVRMOpenAdapter {
     nv_dma_device dmaDev;
     NVRMGpuInfo info;
     IOPCIDevice *pciDevice;
+    uint16_t bar1RebarControl;
     IOWorkLoop *workLoop;
     IOFilterInterruptEventSource *intrSources[kNVRMMaxMsixVectors];
     uint32_t intrCount;

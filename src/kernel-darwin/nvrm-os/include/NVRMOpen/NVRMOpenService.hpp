@@ -43,6 +43,7 @@ private:
     void teardownPowerSourceMonitoring();
     void refreshPowerSourceFromService(IOService *service);
     bool probePciBars(uint32_t *outPmcBoot0, uint32_t *outPmcBoot42);
+    bool prepareBar1(bool &consoleMoved);
     void clearPciBars();
     bool setupInterrupts();
     void teardownInterrupts();
