@@ -192,10 +192,16 @@ bool nvmtl_push_validate(const NVMTLPushBuf *pb) {
     return cur == pb->cur;
 }
 
-/* Turing+ MME2 macros shared across SM75..SM120 for indirect draws. */
+enum {
+    NVMTL_VOLTA_SM_DISP_CTRL = 0x419ba4,
+    NVMTL_HOPPER_SM_DISP_CTRL = 0x4243a4,
+    NVMTL_SM_DISP_CTRL_SKIP_HELPER_LOADS = BITFIELD_BIT(3),
+};
+
 #define NVMTL_MME_DRAW_INDIRECT 0u
 #define NVMTL_MME_DRAW_INDEXED_INDIRECT 1u
 #define NVMTL_MME_DRAW_MESH_INDIRECT 2u
+#define NVMTL_MME_SET_PRIV_REG 3u
 
 static const uint32_t kMmeDrawIndirect[45] = {
     0x00000003u, 0x1d080000u, 0x31c00300u, 0x00140003u, 0x1d180455u, 0x31c10300u, 0x20200003u, 0x01c00000u, 0x300c0300u,
@@ -221,6 +227,14 @@ static const uint32_t kMmeDrawMeshIndirect[57] = {
     0x00200003u, 0x18c00000u, 0x0c1c1300u, 0x6a204003u, 0x18c004dau, 0x4e4c1300u, 0x00d40003u, 0x18c00511u, 0x88219300u,
     0x00d43003u, 0x18c00426u, 0x318c0300u, 0x10d40003u, 0x18c00427u, 0x303c0300u, 0x00000003u, 0x18c00000u, 0x318c0301u,
     0x00000003u, 0x18c00000u, 0x318c0300u,
+};
+
+/* NVK MME2 firmware handshake for a masked update of graphics context state. */
+static const uint32_t kMmeSetPrivReg[] = {
+    0x00000003u, 0x1d080000u, 0x31c00300u, 0x00d40003u, 0x18c00411u, 0x31c10300u, 0x10d40003u, 0x18c00740u, 0x300c0300u,
+    0x2a200003u, 0x02c00631u, 0x301c0300u, 0x00000003u, 0x18c00000u, 0x31818300u, 0x00000003u, 0x18c02000u, 0xf18c6300u,
+    0x00000003u, 0x18c00340u, 0x3191db00u, 0x00d40003u, 0x18c00410u, 0x318c0300u, 0x00000007u, 0x18c007ffu, 0xb43c7700u,
+    0x00000003u, 0x18c00000u, 0x318c0300u, 0x00000003u, 0x18c00000u, 0x318c0301u, 0x00000003u, 0x18c00000u, 0x318c0300u,
 };
 
 static bool graphics_slm_size_fits(uint32_t cls, uint64_t size) {
@@ -347,32 +361,33 @@ bool nvmtl_emit_channel_init(const NVMTLDeviceInfo *dev,
     P_NV9097_SET_TEX_SAMPLER_POOL_C(&p, tsc_count - 1u);
 
     if (dev->cls_eng3d >= TURING_A) {
+        static const struct {
+            const uint32_t *code;
+            uint32_t words;
+        } macros[] = {
+            [NVMTL_MME_DRAW_INDIRECT] = {kMmeDrawIndirect, ARRAY_SIZE(kMmeDrawIndirect)},
+            [NVMTL_MME_DRAW_INDEXED_INDIRECT] = {kMmeDrawIndexedIndirect, ARRAY_SIZE(kMmeDrawIndexedIndirect)},
+            [NVMTL_MME_DRAW_MESH_INDIRECT] = {kMmeDrawMeshIndirect, ARRAY_SIZE(kMmeDrawMeshIndirect)},
+            [NVMTL_MME_SET_PRIV_REG] = {kMmeSetPrivReg, ARRAY_SIZE(kMmeSetPrivReg)},
+        };
         uint32_t mme_pos = 0u;
-        P_MTHD(&p, NV9097, LOAD_MME_START_ADDRESS_RAM_POINTER);
-        P_NV9097_LOAD_MME_START_ADDRESS_RAM_POINTER(&p, NVMTL_MME_DRAW_INDIRECT);
-        P_NV9097_LOAD_MME_START_ADDRESS_RAM(&p, mme_pos);
-        P_1INC(&p, NV9097, LOAD_MME_INSTRUCTION_RAM_POINTER);
-        P_NV9097_LOAD_MME_INSTRUCTION_RAM_POINTER(&p, mme_pos);
-        P_INLINE_ARRAY(&p, kMmeDrawIndirect, (uint32_t)(sizeof(kMmeDrawIndirect) / sizeof(uint32_t)));
-        mme_pos += (uint32_t)(sizeof(kMmeDrawIndirect) / sizeof(uint32_t));
+        for (uint32_t i = 0u; i < ARRAY_SIZE(macros); ++i) {
+            P_MTHD(&p, NV9097, LOAD_MME_START_ADDRESS_RAM_POINTER);
+            P_NV9097_LOAD_MME_START_ADDRESS_RAM_POINTER(&p, i);
+            P_NV9097_LOAD_MME_START_ADDRESS_RAM(&p, mme_pos);
+            P_1INC(&p, NV9097, LOAD_MME_INSTRUCTION_RAM_POINTER);
+            P_NV9097_LOAD_MME_INSTRUCTION_RAM_POINTER(&p, mme_pos);
+            P_INLINE_ARRAY(&p, macros[i].code, macros[i].words);
+            mme_pos += macros[i].words;
+        }
+        if (dev->cls_eng3d < BLACKWELL_A)
+            P_IMMD(&p, NVC597, SET_MME_DATA_FIFO_CONFIG, FIFO_SIZE_SIZE_4KB);
 
-        P_MTHD(&p, NV9097, LOAD_MME_START_ADDRESS_RAM_POINTER);
-        P_NV9097_LOAD_MME_START_ADDRESS_RAM_POINTER(&p, NVMTL_MME_DRAW_INDEXED_INDIRECT);
-        P_NV9097_LOAD_MME_START_ADDRESS_RAM(&p, mme_pos);
-        P_1INC(&p, NV9097, LOAD_MME_INSTRUCTION_RAM_POINTER);
-        P_NV9097_LOAD_MME_INSTRUCTION_RAM_POINTER(&p, mme_pos);
-        P_INLINE_ARRAY(&p, kMmeDrawIndexedIndirect, (uint32_t)(sizeof(kMmeDrawIndexedIndirect) / sizeof(uint32_t)));
-        mme_pos += (uint32_t)(sizeof(kMmeDrawIndexedIndirect) / sizeof(uint32_t));
-
-        P_MTHD(&p, NV9097, LOAD_MME_START_ADDRESS_RAM_POINTER);
-        P_NV9097_LOAD_MME_START_ADDRESS_RAM_POINTER(&p, NVMTL_MME_DRAW_MESH_INDIRECT);
-        P_NV9097_LOAD_MME_START_ADDRESS_RAM(&p, mme_pos);
-        P_1INC(&p, NV9097, LOAD_MME_INSTRUCTION_RAM_POINTER);
-        P_NV9097_LOAD_MME_INSTRUCTION_RAM_POINTER(&p, mme_pos);
-        P_INLINE_ARRAY(&p, kMmeDrawMeshIndirect, (uint32_t)(sizeof(kMmeDrawMeshIndirect) / sizeof(uint32_t)));
-    }
-    if (dev->cls_eng3d >= TURING_A && dev->cls_eng3d < BLACKWELL_A) {
-        P_IMMD(&p, NVC597, SET_MME_DATA_FIFO_CONFIG, FIFO_SIZE_SIZE_4KB);
+        /* Helpers need real loads for derivatives and uniform pointers on partially covered quads. */
+        P_1INC(&p, NV9097, CALL_MME_MACRO(NVMTL_MME_SET_PRIV_REG));
+        P_INLINE_DATA(&p, 0u);
+        P_INLINE_DATA(&p, NVMTL_SM_DISP_CTRL_SKIP_HELPER_LOADS);
+        P_INLINE_DATA(&p, dev->cls_eng3d >= HOPPER_A ? NVMTL_HOPPER_SM_DISP_CTRL : NVMTL_VOLTA_SM_DISP_CTRL);
     }
     if (dev->cls_eng3d >= HOPPER_A) {
         P_IMMD(&p, NVCB97, SET_TEXTURE_HEADER_VERSION, 1u);

@@ -71,7 +71,7 @@ Run `bash NVDriver.command --uninstall` from macOS or Recovery. Confirm the targ
 
 - [Apple](https://www.apple.com) for macOS
 - [NVIDIA](https://www.nvidia.com) for [open-gpu-kernel-modules](https://github.com/NVIDIA/open-gpu-kernel-modules)
-- [Mesa](https://gitlab.freedesktop.org/mesa/mesa) for `NIR`, `NAK`, and `NIL`
+- [Mesa](https://gitlab.freedesktop.org/mesa/mesa) for `NIR`, `NAK`, `NIL`, and NVK graphics initialization
 - [Acidanthera](https://github.com/acidanthera) for [MacKernelSDK](https://github.com/acidanthera/MacKernelSDK) and [Lilu](https://github.com/acidanthera/Lilu)
 - [b00t0x](https://github.com/b00t0x) for [AMFIAnchor](https://github.com/b00t0x/AMFIAnchor)
 - [mickys/nvenc](https://github.com/mickys/nvenc/tree/1e91845d6f37d8bce671d62c14f4390324da3659) for HEVC and VP9 decoding and NVENC bitstream setup
