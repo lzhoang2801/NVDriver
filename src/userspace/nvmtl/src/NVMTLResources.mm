@@ -690,14 +690,19 @@ static bool validSurfacePlane(IOSurfaceRef surface, size_t plane, const NVMTLTex
     const size_t alloc = IOSurfaceGetAllocSize(surface);
     const size_t offset = planar ? IOSurfaceGetOffsetOfPlane(surface, plane) : 0;
     const size_t size = planar ? IOSurfaceGetSizeOfPlane(surface, plane) : alloc;
-    return td.width <= width &&
-           td.height <= height &&
-           pitch &&
-           pitch == IOSurfaceGetBytesPerRowOfPlane(surface, plane) &&
-           width <= pitch / bpp &&
-           offset <= alloc &&
-           size <= alloc - offset &&
-           height <= size / pitch;
+    if (td.width > width ||
+        td.height > height ||
+        !pitch ||
+        pitch != IOSurfaceGetBytesPerRowOfPlane(surface, plane) ||
+        width > pitch / bpp ||
+        offset > alloc ||
+        size > alloc)
+        return false;
+
+    // Extended pixels precede the visible origin but are included in the plane size.
+    const size_t available = std::min(size, alloc - offset);
+    const size_t rowBytes = width * bpp;
+    return height && rowBytes <= available && height - 1 <= (available - rowBytes) / pitch;
 }
 
 static bool resolveSurfaceLayout(const NVMTLDeviceInfo *dev,
