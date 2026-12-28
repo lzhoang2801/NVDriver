@@ -34,32 +34,6 @@ static MTLIOAccelCommandBufferStorage *resolveCmdBufStorage(MTLIOAccelCommandBuf
     return nullptr;
 }
 
-static bool extractResourceInfo(id resource, NVIOAccelResourceInfo *outInfo) {
-    if (!resource || !outInfo) {
-        return false;
-    }
-    static Class sResCls = objc_lookUpClass("MTLIOAccelResource");
-    if (!sResCls || ![resource isKindOfClass:sResCls]) {
-        return false;
-    }
-    MTLIOAccelResource *res = static_cast<MTLIOAccelResource *>(resource);
-    if (![res respondsToSelector:@selector(resourceID)]) {
-        return false;
-    }
-    const uint32_t resId = [res resourceID];
-    if (resId == 0u) {
-        return false;
-    }
-    const uint64_t size = [res respondsToSelector:@selector(resourceSize)] ? [res resourceSize] : [res allocatedSize];
-    IOSurfaceRef surface = [res respondsToSelector:@selector(iosurface)] ? [res iosurface] : nullptr;
-    NVIOAccelResourceInfo info {};
-    info.iosurface = surface;
-    info.resourceSize = size & 0x00FFFFFFFFFFFFFFull;
-    info.resourceID = resId;
-    *outInfo = info;
-    return true;
-}
-
 static uint32_t extractResourceId(id resource) {
     if (!resource) {
         return 0u;
@@ -69,6 +43,19 @@ static uint32_t extractResourceId(id resource) {
         return 0u;
     }
     return [static_cast<MTLIOAccelResource *>(resource) resourceID];
+}
+
+static bool extractResourceInfo(id resource, NVIOAccelResourceInfo &info) {
+    const uint32_t resId = extractResourceId(resource);
+    if (!resId)
+        return false;
+    auto *res = static_cast<MTLIOAccelResource *>(resource);
+    const uint64_t size = [res respondsToSelector:@selector(resourceSize)] ? [res resourceSize] : [res allocatedSize];
+    IOSurfaceRef surface = [res respondsToSelector:@selector(iosurface)] ? [res iosurface] : nullptr;
+    info.iosurface = surface;
+    info.resourceSize = size & 0x00FFFFFFFFFFFFFFull;
+    info.resourceID = resId;
+    return true;
 }
 
 static size_t alignUpQueue(size_t val, size_t align) { return (val + align - 1u) & ~(align - 1u); }
@@ -361,8 +348,7 @@ static bool supportsRejectionCallbacks() {
     // The legacy initializer has no way to preserve a shader log destination.
     if (descriptor.logState)
         return nil;
-    NSUInteger count = descriptor ? descriptor.maxCommandBufferCount : 64u;
-    return [self initWithDevice:device maxCommandBufferCount:(count ? count : 64u)];
+    return [self initWithDevice:device maxCommandBufferCount:descriptor.maxCommandBufferCount];
 }
 
 - (NVMTLSlmAllocation)ensureSlmForBytesPerLane:(uint32_t)slmBytesPerLane crsBytesPerWarp:(uint32_t)crsBytesPerWarp {
@@ -1398,7 +1384,7 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
         return;
     const uint32_t usage = access ? (access & kNVMTLResAccessReadWrite) : kNVMTLResAccessRead;
     NVIOAccelResourceInfo resInfo {};
-    if (!usage || !extractResourceInfo(resource, &resInfo)) {
+    if (!usage || !extractResourceInfo(resource, resInfo)) {
         _generation->pbOverflowError = YES;
         return;
     }

@@ -879,13 +879,6 @@ static inline bool functionTableRangeFits(NSRange range, NSUInteger count) {
                    bitcodeData:(NSData *)bitcodeData
                     isMetallib:(BOOL)isMetallib
                         isGLIR:(BOOL)isGLIR
-             functionConstants:(const std::vector<NVAirFunctionConstant> *)constants;
-- (instancetype)initWithDevice:(NVMTLDevice *)device
-                          name:(NSString *)name
-                         stage:(NVAirStage)stage
-                   bitcodeData:(NSData *)bitcodeData
-                    isMetallib:(BOOL)isMetallib
-                        isGLIR:(BOOL)isGLIR
              inputsDescription:(nullable NSData *)inputsDescription
              functionConstants:(const std::vector<NVAirFunctionConstant> *)constants;
 - (nullable id<MTLFunction>)newFunctionWithPluginData:(nullable NSData *)pluginData bitcodeType:(uint8_t)bitcodeType;

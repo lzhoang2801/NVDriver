@@ -381,7 +381,6 @@ static bool parseMslTextureType(nvair::TextureType type, MTLTextureType &outTexT
 @end
 
 @interface NVMTLComputePipelineReflectionImpl : MTLComputePipelineReflection
-- (instancetype)initWithArguments:(NSArray<MTLArgument *> *)arguments usageFlags:(uint64_t)usageFlags;
 - (instancetype)initWithArguments:(NSArray<MTLArgument *> *)arguments
                        usageFlags:(uint64_t)usageFlags
                  pluginReturnData:(nullable NSData *)pluginReturnData;
@@ -391,10 +390,6 @@ static bool parseMslTextureType(nvair::TextureType type, MTLTextureType &outTexT
     NSArray<MTLArgument *> *_arguments;
     NSData *_pluginReturnData;
     uint64_t _usageFlags;
-}
-
-- (instancetype)initWithArguments:(NSArray<MTLArgument *> *)arguments usageFlags:(uint64_t)usageFlags {
-    return [self initWithArguments:arguments usageFlags:usageFlags pluginReturnData:nil];
 }
 
 - (instancetype)initWithArguments:(NSArray<MTLArgument *> *)arguments
@@ -525,7 +520,8 @@ MTLComputePipelineReflection *computeReflectionFromAir(NVMTLDevice *device,
                                                        const NVAirShaderResult &result) NS_RETURNS_RETAINED {
     return [[NVMTLComputePipelineReflectionImpl alloc]
         initWithArguments:buildArgumentsFromAirReflection(device, &result.reflection)
-               usageFlags:computeUsageFlags(result)];
+               usageFlags:computeUsageFlags(result)
+         pluginReturnData:nil];
 }
 
 static NSData *openCLMetadata(id<MTLFunction> function,
@@ -1306,7 +1302,8 @@ MTLComputePipelineReflection *_Nullable NVMTLBuildComputePipelineReflection(NVMT
     }
     if (NSArray *args = functionArguments(computeFunction, data)) {
         return [[NVMTLComputePipelineReflectionImpl alloc] initWithArguments:args
-                                                                  usageFlags:computeUsageFlags(*result)];
+                                                                  usageFlags:computeUsageFlags(*result)
+                                                            pluginReturnData:nil];
     }
     return computeReflectionFromAir(device, *result);
 }

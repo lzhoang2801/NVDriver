@@ -19,18 +19,12 @@
 static Class attachmentArrayClass(const char *name) {
     Class cls = objc_lookUpClass(name);
     SEL selector = @selector(_descriptorAtIndex:);
-    if (![cls instancesRespondToSelector:selector])
-        return Nil;
     Method method = class_getInstanceMethod(cls, selector);
     const char *type = method ? method_getTypeEncoding(method) : nullptr;
     // The public array superclass may supply an abstract implementation.
     return type && !strcmp(type, "@24@0:8Q16") && method != class_getInstanceMethod(class_getSuperclass(cls), selector)
                ? cls
                : Nil;
-}
-
-static bool readFlag(id object, SEL selector) {
-    return [object respondsToSelector:selector] && reinterpret_cast<BOOL (*)(id, SEL)>(objc_msgSend)(object, selector);
 }
 
 struct NVMTLSubresource {
@@ -165,7 +159,7 @@ std::unique_ptr<NVMTLRenderPass> NVMTLRenderPass::prepare(NVMTLCommandBuffer *cm
                                       att.resolveLevel,
                                       att.resolveSlice,
                                       att.resolveDepthPlane,
-                                      readFlag(att, sel_registerName("yInvert")),
+                                      nvmtl_optional_flag(att, sel_registerName("yInvert")),
                                       false};
         return true;
     };
@@ -269,8 +263,8 @@ std::unique_ptr<NVMTLRenderPass> NVMTLRenderPass::prepare(NVMTLCommandBuffer *cm
         pass->accumulateVisibility = type == MTLVisibilityResultTypeAccumulate;
         pass->supportsColorMapping = descriptor.supportColorAttachmentMapping;
     }
-    pass->openGLMode = readFlag(descriptor, sel_registerName("openGLModeEnabled"));
-    pass->pointCoordYFlip = readFlag(descriptor, sel_registerName("pointCoordYFlipEnabled"));
+    pass->openGLMode = nvmtl_optional_flag(descriptor, sel_registerName("openGLModeEnabled"));
+    pass->pointCoordYFlip = nvmtl_optional_flag(descriptor, sel_registerName("pointCoordYFlipEnabled"));
     MTLRenderPassSampleBufferAttachmentDescriptorArray *buffers = descriptor.sampleBufferAttachments;
     static Class const sampleClass = attachmentArrayClass("MTLRenderPassSampleBufferAttachmentDescriptorArrayInternal");
     const bool peekSamples = sampleClass && object_getClass(buffers) == sampleClass;

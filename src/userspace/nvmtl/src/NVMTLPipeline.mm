@@ -298,8 +298,7 @@ static bool extractFunctionConstants(MTLFunctionConstantValues *values,
     NSArray *named = [spi respondsToSelector:@selector(newNamedConstantArray)] ? [spi newNamedConstantArray] : nil;
     if (named.count) {
         std::vector<const char *> names;
-        NSDictionary<NSString *, MTLFunctionConstant *> *dictionary =
-            [fn respondsToSelector:@selector(functionConstantsDictionary)] ? [fn functionConstantsDictionary] : nil;
+        NSDictionary<NSString *, MTLFunctionConstant *> *dictionary = fn.functionConstantsDictionary;
         for (id<NVMTLConstantValueEntrySPI> entry in named) {
             if (![entry respondsToSelector:@selector(name)] || ![entry name])
                 return false;
@@ -1172,23 +1171,6 @@ static void copyReflectionHwCbufs(const NVAirReflection &refl,
                    bitcodeData:(NSData *)bitcodeData
                     isMetallib:(BOOL)isMetallib
                         isGLIR:(BOOL)isGLIR
-             functionConstants:(const std::vector<NVAirFunctionConstant> *)constants {
-    return [self initWithDevice:device
-                           name:name
-                          stage:stage
-                    bitcodeData:bitcodeData
-                     isMetallib:isMetallib
-                         isGLIR:isGLIR
-              inputsDescription:nil
-              functionConstants:constants];
-}
-
-- (instancetype)initWithDevice:(NVMTLDevice *)device
-                          name:(NSString *)name
-                         stage:(NVAirStage)stage
-                   bitcodeData:(NSData *)bitcodeData
-                    isMetallib:(BOOL)isMetallib
-                        isGLIR:(BOOL)isGLIR
              inputsDescription:(nullable NSData *)inputsDescription
              functionConstants:(const std::vector<NVAirFunctionConstant> *)constants {
     self = [super init];
@@ -1648,7 +1630,7 @@ static NVAirShaderResult *compileVertex(NVMTLDevice *device,
                                         NVMTLTessellationHW *hw,
                                         BOOL disableHwCbufs) {
     id<MTLFunction> fn = descriptor.vertexFunction;
-    const MTLPatchType domain = [fn respondsToSelector:@selector(patchType)] ? fn.patchType : MTLPatchTypeNone;
+    const MTLPatchType domain = fn.patchType;
     const bool patch = domain != MTLPatchTypeNone;
     NVAirStageInputLayout layout {};
     if (patch && ((domain != MTLPatchTypeTriangle && domain != MTLPatchTypeQuad) || !patchLayout(descriptor, layout))) {
@@ -1740,6 +1722,21 @@ bool NVMTLVisitPipelineBuffers(id allocation, void(NS_NOESCAPE ^ visit)(NVMTLBuf
         return true;
     }
     return false;
+}
+
+static void readGLPipelineFlags(NVMTLRenderPipelineHW &hw, id descriptor) {
+    hw.opengl_mode = nvmtl_optional_flag(descriptor, sel_registerName("openGLModeEnabled"));
+    hw.logic_op_enable = nvmtl_optional_flag(descriptor, sel_registerName("isLogicOperationEnabled"));
+    SEL logicOp = sel_registerName("logicOperation");
+    if (hw.logic_op_enable && [descriptor respondsToSelector:logicOp]) {
+        hw.logic_op = static_cast<uint8_t>(
+            reinterpret_cast<NSUInteger (*)(id, SEL)>(objc_msgSend)(descriptor, logicOp) & NVMTL_LOGIC_OP_MASK);
+    }
+    hw.point_size_output_vs = hw.opengl_mode && !hw.mesh_shader.enabled
+                                  ? hw.vertex_shader.writes_point_size
+                                  : nvmtl_optional_flag(descriptor, sel_registerName("isPointSizeOutputVS"));
+    hw.point_coord_lower_left = nvmtl_optional_flag(descriptor, sel_registerName("isPointCoordLowerLeft"));
+    hw.depth_stencil_write_disabled = nvmtl_optional_flag(descriptor, sel_registerName("isDepthStencilWriteDisabled"));
 }
 
 @implementation NVMTLRenderPipelineState {
@@ -2188,40 +2185,7 @@ bool NVMTLVisitPipelineBuffers(id allocation, void(NS_NOESCAPE ^ visit)(NVMTLBuf
     _hwPipeline.rasterization_enabled = descriptor.rasterizationEnabled ? true : false;
     _hwPipeline.alpha_to_coverage = descriptor.alphaToCoverageEnabled ? true : false;
     _hwPipeline.alpha_to_one = descriptor.alphaToOneEnabled ? true : false;
-    {
-        SEL glModeSel = sel_registerName("openGLModeEnabled");
-        if ([descriptor respondsToSelector:glModeSel]) {
-            _hwPipeline.opengl_mode =
-                reinterpret_cast<BOOL (*)(id, SEL)>(objc_msgSend)(descriptor, glModeSel) ? true : false;
-        }
-        SEL logicEnSel = sel_registerName("isLogicOperationEnabled");
-        if ([descriptor respondsToSelector:logicEnSel]) {
-            _hwPipeline.logic_op_enable =
-                reinterpret_cast<BOOL (*)(id, SEL)>(objc_msgSend)(descriptor, logicEnSel) ? true : false;
-        }
-        SEL logicOpSel = sel_registerName("logicOperation");
-        if (_hwPipeline.logic_op_enable && [descriptor respondsToSelector:logicOpSel]) {
-            _hwPipeline.logic_op = static_cast<uint8_t>(
-                reinterpret_cast<NSUInteger (*)(id, SEL)>(objc_msgSend)(descriptor, logicOpSel) & NVMTL_LOGIC_OP_MASK);
-        }
-        SEL psizeVsSel = sel_registerName("isPointSizeOutputVS");
-        if (_hwPipeline.opengl_mode) {
-            _hwPipeline.point_size_output_vs = _hwPipeline.vertex_shader.writes_point_size;
-        } else if ([descriptor respondsToSelector:psizeVsSel]) {
-            _hwPipeline.point_size_output_vs =
-                reinterpret_cast<BOOL (*)(id, SEL)>(objc_msgSend)(descriptor, psizeVsSel) ? true : false;
-        }
-        SEL pcoordLlSel = sel_registerName("isPointCoordLowerLeft");
-        if ([descriptor respondsToSelector:pcoordLlSel]) {
-            _hwPipeline.point_coord_lower_left =
-                reinterpret_cast<BOOL (*)(id, SEL)>(objc_msgSend)(descriptor, pcoordLlSel) ? true : false;
-        }
-        SEL dsWriteDisSel = sel_registerName("isDepthStencilWriteDisabled");
-        if ([descriptor respondsToSelector:dsWriteDisSel]) {
-            _hwPipeline.depth_stencil_write_disabled =
-                reinterpret_cast<BOOL (*)(id, SEL)>(objc_msgSend)(descriptor, dsWriteDisSel) ? true : false;
-        }
-    }
+    readGLPipelineFlags(_hwPipeline, descriptor);
     _hwPipeline.sample_count = static_cast<uint32_t>(samples);
     if (_hwPipeline.opengl_mode &&
         _hwPipeline.sample_count > 1u &&
@@ -2594,38 +2558,7 @@ bool NVMTLVisitPipelineBuffers(id allocation, void(NS_NOESCAPE ^ visit)(NVMTLBuf
     _hwPipeline.rasterization_enabled = descriptor.rasterizationEnabled ? true : false;
     _hwPipeline.alpha_to_coverage = descriptor.alphaToCoverageEnabled ? true : false;
     _hwPipeline.alpha_to_one = descriptor.alphaToOneEnabled ? true : false;
-    {
-        SEL glModeSel = sel_registerName("openGLModeEnabled");
-        if ([descriptor respondsToSelector:glModeSel]) {
-            _hwPipeline.opengl_mode =
-                reinterpret_cast<BOOL (*)(id, SEL)>(objc_msgSend)(descriptor, glModeSel) ? true : false;
-        }
-        SEL logicEnSel = sel_registerName("isLogicOperationEnabled");
-        if ([descriptor respondsToSelector:logicEnSel]) {
-            _hwPipeline.logic_op_enable =
-                reinterpret_cast<BOOL (*)(id, SEL)>(objc_msgSend)(descriptor, logicEnSel) ? true : false;
-        }
-        SEL logicOpSel = sel_registerName("logicOperation");
-        if (_hwPipeline.logic_op_enable && [descriptor respondsToSelector:logicOpSel]) {
-            _hwPipeline.logic_op = static_cast<uint8_t>(
-                reinterpret_cast<NSUInteger (*)(id, SEL)>(objc_msgSend)(descriptor, logicOpSel) & NVMTL_LOGIC_OP_MASK);
-        }
-        SEL psizeVsSel = sel_registerName("isPointSizeOutputVS");
-        if ([descriptor respondsToSelector:psizeVsSel]) {
-            _hwPipeline.point_size_output_vs =
-                reinterpret_cast<BOOL (*)(id, SEL)>(objc_msgSend)(descriptor, psizeVsSel) ? true : false;
-        }
-        SEL pcoordLlSel = sel_registerName("isPointCoordLowerLeft");
-        if ([descriptor respondsToSelector:pcoordLlSel]) {
-            _hwPipeline.point_coord_lower_left =
-                reinterpret_cast<BOOL (*)(id, SEL)>(objc_msgSend)(descriptor, pcoordLlSel) ? true : false;
-        }
-        SEL dsWriteDisSel = sel_registerName("isDepthStencilWriteDisabled");
-        if ([descriptor respondsToSelector:dsWriteDisSel]) {
-            _hwPipeline.depth_stencil_write_disabled =
-                reinterpret_cast<BOOL (*)(id, SEL)>(objc_msgSend)(descriptor, dsWriteDisSel) ? true : false;
-        }
-    }
+    readGLPipelineFlags(_hwPipeline, descriptor);
     _hwPipeline.sample_count = static_cast<uint32_t>(samples);
 
     uint32_t colorCount = 0u;

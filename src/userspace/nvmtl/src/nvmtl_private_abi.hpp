@@ -12,6 +12,7 @@
 #import <IOKit/IOKitLib.h>
 #import <IOSurface/IOSurfaceRef.h>
 #import <Metal/Metal.h>
+#import <objc/message.h>
 #import <objc/runtime.h>
 
 #include <dirent.h>
@@ -26,6 +27,10 @@
 #include <algorithm>
 #include <string>
 #include <vector>
+
+static inline bool nvmtl_optional_flag(id object, SEL selector) {
+    return [object respondsToSelector:selector] && reinterpret_cast<BOOL (*)(id, SEL)>(objc_msgSend)(object, selector);
+}
 
 typedef struct __IOAccelDevice *IOAccelDeviceRef;
 typedef struct __IOAccelShared *IOAccelSharedRef;
