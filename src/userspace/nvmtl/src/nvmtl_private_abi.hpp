@@ -366,6 +366,8 @@ static inline const NVMTLDynamicABI *nvmtl_get_abi(void) {
 @property(readonly) BOOL requiresRaytracingEmulation;
 @property(readonly) BOOL supportsRaytracing;
 - (nullable instancetype)initWithAcceleratorPort:(io_service_t)acceleratorPort;
+- (BOOL)isHeadless;
+- (BOOL)isRemovable;
 - (IOAccelDeviceRef)deviceRef;
 - (IOAccelSharedRef)sharedRef;
 - (uint64_t)registryID;

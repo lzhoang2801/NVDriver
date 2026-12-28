@@ -69,6 +69,32 @@ static void publishDescriptor(std::atomic<uint64_t> &generation) {
     generation.fetch_add(1u, std::memory_order_release);
 }
 
+enum class GPUSelectionPolicy { Default, PreferRemovable, AvoidRemovable };
+
+static GPUSelectionPolicy gpuSelectionPolicy() {
+    static GPUSelectionPolicy policy = GPUSelectionPolicy::Default;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *process = getprogname();
+        if (!process || !std::strcmp(process, "WindowServer"))
+            return;
+
+        using CopyPolicies = CFDictionaryRef (*)();
+        auto copyPolicies = reinterpret_cast<CopyPolicies>(dlsym(RTLD_DEFAULT, "IOSurfaceCopyGPUPolicies"));
+        if (!copyPolicies)
+            return;
+        NSDictionary *policies = CFBridgingRelease(copyPolicies());
+        if (![policies isKindOfClass:[NSDictionary class]])
+            return;
+        id value = policies[@"GPUSelectionPolicy"];
+        if ([@"preferRemovable" isEqual:value])
+            policy = GPUSelectionPolicy::PreferRemovable;
+        else if ([@"avoidRemovable" isEqual:value])
+            policy = GPUSelectionPolicy::AvoidRemovable;
+    });
+    return policy;
+}
+
 static CFTypeRef copyIORegProperty(io_service_t port, CFStringRef key) {
     CFTypeRef mirror = IORegistryEntryCreateCFProperty(port, CFSTR("NVCLASS"), kCFAllocatorDefault, 0);
     CFTypeRef val = nullptr;
@@ -328,6 +354,7 @@ static NSError *shaderCopyError(NSString *reason, NSError *cause = nil) {
     id _architecture;
     id _targetDeviceArchitecture;
     BOOL _metalAssertionsEnabled;
+    BOOL _policyPreferRemovable;
     bool _staticBar1;
     uint64_t _bar1WcRingCap;
     std::atomic<uint64_t> _internalBar1Bytes;
@@ -420,6 +447,12 @@ static NSError *shaderCopyError(NSString *reason, NSError *cause = nil) {
     if (!self) {
         return nil;
     }
+
+    const GPUSelectionPolicy policy = gpuSelectionPolicy();
+    if (policy == GPUSelectionPolicy::AvoidRemovable && [self isHeadless])
+        return nil;
+    // Super uses isRemovable during initialization to determine the physical GPU location.
+    _policyPreferRemovable = policy == GPUSelectionPolicy::PreferRemovable;
 
     (void)nvmtl_get_abi();
 
@@ -2237,7 +2270,7 @@ static bool copySurfaceRows(IOSurfaceRef surface,
     return NO;
 }
 - (BOOL)isRemovable {
-    return NO;
+    return _policyPreferRemovable ? YES : [super isRemovable];
 }
 - (BOOL)hasUnifiedMemory {
     return NO;
