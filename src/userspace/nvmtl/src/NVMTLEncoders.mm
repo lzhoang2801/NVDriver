@@ -542,6 +542,22 @@ static bool validIndirectRange(id<MTLBuffer> buffer, NSUInteger offset, NSUInteg
     return (offset & 3u) == 0u && offset <= buffer.length && size <= buffer.length - offset;
 }
 
+static uint32_t directHwCbufSize(const NVMTLDeviceInfo *hw, uint64_t va, uint32_t len, uint32_t required) {
+    return len >= required ? nvmtl_cbuf_binding_size(hw, va, len) : 0;
+}
+
+static bool needsHwCbufCopy(const NVMTLDeviceInfo *hw, const NVMTLRootCbuf &root, const NVMTLStageHwCbufs *stage) {
+    for (uint32_t i = 0; i < stage->num_cbufs && i < NV_MAX_HW_CBUFS; ++i) {
+        const auto slot = stage->slots[i];
+        if (slot < NV_ROOT_CBUF_MAX_BUFFERS &&
+            root.buffers[slot] &&
+            root.buffer_sizes[slot] &&
+            !directHwCbufSize(hw, root.buffers[slot], root.buffer_sizes[slot], stage->max_bytes[i]))
+            return true;
+    }
+    return false;
+}
+
 template <typename Allocate>
 static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
                                       NVMTLPushBuf *pb,
@@ -553,8 +569,8 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
     const uint64_t va = slot < NV_ROOT_CBUF_MAX_BUFFERS ? root.buffers[slot] : 0ull;
     const uint32_t len = slot < NV_ROOT_CBUF_MAX_BUFFERS ? root.buffer_sizes[slot] : 0u;
     if (va && len) {
-        const uint32_t directSize = nvmtl_cbuf_binding_size(dev.hwInfo, va, len);
-        if (directSize && len >= required) {
+        const uint32_t directSize = directHwCbufSize(dev.hwInfo, va, len, required);
+        if (directSize) {
             return {va, directSize};
         }
 
@@ -712,6 +728,7 @@ struct NVMTLRenderBuffers {
     bool _fsCbufDirty;
     bool _objCbufDirty;
     bool _meshCbufDirty;
+    uint32_t _copiedHwCbufStages;
     uint32_t _frontStencilRef;
     uint32_t _backStencilRef;
     uint32_t _drawId;
@@ -1217,6 +1234,7 @@ struct NVMTLRenderBuffers {
             fromRootCbuf:(const NVMTLRootCbuf *)rootCbuf
                stageMask:(uint32_t)stageMask
                  pushBuf:(NVMTLPushBuf *)pb {
+    _copiedHwCbufStages &= ~stageMask;
     if (!hwCbufs || !rootCbuf || !pb || hwCbufs->num_cbufs == 0u) {
         return hwCbufs && rootCbuf && pb;
     }
@@ -1230,8 +1248,11 @@ struct NVMTLRenderBuffers {
         if (!bindings[k].va)
             return false;
     }
-    if (didCopy && !nvmtl_emit_copy_barrier(_nvDevice.hwInfo, pb))
-        return false;
+    if (didCopy) {
+        if (!nvmtl_emit_copy_barrier(_nvDevice.hwInfo, pb))
+            return false;
+        _copiedHwCbufStages |= stageMask;
+    }
     for (uint32_t k = 0u; k < n; ++k) {
         if (!nvmtl_emit_bind_cbuf_graphics(
                 _nvDevice.hwInfo, pb, 1u + k, bindings[k].va, bindings[k].size, stageMask, (k + 1u == n)))
@@ -3344,13 +3365,19 @@ struct NVMTLRenderBuffers {
         return;
     }
     NVMTLRenderPipelineState *icbPipe = inheritPipe ? _pipeline : nil;
-    if (inheritPipe && !inheritBufs)
-        icbPipe = [_pipeline icbNoHwCbufPipeline];
     uint64_t requiredPipeline = 0;
     if ((inheritPipe && !icbPipe) ||
-        !resolveIcbPipeline(icbPipe, inheritBufs, {&_vsTableOwners, &_fsTableOwners}, requiredPipeline)) {
+        (inheritBufs && !resolveIcbPipeline(icbPipe, true, {&_vsTableOwners, &_fsTableOwners}, requiredPipeline))) {
         [self markEncodingError];
         return;
+    }
+    // Validate tables on the original PSO. A single inherited copy cannot span an in-ICB barrier.
+    const bool noHwCbufs = inheritPipe && (!inheritBufs ||
+                                           needsHwCbufCopy(_nvDevice.hwInfo, _vsCbuf, icbPipe.vsHwCbufs) ||
+                                           needsHwCbufCopy(_nvDevice.hwInfo, _fsCbuf, icbPipe.fsHwCbufs));
+    if (noHwCbufs) {
+        icbPipe = [_pipeline icbNoHwCbufPipeline];
+        requiredPipeline = icbPipe.icbTemplateGpuVa;
     }
     const NVAirShaderResult *prepRes = [_nvDevice builtinIcbRenderPrepResult];
     NVMTLShaderCodeSlice prepSlice = [_nvDevice builtinShaderSlice:NVAIR_BUILTIN_ICB_RENDER_PREP_CS];
@@ -3358,9 +3385,10 @@ struct NVMTLRenderBuffers {
         !prepSlice.valid ||
         !prepSlice.gpuVa ||
         !prepSlice.backingBuffer ||
-        (inheritPipe && (icbPipe.isMeshPipeline ||
+        (inheritPipe && (!requiredPipeline ||
+                         icbPipe.isMeshPipeline ||
                          ![self matchesRenderPass:icbPipe.hwPipeline] ||
-                         (!inheritBufs && (icbPipe.vsHwCbufs->num_cbufs || icbPipe.fsHwCbufs->num_cbufs))))) {
+                         (noHwCbufs && (icbPipe.vsHwCbufs->num_cbufs || icbPipe.fsHwCbufs->num_cbufs))))) {
         [self markEncodingError];
         return;
     }
@@ -3646,6 +3674,14 @@ struct NVMTLRenderBuffers {
     }
 }
 
+- (void)invalidateCopiedHwCbufs {
+    // A producer may have changed the source of a promoted GPU copy without rebinding it.
+    _vsCbufDirty |= (_copiedHwCbufStages & NVMTL_STAGE_BIT_VERTEX) != 0u;
+    _fsCbufDirty |= (_copiedHwCbufStages & NVMTL_STAGE_BIT_FRAGMENT) != 0u;
+    _objCbufDirty |= (_copiedHwCbufStages & NVMTL_STAGE_BIT_OBJECT) != 0u;
+    _meshCbufDirty |= (_copiedHwCbufStages & (NVMTL_STAGE_BIT_OBJECT | NVMTL_STAGE_BIT_MESH)) != 0u;
+}
+
 - (void)renderBarrierAfter:(MTLRenderStages)after
                     before:(MTLRenderStages)before
                    targets:(BOOL)targets
@@ -3653,6 +3689,7 @@ struct NVMTLRenderBuffers {
                      count:(NSUInteger)count {
     if (_detachedEnded || _detOverflowError)
         return;
+    [self invalidateCopiedHwCbufs];
     const uint32_t stages = toHwRenderStageMask(after);
     if (targets && (!stages || (stages & NVMTL_STAGE_BIT_FRAGMENT))) {
         const auto *shadows = _pass ? _pass->shadows : _detachedShadows.data();
@@ -3728,6 +3765,7 @@ struct NVMTLRenderBuffers {
 - (void)waitForFence:(id<MTLFence>)fence beforeStages:(MTLRenderStages)stages {
     if (_detachedEnded || _detOverflowError)
         return;
+    [self invalidateCopiedHwCbufs];
     NVMTLPushBuf *pb = [self pushBufEnsureDwords:32u];
     if (!emitFencePacket(_cmdBuf,
                          _nvDevice.hwInfo,

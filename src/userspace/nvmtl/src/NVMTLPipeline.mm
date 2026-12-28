@@ -3560,57 +3560,65 @@ struct NVMTLComputeVariant {
     if (!validRenderStages(descriptor, error) ||
         !validRasterSampleCount(static_cast<NVMTLDevice *>(self.device), descriptor.rasterSampleCount, error))
         return NO;
-    std::vector<NVAirStageIO> vsOutputs;
-    if (descriptor.vertexFunction) {
-        uint8_t key[kNVMTLCacheKeyBytes] {};
-        NVAirShaderResult *vs = compileVertex(static_cast<NVMTLDevice *>(self.device),
-                                              descriptor,
-                                              MTLPipelineOptionNone,
-                                              key,
-                                              error,
-                                              nullptr,
-                                              descriptor.supportIndirectCommandBuffers);
-        if (!vs) {
-            return NO;
-        }
-        for (uint32_t i = 0u; i < vs->reflection.num_stage_ios; ++i) {
-            if (vs->reflection.stage_ios[i].is_output) {
-                vsOutputs.push_back(vs->reflection.stage_ios[i]);
+    const BOOL indirect = descriptor.supportIndirectCommandBuffers;
+    bool promoted = false;
+    for (bool variant : {false, true}) {
+        // An inherited ICB can require both stages without promoted buffers, even for a direct pipeline.
+        if (variant && (indirect || !promoted))
+            break;
+        const BOOL disableHwCbufs = indirect || variant;
+        auto store = [&](NVAirShaderResult *result, const uint8_t *key, NSString *name) {
+            promoted |= result->reflection.num_hw_cbufs != 0;
+            BOOL ok = [self storeCompiledResult:result key:key name:variant ? nil : name error:error];
+            nvair_result_destroy(result);
+            return ok;
+        };
+        std::vector<NVAirStageIO> vsOutputs;
+        if (descriptor.vertexFunction) {
+            uint8_t key[kNVMTLCacheKeyBytes] {};
+            NVAirShaderResult *vs = compileVertex(static_cast<NVMTLDevice *>(self.device),
+                                                  descriptor,
+                                                  MTLPipelineOptionNone,
+                                                  key,
+                                                  error,
+                                                  nullptr,
+                                                  disableHwCbufs);
+            if (!vs) {
+                return NO;
             }
+            for (uint32_t i = 0u; i < vs->reflection.num_stage_ios; ++i) {
+                if (vs->reflection.stage_ios[i].is_output) {
+                    vsOutputs.push_back(vs->reflection.stage_ios[i]);
+                }
+            }
+            if (!store(vs, key, descriptor.vertexFunction.name))
+                return NO;
         }
-        BOOL ok = [self storeCompiledResult:vs key:key name:descriptor.vertexFunction.name error:error];
-        nvair_result_destroy(vs);
-        if (!ok) {
-            return NO;
-        }
-    }
-    if (descriptor.fragmentFunction) {
-        MTLLinkedFunctions *fLinked = descriptor.fragmentLinkedFunctions;
-        NSArray<id<MTLDynamicLibrary>> *fPreloaded = descriptor.fragmentPreloadedLibraries;
-        uint8_t key[kNVMTLCacheKeyBytes] {};
-        NVAirShaderResult *fs = compileFunctionToAirEx(static_cast<NVMTLDevice *>(self.device),
-                                                       descriptor.fragmentFunction,
-                                                       fLinked,
-                                                       fPreloaded,
-                                                       descriptor.binaryArchives,
-                                                       MTLPipelineOptionNone,
-                                                       0u,
-                                                       nullptr,
-                                                       NO,
-                                                       vsOutputs.empty() ? nullptr : vsOutputs.data(),
-                                                       static_cast<uint32_t>(vsOutputs.size()),
-                                                       nullptr,
-                                                       nullptr,
-                                                       key,
-                                                       error,
-                                                       descriptor.supportIndirectCommandBuffers);
-        if (!fs) {
-            return NO;
-        }
-        BOOL ok = [self storeCompiledResult:fs key:key name:descriptor.fragmentFunction.name error:error];
-        nvair_result_destroy(fs);
-        if (!ok) {
-            return NO;
+        if (descriptor.fragmentFunction) {
+            MTLLinkedFunctions *fLinked = descriptor.fragmentLinkedFunctions;
+            NSArray<id<MTLDynamicLibrary>> *fPreloaded = descriptor.fragmentPreloadedLibraries;
+            uint8_t key[kNVMTLCacheKeyBytes] {};
+            NVAirShaderResult *fs = compileFunctionToAirEx(static_cast<NVMTLDevice *>(self.device),
+                                                           descriptor.fragmentFunction,
+                                                           fLinked,
+                                                           fPreloaded,
+                                                           descriptor.binaryArchives,
+                                                           MTLPipelineOptionNone,
+                                                           0u,
+                                                           nullptr,
+                                                           NO,
+                                                           vsOutputs.empty() ? nullptr : vsOutputs.data(),
+                                                           static_cast<uint32_t>(vsOutputs.size()),
+                                                           nullptr,
+                                                           nullptr,
+                                                           key,
+                                                           error,
+                                                           disableHwCbufs);
+            if (!fs) {
+                return NO;
+            }
+            if (!store(fs, key, descriptor.fragmentFunction.name))
+                return NO;
         }
     }
     return YES;
