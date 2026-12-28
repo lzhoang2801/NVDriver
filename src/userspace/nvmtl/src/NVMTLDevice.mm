@@ -294,6 +294,7 @@ struct NVMTLShaderUpload {
     NVMTLShaderCodeSlice slice {};
     NSError *error = nil;
     std::condition_variable completed;
+    bool copied = false;
     bool done = false;
 };
 
@@ -1367,6 +1368,18 @@ static bool copySurfaceRows(IOSurfaceRef surface,
 - (NVMTLShaderCodeSlice)uploadShaderResult:(const NVAirShaderResult *)result
                                 includeSph:(BOOL)includeSph
                                      error:(NSError **)error {
+    // A reset on another channel can invalidate a completed copy. Rejoin the current generation once.
+    bool retry = false;
+    auto slice = [self tryUploadShaderResult:result includeSph:includeSph retryOnReset:&retry error:error];
+    if (!retry)
+        return slice;
+    return [self tryUploadShaderResult:result includeSph:includeSph retryOnReset:nullptr error:error];
+}
+
+- (NVMTLShaderCodeSlice)tryUploadShaderResult:(const NVAirShaderResult *)result
+                                   includeSph:(BOOL)includeSph
+                                 retryOnReset:(bool *)retry
+                                        error:(NSError **)error {
     NVMTLShaderCodeSlice slice {};
     if (!result || !result->code || result->code_size == 0u || (result->rodata_size && !result->rodata)) {
         return shaderUploadFailure(error, NVAIR_ERR_INVALID_ARG, @"Invalid shader code or read-only data");
@@ -1394,7 +1407,9 @@ static bool copySurfaceRows(IOSurfaceRef surface,
         std::hash<std::string_view> {}({reinterpret_cast<const char *>(result->code), result->code_size});
     std::shared_ptr<NVMTLShaderUpload> upload;
     auto reportFailure = [&] {
-        if (error)
+        if (upload->copied && retry)
+            *retry = true;
+        else if (error)
             *error = upload->error ?: shaderCopyError(@"Channel reset during shader upload");
     };
     {
@@ -1546,7 +1561,8 @@ static bool copySurfaceRows(IOSurfaceRef surface,
     {
         std::lock_guard<std::mutex> lock(_poolLock);
         _pendingUploads.erase(std::find(_pendingUploads.begin(), _pendingUploads.end(), upload));
-        if (status == MTLCommandBufferStatusCompleted && upload->generation == self.liveChannelResetGeneration) {
+        upload->copied = status == MTLCommandBufferStatusCompleted;
+        if (upload->copied && upload->generation == self.liveChannelResetGeneration) {
             const uint64_t targetGpuVa = targetSlab.gpuAddress + targetOff;
             // Published slices stay immutable. Consumers must see the new generation before the program VA.
             _shaderSlabGeneration.fetch_add(1u, std::memory_order_release);
