@@ -24,7 +24,16 @@ bool parse_air_texture_call(const std::string &cname, AirTexCallInfo &out) {
     if (!consume("air."))
         return false;
 
-    if (consume("sample_compare_"))
+    std::string_view atomic;
+    if (consume("atomic_")) {
+        constexpr std::string_view suffix = "_explicit_";
+        const auto end = name.find(suffix);
+        if (end == name.npos)
+            return false;
+        atomic = name.substr(0, end);
+        name.remove_prefix(end + suffix.size());
+        out.op = Op::Atomic;
+    } else if (consume("sample_compare_"))
         out.op = Op::SampleCompare;
     else if (consume("sample_"))
         out.op = Op::Sample;
@@ -104,6 +113,45 @@ bool parse_air_texture_call(const std::string &cname, AirTexCallInfo &out) {
         return !line && !buffer && !out.is_ms && name.empty();
     case Op::Fence:
         return !out.is_depth && !out.is_ms && name.empty();
+    case Op::Atomic: {
+        if (out.is_depth || out.is_ms || out.dim == GLSL_SAMPLER_DIM_CUBE)
+            return false;
+        out.short_coords = consume(".i16");
+        if (atomic == "min" || atomic == "max") {
+            out.texel_type = nir_type_uint64;
+            out.atomic_op = atomic == "min" ? nir_atomic_op_umin : nir_atomic_op_umax;
+            return name == ".u.v4i64";
+        }
+        const bool sign = name == ".s.v4i32";
+        if (!sign && name != ".u.v4i32")
+            return false;
+        out.texel_type = sign ? nir_type_int32 : nir_type_uint32;
+        if (atomic == "load")
+            out.atomic = AirTexCallInfo::Atomic::Load;
+        else if (atomic == "store")
+            out.atomic = AirTexCallInfo::Atomic::Store;
+        else if (atomic == "compare_exchange_weak")
+            out.atomic_op = nir_atomic_op_cmpxchg;
+        else if (atomic == "exchange")
+            out.atomic_op = nir_atomic_op_xchg;
+        else if (atomic == "fetch_add")
+            out.atomic_op = nir_atomic_op_iadd;
+        else if (atomic == "fetch_sub")
+            out.atomic = AirTexCallInfo::Atomic::Sub;
+        else if (atomic == "fetch_min")
+            out.atomic_op = sign ? nir_atomic_op_imin : nir_atomic_op_umin;
+        else if (atomic == "fetch_max")
+            out.atomic_op = sign ? nir_atomic_op_imax : nir_atomic_op_umax;
+        else if (atomic == "fetch_and")
+            out.atomic_op = nir_atomic_op_iand;
+        else if (atomic == "fetch_or")
+            out.atomic_op = nir_atomic_op_ior;
+        else if (atomic == "fetch_xor")
+            out.atomic_op = nir_atomic_op_ixor;
+        else
+            return false;
+        return true;
+    }
     case Op::Write:
         if (out.is_depth || out.is_ms)
             return false;
@@ -150,6 +198,11 @@ bool parse_air_texture_call(const std::string &cname, AirTexCallInfo &out) {
         out.texel_type = nir_type_int32;
     else if (name == ".u.v4i32" || (out.op == Op::Read && name == ".v4i32"))
         out.texel_type = nir_type_uint32;
+    else if (name == ".u.v4i64" &&
+             !out.is_ms &&
+             out.dim != GLSL_SAMPLER_DIM_CUBE &&
+             (out.op == Op::Read || out.op == Op::Write))
+        out.texel_type = nir_type_uint64;
     else if (name == ".s.v4i16")
         out.texel_type = nir_type_int16;
     else if (name == ".u.v4i16")
@@ -184,6 +237,7 @@ struct TextureOperands {
     uint32_t texel = kInvalidId;
     uint32_t offset = kInvalidId;
     uint32_t sample = kInvalidId;
+    uint32_t expected_index = kInvalidId;
     uint32_t compare = kInvalidId;
     uint32_t dx = kInvalidId;
     uint32_t dy = kInvalidId;
@@ -191,6 +245,7 @@ struct TextureOperands {
     uint32_t bias = kInvalidId;
     uint32_t minimum = kInvalidId;
     bool has_residency = false;
+    bool read_write = false;
     unsigned component = 0;
     size_t offsets_start = 0;
     enum class Offsets { None, Aggregate, Packed, Pairs, Scalars } offsets = Offsets::None;
@@ -245,6 +300,42 @@ static bool decode_texture_operands(const AirModule &mod,
         return texture_type(mod, inst.type_id, nir_type_uint32) &&
                (buffer || tc.is_ms || take(in.level, nir_type_uint32)) &&
                next == args.size();
+    case Op::Atomic: {
+        using A = AirTexCallInfo::Atomic;
+        const auto index = tc.short_coords ? nir_type_uint16 : nir_type_uint32;
+        const bool load = tc.atomic == A::Load, store = tc.atomic == A::Store;
+        const bool cas = tc.atomic_op == nir_atomic_op_cmpxchg;
+        if ((store && !take(in.texel, tc.texel_type, 4)) ||
+            !take(in.coord, index, axes) ||
+            (tc.is_array && !take(in.layer, index)) ||
+            (axes > 1 && !take(in.offset, index, axes)))
+            return false;
+        if (cas) {
+            if (!pointer(type_at(next), kAddrSpacePrivate))
+                return false;
+            in.expected_index = static_cast<uint32_t>(next++);
+        }
+        if (!load && !store && !take(in.texel, tc.texel_type, 4))
+            return false;
+        // MSL texture atomics use relaxed order, with a second order for CAS failure.
+        auto scalar = [&]() -> uint64_t {
+            if (!take(control, nir_type_uint32))
+                return UINT64_MAX;
+            const auto *v = get_value(mod, &fn, control);
+            return v->kind == ValueKind::ConstNull ? 0 : v->kind == ValueKind::ConstInt ? v->int_val : UINT64_MAX;
+        };
+        if (scalar() != 0 || (cas && scalar() != 0))
+            return false;
+        const auto access = scalar();
+        if (next != args.size() || !(access == NVAIR_ACCESS_READ_WRITE ||
+                                     (load && access <= NVAIR_ACCESS_READ) ||
+                                     (store && access == NVAIR_ACCESS_WRITE)))
+            return false;
+        if (store || tc.texel_type == nir_type_uint64)
+            return returns_void;
+        return cas ? texture_type(mod, inst.type_id, nir_type_bool1)
+                   : texture_type(mod, inst.type_id, tc.texel_type, 4);
+    }
     case Op::QueryLod:
         if (!pointer(type_at(next), kAddrSpaceConstant))
             return false;
@@ -298,13 +389,10 @@ static bool decode_texture_operands(const AirModule &mod,
         }
         if (!buffer && !take(tc.is_ms ? in.sample : in.level, index))
             return false;
-        if (is_write && !buffer) {
-            const auto *level = get_value(mod, &fn, in.level);
-            if (level->kind != ValueKind::ConstNull && (level->kind != ValueKind::ConstInt || level->int_val))
-                return false;
-        }
         if (!take(control, nir_type_uint32))
             return false;
+        const auto *access = get_value(mod, &fn, control);
+        in.read_write = access->kind == ValueKind::ConstInt && access->int_val == NVAIR_ACCESS_READ_WRITE;
     } else {
         if (!take(in.coord, nir_type_float32, axes) ||
             (tc.is_array && !take(in.layer, nir_type_uint32)) ||
@@ -413,7 +501,7 @@ void AirToNirConverter::lower_texture_call(const AirInst &inst, const std::strin
         return;
     }
     if (tc.op == AirTexCallOp::Fence) {
-        emit_barrier(&b, SCOPE_NONE, SCOPE_DEVICE, nir_var_mem_global);
+        emit_barrier(&b, SCOPE_NONE, SCOPE_DEVICE, nir_var_image);
         return;
     }
 
@@ -433,24 +521,132 @@ void AirToNirConverter::lower_texture_call(const AirInst &inst, const std::strin
         auto *slice = coerce_bits(&b, get_val(in.layer), 32, false);
         if (in.cube != kInvalidId) {
             auto *cube = coerce_bits(&b, get_val(in.cube), 32, false);
-            slice = nir_iadd(&b, slice, nir_imul_imm(&b, cube, NV_TEXTURE_CUBE_FACES));
+            // The last 16-bit layer cannot belong to a full six-face cube. Preserve out-of-bounds format defaults.
+            constexpr unsigned maxCubes = (UINT16_MAX + 1u) / NV_TEXTURE_CUBE_FACES;
+            auto *valid = nir_iand(&b, nir_ult_imm(&b, slice, NV_TEXTURE_CUBE_FACES), nir_ult_imm(&b, cube, maxCubes));
+            auto *index = nir_iadd(&b, slice, nir_imul_imm(&b, cube, NV_TEXTURE_CUBE_FACES));
+            slice = nir_bcsel(&b, valid, index, nir_imm_int(&b, UINT16_MAX));
         }
         return slice;
     };
-    if (is_write) {
+    const unsigned dst_comps = tc.is_depth && !is_gather ? 1u : 4u;
+    const unsigned dst_bits = nir_alu_type_get_type_size(tc.texel_type);
+    const bool dst_fp = nir_alu_type_get_base_type(tc.texel_type) == nir_type_float;
+
+    auto bind_texel = [&](nir_def *tex_result) {
+        nir_def *texel = resize_vec(&b, tex_result, dst_comps);
+        if (tc.texel_type == nir_type_uint64) {
+            auto *red = nir_pack_64_2x32(&b, nir_channels(&b, texel, 3));
+            auto *zero = nir_imm_int64(&b, 0);
+            texel = nir_vec4(&b, red, zero, zero, nir_u2u64(&b, nir_channel(&b, texel, 3)));
+        } else if (dst_bits != 32)
+            texel = dst_fp ? convert_float_width(texel, dst_bits) : coerce_bits(&b, texel, dst_bits, false);
+        if (in.has_residency) {
+            AggValue av;
+            // Ordinary reads also return a NACK field. Only a live residency query requires sparse support.
+            av.fields.assign({texel, unavailable_input(1, 8)});
+            bind_agg(inst.result_val, av);
+        } else {
+            bind_val(inst.result_val, texel);
+        }
+    };
+
+    if (is_write || tc.op == AirTexCallOp::Atomic || (is_read && in.read_write)) {
+        if (!is_read && (is_write || tc.atomic != AirTexCallInfo::Atomic::Load) && !check_call_output(inst, 1))
+            return;
         nir_def *coord = coerce_bits(&b, get_val(in.coord), 32, false);
+        if (in.offset != kInvalidId)
+            coord = nir_iadd(&b, coord, coerce_bits(&b, get_val(in.offset), 32, true));
         if (is_array)
             coord = axes == 1 ? nir_vec2(&b, coord, layer())
                               : nir_vec3(&b, nir_channel(&b, coord, 0), nir_channel(&b, coord, 1), layer());
         coord = nir_pad_vector_imm_int(&b, coord, 0, 4);
-        auto *val4 = get_val(in.texel);
+        if (tc.op == AirTexCallOp::Atomic) {
+            using A = AirTexCallInfo::Atomic;
+            const bool sign = tc.texel_type == nir_type_int32;
+            const bool wide = tc.texel_type == nir_type_uint64;
+            const auto format = wide ? PIPE_FORMAT_R64_UINT : sign ? PIPE_FORMAT_R32_SINT : PIPE_FORMAT_R32_UINT;
+            constexpr auto access = static_cast<gl_access_qualifier>(ACCESS_COHERENT | ACCESS_VOLATILE);
+            auto *zero = nir_imm_int(&b, 0);
+            if (tc.atomic == A::Load) {
+                auto *value = nir_bindless_image_load(
+                    &b, 4, 32, tex_h, coord, zero, zero, dim, is_array, format, access, tc.texel_type);
+                bind_val(inst.result_val, value);
+                return;
+            }
+            nir_def *data = nir_channel(&b, get_val(in.texel), 0);
+            if (tc.atomic == A::Store) {
+                nir_bindless_image_store(
+                    &b, tex_h, coord, zero, data, zero, dim, is_array, format, access, tc.texel_type);
+                return;
+            }
+            auto texel = [&](nir_def *red) {
+                auto *alpha = nir_b2i32(&b, nir_ine_imm(&b, tex_h, 0));
+                return nir_vec4(&b, red, zero, zero, alpha);
+            };
+            if (tc.atomic_op == nir_atomic_op_cmpxchg) {
+                // Metal's thread-local expected vector escapes through the call, so it lives in scratch.
+                const auto expected = args[in.expected_index];
+                if (!check_call_output(inst, in.expected_index))
+                    return;
+                if (get_ptr_space(expected) != kAddrSpacePrivate || alloca_paths.count(expected))
+                    return reject();
+                auto *ptr = coerce_bits(&b, get_val(expected), 32, false);
+                const auto align = get_ptr_max_align(expected);
+                auto *cmp = emit_load_scratch(&b, 1, 32, ptr, align);
+                auto *old = nir_bindless_image_atomic_swap(
+                    &b, 32, tex_h, coord, zero, cmp, data, dim, is_array, format, access, nir_atomic_op_cmpxchg);
+                auto *success = nir_ieq(&b, old, cmp);
+                nir_push_if(&b, nir_inot(&b, success));
+                emit_store_scratch(&b, texel(old), ptr, align);
+                nir_pop_if(&b, nullptr);
+                bind_val(inst.result_val, success);
+                return;
+            }
+            if (tc.atomic == A::Sub)
+                data = nir_ineg(&b, data);
+            auto *old = nir_bindless_image_atomic(
+                &b, data->bit_size, tex_h, coord, zero, data, dim, is_array, format, access, tc.atomic_op);
+            if (!wide)
+                bind_val(inst.result_val, texel(old));
+            return;
+        }
+        if (in.level != kInvalidId) {
+            // Surface operations have no LOD operand. The view's storage TICs follow its base or cube-face TIC.
+            auto *level = coerce_bits(&b, get_val(in.level), 32, false);
+            auto *max_level = nir_iand_imm(
+                &b, nir_ushr_imm(&b, texture_handle, NV_TEXTURE_HANDLE_TIC_BITS), NV_TEXTURE_HANDLE_MAX_LOD_MASK);
+            auto *valid = nir_uge(&b, max_level, level);
+            // An out-of-range read needs the view's missing-channel defaults. A null descriptor zeros every lane.
+            if (is_read)
+                coord = nir_bcsel(&b, valid, coord, nir_imm_ivec4(&b, -1, 0, 0, 0));
+            tex_h = nir_bcsel(&b, valid, nir_iadd(&b, tex_h, level), is_read ? tex_h : nir_imm_int(&b, 0));
+        }
+        const bool wide = tc.texel_type == nir_type_uint64;
         const auto base = nir_alu_type_get_base_type(tc.texel_type);
         const bool val_fp = base == nir_type_float;
         const bool val_signed = base == nir_type_int;
-        if (val4->bit_size != 32)
+        const auto format = wide         ? PIPE_FORMAT_R32G32_UINT
+                            : val_fp     ? PIPE_FORMAT_R32G32B32A32_FLOAT
+                            : val_signed ? PIPE_FORMAT_R32G32B32A32_SINT
+                                         : PIPE_FORMAT_R32G32B32A32_UINT;
+        auto *zero = nir_imm_int(&b, 0);
+        const auto type = val_fp ? nir_type_float32 : val_signed ? nir_type_int32 : nir_type_uint32;
+        // A texture fetch can be reused across a fence. Mutable reads share the storage view and ordering of writes.
+        if (is_read) {
+            if (is_ms || tc.is_depth)
+                return reject();
+            auto *value = nir_bindless_image_load(
+                &b, 4, 32, tex_h, coord, zero, zero, dim, is_array, format, ACCESS_COHERENT, type);
+            bind_texel(value);
+            return;
+        }
+        auto *val4 = get_val(in.texel);
+        if (wide)
+            val4 = nir_unpack_64_2x32(&b, nir_channel(&b, val4, 0));
+        else if (val4->bit_size != 32)
             val4 = val_fp ? convert_float_width(val4, 32) : coerce_bits(&b, val4, 32, val_signed);
-        nir_def *lod = nir_imm_int(&b, 0);
-        if (opts && opts->opencl_mode) {
+        if (opts && opts->opencl_mode && !wide) {
             constexpr uint32_t clRA = 0x10b3, clUNorm8 = 0x10d2, clUNorm16 = 0x10d3, clHalf = 0x10dd;
             nir_def *order = opencl_channel(inst.operands[1], true);
             // The formatted store applies the view permutation, except for RA backed by RG.
@@ -487,19 +683,8 @@ void AirToNirConverter::lower_texture_call(const AirInst &inst, const std::strin
                                       nir_channel(&b, val4, 3)),
                              val4);
         }
-        nir_intrinsic_instr *st = nir_intrinsic_instr_create(b.shader, nir_intrinsic_bindless_image_store);
-        st->num_components = 4;
-        st->src[0] = nir_src_for_ssa(tex_h);
-        st->src[1] = nir_src_for_ssa(coord);
-        st->src[2] = nir_src_for_ssa(nir_imm_int(&b, 0));
-        st->src[3] = nir_src_for_ssa(val4);
-        st->src[4] = nir_src_for_ssa(lod);
-        nir_intrinsic_set_image_dim(st, dim);
-        nir_intrinsic_set_image_array(st, is_array);
-        nir_intrinsic_set_format(st,
-                                 val_fp ? PIPE_FORMAT_R32G32B32A32_FLOAT
-                                        : (val_signed ? PIPE_FORMAT_R32G32B32A32_SINT : PIPE_FORMAT_R32G32B32A32_UINT));
-        nir_builder_instr_insert(&b, &st->instr);
+        nir_bindless_image_store(
+            &b, tex_h, coord, zero, val4, zero, dim, is_array, format, static_cast<gl_access_qualifier>(0), type);
         return;
     }
 
@@ -554,10 +739,6 @@ void AirToNirConverter::lower_texture_call(const AirInst &inst, const std::strin
         bind_val(inst.result_val, out_lod);
         return;
     }
-
-    const unsigned dst_comps = tc.is_depth && !is_gather ? 1u : 4u;
-    const unsigned dst_bits = nir_alu_type_get_type_size(tc.texel_type);
-    const bool dst_fp = nir_alu_type_get_base_type(tc.texel_type) == nir_type_float;
 
     auto is_known_zero_float = [&](uint32_t vid) -> bool {
         const AirValue *ov = get_value(mod, &fn, vid);
@@ -787,17 +968,7 @@ void AirToNirConverter::lower_texture_call(const AirInst &inst, const std::strin
         tex_result = &tex->def;
     }
 
-    nir_def *texel = resize_vec(&b, tex_result, dst_comps);
-    if (dst_bits != 32)
-        texel = dst_fp ? convert_float_width(texel, dst_bits) : coerce_bits(&b, texel, dst_bits, false);
-    if (in.has_residency) {
-        AggValue av;
-        // Ordinary reads also return a NACK field. Only a live residency query requires sparse support.
-        av.fields.assign({texel, unavailable_input(1, 8)});
-        bind_agg(inst.result_val, av);
-    } else {
-        bind_val(inst.result_val, texel);
-    }
+    bind_texel(tex_result);
 }
 
 }

@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <tuple>
@@ -122,6 +123,8 @@ static NVAirStatus decode_module(const uint8_t *bc,
     return status == NVAIR_OK ? decode_air_entry_points(mod, entries, err) : status;
 }
 
+static bool specialize_interface(const AirModule &mod, AirEntryPoint &entry, const NVAirCompileOptions *opts);
+
 static NVAirStatus prepare_link(NVAirLinkedFunction &link,
                                 LinkedAirUnit &unit,
                                 std::string &err,
@@ -158,6 +161,25 @@ static NVAirStatus prepare_link(NVAirLinkedFunction &link,
                 : hash_visible_function(
                       link.name, bc, link.bitcode_size, link.function_constants, link.num_function_constants);
     }
+    for (auto &entry : entries) {
+        if (entry.func_index != unit.function_index || entry.intersection == IntersectionKind::None)
+            continue;
+        if (unit.function_id <= 1 ||
+            unit.function_id > UINT32_MAX ||
+            entry.intersection == IntersectionKind::Unsupported ||
+            !specialize_interface(unit.mod, entry, &unit.opts)) {
+            err = "Unsupported intersection function signature";
+            return NVAIR_ERR_UNSUPPORTED_IR;
+        }
+        unit.callback = std::make_unique<IntersectionCallback>();
+        unit.callback->entry = std::move(entry);
+        // ray_data aliases the caller's private payload throughout the callback.
+        for (auto &type : unit.mod.types)
+            if ((type.kind == TypeKind::Pointer || type.kind == TypeKind::OpaquePointer) &&
+                type.addrspace == kAddrSpaceRayData)
+                type.addrspace = kAddrSpacePrivate;
+        return NVAIR_OK;
+    }
     if (!validate_constants(unit.mod, &unit.opts)) {
         err = "Missing or invalid linked function constant";
         return NVAIR_ERR_UNSUPPORTED_IR;
@@ -173,8 +195,9 @@ static NVAirStatus effective_options(const NVAirCompiler *compiler,
     storage.disable_tensor_cores |= !compiler->matrix_k;
     if (!valid_function_constants(storage.function_constants, storage.num_function_constants) ||
         (storage.num_linked_functions && !storage.linked_functions) ||
+        (bool(storage.raytracing_runtime) != bool(storage.raytracing_runtime_size)) ||
         (storage.num_prev_stage_outputs && !storage.prev_stage_outputs) ||
-        storage.num_prev_stage_outputs > NVAIR_MAX_STAGE_IOS ||
+        storage.num_prev_stage_outputs > NVAIR_MAX_STAGE_OUTPUTS ||
         storage.max_total_threads_per_threadgroup > NVAIR_MAX_WORKGROUP_THREADS)
         return NVAIR_ERR_INVALID_ARG;
     for (uint32_t i = 0; i < storage.num_linked_functions; ++i) {
@@ -624,7 +647,8 @@ static bool resolve_object_storage(const AirModule &mod, AirEntryPoint &entry, c
             if (arg->location_global_val != kInvalidId) {
                 if (!evaluated) {
                     std::unordered_set<uint32_t> defined;
-                    evaluate_air_globals(mod, opts, globals, defined, &unresolved);
+                    if (!evaluate_air_globals(mod, opts, globals, defined, &unresolved))
+                        return false;
                     evaluated = true;
                 }
                 const auto it = globals.find(arg->location_global_val);
@@ -694,7 +718,8 @@ static bool specialize_interface(const AirModule &mod, AirEntryPoint &entry, con
         if (id == kInvalidId)
             return true;
         if (!evaluated) {
-            evaluate_air_globals(mod, opts, globals, defined, &unresolved);
+            if (!evaluate_air_globals(mod, opts, globals, defined, &unresolved))
+                return false;
             evaluated = true;
         }
         auto it = globals.find(id);
@@ -744,6 +769,10 @@ static NVAirStatus select_entry(NVAirCompiler *compiler,
     for (auto &ep : entries) {
         if (ep.name != name)
             continue;
+        if (ep.stage == NVAIR_STAGE_UNKNOWN) {
+            err = "AIR callback cannot be compiled as a standalone shader";
+            return NVAIR_ERR_UNSUPPORTED_IR;
+        }
         if ((match && match->stage != ep.stage) || (declared != NVAIR_STAGE_UNKNOWN && declared != ep.stage)) {
             err = "Conflicting shader stages for AIR entry";
             return NVAIR_ERR_UNSUPPORTED_IR;
@@ -757,6 +786,13 @@ static NVAirStatus select_entry(NVAirCompiler *compiler,
     chosen = std::move(*match);
     if (!specialize_interface(mod, chosen, opts)) {
         err = "Missing function constant or unresolved AIR interface";
+        return NVAIR_ERR_UNSUPPORTED_IR;
+    }
+    if (chosen.stage == NVAIR_STAGE_FRAGMENT &&
+        std::any_of(chosen.outputs.begin(), chosen.outputs.end(), [](const AirOutDesc &out) {
+            return !out.disabled && out.raster_order_group && out.semantic != OutSemantic::RenderTarget;
+        })) {
+        err = "Fragment raster order groups require an interlock";
         return NVAIR_ERR_UNSUPPORTED_IR;
     }
     if (chosen.stage == NVAIR_STAGE_OBJECT || chosen.stage == NVAIR_STAGE_MESH) {
@@ -865,6 +901,8 @@ static NVAirStatus decode_program(NVAirCompiler *compiler,
         err = "Invalid OpenCL kernel bindings";
         return NVAIR_ERR_UNSUPPORTED_IR;
     }
+    if (opts.raytracing_runtime && !opts.opencl_mode)
+        return link_raytracing_runtime(opts, mod, units, err);
     return NVAIR_OK;
 }
 
@@ -934,6 +972,133 @@ static bool lower_ordered_reads(nir_shader *shader, uint32_t limit) {
     return true;
 }
 
+static void emit_fragment_ticket(nir_builder *b, bool release) {
+    constexpr auto modes = static_cast<nir_variable_mode>(nir_var_image | nir_var_mem_global | nir_var_mem_ssbo);
+    if (release)
+        nir_scoped_memory_barrier(b, SCOPE_DEVICE, NIR_MEMORY_RELEASE, modes);
+
+    auto *active = nir_ballot(b, 1, NAK_SUBGROUP_SIZE, nir_inot(b, nir_is_helper_invocation(b, 1)));
+    auto *leader = nir_ieq(b, nir_load_subgroup_invocation(b), nir_ufind_msb(b, active));
+    auto *guard = nir_push_if(b, leader);
+    _nir_load_sysval_nv_indices sys {};
+    sys.base = NAK_SV_AFFINITY;
+    sys.access = ACCESS_CAN_REORDER;
+    auto *affinity = _nir_build_load_sysval_nv(b, 32, sys);
+    sys.base = NAK_SV_ORDERING_TICKET;
+    sys.access = static_cast<gl_access_qualifier>(0);
+    auto *ticket = _nir_build_load_sysval_nv(b, 32, sys);
+
+    // Each GPC owns 256 counters. The upper half advances when the last warp in a tile retires.
+    constexpr unsigned tickets = UINT8_MAX + 1u;
+    auto *gpc = nir_iand_imm(b, affinity, UINT8_MAX);
+    auto *index = nir_iadd(b, nir_imul_imm(b, gpc, tickets), nir_iand_imm(b, ticket, UINT8_MAX));
+    auto *base = emit_ldc(b, 1, 64, NV_FRAGMENT_INTERLOCK_CBUF_INDEX, nir_imm_int(b, 0), alignof(uint64_t));
+    auto *slot = nir_iadd(b, base, nir_u2u64(b, nir_imul_imm(b, index, sizeof(uint32_t))));
+    auto *counter = nir_iadd_imm(b, slot, sizeof(uint16_t));
+    auto *expected = nir_ushr_imm(b, ticket, 16);
+    auto *wait = nir_push_loop(b);
+    auto *current = nir_load_global(b, 1, 16, counter, ACCESS_VOLATILE, alignof(uint16_t));
+    nir_break_if(b, nir_ieq(b, expected, nir_u2u32(b, current)));
+    nir_pop_loop(b, wait);
+    if (release) {
+        constexpr unsigned step = 2u * tickets;
+        constexpr unsigned progress = UINT16_MAX & ~(step - 1u);
+        auto *increment = nir_iadd_imm(b, nir_iand_imm(b, ticket, progress), step);
+        nir_global_atomic(b, 32, slot, increment, ACCESS_COHERENT, nir_atomic_op_iadd);
+    }
+    nir_pop_if(b, guard);
+    if (!release)
+        nir_scoped_memory_barrier(b, SCOPE_DEVICE, NIR_MEMORY_ACQUIRE, modes);
+}
+
+static bool lower_fragment_interlock(nir_shader *shader) {
+    auto *impl = nir_shader_get_entrypoint(shader);
+    auto b = nir_builder_create(impl);
+    nir_variable *discard = nullptr;
+    std::vector<nir_intrinsic_instr *> writes;
+    if (shader->info.fs.uses_discard) {
+        // Keep a real lane available for ticket retirement even if divergent branches discard the entire warp.
+        discard = nir_local_variable_create(impl, glsl_bool_type(), "discard");
+        b.cursor = nir_before_impl(impl);
+        nir_store_var(&b, discard, nir_imm_bool(&b, false), 1);
+    }
+    nir_foreach_block(block, impl) {
+        nir_foreach_instr_safe(ins, block) {
+            if (ins->type == nir_instr_type_jump) {
+                auto type = nir_instr_as_jump(ins)->type;
+                if (type == nir_jump_halt || type == nir_jump_return)
+                    return false;
+            }
+            if (!discard || ins->type != nir_instr_type_intrinsic)
+                continue;
+            auto *op = nir_instr_as_intrinsic(ins);
+            if (op->intrinsic == nir_intrinsic_demote || op->intrinsic == nir_intrinsic_demote_if) {
+                b.cursor = nir_instr_remove(ins);
+                auto *kill = op->intrinsic == nir_intrinsic_demote
+                                 ? nir_imm_bool(&b, true)
+                                 : nir_ior(&b, nir_load_var(&b, discard), op->src[0].ssa);
+                nir_store_var(&b, discard, kill, 1);
+            } else if (op->intrinsic == nir_intrinsic_is_helper_invocation) {
+                b.cursor = nir_after_instr(ins);
+                auto *helper = nir_ior(&b, &op->def, nir_load_var(&b, discard));
+                nir_def_rewrite_uses_after(&op->def, helper);
+            } else if (nir_intrinsic_writes_external_memory(op)) {
+                writes.push_back(op);
+            }
+        }
+    }
+    for (auto *op : writes) {
+        b.cursor = nir_before_instr(&op->instr);
+        auto *branch = nir_push_if(&b, nir_inot(&b, nir_load_var(&b, discard)));
+        nir_instr_move(b.cursor, &op->instr);
+        auto *value = nir_instr_def(&op->instr);
+        nir_def *skipped = nullptr;
+        if (value) {
+            nir_push_else(&b, branch);
+            skipped = nir_undef(&b, value->num_components, value->bit_size);
+        }
+        nir_pop_if(&b, branch);
+        if (value) {
+            auto *result = nir_if_phi(&b, value, skipped);
+            nir_foreach_use_including_if_safe(use, value) {
+                if (nir_src_is_if(use) || nir_src_use_instr(use) != nir_def_instr(result))
+                    nir_src_rewrite(use, result);
+            }
+        }
+    }
+    b.cursor = nir_before_impl(impl);
+    emit_fragment_ticket(&b, false);
+    b.cursor = nir_after_impl(impl);
+    emit_fragment_ticket(&b, true);
+    if (discard)
+        nir_demote_if(&b, nir_load_var(&b, discard));
+    nir_progress(true, impl, nir_metadata_none);
+    if (discard)
+        nir_lower_vars_to_ssa(shader);
+    nir_shader_gather_info(shader, impl);
+    return true;
+}
+
+static bool preserve_subword_offsets(nir_builder *b, nir_alu_instr *alu, void *) {
+    if (alu->op != nir_op_u2u64)
+        return false;
+    auto *src = nir_def_as_alu_or_null(alu->src[0].src.ssa);
+    if (src && src->op == nir_op_u2u32)
+        alu = src;
+    const unsigned bits = alu->src[0].src.ssa->bit_size;
+    if (bits != 8 && bits != 16)
+        return false;
+
+    // NAK strips u2u64 for uniform-base addresses. A plain u2u32 folds into it and leaves undefined high bytes.
+    b->cursor = nir_before_instr(&alu->instr);
+    auto *value = nir_ssa_for_alu_src(b, alu, 0);
+    auto *zero = nir_imm_zero(b, value->num_components, bits);
+    auto *word =
+        bits == 16 ? nir_pack_32_2x16_split(b, value, zero) : nir_pack_32_4x8_split(b, value, zero, zero, zero);
+    nir_def_replace(&alu->def, nir_u2uN(b, word, alu->def.bit_size));
+    return true;
+}
+
 NVAirStatus compile_checked(NVAirCompiler *compiler,
                             nir_shader *nir,
                             const NVAirCompileOptions *options,
@@ -945,6 +1110,7 @@ NVAirStatus compile_checked(NVAirCompiler *compiler,
     fs_key.force_sample_shading = options && options->force_sample_shading;
     const bool fragment = nir->info.stage == MESA_SHADER_FRAGMENT;
     const uint8_t matrix_k = options && options->disable_tensor_cores ? 0u : compiler->matrix_k;
+    nir_shader_alu_pass(nir, preserve_subword_offsets, nir_metadata_control_flow, nullptr);
     auto status = nvair_validate_nir_for_nak(nir, &compiler->dev, true, err, matrix_k, requires_matrix);
     if (status == NVAIR_OK && nir->info.stage != MESA_SHADER_COMPUTE)
         status = nvair_validate_sph_for_nak(&compiler->dev, nir, err);
@@ -1043,14 +1209,12 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
 
     const bool want_cache = !opts->skip_cache && !opts->dump_nir;
     compute_compile_cache_key(compiler->dev.sm, compiler->dev.chipset, bc, bc_size, opts, cache_key);
-    if (want_cache) {
-        CacheRecord rec;
-        if (lookup_shader(compiler, cache_key, effective, declared, rec)) {
-            auto *h = new ResultHolder();
-            fill_pub_from_cache(h, rec, cache_key);
-            *out_result = &h->pub;
-            return NVAIR_OK;
-        }
+    auto rec = want_cache ? std::make_unique<CacheRecord>() : nullptr;
+    if (rec && lookup_shader(compiler, cache_key, effective, declared, *rec)) {
+        auto *h = new ResultHolder();
+        fill_pub_from_cache(h, *rec, cache_key);
+        *out_result = &h->pub;
+        return NVAIR_OK;
     }
     AirModule mod;
     AirEntryPoint chosen;
@@ -1062,7 +1226,8 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
         return st;
     }
     nir_shader *nir = nullptr;
-    NVAirReflection refl {};
+    auto h = std::make_unique<ResultHolder>();
+    auto &refl = h->pub.reflection;
     std::vector<uint8_t> rodata;
     nvair::ScratchLayoutInfo scratch_layout;
     st = nvair::translate_air_to_nir(mod,
@@ -1187,7 +1352,8 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
             nir_lower_returns(cand);
             if (BITSET_TEST(cand->info.system_values_read, SYSTEM_VALUE_SAMPLE_ID) ||
                 BITSET_TEST(cand->info.system_values_read, SYSTEM_VALUE_SAMPLE_POS) ||
-                cand->info.fs.uses_sample_qualifier) {
+                cand->info.fs.uses_sample_qualifier ||
+                (cand->info.fs.pixel_interlock_ordered && opts && opts->force_sample_shading)) {
                 cand->info.fs.uses_sample_shading = true;
             }
         }
@@ -1340,6 +1506,16 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
             return nullptr;
         }
         [[maybe_unused]] const unsigned triples = nvair_opt_global_chunks(cand);
+        if (cand->info.stage == MESA_SHADER_FRAGMENT && cand->info.fs.pixel_interlock_ordered) {
+            cand->info.fs.sample_interlock_ordered = cand->info.fs.uses_sample_shading;
+            cand->info.fs.pixel_interlock_ordered = !cand->info.fs.sample_interlock_ordered;
+            if (!lower_fragment_interlock(cand)) {
+                preflight_err_st = NVAIR_ERR_UNSUPPORTED_IR;
+                preflight_err_msg = "Fragment exit skips raster order ticket retirement";
+                cand->options = orig_opts;
+                return nullptr;
+            }
+        }
 #ifdef DEBUG
         if (capture_nir && out_nir_dump)
             *out_nir_dump += "split_triples=" + std::to_string(triples) + "\n";
@@ -1491,8 +1667,6 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
         return fail_st;
     }
 
-    auto *h = new ResultHolder();
-    std::memset(&h->pub, 0, sizeof(h->pub));
     h->pub.status = NVAIR_OK;
     h->pub.sm = bin->info.sm;
     h->pub.stage = chosen.stage;
@@ -1581,23 +1755,20 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
     h->pub.cache_hit = false;
     h->pub.matrix_usage = requires_matrix ? NVAIR_MATRIX_REQUIRED : NVAIR_MATRIX_NONE;
     reads.apply(refl);
-    h->pub.reflection = refl;
     if (chosen.stage == NVAIR_STAGE_OBJECT &&
         !nvair_object_storage_matches(&chosen.object_storage, &refl, h->pub.task_payload_smem_size, h->pub.smem_size)) {
-        delete h;
         *out_result =
             &alloc_error_result(NVAIR_ERR_UNSUPPORTED_IR, compiler->dev.sm, "Inconsistent object storage")->pub;
         return NVAIR_ERR_UNSUPPORTED_IR;
     }
 
-    if (want_cache && (!opts->dump_asm || h->pub.asm_str)) {
-        nvair::CacheRecord rec;
-        nvair::populate_cache_record(h->pub, rec);
-        nvair::cache_store_record(opts->cache_dir, cache_key, rec);
-        compiler->cache.store(cache_key, std::move(rec));
+    if (rec && (!opts->dump_asm || h->pub.asm_str)) {
+        nvair::populate_cache_record(h->pub, *rec);
+        nvair::cache_store_record(opts->cache_dir, cache_key, *rec);
+        compiler->cache.store(cache_key, std::move(*rec));
     }
 
-    *out_result = &h->pub;
+    *out_result = &h.release()->pub;
     return NVAIR_OK;
 }
 

@@ -6,6 +6,7 @@
 //
 
 #import "NVMTLReflection.hpp"
+#include "nvair2nir/binding_types.hpp"
 #import <objc/message.h>
 
 #include <algorithm>
@@ -62,9 +63,11 @@ static constexpr uint64_t kNVMTLComputeUsageTgBarrier = (1ull << 1);
 
 @interface NVMTLReflectionPointerType : MTLPointerType
 - (instancetype)initWithAccess:(MTLBindingAccess)access
+                   elementType:(MTLDataType)elementType
                      alignment:(NSUInteger)alignment
                       dataSize:(NSUInteger)dataSize
-              isConstantBuffer:(BOOL)isConstantBuffer;
+              isConstantBuffer:(BOOL)isConstantBuffer
+       elementIsArgumentBuffer:(BOOL)elementIsArgumentBuffer;
 @end
 
 @implementation NVMTLReflectionPointerType {
@@ -72,13 +75,17 @@ static constexpr uint64_t kNVMTLComputeUsageTgBarrier = (1ull << 1);
     NSUInteger _alignment;
     NSUInteger _dataSize;
     BOOL _isConstantBuffer;
+    BOOL _elementIsArgumentBuffer;
+    MTLDataType _elementType;
     MTLStructType *_elemStruct;
 }
 
 - (instancetype)initWithAccess:(MTLBindingAccess)access
+                   elementType:(MTLDataType)elementType
                      alignment:(NSUInteger)alignment
                       dataSize:(NSUInteger)dataSize
-              isConstantBuffer:(BOOL)isConstantBuffer {
+              isConstantBuffer:(BOOL)isConstantBuffer
+       elementIsArgumentBuffer:(BOOL)elementIsArgumentBuffer {
     self = [super init];
     if (!self) {
         return nil;
@@ -87,7 +94,10 @@ static constexpr uint64_t kNVMTLComputeUsageTgBarrier = (1ull << 1);
     _alignment = alignment;
     _dataSize = dataSize;
     _isConstantBuffer = isConstantBuffer;
-    _elemStruct = [[NVMTLReflectionStructType alloc] init];
+    _elementIsArgumentBuffer = elementIsArgumentBuffer;
+    _elementType = elementType;
+    if (elementType == MTLDataTypeStruct)
+        _elemStruct = [[NVMTLReflectionStructType alloc] init];
     return self;
 }
 
@@ -95,7 +105,7 @@ static constexpr uint64_t kNVMTLComputeUsageTgBarrier = (1ull << 1);
     return MTLDataTypePointer;
 }
 - (MTLDataType)elementType {
-    return MTLDataTypeStruct;
+    return _elementType;
 }
 - (MTLBindingAccess)access {
     return _access;
@@ -107,7 +117,7 @@ static constexpr uint64_t kNVMTLComputeUsageTgBarrier = (1ull << 1);
     return _dataSize;
 }
 - (BOOL)elementIsArgumentBuffer {
-    return NO;
+    return _elementIsArgumentBuffer;
 }
 - (BOOL)isConstantBuffer {
     return _isConstantBuffer;
@@ -169,11 +179,12 @@ static constexpr uint64_t kNVMTLComputeUsageTgBarrier = (1ull << 1);
 }
 @end
 
-static constexpr uint32_t kDefaultBufferAlignment = 16u;
+static MTLDataType parseMslScalarVectorMatrixType(std::string_view sv);
+static bool parseMslTextureType(nvair::TextureType type, MTLTextureType &outTexType, MTLDataType &outDataType);
 
 @interface NVMTLReflectionArgument
     : MTLArgument <MTLBinding, MTLBufferBinding, MTLTextureBinding, MTLThreadgroupBinding, MTLObjectPayloadBinding>
-- (instancetype)initWithAirBinding:(const NVAirBinding *)binding;
+- (instancetype)initWithAirBinding:(const NVAirBinding &)binding device:(NVMTLDevice *)device;
 - (instancetype)initInactiveBuffer:(NSUInteger)index;
 @end
 
@@ -186,7 +197,6 @@ static constexpr uint32_t kDefaultBufferAlignment = 16u;
     MTLDataType _bufferDataType;
     NSUInteger _bufferDataSize;
     NSUInteger _alignment;
-    NSUInteger _threadgroupMemSize;
     BOOL _inactive;
     MTLTextureType _textureType;
     BOOL _isDepthTexture;
@@ -196,54 +206,45 @@ static constexpr uint32_t kDefaultBufferAlignment = 16u;
     NVMTLReflectionTextureReferenceType *_textureRefType;
 }
 
-- (instancetype)initWithAirBinding:(const NVAirBinding *)binding {
+- (instancetype)initWithAirBinding:(const NVAirBinding &)binding device:(NVMTLDevice *)device {
     self = [super init];
     if (!self) {
         return nil;
     }
-    _name = (binding && binding->name[0] != '\0') ? [NSString stringWithUTF8String:binding->name] : @"";
-    const bool payload = binding && binding->kind == NVAIR_BINDING_OBJECT_PAYLOAD;
-    const bool texture = binding && binding->kind == NVAIR_BINDING_TEXTURE;
-    _alignment = payload                         ? binding->payload_alignment
-                 : binding && binding->alignment ? binding->alignment
-                                                 : kDefaultBufferAlignment;
-    _textureType = texture && binding->texture_dimension == 3   ? MTLTextureType3D
-                   : texture && binding->texture_dimension == 1 ? MTLTextureType1D
-                                                                : MTLTextureType2D;
-    _index = binding ? static_cast<NSUInteger>(binding->slot) : 0u;
-    _arrayLength = (binding && binding->array_size > 1u) ? static_cast<NSUInteger>(binding->array_size) : 0u;
+    if (!nvair::valid_binding_type(binding))
+        return nil;
+    _name = binding.name[0] ? [NSString stringWithUTF8String:binding.name] : @"";
+    _index = binding.slot;
+    _arrayLength = binding.array_size;
+    _bufferDataSize = binding.elem_size;
     _bufferDataType = MTLDataTypeStruct;
-    _bufferDataSize = binding ? static_cast<NSUInteger>(binding->elem_size) : 0u;
-    _isDepthTexture = (binding && binding->is_depth_texture) ? YES : NO;
-    _isConstantBuffer =
-        (binding && binding->kind == NVAIR_BINDING_BUFFER && binding->address_space == NVAIR_ADDRESS_SPACE_CONSTANT)
-            ? YES
-            : NO;
-    if (binding && binding->tex_data_type == 1u) {
-        _textureDataType = MTLDataTypeInt;
-    } else if (binding && binding->tex_data_type == 2u) {
-        _textureDataType = MTLDataTypeUInt;
-    } else {
-        _textureDataType = MTLDataTypeFloat;
-    }
-    if (!binding) {
-        _type = MTLBindingTypeBuffer;
-        _access = MTLBindingAccessReadOnly;
-        _pointerType = [[NVMTLReflectionPointerType alloc] initWithAccess:_access
-                                                                alignment:_alignment
-                                                                 dataSize:_bufferDataSize
-                                                         isConstantBuffer:_isConstantBuffer];
-        return self;
-    }
-    switch (binding->kind) {
-    case NVAIR_BINDING_TEXTURE:
+    _inactive = binding.unused;
+    if (binding.kind != NVAIR_BINDING_TEXTURE)
+        _alignment = binding.alignment;
+    const auto element = nvair::binding_types[binding.data_type];
+    switch (binding.kind) {
+    case NVAIR_BINDING_TEXTURE: {
         _type = MTLBindingTypeTexture;
+        _isDepthTexture = binding.texture.is_depth;
+        const auto shape = nvair::texture_types[binding.texture.shape];
+        parseMslTextureType(
+            {shape.empty() ? "texture2d" : shape, element.empty() ? "float" : element}, _textureType, _textureDataType);
         break;
+    }
     case NVAIR_BINDING_SAMPLER:
         _type = MTLBindingTypeSampler;
         break;
     case NVAIR_BINDING_VISIBLE_FUNCTION_TABLE:
         _type = MTLBindingTypeVisibleFunctionTable;
+        break;
+    case NVAIR_BINDING_INTERSECTION_FUNCTION_TABLE:
+        _type = MTLBindingTypeIntersectionFunctionTable;
+        break;
+    case NVAIR_BINDING_PRIMITIVE_ACCELERATION_STRUCTURE:
+        _type = MTLBindingTypePrimitiveAccelerationStructure;
+        break;
+    case NVAIR_BINDING_INSTANCE_ACCELERATION_STRUCTURE:
+        _type = MTLBindingTypeInstanceAccelerationStructure;
         break;
     case NVAIR_BINDING_OBJECT_PAYLOAD:
         _type = MTLBindingTypeObjectPayload;
@@ -251,13 +252,19 @@ static constexpr uint32_t kDefaultBufferAlignment = 16u;
     case NVAIR_BINDING_THREADGROUP:
         _type = MTLBindingTypeThreadgroupMemory;
         break;
-    case NVAIR_BINDING_BUFFER:
+    case NVAIR_BINDING_BUFFER: {
+        const auto type = parseMslScalarVectorMatrixType(element);
+        if (type != MTLDataTypeNone || binding.data_type == nvair::void_binding_type)
+            _bufferDataType = type;
+        _type = MTLBindingTypeBuffer;
+        break;
+    }
     case NVAIR_BINDING_INDIRECT_BUFFER:
     default:
         _type = MTLBindingTypeBuffer;
         break;
     }
-    switch (binding->access) {
+    switch (binding.access) {
     case NVAIR_ACCESS_WRITE:
         _access = MTLBindingAccessWriteOnly;
         break;
@@ -271,10 +278,16 @@ static constexpr uint32_t kDefaultBufferAlignment = 16u;
         break;
     }
     if (_type == MTLBindingTypeBuffer) {
-        _pointerType = [[NVMTLReflectionPointerType alloc] initWithAccess:_access
-                                                                alignment:_alignment
-                                                                 dataSize:_bufferDataSize
-                                                         isConstantBuffer:_isConstantBuffer];
+        _isConstantBuffer = binding.address_space == NVAIR_ADDRESS_SPACE_CONSTANT;
+        if (_isConstantBuffer)
+            _alignment = std::max(_alignment, device.minConstantBufferAlignmentBytes);
+        _pointerType =
+            [[NVMTLReflectionPointerType alloc] initWithAccess:_access
+                                                   elementType:_bufferDataType
+                                                     alignment:_alignment
+                                                      dataSize:_bufferDataSize
+                                              isConstantBuffer:_isConstantBuffer
+                                       elementIsArgumentBuffer:binding.kind == NVAIR_BINDING_INDIRECT_BUFFER];
     } else if (_type == MTLBindingTypeTexture) {
         _textureRefType = [[NVMTLReflectionTextureReferenceType alloc] initWithAccess:_access
                                                                       textureDataType:_textureDataType
@@ -285,8 +298,11 @@ static constexpr uint32_t kDefaultBufferAlignment = 16u;
 }
 
 - (instancetype)initInactiveBuffer:(NSUInteger)index {
-    self = [self initWithAirBinding:nullptr];
+    self = [super init];
     if (self) {
+        _name = @"";
+        _type = MTLBindingTypeBuffer;
+        _access = MTLBindingAccessReadOnly;
         _index = index;
         _inactive = YES;
     }
@@ -348,7 +364,7 @@ static constexpr uint32_t kDefaultBufferAlignment = 16u;
     return _alignment;
 }
 - (NSUInteger)threadgroupMemoryDataSize {
-    return _threadgroupMemSize;
+    return _bufferDataSize;
 }
 - (MTLTextureType)textureType {
     return _textureType;
@@ -454,11 +470,20 @@ static constexpr uint32_t kDefaultBufferAlignment = 16u;
 - (NSArray<id<MTLBinding>> *)tileBindings {
     return @[];
 }
+- (NSArray<MTLArgument *> *)objectArguments {
+    return _objectArguments;
+}
+- (NSArray<MTLArgument *> *)meshArguments {
+    return _meshArguments;
+}
 - (NSArray<id<MTLBinding>> *)objectBindings {
     return static_cast<NSArray<id<MTLBinding>> *>(_objectArguments);
 }
 - (NSArray<id<MTLBinding>> *)meshBindings {
     return static_cast<NSArray<id<MTLBinding>> *>(_meshArguments);
+}
+- (nullable id)imageBlockDataReturn {
+    return nil;
 }
 - (nullable NSDictionary *)performanceStatistics {
     return nil;
@@ -474,17 +499,19 @@ static constexpr uint32_t kDefaultBufferAlignment = 16u;
 }
 @end
 
-NSArray<MTLArgument *> *buildArgumentsFromAirReflection(const NVAirReflection *refl) NS_RETURNS_RETAINED {
+NSArray<MTLArgument *> *buildArgumentsFromAirReflection(NVMTLDevice *device,
+                                                        const NVAirReflection *refl) NS_RETURNS_RETAINED {
     if (!refl || refl->num_bindings == 0u) {
         return @[];
     }
     const uint32_t n = (refl->num_bindings <= NVAIR_MAX_BINDINGS) ? refl->num_bindings : NVAIR_MAX_BINDINGS;
     NSMutableArray<NVMTLReflectionArgument *> *args = [[NSMutableArray alloc] initWithCapacity:n];
     for (uint32_t i = 0u; i < n; ++i) {
-        NVMTLReflectionArgument *arg = [[NVMTLReflectionArgument alloc] initWithAirBinding:&refl->bindings[i]];
-        if (arg) {
-            [args addObject:arg];
-        }
+        NVMTLReflectionArgument *arg = [[NVMTLReflectionArgument alloc] initWithAirBinding:refl->bindings[i]
+                                                                                    device:device];
+        if (!arg)
+            return nil;
+        [args addObject:arg];
     }
     return args;
 }
@@ -494,9 +521,10 @@ static uint64_t computeUsageFlags(const NVAirShaderResult &result) {
            (result.num_control_barriers ? kNVMTLComputeUsageTgBarrier : 0ull);
 }
 
-MTLComputePipelineReflection *computeReflectionFromAir(const NVAirShaderResult &result) NS_RETURNS_RETAINED {
+MTLComputePipelineReflection *computeReflectionFromAir(NVMTLDevice *device,
+                                                       const NVAirShaderResult &result) NS_RETURNS_RETAINED {
     return [[NVMTLComputePipelineReflectionImpl alloc]
-        initWithArguments:buildArgumentsFromAirReflection(&result.reflection)
+        initWithArguments:buildArgumentsFromAirReflection(device, &result.reflection)
                usageFlags:computeUsageFlags(result)];
 }
 
@@ -504,7 +532,8 @@ static NSData *openCLMetadata(id<MTLFunction> function,
                               const NVAirReflection &refl,
                               NSUInteger count) NS_RETURNS_RETAINED;
 
-MTLComputePipelineReflection *openCLReflection(id<MTLFunction> function,
+MTLComputePipelineReflection *openCLReflection(NVMTLDevice *device,
+                                               id<MTLFunction> function,
                                                const NVAirShaderResult &result) NS_RETURNS_RETAINED {
     const auto &refl = result.reflection;
     if (!refl.num_bindings || refl.num_bindings > NVAIR_MAX_BINDINGS) {
@@ -517,7 +546,9 @@ MTLComputePipelineReflection *openCLReflection(id<MTLFunction> function,
     }
     for (uint32_t i = 0; i < refl.num_bindings; ++i) {
         const auto &binding = refl.bindings[i];
-        NVMTLReflectionArgument *arg = [[NVMTLReflectionArgument alloc] initWithAirBinding:&binding];
+        NVMTLReflectionArgument *arg = [[NVMTLReflectionArgument alloc] initWithAirBinding:binding device:device];
+        if (!arg)
+            return nil;
         if (binding.kind == NVAIR_BINDING_BUFFER && binding.slot < NVAIR_CL_USER_BUFFER_BASE) {
             args[binding.slot] = arg;
         } else {
@@ -731,16 +762,22 @@ static dispatch_data_t validatedReflectionData(id data, MTLFunctionType stage) {
     return unwrapAirrPayload(bytes, size, stage) ? mapped : nil;
 }
 
-static MTLDataType parseMslScalarVectorMatrixType(const char *s, size_t len) {
-    if (!s || len == 0u) {
-        return MTLDataTypeNone;
-    }
-    std::string_view sv(s, len);
+static MTLDataType parseMslScalarVectorMatrixType(std::string_view sv) {
     while (!sv.empty() && sv.front() == ' ') {
         sv.remove_prefix(1u);
     }
     if (sv.rfind("packed_", 0u) == 0u) {
         sv.remove_prefix(7u);
+    }
+    if (@available(macOS 14.0, *)) {
+        if (sv == "bfloat")
+            return MTLDataTypeBFloat;
+        if (sv == "bfloat2")
+            return MTLDataTypeBFloat2;
+        if (sv == "bfloat3")
+            return MTLDataTypeBFloat3;
+        if (sv == "bfloat4")
+            return MTLDataTypeBFloat4;
     }
     struct TypeEntry {
         std::string_view name;
@@ -781,16 +818,8 @@ static MTLDataType parseMslScalarVectorMatrixType(const char *s, size_t len) {
     return MTLDataTypeNone;
 }
 
-static bool parseMslTextureTypeString(std::string_view sv,
-                                      MTLTextureType &outTexType,
-                                      MTLDataType &outDataType,
-                                      BOOL &outDepth) {
-    if (sv.starts_with("array<")) {
-        sv.remove_prefix(sizeof("array<") - 1);
-    }
-    const size_t lt = sv.find('<');
-    std::string_view base = (lt == std::string_view::npos) ? sv : sv.substr(0u, lt);
-    outDepth = base.starts_with("depth");
+static bool parseMslTextureType(nvair::TextureType type, MTLTextureType &outTexType, MTLDataType &outDataType) {
+    const auto [base, element] = type;
     if (base == "texture1d") {
         outTexType = MTLTextureType1D;
     } else if (base == "texture1d_array") {
@@ -814,20 +843,11 @@ static bool parseMslTextureTypeString(std::string_view sv,
     } else {
         return false;
     }
-    if (lt == std::string_view::npos) {
-        return false;
-    }
-    sv.remove_prefix(lt + 1);
-    auto end = sv.find_first_of(",>");
-    if (end == std::string_view::npos) {
-        return false;
-    }
-    auto element = sv.substr(0, end);
     if (element == "unknown") {
         outDataType = MTLDataTypeNone;
         return true;
     }
-    outDataType = parseMslScalarVectorMatrixType(element.data(), element.size());
+    outDataType = parseMslScalarVectorMatrixType(element);
     return outDataType != MTLDataTypeNone;
 }
 
@@ -934,7 +954,7 @@ struct LegacyReflectionWriter {
     uint32_t dataType(size_t obj, size_t index) const {
         NSString *text = airrReadString(h, obj, index);
         const char *type = text.UTF8String;
-        return type ? static_cast<uint32_t>(parseMslScalarVectorMatrixType(type, strlen(type))) : MTLDataTypeNone;
+        return type ? static_cast<uint32_t>(parseMslScalarVectorMatrixType(type)) : MTLDataTypeNone;
     }
 
     static bool buffer(AirrNodeKind kind) {
@@ -972,8 +992,9 @@ struct LegacyReflectionWriter {
             NSString *type = airrReadString(h, p, 5);
             MTLTextureType texture;
             MTLDataType element;
-            BOOL depth;
-            if (!type.length || !parseMslTextureTypeString(type.UTF8String, texture, element, depth)) {
+            const auto spelling = nvair::texture_type(type.UTF8String ?: "");
+            const bool depth = spelling.shape.starts_with("depth");
+            if (!parseMslTextureType(spelling, texture, element)) {
                 return false;
             }
             header(LegacyBinding::Texture, airrAccessToMetal(byte(p, 3)), 7);
@@ -1282,7 +1303,7 @@ MTLComputePipelineReflection *_Nullable NVMTLBuildComputePipelineReflection(NVMT
         return [[NVMTLComputePipelineReflectionImpl alloc] initWithArguments:args
                                                                   usageFlags:computeUsageFlags(*result)];
     }
-    return computeReflectionFromAir(*result);
+    return computeReflectionFromAir(device, *result);
 }
 
 MTLRenderPipelineReflection *_Nullable NVMTLBuildRenderPipelineReflection(NVMTLDevice *device,

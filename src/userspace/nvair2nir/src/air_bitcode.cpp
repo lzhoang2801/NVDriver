@@ -19,6 +19,7 @@ static constexpr uint32_t kInstLoadAtomic = 41;
 static constexpr uint32_t kInstStoreAtomicOld = 42;
 static constexpr uint32_t kInstStoreAtomic = 45;
 static constexpr uint32_t kInstAtomicRmw = 59;
+static constexpr uint32_t kAttrByVal = 3;
 
 enum BlockId : uint32_t {
     BLK_BLOCKINFO = 0,
@@ -1960,7 +1961,9 @@ struct BitcodeParser {
                         break;
                     }
                     const uint64_t kind = ops[i++];
-                    if (kind == 9) {
+                    if (kind == kAttrByVal) {
+                        grp.attr.is_byval = true;
+                    } else if (kind == 9) {
                         grp.attr.is_noalias = true;
                     } else if (kind == 10) {
                         grp.attr.is_nocapture = true;
@@ -2019,10 +2022,16 @@ struct BitcodeParser {
                     if (i >= ops.size()) {
                         break;
                     }
-                    ++i;
+                    grp.attr.is_byval |= ops[i++] == kAttrByVal;
                 } else if (tag == 6) {
                     if (i + 1 >= ops.size()) {
                         break;
+                    }
+                    if (ops[i] == kAttrByVal) {
+                        if (ops[i + 1] >= kInvalidId)
+                            return false;
+                        grp.attr.is_byval = true;
+                        grp.attr.byval_type = static_cast<uint32_t>(ops[i + 1]);
                     }
                     i += 2;
                 } else if (tag == 7) {
@@ -2397,6 +2406,9 @@ AirParamAttr AirModule::get_param_attr(uint32_t param_attr_id, uint32_t param_in
         if (a.deref_bytes > out.deref_bytes) {
             out.deref_bytes = a.deref_bytes;
         }
+        out.is_byval |= a.is_byval;
+        if (a.byval_type != kInvalidId)
+            out.byval_type = a.byval_type;
         out.is_readonly |= a.is_readonly;
         out.is_readnone |= a.is_readnone;
         out.is_writeonly |= a.is_writeonly;

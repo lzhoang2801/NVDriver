@@ -10,6 +10,7 @@
 #include "compiler/shader_enums.h"
 
 #include <cstring>
+#include <string_view>
 #include <unordered_set>
 
 namespace nvair {
@@ -227,6 +228,49 @@ static void parse_mesh_type_info(const AirModule &mod, const AirMetadata &info, 
     }
 }
 
+static bool has_raster_order_group(const AirModule &mod, uint32_t struct_info) {
+    std::vector<uint32_t> pending {struct_info};
+    std::unordered_set<uint32_t> visited;
+    while (!pending.empty()) {
+        const auto ref = pending.back();
+        pending.pop_back();
+        const auto *node = resolve_md_1based(mod, ref);
+        if (!node)
+            continue;
+        if (node->kind == MdKind::String && node->str == "air.raster_order_group")
+            return true;
+        if (node->kind == MdKind::Tuple && visited.insert(ref).second)
+            pending.insert(pending.end(), node->operands.begin(), node->operands.end());
+    }
+    return false;
+}
+
+struct ResourceTag {
+    std::string_view name;
+    NVAirBindingKind binding;
+    NVAirArgSlotKind slot;
+};
+
+static const ResourceTag *resource_tag(std::string_view name) {
+    static constexpr ResourceTag tags[] {
+        {"air.indirect_buffer", NVAIR_BINDING_INDIRECT_BUFFER, NVAIR_ARG_SLOT_INDIRECT_BUFFER},
+        {"air.visible_function_table", NVAIR_BINDING_VISIBLE_FUNCTION_TABLE, NVAIR_ARG_SLOT_VISIBLE_FUNC_TABLE},
+        {"air.intersection_function_table",
+         NVAIR_BINDING_INTERSECTION_FUNCTION_TABLE,
+         NVAIR_ARG_SLOT_INTERSECTION_FUNC_TABLE},
+        {"air.primitive_acceleration_structure",
+         NVAIR_BINDING_PRIMITIVE_ACCELERATION_STRUCTURE,
+         NVAIR_ARG_SLOT_PRIMITIVE_ACCELERATION_STRUCTURE},
+        {"air.instance_acceleration_structure",
+         NVAIR_BINDING_INSTANCE_ACCELERATION_STRUCTURE,
+         NVAIR_ARG_SLOT_INSTANCE_ACCELERATION_STRUCTURE},
+    };
+    for (const auto &tag : tags)
+        if (tag.name == name)
+            return &tag;
+    return nullptr;
+}
+
 static bool parse_arg_tuple(const AirModule &mod, const AirMetadata &tup, AirArgDesc &desc, AirEntryPoint *ep) {
     if (tup.operands.empty()) {
         return true;
@@ -238,6 +282,7 @@ static bool parse_arg_tuple(const AirModule &mod, const AirMetadata &tup, AirArg
         i = 1;
     }
 
+    bool has_alignment = false;
     bool has_location_index = false;
     bool exceeds_varying_range = false;
     while (i < tup.operands.size()) {
@@ -250,12 +295,22 @@ static bool parse_arg_tuple(const AirModule &mod, const AirMetadata &tup, AirArg
 
         if (tag == "air.function_constant") {
             desc.predicate = predicate_global(mod, tup, i);
+        } else if (tag == "air.raster_order_group") {
+            desc.raster_order_group = true;
+        } else if (tag == "air.struct_type_info") {
+            if (i >= tup.operands.size())
+                return false;
+            desc.has_structure = true;
+            if (ep && ep->stage == NVAIR_STAGE_FRAGMENT)
+                desc.raster_order_group |= has_raster_order_group(mod, tup.operands[i]);
+            ++i;
         } else if (tag == "air.render_target") {
             desc.semantic = ArgSemantic::Framebuffer;
             parse_target(mod, tup, i, desc.location_index, desc.location_global_val);
             has_location_index = true;
-        } else if (tag == "air.visible_function_table") {
-            desc.semantic = ArgSemantic::VisibleFunctionTable;
+        } else if (const auto *resource = resource_tag(tag)) {
+            desc.semantic = ArgSemantic::ResourceHandle;
+            desc.binding_kind = resource->binding;
         } else if (tag == "air.buffer") {
             desc.semantic = ArgSemantic::Buffer;
         } else if (tag == "air.constant") {
@@ -279,8 +334,6 @@ static bool parse_arg_tuple(const AirModule &mod, const AirMetadata &tup, AirArg
                 desc.has_gl_binding = true;
                 ++i;
             }
-        } else if (tag == "air.indirect_buffer") {
-            desc.semantic = ArgSemantic::IndirectBuffer;
         } else if (tag == "air.texture") {
             desc.semantic = ArgSemantic::Texture;
         } else if (tag == "air.sampler") {
@@ -382,6 +435,36 @@ static bool parse_arg_tuple(const AirModule &mod, const AirMetadata &tup, AirArg
             desc.semantic = ArgSemantic::SampleMask;
         } else if (tag == "air.primitive_id") {
             desc.semantic = ArgSemantic::PrimitiveId;
+        } else if (tag == "air.origin") {
+            desc.semantic = ArgSemantic::RayOrigin;
+        } else if (tag == "air.direction") {
+            desc.semantic = ArgSemantic::RayDirection;
+        } else if (tag == "air.world_space_origin") {
+            desc.semantic = ArgSemantic::WorldSpaceOrigin;
+        } else if (tag == "air.world_space_direction") {
+            desc.semantic = ArgSemantic::WorldSpaceDirection;
+        } else if (tag == "air.world_to_object_transform") {
+            desc.semantic = ArgSemantic::WorldToObjectTransform;
+        } else if (tag == "air.object_to_world_transform") {
+            desc.semantic = ArgSemantic::ObjectToWorldTransform;
+        } else if (tag == "air.opaque_primitive") {
+            desc.semantic = ArgSemantic::OpaquePrimitive;
+        } else if (tag == "air.min_distance") {
+            desc.semantic = ArgSemantic::MinDistance;
+        } else if (tag == "air.max_distance") {
+            desc.semantic = ArgSemantic::MaxDistance;
+        } else if (tag == "air.distance") {
+            desc.semantic = ArgSemantic::Distance;
+        } else if (tag == "air.geometry_id") {
+            desc.semantic = ArgSemantic::GeometryId;
+        } else if (tag == "air.geometry_intersection_function_table_offset") {
+            desc.semantic = ArgSemantic::GeometryTableOffset;
+        } else if (tag == "air.instance_intersection_function_table_offset") {
+            desc.semantic = ArgSemantic::InstanceTableOffset;
+        } else if (tag == "air.user_instance_id") {
+            desc.semantic = ArgSemantic::UserInstanceId;
+        } else if (tag == "air.primitive_data") {
+            desc.semantic = ArgSemantic::PrimitiveData;
         } else if (tag == "air.point_coord") {
             desc.semantic = ArgSemantic::PointCoord;
         } else if (tag == "air.barycentric_coord") {
@@ -392,10 +475,11 @@ static bool parse_arg_tuple(const AirModule &mod, const AirMetadata &tup, AirArg
             desc.semantic = ArgSemantic::ViewportIndex;
         } else if (tag == "air.buffer_size") {
             uint64_t sz = 0;
-            if (i < tup.operands.size() && md_as_u64(mod, tup.operands[i], sz)) {
-                desc.buffer_size = static_cast<uint32_t>(sz);
-                ++i;
-            }
+            if (i >= tup.operands.size() || !md_as_u64(mod, tup.operands[i++], sz))
+                return false;
+            if (sz > UINT32_MAX)
+                return false;
+            desc.buffer_size = static_cast<uint32_t>(sz);
         } else if (tag == "air.binding") {
             uint64_t b = 0;
             if (i < tup.operands.size() && md_as_u64(mod, tup.operands[i], b)) {
@@ -476,31 +560,36 @@ static bool parse_arg_tuple(const AirModule &mod, const AirMetadata &tup, AirArg
             desc.interp = NVAIR_INTERP_SMOOTH;
         } else if (tag == "air.arg_type_align_size") {
             uint64_t alignment = 0;
-            if (i < tup.operands.size() && md_as_u64(mod, tup.operands[i], alignment)) {
-                if (desc.semantic == ArgSemantic::ObjectPayload) {
-                    if (!alignment ||
-                        alignment > NVAIR_MAX_PAYLOAD_BYTES ||
-                        (alignment & (alignment - 1u)) ||
-                        (desc.alignment && desc.alignment != alignment)) {
-                        desc.alignment = UINT32_MAX;
-                    } else {
-                        desc.alignment = static_cast<uint32_t>(alignment);
-                    }
+            if (i >= tup.operands.size() || !md_as_u64(mod, tup.operands[i++], alignment))
+                return false;
+            if (desc.semantic == ArgSemantic::ObjectPayload) {
+                if (!alignment ||
+                    alignment > NVAIR_MAX_PAYLOAD_BYTES ||
+                    (alignment & (alignment - 1u)) ||
+                    (desc.alignment && desc.alignment != alignment)) {
+                    desc.alignment = UINT32_MAX;
                 } else {
-                    desc.alignment = alignment <= UINT8_MAX ? static_cast<uint32_t>(alignment) : 0u;
+                    desc.alignment = static_cast<uint32_t>(alignment);
                 }
-                ++i;
+            } else {
+                if (alignment > UINT16_MAX ||
+                    (alignment & (alignment - 1)) ||
+                    (has_alignment && desc.alignment != alignment))
+                    return false;
+                desc.alignment = static_cast<uint32_t>(alignment);
+                has_alignment = true;
             }
         } else if (tag == "air.arg_type_size") {
             uint64_t sz = 0;
-            if (i < tup.operands.size() && md_as_u64(mod, tup.operands[i], sz)) {
-                if (desc.semantic == ArgSemantic::ObjectPayload &&
-                    (!sz || sz > NVAIR_MAX_PAYLOAD_BYTES || (desc.elem_size && desc.elem_size != sz)))
-                    desc.elem_size = UINT32_MAX;
-                else
-                    desc.elem_size = static_cast<uint32_t>(sz);
-                ++i;
-            }
+            if (i >= tup.operands.size() || !md_as_u64(mod, tup.operands[i++], sz))
+                return false;
+            if (sz > UINT32_MAX)
+                return false;
+            if (desc.semantic == ArgSemantic::ObjectPayload &&
+                (!sz || sz > NVAIR_MAX_PAYLOAD_BYTES || (desc.elem_size && desc.elem_size != sz)))
+                desc.elem_size = UINT32_MAX;
+            else
+                desc.elem_size = static_cast<uint32_t>(sz);
         } else if (tag == "air.arg_type_name") {
             if (i < tup.operands.size()) {
                 md_as_string(mod, tup.operands[i], desc.type_name);
@@ -513,6 +602,14 @@ static bool parse_arg_tuple(const AirModule &mod, const AirMetadata &tup, AirArg
             }
         } else if (tag == "air.arg_unused") {
             desc.unused = true;
+        }
+    }
+    if (desc.semantic == ArgSemantic::Buffer) {
+        if (desc.type_name == "void") {
+            if (desc.has_structure || desc.elem_size || desc.alignment || desc.buffer_size)
+                return false;
+        } else if (has_alignment && !desc.alignment) {
+            return false;
         }
     }
     desc.has_location = has_location_index;
@@ -543,6 +640,8 @@ static bool parse_output_tuple(const AirModule &mod, const AirMetadata &tup, uin
 
         if (tag == "air.function_constant") {
             desc.predicate = predicate_global(mod, tup, i);
+        } else if (tag == "air.raster_order_group") {
+            desc.raster_order_group = true;
         } else if (tag == "air.position") {
             desc.semantic = OutSemantic::Position;
         } else if (tag == "air.point_size") {
@@ -561,6 +660,14 @@ static bool parse_output_tuple(const AirModule &mod, const AirMetadata &tup, uin
             desc.blend_index = static_cast<uint32_t>(index);
         } else if (tag == "air.depth") {
             desc.semantic = OutSemantic::Depth;
+        } else if (tag == "air.accept_intersection") {
+            desc.semantic = OutSemantic::AcceptIntersection;
+        } else if (tag == "air.continue_search") {
+            desc.semantic = OutSemantic::ContinueSearch;
+        } else if (tag == "air.distance") {
+            desc.semantic = OutSemantic::Distance;
+        } else if (tag == "air.stencil") {
+            desc.semantic = OutSemantic::Stencil;
         } else if (tag == "air.depth_qualifier") {
             std::string dq;
             if (i < tup.operands.size() && md_as_string(mod, tup.operands[i], dq)) {
@@ -664,6 +771,28 @@ static NVAirStatus parse_stage_entries(const AirModule &mod,
         ep.stage = stage;
         ep.func_index = fn_idx;
         ep.name = mod.functions[fn_idx].name;
+        if (stage == NVAIR_STAGE_UNKNOWN) {
+            std::string tag;
+            ep.intersection = IntersectionKind::Unsupported;
+            if (entry_md->operands.size() > 3 && md_as_string(mod, entry_md->operands[3], tag)) {
+                if (tag == "air.triangle")
+                    ep.intersection = IntersectionKind::Triangle;
+                else if (tag == "air.bounding_box")
+                    ep.intersection = IntersectionKind::BoundingBox;
+            }
+            for (size_t i = 4; i < entry_md->operands.size(); ++i) {
+                if (!md_as_string(mod, entry_md->operands[i], tag))
+                    continue;
+                if (tag == "air.instancing")
+                    ep.instancing = true;
+                else if (tag == "air.triangle_data")
+                    ep.triangle_data = true;
+                else if (tag == "air.world_space_data")
+                    ep.world_space_data = true;
+                else
+                    ep.intersection = IntersectionKind::Unsupported;
+            }
+        }
         std::memcpy(ep.air_version, air_ver, sizeof(ep.air_version));
         std::memcpy(ep.metal_version, metal_ver, sizeof(ep.metal_version));
 
@@ -699,7 +828,7 @@ static NVAirStatus parse_stage_entries(const AirModule &mod,
                     AirArgDesc ad;
                     ad.arg_index = ai;
                     if (!parse_arg_tuple(mod, *at, ad, &ep)) {
-                        out_err = "Invalid stage input location";
+                        out_err = "Invalid AIR argument metadata";
                         return NVAIR_ERR_UNSUPPORTED_IR;
                     }
                     if (ad.semantic == ArgSemantic::StageInput && ad.has_explicit_location) {
@@ -750,7 +879,7 @@ static NVAirStatus parse_stage_entries(const AirModule &mod,
                     if (ad.is_gl_default_uniform || ad.is_gl_uniform || ad.is_gl_tf_buffer || ad.has_gl_binding) {
                         is_gl_tag_air = true;
                     }
-                    if ((ad.semantic == ArgSemantic::Buffer || ad.semantic == ArgSemantic::VisibleFunctionTable) &&
+                    if ((ad.semantic == ArgSemantic::Buffer || ad.semantic == ArgSemantic::ResourceHandle) &&
                         !ad.is_gl_default_uniform &&
                         !ad.is_gl_uniform &&
                         !ad.is_gl_tf_buffer &&
@@ -1007,6 +1136,12 @@ NVAirStatus decode_air_entry_points(AirModule &mod, std::vector<AirEntryPoint> &
     if (st != NVAIR_OK) {
         return st;
     }
+    // Intersection callbacks carry arguments and function constants but have no standalone shader stage.
+    st = parse_stage_entries(
+        mod, "air.intersection", NVAIR_STAGE_UNKNOWN, air_ver, metal_ver, language, out_entries, out_err);
+    if (st != NVAIR_OK) {
+        return st;
+    }
 
     auto fcit = mod.named_metadata.find("air.function_constants");
     if (fcit != mod.named_metadata.end()) {
@@ -1046,6 +1181,7 @@ NVAirStatus decode_air_entry_points(AirModule &mod, std::vector<AirEntryPoint> &
                                 "air.mesh",
                                 "air.object",
                                 "air.tile",
+                                "air.intersection",
                                 "air.geometry",
                                 "air.tess_control",
                                 "air.tess_evaluation"}) {
@@ -1075,79 +1211,6 @@ NVAirStatus decode_air_entry_points(AirModule &mod, std::vector<AirEntryPoint> &
     return NVAIR_OK;
 }
 
-static uint32_t count_struct_info_slots(const AirModule &mod, uint32_t struct_md_1based, int depth);
-
-static uint32_t count_leaf_tuple_slots(const AirModule &mod, const AirMetadata &leaf, uint64_t outer_array_len) {
-    uint64_t loc_arr = 1;
-    for (size_t i = 0; i < leaf.operands.size(); ++i) {
-        std::string tag;
-        if (md_as_string(mod, leaf.operands[i], tag) && tag == "air.location_index") {
-            if (i + 2 < leaf.operands.size()) {
-                uint64_t arr = 1;
-                if (md_as_u64(mod, leaf.operands[i + 2], arr) && arr > 0) {
-                    loc_arr = arr;
-                }
-            }
-            break;
-        }
-    }
-    uint64_t count = outer_array_len > 0 ? outer_array_len : loc_arr;
-    return static_cast<uint32_t>(count > 0 ? count : 1);
-}
-
-static uint32_t count_struct_info_slots(const AirModule &mod, uint32_t struct_md_1based, int depth) {
-    if (depth > 16) {
-        return 0;
-    }
-    const AirMetadata *tup = resolve_md_1based(mod, struct_md_1based);
-    if (!tup || tup->kind != MdKind::Tuple) {
-        return 0;
-    }
-    uint32_t total = 0;
-    uint32_t pending_sub = 0;
-    size_t i = 0;
-    while (i < tup->operands.size()) {
-        std::string tag;
-        if (md_as_string(mod, tup->operands[i], tag) && tag == "air.struct_type_info" && i + 1 < tup->operands.size()) {
-            pending_sub = tup->operands[i + 1];
-            i += 2;
-            continue;
-        }
-        uint64_t off = 0, sz = 0, arr_len = 0;
-        if (i + 4 >= tup->operands.size() ||
-            !md_as_u64(mod, tup->operands[i], off) ||
-            !md_as_u64(mod, tup->operands[i + 1], sz) ||
-            !md_as_u64(mod, tup->operands[i + 2], arr_len)) {
-            ++i;
-            pending_sub = 0;
-            continue;
-        }
-        (void)off;
-        (void)sz;
-        i += 5;
-        if (i + 1 < tup->operands.size() &&
-            md_as_string(mod, tup->operands[i], tag) &&
-            tag == "air.indirect_argument") {
-            uint32_t arg_op = tup->operands[i + 1];
-            i += 2;
-            const AirMetadata *am = resolve_md_1based(mod, arg_op);
-            if (pending_sub != 0) {
-                uint32_t sub_cnt = count_struct_info_slots(mod, pending_sub, depth + 1);
-                if (sub_cnt == 0) {
-                    sub_cnt = 1;
-                }
-                total += static_cast<uint32_t>(arr_len > 0 ? arr_len * sub_cnt : sub_cnt);
-            } else if (am && am->kind == MdKind::Tuple) {
-                total += count_leaf_tuple_slots(mod, *am, arr_len);
-            } else {
-                total += static_cast<uint32_t>(arr_len > 0 ? arr_len : 1);
-            }
-        }
-        pending_sub = 0;
-    }
-    return total;
-}
-
 struct ArgBufBuildState {
     std::vector<NVAirArgBufferLayout> layouts;
     std::vector<std::vector<NVAirArgBufferSlot>> per_layout_slots;
@@ -1160,7 +1223,7 @@ static int32_t build_layout_from_struct_info(const AirModule &mod,
                                              ArgBufBuildState &st,
                                              int depth);
 
-static void parse_struct_info_into(const AirModule &mod,
+static bool parse_struct_info_into(const AirModule &mod,
                                    uint32_t struct_md_1based,
                                    uint32_t base_off,
                                    uint32_t base_arg,
@@ -1170,11 +1233,11 @@ static void parse_struct_info_into(const AirModule &mod,
                                    uint32_t &io_max_align,
                                    int depth) {
     if (depth > 16) {
-        return;
+        return false;
     }
     const AirMetadata *tup = resolve_md_1based(mod, struct_md_1based);
     if (!tup || tup->kind != MdKind::Tuple) {
-        return;
+        return false;
     }
     uint32_t pending_sub = 0;
     size_t i = 0;
@@ -1196,9 +1259,12 @@ static void parse_struct_info_into(const AirModule &mod,
         }
         i += 5;
 
+        const uint64_t outer_count = arr_len ? arr_len : 1;
+        const uint64_t elem_sz = sz ? sz : sizeof(uint64_t);
+        if (off > UINT32_MAX - base_off || outer_count > (UINT32_MAX - base_off - off) / elem_sz)
+            return false;
         const uint32_t field_off = base_off + static_cast<uint32_t>(off);
-        const uint32_t elem_sz = static_cast<uint32_t>(sz ? sz : 8);
-        const uint32_t span = static_cast<uint32_t>(arr_len > 0 ? arr_len * elem_sz : elem_sz);
+        const uint32_t span = static_cast<uint32_t>(outer_count * elem_sz);
         if (field_off + span > io_max_end) {
             io_max_end = field_off + span;
         }
@@ -1211,34 +1277,32 @@ static void parse_struct_info_into(const AirModule &mod,
             const AirMetadata *am = resolve_md_1based(mod, arg_op);
             if (pending_sub != 0) {
                 uint64_t rel_arg = 0;
-                uint32_t sub_base_arg = base_arg;
-                if (md_as_u64(mod, arg_op, rel_arg)) {
-                    sub_base_arg = base_arg + static_cast<uint32_t>(rel_arg);
-                }
-                if (arr_len > 0) {
-                    uint32_t arg_stride = count_struct_info_slots(mod, pending_sub, depth + 1);
-                    if (arg_stride == 0) {
-                        arg_stride = 1;
-                    }
-                    for (uint64_t k = 0; k < arr_len; ++k) {
-                        parse_struct_info_into(mod,
-                                               pending_sub,
-                                               field_off + static_cast<uint32_t>(k * elem_sz),
-                                               sub_base_arg + static_cast<uint32_t>(k * arg_stride),
-                                               layout_idx,
-                                               st,
-                                               io_max_end,
-                                               io_max_align,
-                                               depth + 1);
-                    }
-                } else {
-                    parse_struct_info_into(
-                        mod, pending_sub, field_off, sub_base_arg, layout_idx, st, io_max_end, io_max_align, depth + 1);
+                if (!md_as_u64(mod, arg_op, rel_arg) || rel_arg > UINT32_MAX - base_arg)
+                    return false;
+                uint64_t sub_base_arg = base_arg + rel_arg;
+                for (uint32_t k = 0; k < outer_count; ++k) {
+                    const size_t first = st.per_layout_slots[layout_idx].size();
+                    if (sub_base_arg > UINT32_MAX ||
+                        !parse_struct_info_into(mod,
+                                                pending_sub,
+                                                field_off + static_cast<uint32_t>(k * elem_sz),
+                                                static_cast<uint32_t>(sub_base_arg),
+                                                layout_idx,
+                                                st,
+                                                io_max_end,
+                                                io_max_align,
+                                                depth + 1))
+                        return false;
+                    const auto &slots = st.per_layout_slots[layout_idx];
+                    if (slots.size() == first)
+                        break;
+                    // MSL advances past the highest member ID, including gaps from explicit [[id]] attributes.
+                    sub_base_arg = static_cast<uint64_t>(slots.back().arg_index) + 1;
                 }
             } else if (am && am->kind == MdKind::Tuple) {
                 NVAirArgSlotKind kind = NVAIR_ARG_SLOT_CONSTANT;
-                uint32_t loc_idx = 0;
-                uint32_t loc_arr = 1;
+                uint64_t loc_idx = 0;
+                uint64_t loc_arr = 1;
                 uint32_t nested_struct_md = 0;
                 uint32_t nested_decl_size = 0;
                 uint32_t nested_decl_align = 8;
@@ -1252,8 +1316,8 @@ static void parse_struct_info_into(const AirModule &mod,
                         kind = NVAIR_ARG_SLOT_CONSTANT;
                     } else if (ltag == "air.buffer") {
                         kind = NVAIR_ARG_SLOT_BUFFER;
-                    } else if (ltag == "air.indirect_buffer") {
-                        kind = NVAIR_ARG_SLOT_INDIRECT_BUFFER;
+                    } else if (const auto *resource = resource_tag(ltag)) {
+                        kind = resource->slot;
                     } else if (ltag == "air.texture") {
                         kind = NVAIR_ARG_SLOT_TEXTURE;
                     } else if (ltag == "air.sampler") {
@@ -1264,17 +1328,13 @@ static void parse_struct_info_into(const AirModule &mod,
                         kind = NVAIR_ARG_SLOT_RENDER_PIPELINE;
                     } else if (ltag == "air.compute_pipeline" || ltag == "air.compute_pipeline_state") {
                         kind = NVAIR_ARG_SLOT_COMPUTE_PIPELINE;
-                    } else if (ltag == "air.visible_function_table") {
-                        kind = NVAIR_ARG_SLOT_VISIBLE_FUNC_TABLE;
-                    } else if (ltag == "air.intersection_function_table") {
-                        kind = NVAIR_ARG_SLOT_INTERSECTION_FUNC_TABLE;
                     } else if (ltag == "air.location_index") {
                         uint64_t v = 0;
                         if (j + 1 < am->operands.size() && md_as_u64(mod, am->operands[j + 1], v)) {
-                            loc_idx = static_cast<uint32_t>(v);
+                            loc_idx = v;
                         }
                         if (j + 2 < am->operands.size() && md_as_u64(mod, am->operands[j + 2], v) && v > 0) {
-                            loc_arr = static_cast<uint32_t>(v);
+                            loc_arr = v;
                         }
                     } else if (ltag == "air.struct_type_info" && j + 1 < am->operands.size()) {
                         nested_struct_md = am->operands[j + 1];
@@ -1295,17 +1355,25 @@ static void parse_struct_info_into(const AirModule &mod,
                 if (nested_struct_md != 0) {
                     nested_idx = build_layout_from_struct_info(
                         mod, nested_struct_md, nested_decl_size, nested_decl_align, st, depth + 1);
+                    if (nested_idx < 0)
+                        return false;
                 }
 
                 if (kind != NVAIR_ARG_SLOT_CONSTANT && io_max_align < 8u) {
                     io_max_align = 8u;
                 }
-                const uint32_t count = static_cast<uint32_t>(arr_len > 0 ? arr_len : loc_arr);
+                // The field size includes the resource array in air.location_index, but excludes outer C arrays.
+                if (elem_sz % loc_arr ||
+                    loc_idx > UINT32_MAX - base_arg ||
+                    outer_count * loc_arr - 1 > UINT32_MAX - base_arg - loc_idx)
+                    return false;
+                const uint32_t count = static_cast<uint32_t>(outer_count * loc_arr);
+                const uint32_t stride = static_cast<uint32_t>(elem_sz / loc_arr);
                 for (uint32_t k = 0; k < count; ++k) {
                     NVAirArgBufferSlot slot {};
-                    slot.arg_index = base_arg + loc_idx + k;
-                    slot.byte_offset = field_off + k * elem_sz;
-                    slot.byte_size = elem_sz;
+                    slot.arg_index = base_arg + static_cast<uint32_t>(loc_idx) + k;
+                    slot.byte_offset = field_off + k * stride;
+                    slot.byte_size = stride;
                     slot.kind = kind;
                     slot.nested_layout_index = nested_idx;
                     st.per_layout_slots[layout_idx].push_back(slot);
@@ -1314,6 +1382,7 @@ static void parse_struct_info_into(const AirModule &mod,
         }
         pending_sub = 0;
     }
+    return true;
 }
 
 static int32_t build_layout_from_struct_info(const AirModule &mod,
@@ -1328,7 +1397,8 @@ static int32_t build_layout_from_struct_info(const AirModule &mod,
 
     uint32_t max_end = declared_size;
     uint32_t max_align = declared_align > 8u ? declared_align : 8u;
-    parse_struct_info_into(mod, struct_md_1based, 0, 0, idx, st, max_end, max_align, depth);
+    if (!parse_struct_info_into(mod, struct_md_1based, 0, 0, idx, st, max_end, max_align, depth))
+        return -1;
 
     uint32_t encoded = max_end ? ((max_end + max_align - 1u) & ~(max_align - 1u)) : max_align;
     st.layouts[idx].encoded_length = encoded;
@@ -1344,7 +1414,8 @@ NVAirStatus reflect_air_arg_buffer(const AirModule &mod,
     out_layouts.clear();
     out_slots.clear();
 
-    static const char *const kStageKeys[] {"air.kernel", "air.vertex", "air.fragment", "air.mesh", "air.object"};
+    static const char *const kStageKeys[] {
+        "air.kernel", "air.vertex", "air.fragment", "air.mesh", "air.object", "air.intersection"};
 
     const AirMetadata *matched_arg = nullptr;
     for (const char *key : kStageKeys) {
@@ -1435,7 +1506,8 @@ NVAirStatus reflect_air_arg_buffer(const AirModule &mod,
     }
 
     ArgBufBuildState st;
-    build_layout_from_struct_info(mod, struct_md, decl_size, decl_align, st, 0);
+    if (build_layout_from_struct_info(mod, struct_md, decl_size, decl_align, st, 0) < 0)
+        return NVAIR_ERR_UNSUPPORTED_IR;
 
     out_layouts = std::move(st.layouts);
     for (size_t li = 0; li < out_layouts.size(); ++li) {

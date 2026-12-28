@@ -373,24 +373,50 @@ static bool validate_intrinsic_instr(const nir_intrinsic_instr *intrin,
     case nir_intrinsic_global_atomic:
     case nir_intrinsic_global_atomic_nv:
     case nir_intrinsic_ssbo_atomic:
-    case nir_intrinsic_bindless_image_atomic:
         return validate_atomic_intrinsic(intrin, nir, dev->sm, false, false, false, out_err);
     case nir_intrinsic_global_atomic_swap:
     case nir_intrinsic_global_atomic_swap_nv:
     case nir_intrinsic_ssbo_atomic_swap:
-    case nir_intrinsic_bindless_image_atomic_swap:
         return validate_atomic_intrinsic(intrin, nir, dev->sm, false, true, false, out_err);
 
+    case nir_intrinsic_bindless_image_atomic:
+    case nir_intrinsic_bindless_image_atomic_swap:
     case nir_intrinsic_bindless_image_load:
     case nir_intrinsic_bindless_image_sparse_load:
     case nir_intrinsic_bindless_image_store: {
-        const enum glsl_sampler_dim dim = nir_intrinsic_image_dim(intrin);
-        if (!is_supported_sampler_dim(dim)) {
+        const auto dim = nir_intrinsic_image_dim(intrin);
+        if (!is_supported_sampler_dim(dim) ||
+            (post_lower && dim == GLSL_SAMPLER_DIM_MS) ||
+            ((dim == GLSL_SAMPLER_DIM_3D || dim == GLSL_SAMPLER_DIM_BUF) && nir_intrinsic_image_array(intrin))) {
             out_err = "NAK pre-flight: unsupported bindless image dimension";
             return false;
         }
-        if (dim == GLSL_SAMPLER_DIM_3D && nir_intrinsic_image_array(intrin)) {
-            out_err = "NAK pre-flight: arrayed 3D image unsupported by NAK";
+        auto shape = [&](unsigned source, unsigned components, unsigned bits) {
+            const auto *v = intrin->src[source].ssa;
+            return v->bit_size == bits && v->num_components == components;
+        };
+        if (!shape(0, 1, 32) || !shape(1, 4, 32) || !shape(2, 1, 32)) {
+            out_err = "NAK pre-flight: invalid bindless image address";
+            return false;
+        }
+        const unsigned count = intrin->num_components;
+        const bool swap = intrin->intrinsic == nir_intrinsic_bindless_image_atomic_swap;
+        if (swap || intrin->intrinsic == nir_intrinsic_bindless_image_atomic) {
+            const unsigned bits = intrin->def.bit_size;
+            if (count != intrin->def.num_components || !shape(3, count, bits) || (swap && !shape(4, count, bits))) {
+                out_err = "NAK pre-flight: invalid bindless atomic operands";
+                return false;
+            }
+            return validate_atomic_intrinsic(intrin, nir, dev->sm, false, swap, false, out_err);
+        }
+        const bool store = intrin->intrinsic == nir_intrinsic_bindless_image_store;
+        const unsigned channels = count - (intrin->intrinsic == nir_intrinsic_bindless_image_sparse_load);
+        const unsigned lod = store ? 4 : 3;
+        if ((channels != 1 && channels != 2 && channels != 4) ||
+            (store ? !shape(3, count, 32) : intrin->def.bit_size != 32 || intrin->def.num_components != count) ||
+            !shape(lod, 1, 32) ||
+            !nir_src_is_zero(intrin->src[lod])) {
+            out_err = "NAK pre-flight: invalid bindless image data or LOD";
             return false;
         }
         return true;
@@ -533,6 +559,7 @@ static bool validate_intrinsic_instr(const nir_intrinsic_instr *intrin,
     case nir_intrinsic_trace_ray:
     case nir_intrinsic_execute_callable:
     case nir_intrinsic_report_ray_intersection:
+    case nir_intrinsic_accept_ray_intersection:
     case nir_intrinsic_ignore_ray_intersection:
     case nir_intrinsic_terminate_ray:
     case nir_intrinsic_load_ray_launch_id:
@@ -541,6 +568,10 @@ static bool validate_intrinsic_instr(const nir_intrinsic_instr *intrin,
         return false;
 
     default:
+        if (nir_intrinsic_is_ray_query(intrin->intrinsic)) {
+            out_err = "NAK pre-flight: unlowered ray query intrinsic";
+            return false;
+        }
         return true;
     }
 }

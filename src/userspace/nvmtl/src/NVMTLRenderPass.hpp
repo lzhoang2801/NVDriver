@@ -66,6 +66,7 @@ struct NVMTLRenderPass {
     Attachment depth {};
     Attachment stencil {};
     MTLMultisampleDepthResolveFilter depthFilter {};
+    MTLMultisampleStencilResolveFilter stencilFilter {};
     id<MTLBuffer> visibilityBuffer {};
     bool zcullCandidate {};
     bool openGLMode {};
@@ -74,7 +75,9 @@ struct NVMTLRenderPass {
 
     static std::unique_ptr<NVMTLRenderPass> prepare(NVMTLCommandBuffer *cmdBuf, MTLRenderPassDescriptor *descriptor);
     bool begin(NVMTLCommandBuffer *cmdBuf, bool parallel);
-    bool planStores(const NVMTLDeviceInfo *dev, NVMTLRenderPassDesc &resolves) const;
+    bool planStores(const NVMTLDeviceInfo *dev,
+                    NVMTLRenderPassDesc &resolves,
+                    NVMTLDepthStencilAttachmentHW &stencilDst) const;
 };
 
 @interface NVMTLCommandBuffer (Zcull)

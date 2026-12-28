@@ -63,6 +63,7 @@ enum {
 #define NVMTL_SUBMIT_FLAG_REUSE_CHANNEL (1u << 5)
 #define NVMTL_SUBMIT_FLAG_INIT_CHANNEL (1u << 6)
 #define NVMTL_SUBMIT_FLAG_NO_COMPUTE (1u << 7)
+#define NVMTL_SUBMIT_FLAG_FRAGMENT_INTERLOCK (1u << 8)
 
 #define NVMTL_STAGE_BIT_VERTEX (1u << 0)
 #define NVMTL_STAGE_BIT_FRAGMENT (1u << 1)
@@ -261,6 +262,7 @@ typedef struct NVMTLDeviceInfo {
     char chip_name[64];
     uint64_t nv_dev_raw[40];
     NVMTLZcullInfo zcull;
+    bool fragment_interlock;
 } NVMTLDeviceInfo;
 
 #define NVMTL_PIXEL_FORMAT_ARGB8_UNORM 84u
@@ -403,6 +405,8 @@ typedef struct NVMTLRootCbuf {
     uint32_t sample_count;
     uint8_t pad3[NV_ROOT_CBUF_INLINE_SAMPLERS_OFFSET - NV_ROOT_CBUF_SAMPLE_COUNT_OFFSET - sizeof(uint32_t)];
     uint32_t inline_samplers[NV_ROOT_CBUF_MAX_INLINE_SAMPLERS];
+    uint32_t attribute_strides[NV_ROOT_CBUF_MAX_BUFFERS];
+    uint32_t pad4;
 } NVMTLRootCbuf;
 
 typedef struct NVMTLViewport {
@@ -486,6 +490,7 @@ typedef struct NVMTLShaderBindHW {
     bool z_max_bounded;
     bool early_fragment_tests;
     bool uses_sample_shading;
+    bool reads_interlock_ticket;
     bool writes_layer;
     bool writes_point_size;
     uint8_t clip_enable;
@@ -550,6 +555,7 @@ typedef struct NVMTLRenderPipelineHW {
     bool point_size_output_vs;
     bool point_coord_lower_left;
     bool depth_stencil_write_disabled;
+    NVAirStencilReference stencil_reference;
     uint16_t disabled_samples;
     uint32_t sample_count;
     uint32_t color_count;
@@ -682,6 +688,8 @@ bool nvmtl_device_info_init(uint8_t sm,
                             NVMTLDeviceInfo *out);
 
 bool nvmtl_device_info_from_desc(const NVAirDeviceDesc *desc, const char *chip_name, NVMTLDeviceInfo *out);
+
+uint32_t nvmtl_slm_warp_capacity(const NVMTLDeviceInfo *dev, uint64_t bytes);
 
 bool nvmtl_compute_slm_layout(const NVMTLDeviceInfo *dev,
                               uint32_t slm_bytes_per_lane,
@@ -832,6 +840,8 @@ bool nvmtl_emit_depth_stencil_state(const NVMTLDeviceInfo *dev,
                                     bool has_depth,
                                     bool has_stencil);
 
+bool nvmtl_emit_vertex_stream_steps(NVMTLPushBuf *pb, const NVMTLRenderPipelineHW *pipe);
+
 bool nvmtl_emit_vertex_buffer(const NVMTLDeviceInfo *dev,
                               NVMTLPushBuf *pb,
                               uint32_t stream,
@@ -980,7 +990,7 @@ bool nvmtl_emit_indirect_push_barrier(const NVMTLDeviceInfo *dev, NVMTLPushBuf *
 void nvmtl_icb_fill_compute_hw_words(const NVMTLDeviceInfo *dev, NVAirIcbComputePrepParams *params);
 
 __attribute__((visibility("hidden"))) void nvmtl_icb_render_draw_state(uint32_t words[4]);
-void nvmtl_icb_fill_render_hw_words(const NVMTLDeviceInfo *dev, NVAirIcbRenderPrepParams *params);
+void nvmtl_icb_fill_render_hw_words(NVAirIcbRenderPrepParams *params, uint32_t front_ref, uint32_t back_ref);
 
 size_t nvmtl_encode_gpfifo_kernel_cmd(void *dst,
                                       size_t dst_cap,

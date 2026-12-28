@@ -7,6 +7,7 @@
 
 #include "air_to_nir_internal.hpp"
 
+#include <climits>
 #include <deque>
 
 namespace nvair {
@@ -819,7 +820,9 @@ void AirToNirConverter::analyze_hw_cbuf_fn(const AirFunction &cur_fn,
                     uint64_t max_off = it->second.max_off;
                     uint32_t cur_ty = inst.explicit_type_id;
                     bool ok = true;
-                    for (size_t k = 1; k < inst.operands.size() && ok; ++k) {
+                    // By-value resource arrays have a declared extent and check the final offset at the load.
+                    const bool resource = cands[it->second.cand_idx].resource_array;
+                    for (size_t k = 1; k < inst.operands.size() && ok && !resource; ++k) {
                         const AirValue *iv = get_value(mod, &cur_fn, inst.operands[k]);
                         const bool is_const =
                             (iv && (iv->kind == ValueKind::ConstInt || iv->kind == ValueKind::ConstNull));
@@ -942,7 +945,9 @@ void AirToNirConverter::analyze_hw_cbuf_fn(const AirFunction &cur_fn,
             if (it != ptrs.end() && !cands[it->second.cand_idx].disqualified) {
                 const uint64_t load_sz = mod.type_size_bytes(inst.type_id);
                 const uint64_t end_off = it->second.max_off + load_sz;
-                if (inst.is_volatile || inst.atomic_ordering || !load_sz || end_off > NV_HW_CBUF_MAX_BYTES) {
+                if (cands[it->second.cand_idx].resource_array && !is_pointer_type(mod, inst.type_id)) {
+                    cands[it->second.cand_idx].disqualified = true;
+                } else if (inst.is_volatile || inst.atomic_ordering || !load_sz || end_off > NV_HW_CBUF_MAX_BYTES) {
                     cands[it->second.cand_idx].disqualified = true;
                 } else if (is_aggregate_type(mod, inst.type_id)) {
                     std::vector<uint32_t> leaf_tys;
@@ -1070,7 +1075,7 @@ void AirToNirConverter::analyze_hw_cbuf_fn(const AirFunction &cur_fn,
 }
 
 void AirToNirConverter::analyze_hw_cbuf_args(const std::unordered_map<uint32_t, const AirArgDesc *> &by_arg) {
-    if (is_inlined || (opts && opts->disable_hw_cbufs)) {
+    if (is_inlined) {
         return;
     }
     std::vector<HwCbufCand> cands;
@@ -1083,21 +1088,14 @@ void AirToNirConverter::analyze_hw_cbuf_args(const std::unordered_map<uint32_t, 
         if (ad && (ad->unused || ad->disabled)) {
             continue;
         }
-        ArgSemantic sem = ad ? ad->semantic : ArgSemantic::Unknown;
-        uint32_t loc = ad ? ad->location_index : i;
-        if (sem == ArgSemantic::Unknown && ty_id < mod.types.size()) {
-            const AirType &t = mod.types[ty_id];
-            if (t.kind == TypeKind::Pointer || t.kind == TypeKind::OpaquePointer) {
-                if (is_handle_pointer_type(mod, ty_id)) {
-                    sem = (t.addrspace == kAddrSpaceConstant) ? ArgSemantic::Sampler : ArgSemantic::Texture;
-                } else if (t.addrspace == kAddrSpaceThreadgroup) {
-                    sem = ArgSemantic::Threadgroup;
-                } else {
-                    sem = ArgSemantic::Buffer;
-                }
-            }
+        const auto sem = graphics_arg_semantic(mod, ty_id, ad);
+        const uint32_t loc = ad ? ad->location_index : i;
+        if ((sem == ArgSemantic::Texture || sem == ArgSemantic::Sampler) &&
+            mod.get_param_attr(fn.param_attr_id, i + 1u).is_byval) {
+            cands.push_back({vid, loc, 0ULL, false, true});
+            continue;
         }
-        if (sem != ArgSemantic::Buffer) {
+        if (sem != ArgSemantic::Buffer || (opts && opts->disable_hw_cbufs)) {
             continue;
         }
         const uint32_t aspace = (ad && ad->address_space)
@@ -1130,7 +1128,13 @@ void AirToNirConverter::analyze_hw_cbuf_args(const std::unordered_map<uint32_t, 
     analyze_hw_cbuf_fn(fn, ptrs, cands, active_stack, visited_max_off, 0);
 
     for (const auto &c : cands) {
-        if (c.disqualified || c.max_end == 0u || refl.num_hw_cbufs >= NV_MAX_HW_CBUFS) {
+        if (c.disqualified)
+            continue;
+        if (c.resource_array) {
+            hw_cbuf_ptrs[c.arg_vid] = HwCbufPtr {NV_ROOT_CBUF_INDEX};
+            continue;
+        }
+        if (c.max_end == 0u || refl.num_hw_cbufs >= NV_MAX_HW_CBUFS) {
             continue;
         }
         const uint8_t idx = refl.num_hw_cbufs++;
@@ -1748,6 +1752,8 @@ StageInRef AirToNirConverter::stage_input_alias(const AirInst &inst) const {
 
 void AirToNirConverter::bind_stage_arguments(const AirInst &inst, AirToNirConverter &sub) const {
     sub.is_inlined = true;
+    sub.inline_caller = this;
+    sub.inline_call = &inst;
     sub.inline_depth = inline_depth + 1u;
     sub.linked_units = linked_units;
     for (size_t k = 0; k < sub.fn.arg_vals.size() && k + 1 < inst.operands.size(); ++k) {
@@ -1935,6 +1941,82 @@ static bool append_pointer_sources(const AirInst &inst, std::vector<uint32_t> &p
     return true;
 }
 
+const NVAirBinding *AirToNirConverter::direct_buffer_binding(uint32_t id) const {
+    // Follow only direct pointer edges. A null arm has no storage and adds no competing root.
+    struct Frame {
+        InlineTarget scope;
+        const AirInst *call;
+        std::vector<uint32_t> pending {};
+        std::unordered_set<uint32_t> seen {};
+    };
+    std::deque<Frame> stack;
+    for (auto *ctx = this; ctx; ctx = ctx->inline_caller)
+        stack.push_front({{&ctx->mod, &ctx->fn, ctx->opts}, ctx->inline_call});
+    stack.back().pending.push_back(id);
+    uint32_t root = kInvalidId;
+    while (!stack.empty()) {
+        auto &[scope, call, pending, seen] = stack.back();
+        if (pending.empty()) {
+            stack.pop_back();
+            continue;
+        }
+        const auto vid = pending.back();
+        pending.pop_back();
+        if (!seen.insert(vid).second)
+            continue;
+        const auto *v = get_value(*scope.module, scope.function, vid);
+        if (!v || !is_pointer_type(*scope.module, v->type_id))
+            return nullptr;
+        if (v->kind == ValueKind::ConstNull)
+            continue;
+        if (v->kind == ValueKind::Argument) {
+            if (call) {
+                const size_t arg = static_cast<size_t>(v->arg_index) + 1;
+                if (stack.size() < 2 || arg >= call->operands.size())
+                    return nullptr;
+                stack[stack.size() - 2].pending.push_back(call->operands[arg]);
+            } else {
+                if (root != kInvalidId && root != v->arg_index)
+                    return nullptr;
+                root = v->arg_index;
+            }
+            continue;
+        }
+        if (v->kind != ValueKind::Instruction || v->inst_index >= scope.function->insts.size())
+            return nullptr;
+        const auto &inst = scope.function->insts[v->inst_index];
+        if (append_pointer_sources(inst, pending))
+            continue;
+        if (inst.op != InstOp::Call || inst.operands.empty())
+            return nullptr;
+        const auto *callee = get_value(*scope.module, scope.function, inst.operands.front());
+        if (!callee || callee->kind != ValueKind::Function)
+            return nullptr;
+        const auto target = resolve_module_call(callee->name, scope);
+        if (!target.function || std::any_of(stack.begin(), stack.end(), [&](const auto &frame) {
+                return frame.scope.function == target.function;
+            }))
+            return nullptr;
+        auto &child = stack.emplace_back(Frame {target, &inst});
+        for (const auto &ret : target.function->insts)
+            if (ret.op == InstOp::Ret && !ret.operands.empty())
+                child.pending.push_back(ret.operands.front());
+        if (child.pending.empty())
+            return nullptr;
+    }
+    if (root == kInvalidId)
+        return nullptr;
+    for (unsigned i = 0; i < refl.num_bindings; ++i) {
+        const auto &binding = refl.bindings[i];
+        if (binding.kind == NVAIR_BINDING_BUFFER &&
+            binding.array_size == 1 &&
+            binding.slot < NV_ROOT_CBUF_MAX_BUFFERS &&
+            binding.arg_index == root)
+            return &binding;
+    }
+    return nullptr;
+}
+
 uint64_t AirToNirConverter::scratch_mask(uint32_t vid) {
     if (auto it = scratch_ptr_mask.find(vid); it != scratch_ptr_mask.end())
         return it->second;
@@ -2022,8 +2104,7 @@ void AirToNirConverter::analyze_disjoint_buffers() {
     bool unknown = opts && opts->num_linked_functions;
     for (uint32_t i = 0; i < refl.num_bindings; ++i) {
         const auto &binding = refl.bindings[i];
-        if (binding.kind == NVAIR_BINDING_VISIBLE_FUNCTION_TABLE ||
-            binding.kind == NVAIR_BINDING_INDIRECT_BUFFER ||
+        if (nvair_is_indirect_binding(binding.kind) ||
             (binding.kind == NVAIR_BINDING_TEXTURE &&
              (binding.access == NVAIR_ACCESS_WRITE || binding.access == NVAIR_ACCESS_READ_WRITE)))
             unknown = true;
@@ -2087,26 +2168,31 @@ void AirToNirConverter::analyze_disjoint_buffers() {
     refl.requires_disjoint_buffers = true;
 }
 
-// Only direct SSA edges carry permissions. Follow requested aggregate fields by AIR index,
-// including fields beyond the NIR variable promotion limit.
+// Follow direct SSA edges and requested aggregate fields, including those beyond the promotion limit.
 struct PointerFlow {
     using Path = std::vector<uint32_t>;
     using Leaf = std::pair<uint32_t, Path>;
     struct Node {
         PointerFact fact;
         bool generic = false;
+        bool load = false;
+        bool handle_bits = false;
         std::vector<Node *> users;
 
         bool receive(PointerFact source) {
+            // A loaded texture inherits texel access independently of the slot's address space and LLVM readonly.
+            if (load)
+                source = PointerFact {.declared_readonly = source.readonly_texture_array};
             const auto before = fact;
             fact.declared_readonly |= source.declared_readonly;
+            fact.readonly_texture_array |= source.readonly_texture_array;
             if (generic && source.space != kInvalidId) {
                 if (fact.space == kInvalidId)
                     fact.space = source.space;
                 else if (fact.space != source.space)
                     fact.space = kAddrSpaceGeneric;
             }
-            return fact.space != before.space || fact.declared_readonly != before.declared_readonly;
+            return fact != before;
         }
     };
     struct Frame {
@@ -2120,6 +2206,7 @@ struct PointerFlow {
     std::deque<Frame> frames;
     std::deque<AirToNirConverter> helpers;
     std::vector<std::pair<Frame *, std::map<Leaf, Node>::iterator>> pending;
+    bool track_texture_loads = false;
 
     Node &request(Frame &frame, uint32_t id, const Path &path) {
         auto [it, created] = frame.nodes.try_emplace({id, path});
@@ -2140,7 +2227,7 @@ struct PointerFlow {
             }
             if (inst.op != InstOp::Call || inst.operands.empty())
                 continue;
-            auto visit = [&](AirToNirConverter::InlineTarget target) {
+            auto visit = [&](AirToNirConverter::InlineTarget target, const AirInst &call) {
                 if (!target.function)
                     return;
                 for (auto *caller = &frame; caller; caller = caller->parent)
@@ -2148,18 +2235,19 @@ struct PointerFlow {
                         return;
                 auto &sub = helpers.emplace_back(
                     *target.module, ctx.ep, *target.function, target.options, ctx.nir, ctx.b.impl, ctx.refl, ctx.err);
-                ctx.bind_stage_arguments(inst, sub);
+                ctx.bind_stage_arguments(call, sub);
                 auto &child =
-                    frames.emplace_back(Frame {sub, frame.facts.calls[&inst][target.function], &frame, &inst});
+                    frames.emplace_back(Frame {sub, frame.facts.calls[&call][target.function], &frame, &call});
                 frame.calls[&inst].push_back(&child);
                 scan(child);
             };
             const auto *callee = get_value(ctx.mod, &ctx.fn, inst.operands.front());
-            if (callee && callee->kind == ValueKind::Function)
-                visit(ctx.resolve_module_call(callee->name));
-            else
+            if (callee && callee->kind == ValueKind::Function) {
+                visit(ctx.resolve_module_call(callee->name), inst);
+            } else {
                 for (const auto &c : ctx.indirect_candidates(inst))
-                    visit({c.cmod, c.cfn, c.copts});
+                    visit({c.cmod, c.cfn, c.copts}, *c.call);
+            }
         }
     }
 
@@ -2181,9 +2269,24 @@ struct PointerFlow {
             else
                 return;
         }
-        if (!is_pointer_type(ctx.mod, type))
-            return;
-        auto space = path.empty() ? ctx.get_ptr_space(id) : ctx.mod.types[type].addrspace;
+        // Use the packed AIR bit width, since storage and NIR lanes may include padding.
+        if (!is_pointer_type(ctx.mod, type)) {
+            if (type >= ctx.mod.types.size())
+                return;
+            const auto &carrier = ctx.mod.types[type];
+            const bool vector = carrier.kind == TypeKind::Vector;
+            const auto element = vector ? carrier.elem_type : type;
+            const auto lanes = vector ? carrier.num_elems : 1;
+            constexpr auto pointer_bits = sizeof(uint64_t) * CHAR_BIT;
+            if (element >= ctx.mod.types.size() ||
+                lanes > pointer_bits ||
+                lanes * ctx.mod.types[element].bit_width != pointer_bits)
+                return;
+            node.handle_bits = true;
+        }
+        const auto space = node.handle_bits ? kInvalidId
+                           : path.empty()   ? ctx.get_ptr_space(id)
+                                            : ctx.mod.types[type].addrspace;
         node.generic = space == kAddrSpaceGeneric;
         node.fact.declared_readonly = space == kAddrSpaceConstant ||
                                       v->is_constant_global ||
@@ -2198,7 +2301,7 @@ struct PointerFlow {
             const auto index = v->arg_index + 1u;
             node.fact.declared_readonly |= frame.parent->ctx.readonly_call_argument(*frame.site, index) ||
                                            ctx.mod.get_param_attr(ctx.fn.param_attr_id, index).is_readonly;
-            if (index < frame.site->operands.size())
+            if (index < frame.site->operands.size() && frame.site->operands[index] != kInvalidId)
                 link(*frame.parent, frame.site->operands[index], path);
         } else if (v->kind == ValueKind::ConstAggregate && !path.empty() && path.front() < v->elements.size()) {
             link(frame, v->elements[path.front()], Path(path.begin() + 1, path.end()));
@@ -2221,6 +2324,13 @@ struct PointerFlow {
                     for (const auto &ret : child->ctx.fn.insts)
                         if (ret.op == InstOp::Ret && !ret.operands.empty())
                             link(*child, ret.operands.front(), path);
+            } else if (!args.empty() &&
+                       ((track_texture_loads && inst.op == InstOp::Load) ||
+                        (inst.op == InstOp::Cast && (static_cast<CastKind>(inst.subop) == CastKind::IntToPtr ||
+                                                     static_cast<CastKind>(inst.subop) == CastKind::PtrToInt)))) {
+                node.fact.space = space;
+                node.load = inst.op == InstOp::Load;
+                link(frame, args.front(), {});
             } else if (inst.op == InstOp::ExtractVal) {
                 auto field = inst.indices;
                 field.insert(field.end(), path.begin(), path.end());
@@ -2244,7 +2354,13 @@ struct PointerFlow {
     }
 
     void solve(AirToNirConverter &ctx) {
-        scan(frames.emplace_back(Frame {ctx, ctx.pointer_facts}));
+        auto &entry = frames.emplace_back(Frame {ctx, ctx.pointer_facts});
+        for (const auto &[id, fact] : ctx.pointer_facts.values) {
+            request(entry, id, {}).fact = fact;
+            track_texture_loads |= fact.readonly_texture_array;
+        }
+        ctx.pointer_facts.values.clear();
+        scan(entry);
         std::vector<Node *> work;
         while (!pending.empty()) {
             auto [frame, it] = pending.back();
@@ -2272,7 +2388,7 @@ struct PointerFlow {
         propagate();
         for (auto &frame : frames)
             for (auto &[leaf, node] : frame.nodes)
-                if (leaf.second.empty() && (node.generic || node.fact.declared_readonly))
+                if (leaf.second.empty() && !node.handle_bits && (node.generic || node.fact.declared_readonly))
                     frame.facts.values.emplace(leaf.first, node.fact);
     }
 };

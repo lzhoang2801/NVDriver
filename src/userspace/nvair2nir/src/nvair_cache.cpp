@@ -6,6 +6,7 @@
 //
 
 #include "nvair_internal.hpp"
+#include "nvair2nir/binding_types.hpp"
 #include "../../nv_device_profile.h"
 #include "compiler/shader_enums.h"
 
@@ -26,7 +27,8 @@
 namespace nvair {
 
 static constexpr uint32_t kCacheMagic = 0x4E565343u;
-static constexpr uint32_t kCacheFormatVersion = 48u;
+static constexpr uint32_t kCacheFormatVersion = 51u;
+static constexpr uint8_t kEarlyFragmentTests = 1u << 1;
 static constexpr uint32_t kDiskCacheVersion = NVAIR_CODEGEN_REVISION;
 
 using Sha256Ctx = CC_SHA256_CTX;
@@ -90,6 +92,8 @@ struct DiskHeader {
     uint32_t asm_size;
     NVAirReflection reflection;
 };
+
+static_assert(NVAIR_MAX_VARYINGS == MAX_VARYING);
 
 static bool valid_stage_io(NVAirStage stage, const NVAirStageIO &io) {
     const auto slot = io.semantic_slot;
@@ -179,12 +183,17 @@ static bool valid_cache_header(const DiskHeader &hdr, bool disk, size_t bytes, c
         case NVAIR_BINDING_BUFFER:
         case NVAIR_BINDING_INDIRECT_BUFFER:
         case NVAIR_BINDING_VISIBLE_FUNCTION_TABLE:
+        case NVAIR_BINDING_INTERSECTION_FUNCTION_TABLE:
+        case NVAIR_BINDING_PRIMITIVE_ACCELERATION_STRUCTURE:
+        case NVAIR_BINDING_INSTANCE_ACCELERATION_STRUCTURE:
             limit = NV_ROOT_CBUF_MAX_BUFFERS;
             break;
         case NVAIR_BINDING_THREADGROUP:
             limit = NV_ROOT_CBUF_MAX_TG_BUFFERS;
             break;
         case NVAIR_BINDING_TEXTURE:
+            if (!validFlag(b.texture.is_depth))
+                return false;
             limit = NV_ROOT_CBUF_MAX_TEXTURES;
             break;
         case NVAIR_BINDING_SAMPLER:
@@ -197,7 +206,8 @@ static bool valid_cache_header(const DiskHeader &hdr, bool disk, size_t bytes, c
             return false;
         }
         if (b.slot >= limit ||
-            !b.array_size ||
+            !validFlag(b.unused) ||
+            !valid_binding_type(b) ||
             b.array_size > limit - b.slot ||
             b.access < NVAIR_ACCESS_READ ||
             b.access > NVAIR_ACCESS_SAMPLE ||
@@ -207,6 +217,9 @@ static bool valid_cache_header(const DiskHeader &hdr, bool disk, size_t bytes, c
             directSlots |= 1u << b.slot;
     }
     const uint32_t masks = r.disjoint_ro_buffer_mask | r.writable_buffer_mask;
+    if (!validFlag(r.stencil_reference.enabled) ||
+        (r.stencil_reference.enabled && (r.stage != NVAIR_STAGE_FRAGMENT || (hdr.flags & kEarlyFragmentTests))))
+        return false;
     if (!validFlag(r.has_untracked_global_writes) ||
         !validFlag(r.requires_disjoint_buffers) ||
         (masks & ~directSlots) ||
@@ -215,9 +228,13 @@ static bool valid_cache_header(const DiskHeader &hdr, bool disk, size_t bytes, c
         (r.requires_disjoint_buffers && (!r.disjoint_ro_buffer_mask || !r.writable_buffer_mask)) ||
         (!compute && (masks || r.has_untracked_global_writes)))
         return false;
+    uint32_t inputs = 0, outputs = 0;
     for (uint32_t i = 0; i < r.num_stage_ios; ++i) {
         const auto &io = r.stage_ios[i];
-        if (!valid_stage_io(r.stage, io) ||
+        if (!validFlag(io.is_output) ||
+            !validFlag(io.is_per_primitive) ||
+            (io.is_output ? ++outputs > NVAIR_MAX_STAGE_OUTPUTS : ++inputs > NVAIR_MAX_VARYINGS) ||
+            !valid_stage_io(r.stage, io) ||
             !io.components ||
             io.components > 4 ||
             io.interp > NVAIR_INTERP_FLAT ||
@@ -251,7 +268,7 @@ static void pack_disk_header(const uint8_t key[32], const CacheRecord &rec, Disk
     hdr.smem_scratch_per_thread = rec.smem_scratch_per_thread;
     std::memcpy(hdr.local_size, rec.local_size, sizeof(hdr.local_size));
     hdr.flags = static_cast<uint8_t>((rec.writes_depth ? 1u : 0u) |
-                                     (rec.early_fragment_tests ? 2u : 0u) |
+                                     (rec.early_fragment_tests ? kEarlyFragmentTests : 0u) |
                                      (rec.writes_layer ? 4u : 0u) |
                                      (rec.writes_point_size ? 8u : 0u) |
                                      (rec.uses_sample_shading ? 16u : 0u) |
@@ -287,7 +304,7 @@ static void unpack_disk_header(const DiskHeader &hdr, CacheRecord &out_rec) {
     out_rec.smem_scratch_per_thread = hdr.smem_scratch_per_thread;
     std::memcpy(out_rec.local_size, hdr.local_size, sizeof(out_rec.local_size));
     out_rec.writes_depth = (hdr.flags & 1u) != 0u;
-    out_rec.early_fragment_tests = (hdr.flags & 2u) != 0u;
+    out_rec.early_fragment_tests = (hdr.flags & kEarlyFragmentTests) != 0u;
     out_rec.writes_layer = (hdr.flags & 4u) != 0u;
     out_rec.writes_point_size = (hdr.flags & 8u) != 0u;
     out_rec.uses_sample_shading = (hdr.flags & 16u) != 0u;
@@ -499,6 +516,10 @@ void compute_compile_cache_key(uint8_t sm,
                               (opts->nonuniform_dispatch ? 64u : 0u) |
                               (opts->opencl_mode ? 128u : 0u);
         sha256_update(ctx, &flags, sizeof(flags));
+        sha256_update(ctx, &opts->fragment_interlock, sizeof(opts->fragment_interlock));
+        sha256_update(ctx, &opts->raytracing_runtime_size, sizeof(opts->raytracing_runtime_size));
+        if (opts->raytracing_runtime_size)
+            sha256_update(ctx, opts->raytracing_runtime, opts->raytracing_runtime_size);
         sha256_update(ctx, &opts->assume_disjoint_ro_buffer_mask, sizeof(opts->assume_disjoint_ro_buffer_mask));
         auto hash_fconsts = [&](const NVAirFunctionConstant *fcs, uint32_t count) {
             if (!fcs || count == 0u) {
@@ -751,7 +772,7 @@ uint64_t nvair::hash_visible_function(
                     (static_cast<uint32_t>(digest[1]) << 8) |
                     (static_cast<uint32_t>(digest[2]) << 16) |
                     (static_cast<uint32_t>(digest[3]) << 24);
-    // Bit 0 is forced on so valid function IDs are always non-zero and fit 32-bit addrspace(0) fn pointers.
+    // The intersection table reserves zero for empty slots and one for opaque triangles.
     id32 |= 1u;
-    return static_cast<uint64_t>(id32);
+    return id32 == 1u ? 2u : id32;
 }

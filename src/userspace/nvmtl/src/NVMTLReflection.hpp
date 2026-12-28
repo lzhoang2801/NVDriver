@@ -27,11 +27,14 @@
                              usageFlags:(uint64_t)usageFlags;
 @end
 
-NSArray<MTLArgument *> *buildArgumentsFromAirReflection(const NVAirReflection *refl) NS_RETURNS_RETAINED;
+NSArray<MTLArgument *> *buildArgumentsFromAirReflection(NVMTLDevice *device,
+                                                        const NVAirReflection *refl) NS_RETURNS_RETAINED;
 #pragma clang diagnostic pop
 
-MTLComputePipelineReflection *computeReflectionFromAir(const NVAirShaderResult &result) NS_RETURNS_RETAINED;
-MTLComputePipelineReflection *openCLReflection(id<MTLFunction> function,
+MTLComputePipelineReflection *computeReflectionFromAir(NVMTLDevice *device,
+                                                       const NVAirShaderResult &result) NS_RETURNS_RETAINED;
+MTLComputePipelineReflection *openCLReflection(NVMTLDevice *device,
+                                               id<MTLFunction> function,
                                                const NVAirShaderResult &result) NS_RETURNS_RETAINED;
 NSData *extractNSDataFromBitcodeObj(id obj);
 NSData *extractLibraryContainerData(id<MTLLibrary> library);

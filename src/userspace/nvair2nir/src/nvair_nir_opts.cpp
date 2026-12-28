@@ -23,7 +23,23 @@
 
 namespace nvair {
 
+bool nvair_can_bound_shared(nir_shader *shader) {
+    if (!shader->info.shared_size)
+        return false;
+    // Sign extension can raise the unsigned value above the bound NIR carries through an arithmetic shift.
+    nir_foreach_function_impl(impl, shader) {
+        nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+                if (instr->type == nir_instr_type_alu && nir_instr_as_alu(instr)->op == nir_op_ishr)
+                    return false;
+            }
+        }
+    }
+    return true;
+}
+
 void nvair_guard_shared(nir_shader *shader) {
+    const bool useBounds = nvair_can_bound_shared(shader);
     auto *impl = nir_shader_get_entrypoint(shader);
     struct Check {
         nir_intrinsic_instr *op;
@@ -59,6 +75,7 @@ void nvair_guard_shared(nir_shader *shader) {
                     pending.push_back({op, 0, 0});
             } else if (first ||
                        last < 0 ||
+                       !useBounds ||
                        nir_unsigned_upper_bound(shader, &ranges, nir_get_scalar(addr.ssa, 0)) > last) {
                 pending.push_back(
                     {op, static_cast<uint32_t>(first), static_cast<uint32_t>(std::max<int64_t>(0, last - first + 1))});

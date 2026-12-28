@@ -8,7 +8,7 @@
 #ifndef NVAIR2NIR_NVAIR2NIR_H
 #define NVAIR2NIR_NVAIR2NIR_H
 
-#define NVAIR_CODEGEN_REVISION 113u
+#define NVAIR_CODEGEN_REVISION 132u
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -25,6 +25,7 @@ extern "C" {
 #define NV_TEXTURE_CUBE_FACES 6u
 #define NV_TEXTURE_CUBE_FACE_TIC_OFFSET 1u
 #define NV_TEXTURE_HANDLE_TIC_BITS 20u
+#define NV_TEXTURE_HANDLE_MAX_LOD_MASK 15u
 #define NV_TEXTURE_HANDLE_TIC_MASK ((1u << NV_TEXTURE_HANDLE_TIC_BITS) - 1u)
 
 #define NV_ROOT_CBUF_INDEX 0u
@@ -55,11 +56,19 @@ extern "C" {
 #define NV_ROOT_CBUF_SAMPLE_COUNT_OFFSET 0x4B0u
 #define NV_ROOT_CBUF_INLINE_SAMPLERS_OFFSET 0x4C0u
 #define NV_ROOT_CBUF_MAX_INLINE_SAMPLERS 16u
-#define NV_ROOT_CBUF_TOTAL_SIZE 0x500u
+#define NV_ROOT_CBUF_ATTRIBUTE_STRIDES_OFFSET 0x500u
+#define NV_ROOT_CBUF_TOTAL_SIZE 0x580u
+#define NVAIR_ATTRIBUTE_STRIDE_DYNAMIC UINT32_MAX
 #define NV_MAX_HW_CBUFS 7u
 #define NV_HW_CBUF_MAX_BYTES 65536u
 
-#define NVAIR_MAX_BINDINGS 64u
+// One binding per root slot plus the object payload.
+#define NVAIR_MAX_BINDINGS                                                                                             \
+    (NV_ROOT_CBUF_MAX_BUFFERS +                                                                                        \
+     NV_ROOT_CBUF_MAX_TEXTURES +                                                                                       \
+     NV_ROOT_CBUF_MAX_SAMPLERS +                                                                                       \
+     NV_ROOT_CBUF_MAX_TG_BUFFERS +                                                                                     \
+     1u)
 #define NVAIR_WARP_SIZE 32u
 #define NVAIR_BLIT_WORKGROUP_THREADS 256u
 #define NVAIR_MAX_WORKGROUP_THREADS 1024u
@@ -73,10 +82,23 @@ extern "C" {
 #define NVAIR_CL_DISPATCH_SLOT 0u
 #define NVAIR_CL_IMAGES_SLOT 2u
 #define NVAIR_CL_USER_BUFFER_BASE 3u
-#define NVAIR_MAX_STAGE_IOS 32u
+// Inputs and outputs have separate locations. Position, point size, layer, viewport and two clip slots are extra.
+#define NVAIR_MAX_VARYINGS 32u
+#define NVAIR_MAX_STAGE_OUTPUTS (NVAIR_MAX_VARYINGS + 6u)
+#define NVAIR_MAX_STAGE_IOS (NVAIR_MAX_VARYINGS + NVAIR_MAX_STAGE_OUTPUTS)
 #define NVAIR_MAX_QMD_SIZE 384u
 
+typedef struct NVAirIcbHeader {
+    uint32_t magic;
+    uint32_t command_types;
+    uint32_t max_count;
+    uint32_t slot_bytes;
+} NVAirIcbHeader;
+
+#define NV_ICB_HEADER_MAGIC 0x4E564943u
 #define NV_ICB_HEADER_BYTES 0x100u
+#define NV_ICB_ALLOW_PATCH (1u << 2)
+#define NV_ICB_ALLOW_PATCH_INDEXED (1u << 3)
 #define NV_ICB_SLOT_BYTES 0x400u
 #define NV_ICB_SLOT_SHIFT 10u
 
@@ -91,6 +113,7 @@ extern "C" {
 #define NV_ICB_FLAG_BARRIER (1u << 0)
 #define NV_ICB_FLAG_HAS_PIPELINE (1u << 1)
 #define NV_ICB_FLAG_HAS_STAGE_IN (1u << 2)
+#define NV_ICB_FLAG_HAS_PATCH_SCALE (1u << 3)
 
 #define NV_ICB_OFF_CMD_TYPE 0x000u
 #define NV_ICB_OFF_FLAGS 0x004u
@@ -114,6 +137,7 @@ extern "C" {
 #define NV_ICB_OFF_TG_MEM_MASK 0x058u
 #define NV_ICB_OFF_BUFS_A 0x060u
 #define NV_ICB_OFF_BUFS_B 0x160u
+#define NV_ICB_OFF_KERNEL_SIZES NV_ICB_OFF_BUFS_B
 #define NV_ICB_OFF_TG_MEM_LENS 0x260u
 // Render slots use the compute threadgroup length table for vertex byte counts.
 #define NV_ICB_OFF_VTX_SIZES NV_ICB_OFF_TG_MEM_LENS
@@ -134,7 +158,8 @@ typedef struct NVAirIcbComputeTemplate {
 #define NV_ICB_COMPUTE_PUSH_DWORDS 8u
 
 #define NV_ICB_RENDER_TMPL_BYTES 2048u
-#define NV_ICB_RENDER_TMPL_MAX_DWORDS 432u
+#define NV_ICB_TEMPLATE_SLAB_BYTES (256u * 1024u)
+#define NV_ICB_RENDER_TMPL_MAX_DWORDS 430u
 #define NV_ICB_RENDER_PUSH_INHERIT_DW 288u
 #define NV_ICB_RENDER_PUSH_SWITCH_DW 720u
 
@@ -149,13 +174,15 @@ typedef struct NVAirRenderTargetFormats {
 enum {
     NV_ICB_COMPUTE_INHERIT_PIPELINE = 1u << 0,
     NV_ICB_COMPUTE_INHERIT_BUFFERS = 1u << 1,
-    NV_ICB_COMPUTE_SERIAL = 1u << 2
+    NV_ICB_COMPUTE_SERIAL = 1u << 2,
+    NV_ICB_COMPUTE_DYNAMIC_STRIDE = 1u << 3
 };
 
 enum {
     NV_ICB_RENDER_INHERIT_PIPELINE = 1u << 0,
     NV_ICB_RENDER_INHERIT_BUFFERS = 1u << 1,
-    NV_ICB_RENDER_RESTART_OVERRIDE = 1u << 2
+    NV_ICB_RENDER_RESTART_OVERRIDE = 1u << 2,
+    NV_ICB_RENDER_DYNAMIC_STRIDE = 1u << 3
 };
 
 typedef struct NVAirIcbRenderTemplate {
@@ -183,6 +210,8 @@ typedef struct NVAirIcbRenderTemplate {
     uint32_t words[NV_ICB_RENDER_TMPL_MAX_DWORDS];
     NVAirRenderTargetFormats formats;
     uint32_t patch_enabled;
+    // Published together after initialization. Low 32 bits are the required shader slab count, high 32 the warp bytes.
+    uint64_t publication;
 } NVAirIcbRenderTemplate;
 
 #define NV_ICB_RENDER_TMPL_DW_COUNT_OFF offsetof(NVAirIcbRenderTemplate, count)
@@ -216,7 +245,9 @@ typedef struct NVAirIcbRenderPrepParams {
     uint64_t icb_va;
     uint64_t indirect_range_va;
     uint64_t default_pipe_va;
+    // Sorted render slab bases, or the single required template address for inherited pipelines.
     uint64_t admitted_templates_va;
+    uint64_t admission_error_va;
     uint64_t default_vs_cbuf_va;
     uint64_t default_fs_cbuf_va;
     uint64_t out_push_va;
@@ -229,9 +260,13 @@ typedef struct NVAirIcbRenderPrepParams {
     uint32_t flags;
     uint32_t slot_push_dwords;
     uint32_t admitted_template_count;
+    uint32_t shader_slab_count;
+    uint32_t scratch_bytes_per_warp;
     uint32_t hw_nop;
     uint32_t hw_wfi;
     uint32_t hw_inv_cache;
+    uint32_t hw_stencil_front;
+    uint32_t hw_stencil_back;
     uint32_t hw_cb_sel_hdr;
     uint32_t hw_cb_size;
     float factor_scale;
@@ -288,7 +323,18 @@ typedef enum NVAirBindingKind {
     NVAIR_BINDING_INDIRECT_BUFFER = 4,
     NVAIR_BINDING_VISIBLE_FUNCTION_TABLE,
     NVAIR_BINDING_OBJECT_PAYLOAD,
+    NVAIR_BINDING_INTERSECTION_FUNCTION_TABLE,
+    NVAIR_BINDING_PRIMITIVE_ACCELERATION_STRUCTURE,
+    NVAIR_BINDING_INSTANCE_ACCELERATION_STRUCTURE,
 } NVAirBindingKind;
+
+static inline bool nvair_is_indirect_binding(NVAirBindingKind kind) {
+    return kind == NVAIR_BINDING_INDIRECT_BUFFER ||
+           kind == NVAIR_BINDING_VISIBLE_FUNCTION_TABLE ||
+           kind == NVAIR_BINDING_INTERSECTION_FUNCTION_TABLE ||
+           kind == NVAIR_BINDING_PRIMITIVE_ACCELERATION_STRUCTURE ||
+           kind == NVAIR_BINDING_INSTANCE_ACCELERATION_STRUCTURE;
+}
 
 typedef enum NVAirAccess {
     NVAIR_ACCESS_READ = 1,
@@ -446,6 +492,9 @@ typedef struct NVAirCompileOptions {
     uint16_t gl_point_size_slot; // One-based vec4 index in the default vertex uniforms.
     const char *cache_dir;
     uint32_t assume_disjoint_ro_buffer_mask;
+    bool fragment_interlock;
+    const void *raytracing_runtime;
+    size_t raytracing_runtime_size;
 } NVAirCompileOptions;
 
 typedef struct NVAirBinding {
@@ -456,16 +505,15 @@ typedef struct NVAirBinding {
     uint32_t address_space;
     uint32_t elem_size;
     uint32_t arg_index;
-    bool is_depth_texture;
-    uint8_t tex_data_type;
+    bool unused;
+    uint8_t data_type;
     char name[64];
-    // Payloads may be aligned beyond one byte's range. Keep the serialized binding layout unchanged.
     union {
+        uint16_t alignment;
         struct {
-            uint8_t alignment;
-            uint8_t texture_dimension;
-        };
-        uint16_t payload_alignment;
+            uint8_t shape;
+            bool is_depth;
+        } texture;
     };
 } NVAirBinding;
 
@@ -514,6 +562,12 @@ typedef struct NVAirObjectStorage {
     uint32_t arg_index[NV_ROOT_CBUF_MAX_TG_BUFFERS];
 } NVAirObjectStorage;
 
+typedef struct NVAirStencilReference {
+    bool enabled;
+    uint8_t front;
+    uint8_t back;
+} NVAirStencilReference;
+
 typedef struct NVAirReflection {
     NVAirStage stage;
     uint8_t patch_points;
@@ -544,6 +598,7 @@ typedef struct NVAirReflection {
     uint32_t stage_input_buffer_mask;
     bool has_untracked_global_writes;
     bool requires_disjoint_buffers;
+    NVAirStencilReference stencil_reference;
     NVAirMeshEntry entry;
     NVAirObjectStorage object_storage;
 } NVAirReflection;
@@ -720,6 +775,7 @@ typedef struct NVAirCompiler NVAirCompiler;
 NVAIR_API NVAirCompiler *nvair_compiler_create(uint8_t sm);
 NVAIR_API NVAirCompiler *nvair_compiler_create_for_device(const NVAirDeviceDesc *desc);
 NVAIR_API void nvair_compiler_destroy(NVAirCompiler *compiler);
+NVAIR_API bool nvair_supports_raytracing_runtime(const void *data, size_t size);
 
 NVAIR_API NVAirStatus nvair_metallib_list(
     const void *data, size_t size, NVAirMetallibEntry *out_entries, uint32_t max_entries, uint32_t *out_total_count);
@@ -754,6 +810,7 @@ typedef enum NVAirBuiltinShader {
     NVAIR_BUILTIN_PATCH_VS,
     NVAIR_BUILTIN_TRIANGLE_TCS,
     NVAIR_BUILTIN_QUAD_TCS,
+    NVAIR_BUILTIN_MSAA_STENCIL_RESOLVE_FS,
     NVAIR_BUILTIN_COUNT,
 } NVAirBuiltinShader;
 
@@ -784,6 +841,8 @@ typedef enum NVAirArgSlotKind {
     NVAIR_ARG_SLOT_COMPUTE_PIPELINE = 7,
     NVAIR_ARG_SLOT_VISIBLE_FUNC_TABLE = 8,
     NVAIR_ARG_SLOT_INTERSECTION_FUNC_TABLE = 9,
+    NVAIR_ARG_SLOT_PRIMITIVE_ACCELERATION_STRUCTURE = 10,
+    NVAIR_ARG_SLOT_INSTANCE_ACCELERATION_STRUCTURE = 11,
 } NVAirArgSlotKind;
 
 typedef struct NVAirArgBufferSlot {

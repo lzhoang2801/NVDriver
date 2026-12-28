@@ -9,6 +9,7 @@
 #define NVAIR2NIR_AIR_NIR_BRIDGE_HPP
 
 #include "nvair_internal.hpp"
+#include <memory>
 
 #include "compiler/nir/nir.h"
 #include "nouveau/compiler/nak.h"
@@ -31,12 +32,24 @@ struct ResultHolder {
     std::string nir_str;
 };
 
+struct IntersectionCallback {
+    static constexpr size_t table_argument = 4;
+    AirEntryPoint entry;
+    std::unordered_map<const AirInst *, AirInst> calls;
+};
+
 struct LinkedAirUnit {
+    std::unique_ptr<IntersectionCallback> callback;
     uint32_t function_index = kInvalidId;
     uint64_t function_id = 0;
     AirModule mod;
     NVAirCompileOptions opts {};
 };
+
+NVAirStatus link_raytracing_runtime(const NVAirCompileOptions &opts,
+                                    const AirModule &mod,
+                                    std::vector<LinkedAirUnit> &units,
+                                    std::string &err);
 
 struct ScratchRegionInfo {
     uint32_t start = 0;
@@ -107,6 +120,7 @@ inline bool is_shared_access(nir_intrinsic_op op) {
            op == nir_intrinsic_shared_atomic_swap;
 }
 
+bool nvair_can_bound_shared(nir_shader *shader);
 void nvair_guard_shared(nir_shader *shader);
 void nvair_opt_predicate_zero_loads(nir_shader *shader, const NVAirReflection &refl, const FixedCbufReads &reads);
 void nvair_opt_conditional_accumulations(nir_shader *shader);

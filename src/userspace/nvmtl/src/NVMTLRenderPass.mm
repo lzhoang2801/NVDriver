@@ -184,6 +184,7 @@ std::unique_ptr<NVMTLRenderPass> NVMTLRenderPass::prepare(NVMTLCommandBuffer *cm
         src.bindDepthStencil(rp, true);
         ds.stencil_load_action = toHwLoadAction(satt.loadAction);
         ds.clear_stencil = static_cast<uint8_t>(satt.clearStencil);
+        pass->stencilFilter = satt.stencilResolveFilter;
     }
 
     if (descriptor.renderTargetWidth)
@@ -430,7 +431,9 @@ void NVMTLRenderPass::ResolveChanges::apply(NVMTLRenderPass &pass) const {
     update(pass.stencil, stencil);
 }
 
-bool NVMTLRenderPass::planStores(const NVMTLDeviceInfo *dev, NVMTLRenderPassDesc &resolves) const {
+bool NVMTLRenderPass::planStores(const NVMTLDeviceInfo *dev,
+                                 NVMTLRenderPassDesc &resolves,
+                                 NVMTLDepthStencilAttachmentHW &stencilDst) const {
     resolves.render_width = hw.render_width;
     resolves.render_height = hw.render_height;
     resolves.layer_count = hw.layer_count;
@@ -455,8 +458,6 @@ bool NVMTLRenderPass::planStores(const NVMTLDeviceInfo *dev, NVMTLRenderPassDesc
         // A nil setter cancels a pending resolve. An omitted required destination is an error.
         if (target.removed)
             return true;
-        if (&slot == &stencil)
-            return false;
         NVMTLSubresource dst {};
         const auto *layout = slot.texture.hwLayout;
         NVMTLFormatInfo fmt {};
@@ -469,7 +470,24 @@ bool NVMTLRenderPass::planStores(const NVMTLDeviceInfo *dev, NVMTLRenderPassDesc
             !nvmtl_format_lookup_for_device(dev, dst.texture.pixelFormat, &fmt)) {
             return false;
         }
-        if (isDepth) {
+        if (&slot == &stencil) {
+            if (!fmt.is_stencil ||
+                !fmt.zs_format ||
+                stencilFilter > MTLMultisampleStencilResolveFilterDepthResolvedSample ||
+                (stencilFilter == MTLMultisampleStencilResolveFilterDepthResolvedSample &&
+                 (!depth.texture || depthFilter > MTLMultisampleDepthResolveFilterMax)))
+                return false;
+            // Stencil and depth resolve in independent passes and may target different images.
+            NVMTLRenderPassDesc rp {};
+            rp.layer_count = hw.layer_count;
+            rp.sample_count = 1u;
+            rp.render_width = hw.render_width;
+            rp.render_height = hw.render_height;
+            dst.bindDepthStencil(rp, true);
+            if (!nvmtl_render_pass_is_valid(dev, &rp))
+                return false;
+            stencilDst = rp.depth_stencil;
+        } else if (isDepth) {
             if (!fmt.is_depth || !fmt.zs_format || depthFilter > MTLMultisampleDepthResolveFilterMax)
                 return false;
             dst.bindDepthStencil(resolves, false);
@@ -486,6 +504,8 @@ bool NVMTLRenderPass::planStores(const NVMTLDeviceInfo *dev, NVMTLRenderPassDesc
             return false;
     }
     return plan(depth, hw.depth_stencil.mip_level, 0u) &&
-           plan(stencil, 0u, 0u) &&
+           plan(stencil,
+                hw.depth_stencil.has_depth ? hw.depth_stencil.stencil_mip_level : hw.depth_stencil.mip_level,
+                0u) &&
            (!(resolves.color_count || resolves.depth_stencil.has_depth) || nvmtl_render_pass_is_valid(dev, &resolves));
 }

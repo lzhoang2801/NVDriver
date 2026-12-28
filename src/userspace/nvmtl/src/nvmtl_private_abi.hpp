@@ -363,12 +363,15 @@ static inline const NVMTLDynamicABI *nvmtl_get_abi(void) {
 }
 
 @interface MTLIOAccelDevice : NSObject
+@property(readonly) BOOL requiresRaytracingEmulation;
+@property(readonly) BOOL supportsRaytracing;
 - (nullable instancetype)initWithAcceleratorPort:(io_service_t)acceleratorPort;
 - (IOAccelDeviceRef)deviceRef;
 - (IOAccelSharedRef)sharedRef;
 - (uint64_t)registryID;
 - (NSString *)name;
 - (void)initLimits;
+- (NSUInteger)minConstantBufferAlignmentBytes;
 - (nullable id<MTLArgumentEncoder>)newArgumentEncoderWithArguments:(NSArray<MTLArgumentDescriptor *> *)arguments;
 - (NSUInteger)maxBufferLength;
 - (NSUInteger)currentAllocatedSize;
@@ -440,6 +443,9 @@ static inline NVMTLSegmentProvider nvmtl_segment_provider(bool begin, bool end, 
 - (void)setSegmentListLockedPeerIndex:(unsigned int)index;
 - (void)_encodePurgedResources;
 - (void)kernelCommandCollectTimeStamp;
+- (nullable id<MTLAccelerationStructureCommandEncoder>)accelerationStructureCommandEncoder;
+- (nullable id<MTLAccelerationStructureCommandEncoder>)accelerationStructureCommandEncoderWithDescriptor:
+    (MTLAccelerationStructurePassDescriptor *)descriptor;
 - (nullable id<MTLBlitCommandEncoder>)progressTrackingBlitCommandEncoder;
 - (nullable id<MTLComputeCommandEncoder>)progressTrackingComputeCommandEncoder;
 - (nullable id<MTLRenderCommandEncoder>)progressTrackingRenderCommandEncoder;
@@ -705,6 +711,8 @@ typedef struct {
 } NVMTLIndirectArgumentBufferCapabilities;
 
 @interface _MTLIndirectArgumentBufferLayout : NSObject
+@property(readonly) id<MTLDevice> device;
+- (void)setStructType:(nullable MTLStructType *)structType withDevice:(nullable id<MTLDevice>)device;
 @property(readonly) BOOL bufferLayoutMatchesFrontEndLayout;
 @property(readonly) NSUInteger encodedLength;
 @property(readonly) NSUInteger alignment;
@@ -712,7 +720,6 @@ typedef struct {
 @property(readonly) uint32_t hashOffset;
 @property(readonly) uint32_t hashMask;
 @property(readonly) uint32_t hashSignature;
-- (void)setStructType:(nullable MTLStructType *)structType withDevice:(nullable id<MTLDevice>)device;
 - (nullable id)bufferLayoutForResourceAtIndex:(NSUInteger)index;
 - (NSUInteger)constantOffsetAtIndex:(NSUInteger)index;
 @end
@@ -753,6 +760,15 @@ typedef struct {
 @property(readonly) uint64_t gpuAddress;
 @property(readonly) uint64_t gpuHandle;
 @property(readonly) MTLResourceID gpuResourceID;
+@end
+
+@interface MTLIOAccelIntersectionFunctionTable : MTLIOAccelResource
+- (nullable instancetype)initWithVisibleFunctionTable:(MTLIOAccelVisibleFunctionTable *)table;
+@property(readonly) MTLIOAccelVisibleFunctionTable *visibleFunctionTable;
+@end
+
+@interface MTLIOAccelAccelerationStructure : MTLIOAccelResource
+@property(readonly) MTLIOAccelBuffer *buffer;
 @end
 
 @interface _MTLDynamicLibrary : NSObject

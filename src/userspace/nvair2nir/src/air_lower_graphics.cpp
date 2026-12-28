@@ -6,6 +6,7 @@
 //
 
 #include "air_to_nir_internal.hpp"
+#include "nvair2nir/binding_types.hpp"
 
 #include "compiler/nir/nir_format_convert.h"
 #include "util/format/u_format.h"
@@ -14,11 +15,6 @@
 #include <string_view>
 
 namespace nvair {
-
-struct AirTexBindingTypeInfo {
-    bool is_depth = false;
-    uint8_t data_type = 0u;
-};
 
 static bool is_ident_char(char c) { return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '_'; }
 
@@ -35,56 +31,6 @@ static bool has_ident_token(const std::string &s, const char *tok) {
         pos += 1;
     }
     return false;
-}
-
-static AirTexBindingTypeInfo parse_air_tex_binding_type(const AirModule &mod, uint32_t ty_id, const AirArgDesc *ad) {
-    AirTexBindingTypeInfo info {};
-    const std::string &tn = ad ? ad->type_name : std::string {};
-
-    if (!tn.empty()) {
-        const size_t lt = tn.find('<');
-        const std::string outer = (lt != std::string::npos) ? tn.substr(0, lt) : tn;
-        if (outer.find("depth2d") != std::string::npos ||
-            outer.find("depthcube") != std::string::npos ||
-            has_ident_token(outer, "depth")) {
-            info.is_depth = true;
-        }
-        std::string elem_tok = tn;
-        if (lt != std::string::npos) {
-            const size_t gt = tn.find('>', lt + 1);
-            const size_t comma = tn.find(',', lt + 1);
-            const size_t end = std::min(gt, comma);
-            elem_tok = tn.substr(lt + 1, end != std::string::npos ? end - (lt + 1) : std::string::npos);
-        }
-        if (has_ident_token(elem_tok, "uint") ||
-            has_ident_token(elem_tok, "ushort") ||
-            has_ident_token(elem_tok, "uchar") ||
-            has_ident_token(elem_tok, "u32") ||
-            has_ident_token(elem_tok, "u16") ||
-            has_ident_token(elem_tok, "u8")) {
-            info.data_type = 2u;
-        } else if (has_ident_token(elem_tok, "int") ||
-                   has_ident_token(elem_tok, "short") ||
-                   has_ident_token(elem_tok, "char") ||
-                   has_ident_token(elem_tok, "i32") ||
-                   has_ident_token(elem_tok, "i16") ||
-                   has_ident_token(elem_tok, "i8")) {
-            info.data_type = 1u;
-        }
-    }
-
-    if (!info.is_depth && ty_id < mod.types.size()) {
-        const AirType &pt = mod.types[ty_id];
-        if (pt.kind == TypeKind::Pointer && pt.elem_type < mod.types.size()) {
-            const std::string &sn = mod.types[pt.elem_type].name;
-            if (sn.find("depth2d") != std::string::npos ||
-                sn.find("depthcube") != std::string::npos ||
-                sn.find("_depth_") != std::string::npos) {
-                info.is_depth = true;
-            }
-        }
-    }
-    return info;
 }
 
 struct StageIOType {
@@ -375,7 +321,11 @@ nir_def *AirToNirConverter::fetch_attribute(const AirArgDesc &field, uint32_t ty
     } else {
         index = nir_udiv_imm(&b, point ? point : nir_channel(&b, patch_ids, 0), attr.step_rate);
     }
-    nir_def *offset = nir_umul_2x32_64(&b, index, nir_imm_int(&b, attr.stride));
+    const unsigned stride_off = NV_ROOT_CBUF_ATTRIBUTE_STRIDES_OFFSET + attr.buffer * sizeof(uint32_t);
+    nir_def *stride = attr.stride == NVAIR_ATTRIBUTE_STRIDE_DYNAMIC
+                          ? emit_ldc(&b, 1, 32, NV_ROOT_CBUF_INDEX, nir_imm_int(&b, stride_off), alignof(uint32_t))
+                          : nir_imm_int(&b, attr.stride);
+    nir_def *offset = nir_umul_2x32_64(&b, index, stride);
     nir_def *base = emit_ldc(&b,
                              1,
                              64,
@@ -483,8 +433,7 @@ void AirToNirConverter::populate_entry_args() {
         uint32_t limit = 0;
         switch (sem) {
         case ArgSemantic::Buffer:
-        case ArgSemantic::VisibleFunctionTable:
-        case ArgSemantic::IndirectBuffer:
+        case ArgSemantic::ResourceHandle:
             limit = NV_ROOT_CBUF_MAX_BUFFERS;
             break;
         case ArgSemantic::Texture:
@@ -511,28 +460,47 @@ void AirToNirConverter::populate_entry_args() {
             err = "AIR reflection capacity exceeded";
             return;
         }
+        auto add_binding = [&]() -> NVAirBinding & {
+            auto &rb = refl.bindings[refl.num_bindings++];
+            rb.arg_index = i;
+            if (ad) {
+                rb.unused = ad->unused;
+                std::snprintf(rb.name, sizeof(rb.name), "%s", ad->name.c_str());
+            }
+            return rb;
+        };
         const AirParamAttr pa = mod.get_param_attr(fn.param_attr_id, i + 1u);
-        if (pa.is_readonly || (ad && ad->declared_read))
+        const bool resource = sem == ArgSemantic::Texture || sem == ArgSemantic::Sampler;
+        const bool read_only =
+            ad && (ad->declared_read || (sem == ArgSemantic::Texture && ad->access == NVAIR_ACCESS_SAMPLE));
+        if (pa.is_readonly || (read_only && !(resource && pa.is_byval)))
             write_protected_ptrs.insert(vid);
         nir_def *arg_def = nullptr;
         switch (sem) {
         case ArgSemantic::Buffer:
-        case ArgSemantic::VisibleFunctionTable:
-        case ArgSemantic::IndirectBuffer: {
-            const bool table = sem == ArgSemantic::VisibleFunctionTable;
+        case ArgSemantic::ResourceHandle: {
             const uint32_t slot = loc;
             if (hw_cbuf_ptrs.count(vid)) {
                 arg_def = nir_imm_int(&b, 0);
             } else {
-                const uint32_t off = NV_ROOT_CBUF_BUFFERS_OFFSET + slot * 8u;
-                arg_def = emit_ldc(&b, 1, 64, NV_ROOT_CBUF_INDEX, nir_imm_int(&b, static_cast<int>(off)), 8);
+                const uint32_t off = NV_ROOT_CBUF_BUFFERS_OFFSET + slot * sizeof(uint64_t);
+                arg_def = emit_ldc(&b, 1, 64, NV_ROOT_CBUF_INDEX, nir_imm_int(&b, off), alignof(uint64_t));
+                if (sem == ArgSemantic::ResourceHandle && ad->binding_kind != NVAIR_BINDING_INDIRECT_BUFFER) {
+                    // An unbound slot points at the zero page, but Metal exposes a null AS or table as zero.
+                    const uint32_t sizeOff = NV_ROOT_CBUF_BUFFER_SIZES_OFFSET + slot * sizeof(uint32_t);
+                    auto *size = emit_ldc(&b, 1, 32, NV_ROOT_CBUF_INDEX, nir_imm_int(&b, sizeOff), alignof(uint32_t));
+                    arg_def = nir_bcsel(&b, nir_ieq_imm(&b, size, 0), nir_imm_int64(&b, 0), arg_def);
+                }
             }
             ptr_addrspace[vid] = ad && ad->address_space ? ad->address_space : kAddrSpaceDevice;
+            // A vector cast cannot strengthen the alignment of a Metal buffer binding with a byte offset.
+            if (ad && sem == ArgSemantic::Buffer && ptr_addrspace[vid] == kAddrSpaceDevice && ad->alignment)
+                ptr_max_align[vid] = normalize_align_mul(ad->alignment, CHAR_BIT);
             if (hw_cbuf_ptrs.count(vid)) {
                 ptr_known_align[vid] = 16u;
             }
             if (pa.align > 0u) {
-                const uint32_t clamped = std::min<uint32_t>(pa.align, 16u);
+                const uint32_t clamped = std::min<uint32_t>(pa.align, get_ptr_max_align(vid));
                 ptr_known_align[vid] = std::max(ptr_known_align[vid], clamped);
             }
             const bool direct = ep.stage == NVAIR_STAGE_COMPUTE &&
@@ -553,66 +521,100 @@ void AirToNirConverter::populate_entry_args() {
                     refl.disjoint_ro_buffer_mask |= 1u << slot;
             }
             {
-                auto &rb = refl.bindings[refl.num_bindings++];
-                rb.kind = table                                ? NVAIR_BINDING_VISIBLE_FUNCTION_TABLE
-                          : sem == ArgSemantic::IndirectBuffer ? NVAIR_BINDING_INDIRECT_BUFFER
-                                                               : NVAIR_BINDING_BUFFER;
+                auto &rb = add_binding();
+                rb.kind = sem == ArgSemantic::ResourceHandle ? ad->binding_kind : NVAIR_BINDING_BUFFER;
                 rb.access = ad ? ad->access : NVAIR_ACCESS_READ_WRITE;
                 rb.slot = slot;
                 rb.array_size = ad ? ad->array_size : 1;
                 rb.address_space = ptr_addrspace[vid];
                 rb.elem_size = ad ? ad->elem_size : 0;
-                if (ad && opts && opts->opencl_mode) {
+                if (ad) {
                     rb.alignment = ad->alignment;
-                }
-                rb.arg_index = i;
-                if (ad) {
-                    std::snprintf(rb.name, sizeof(rb.name), "%s", ad->name.c_str());
-                }
-            }
-            break;
-        }
-        case ArgSemantic::Texture: {
-            const uint32_t slot = loc;
-            const uint32_t off = NV_ROOT_CBUF_TEXTURES_OFFSET + slot * 4u;
-            arg_def = emit_ldc(&b, 1, 32, NV_ROOT_CBUF_INDEX, nir_imm_int(&b, static_cast<int>(off)), 4);
-            handle_tex_slot[vid] = slot;
-            {
-                NVAirBinding &rb = refl.bindings[refl.num_bindings++];
-                rb.kind = NVAIR_BINDING_TEXTURE;
-                rb.access = ad ? ad->access : NVAIR_ACCESS_SAMPLE;
-                rb.slot = slot;
-                rb.array_size = ad ? ad->array_size : 1;
-                rb.address_space = kAddrSpaceDevice;
-                rb.arg_index = i;
-                if (ad) {
-                    std::snprintf(rb.name, sizeof(rb.name), "%s", ad->name.c_str());
-                }
-                const AirTexBindingTypeInfo tinfo = parse_air_tex_binding_type(mod, ty_id, ad);
-                rb.is_depth_texture = tinfo.is_depth;
-                rb.tex_data_type = tinfo.data_type;
-                if (ad && opts && opts->opencl_mode) {
-                    const auto &type = ad->type_name;
-                    rb.texture_dimension = type.find("texture3d") == 0 ? 3 : type.find("texture1d") == 0 ? 1 : 2;
+                    if (rb.kind == NVAIR_BINDING_BUFFER) {
+                        if (!ad->has_structure)
+                            rb.data_type = binding_data_type(ad->type_name);
+                        if (!valid_binding_type(rb)) {
+                            fatal_status = NVAIR_ERR_UNSUPPORTED_IR;
+                            err = "Invalid AIR buffer layout";
+                            return;
+                        }
+                    }
                 }
             }
             break;
         }
+        case ArgSemantic::Texture:
         case ArgSemantic::Sampler: {
-            const uint32_t slot = loc;
-            const uint32_t off = NV_ROOT_CBUF_SAMPLERS_OFFSET + slot * 4u;
-            arg_def = emit_ldc(&b, 1, 32, NV_ROOT_CBUF_INDEX, nir_imm_int(&b, static_cast<int>(off)), 4);
-            handle_samp_slot[vid] = slot;
-            {
-                NVAirBinding &rb = refl.bindings[refl.num_bindings++];
-                rb.kind = NVAIR_BINDING_SAMPLER;
-                rb.access = NVAIR_ACCESS_READ;
-                rb.slot = slot;
-                rb.array_size = ad ? ad->array_size : 1;
-                rb.address_space = kAddrSpaceConstant;
-                rb.arg_index = i;
-                if (ad) {
-                    std::snprintf(rb.name, sizeof(rb.name), "%s", ad->name.c_str());
+            const bool texture = sem == ArgSemantic::Texture;
+            const auto space = texture ? kAddrSpaceDevice : kAddrSpaceConstant;
+            const uint32_t table = texture ? NV_ROOT_CBUF_TEXTURES_OFFSET : NV_ROOT_CBUF_SAMPLERS_OFFSET;
+            const uint32_t off = table + loc * sizeof(uint32_t);
+            auto handle = [&](uint32_t element) {
+                auto *address = nir_imm_int(&b, off + element * sizeof(uint32_t));
+                return emit_ldc(&b, 1, 32, NV_ROOT_CBUF_INDEX, address, sizeof(uint32_t));
+            };
+            if (pa.is_byval) {
+                const auto *ptr = is_pointer_type(mod, ty_id) ? &mod.types[ty_id] : nullptr;
+                const auto source = pa.byval_type == kInvalidId && ptr ? ptr->elem_type : pa.byval_type;
+                const auto *array = source < mod.types.size() ? &mod.types[source] : nullptr;
+                if (!ptr ||
+                    ptr->addrspace != kAddrSpacePrivate ||
+                    (ptr->kind == TypeKind::Pointer && ptr->elem_type != source) ||
+                    !array ||
+                    array->kind != TypeKind::Array ||
+                    array->num_elems != count ||
+                    !is_pointer_type(mod, array->elem_type) ||
+                    mod.types[array->elem_type].addrspace != space) {
+                    fatal_status = NVAIR_ERR_UNSUPPORTED_IR;
+                    err = "AIR by-value resource array disagrees with its binding";
+                    return;
+                }
+                if (texture && read_only)
+                    pointer_facts.values[vid].readonly_texture_array = true;
+                ptr_known_align[vid] = alignof(uint64_t);
+                if (auto it = hw_cbuf_ptrs.find(vid); it != hw_cbuf_ptrs.end()) {
+                    it->second.max_bytes = count * sizeof(uint64_t);
+                    it->second.root_offset = off;
+                    arg_def = nir_imm_int(&b, 0);
+                } else {
+                    // A mutable or escaping array needs addressable AIR-sized pointer slots.
+                    const auto base = alloc_scratch(sizeof(uint64_t), count, alignof(uint64_t), vid);
+                    if (fatal_status != NVAIR_OK)
+                        return;
+                    arg_def = nir_imm_int(&b, base);
+                    for (uint32_t j = 0; j < count; ++j) {
+                        auto *dst = nir_imm_int(&b, base + j * sizeof(uint64_t));
+                        emit_store_scratch(&b, nir_u2u64(&b, handle(j)), dst, alignof(uint64_t));
+                    }
+                }
+            } else {
+                if (count != 1) {
+                    fatal_status = NVAIR_ERR_UNSUPPORTED_IR;
+                    err = "AIR resource array lacks a by-value argument";
+                    return;
+                }
+                arg_def = handle(0);
+                (texture ? handle_tex_slot : handle_samp_slot)[vid] = loc;
+            }
+            auto &rb = add_binding();
+            rb.kind = texture ? NVAIR_BINDING_TEXTURE : NVAIR_BINDING_SAMPLER;
+            rb.access = texture ? (ad ? ad->access : NVAIR_ACCESS_SAMPLE) : NVAIR_ACCESS_READ;
+            rb.slot = loc;
+            rb.array_size = count;
+            rb.address_space = space;
+            if (texture) {
+                const auto type = texture_type(ad ? std::string_view(ad->type_name) : std::string_view {});
+                rb.texture.shape = binding_index(texture_types, type.shape);
+                rb.data_type = binding_data_type(type.element.empty() ? type.shape : type.element);
+                rb.texture.is_depth = type.shape.starts_with("depth");
+                if (!rb.texture.shape && ty_id < mod.types.size()) {
+                    const AirType &pt = mod.types[ty_id];
+                    if (pt.kind == TypeKind::Pointer && pt.elem_type < mod.types.size()) {
+                        const auto &sn = mod.types[pt.elem_type].name;
+                        rb.texture.is_depth |= sn.find("depth2d") != std::string::npos ||
+                                               sn.find("depthcube") != std::string::npos ||
+                                               sn.find("_depth_") != std::string::npos;
+                    }
                 }
             }
             break;
@@ -631,18 +633,15 @@ void AirToNirConverter::populate_entry_args() {
                 }
             }
             {
-                auto &rb = refl.bindings[refl.num_bindings++];
+                auto &rb = add_binding();
                 rb.kind = NVAIR_BINDING_THREADGROUP;
                 rb.access = NVAIR_ACCESS_READ_WRITE;
                 rb.slot = slot;
                 rb.array_size = 1;
                 rb.address_space = kAddrSpaceThreadgroup;
-                if (ad && opts && opts->opencl_mode) {
-                    rb.alignment = ad->alignment;
-                }
-                rb.arg_index = i;
                 if (ad) {
-                    std::snprintf(rb.name, sizeof(rb.name), "%s", ad->name.c_str());
+                    rb.alignment = ad->alignment;
+                    rb.elem_size = ad->elem_size;
                 }
             }
             break;
@@ -652,17 +651,13 @@ void AirToNirConverter::populate_entry_args() {
             ptr_addrspace[vid] = kAddrSpaceObjectPayload;
             const uint32_t psz = payload_arg_bytes(ad);
             nir->info.task_payload_size = std::max(nir->info.task_payload_size, psz);
-            {
-                auto *rb = &refl.bindings[refl.num_bindings++];
-                rb->kind = NVAIR_BINDING_OBJECT_PAYLOAD;
-                rb->access = ep.stage == NVAIR_STAGE_OBJECT ? NVAIR_ACCESS_READ_WRITE : NVAIR_ACCESS_READ;
-                rb->array_size = 1;
-                rb->address_space = kAddrSpaceObjectPayload;
-                rb->elem_size = ad->elem_size;
-                rb->payload_alignment = ad->alignment;
-                rb->arg_index = i;
-                std::snprintf(rb->name, sizeof(rb->name), "%s", ad->name.c_str());
-            }
+            auto &rb = add_binding();
+            rb.kind = NVAIR_BINDING_OBJECT_PAYLOAD;
+            rb.access = ep.stage == NVAIR_STAGE_OBJECT ? NVAIR_ACCESS_READ_WRITE : NVAIR_ACCESS_READ;
+            rb.array_size = 1;
+            rb.address_space = kAddrSpaceObjectPayload;
+            rb.elem_size = ad->elem_size;
+            rb.alignment = ad->alignment;
             break;
         }
         case ArgSemantic::Mesh: {
@@ -1093,6 +1088,10 @@ nir_variable *AirToNirConverter::get_or_create_output_var(uint32_t out_idx, uint
             }
         }
         break;
+    case OutSemantic::Stencil:
+        gt = glsl_uint_type();
+        location = FRAG_RESULT_STENCIL;
+        break;
     case OutSemantic::SampleMask:
         gt = glsl_uint_type();
         location = FRAG_RESULT_SAMPLE_MASK;
@@ -1140,7 +1139,8 @@ nir_variable *AirToNirConverter::get_or_create_output_var(uint32_t out_idx, uint
     }
     out_vars[{out_idx, element}] = v;
     const auto user = sem == OutSemantic::UserOutput ? location - VARYING_SLOT_VAR0 : (od ? od->user_loc : out_idx);
-    reflect_output(v, user, od ? od->attr_name.c_str() : "");
+    if (sem != OutSemantic::Stencil)
+        reflect_output(v, user, od ? od->attr_name.c_str() : "");
     return v;
 }
 
@@ -1461,7 +1461,9 @@ bool AirToNirConverter::lower_graphics_call(const AirInst &inst, const std::stri
         emit_demote(&b);
         return true;
     }
-    if (cname == "air.simd_is_helper_thread" || cname.find("air.is_helper_invocation") == 0) {
+    if (cname == "air.quad_is_helper_thread" ||
+        cname == "air.simd_is_helper_thread" ||
+        cname.find("air.is_helper_invocation") == 0) {
         nir_def *helper =
             (ep.stage == NVAIR_STAGE_FRAGMENT) ? nir_is_helper_invocation(&b, 1) : nir_imm_bool(&b, false);
         bind_val(inst.result_val, coerce_bits(&b, helper, scalar_bit_size(mod, inst.type_id), false));

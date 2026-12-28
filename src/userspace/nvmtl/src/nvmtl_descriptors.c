@@ -67,6 +67,8 @@ _Static_assert(offsetof(NVMTLRootCbuf, sample_count) == NV_ROOT_CBUF_SAMPLE_COUN
                "root cbuf sample_count offset mismatch");
 _Static_assert(offsetof(NVMTLRootCbuf, inline_samplers) == NV_ROOT_CBUF_INLINE_SAMPLERS_OFFSET,
                "root cbuf inline_samplers offset mismatch");
+_Static_assert(offsetof(NVMTLRootCbuf, attribute_strides) == NV_ROOT_CBUF_ATTRIBUTE_STRIDES_OFFSET,
+               "root cbuf attribute_strides offset mismatch");
 _Static_assert(sizeof(NVMTLRootCbuf) == NV_ROOT_CBUF_TOTAL_SIZE, "root cbuf total size mismatch");
 
 static inline const struct nv_device_info *get_nv_dev(const NVMTLDeviceInfo *dev) {
@@ -192,6 +194,28 @@ bool nvmtl_zcull_address_valid(const NVMTLZcullLayout *layout, uint64_t address)
 
 static inline uint64_t align64_pow2(uint64_t val, uint64_t align) { return (val + align - 1ull) & ~(align - 1ull); }
 
+enum {
+    slm_lane_alignment = 16,
+    slm_warp_alignment = 512,
+    slm_tpc_alignment = 32 * 1024,
+    slm_allocation_alignment = 128 * 1024,
+};
+
+uint32_t nvmtl_slm_warp_capacity(const NVMTLDeviceInfo *dev, uint64_t bytes) {
+    if (!dev)
+        return 0;
+    const struct nv_device_info *nvdev = get_nv_dev(dev);
+    const uint64_t warps_per_tpc = (uint64_t)nvdev->max_warps_per_mp * nvdev->mp_per_tpc;
+    if (!warps_per_tpc || !nvdev->tpc_count)
+        return 0;
+    // Invert the hardware layout, discarding padding at each boundary before dividing.
+    const uint64_t per_tpc = (bytes - bytes % slm_allocation_alignment) / nvdev->tpc_count;
+    const uint64_t per_warp = (per_tpc - per_tpc % slm_tpc_alignment) / warps_per_tpc;
+    const uint64_t limit = DRF_MASK(NV9097_SET_SHADER_LOCAL_MEMORY_E_DEFAULT_SIZE_PER_WARP);
+    const uint64_t capacity = per_warp < limit ? per_warp : limit;
+    return (uint32_t)(capacity - capacity % slm_warp_alignment);
+}
+
 bool nvmtl_compute_slm_layout(const NVMTLDeviceInfo *dev,
                               uint32_t slm_bytes_per_lane,
                               uint32_t crs_bytes_per_warp,
@@ -208,19 +232,13 @@ bool nvmtl_compute_slm_layout(const NVMTLDeviceInfo *dev,
     }
 
     const struct nv_device_info *nvdev = get_nv_dev(dev);
-    enum {
-        lane_alignment = 16,
-        warp_alignment = 512,
-        tpc_alignment = 32 * 1024,
-        allocation_alignment = 128 * 1024,
-    };
-    uint64_t lane_slm = align64_pow2((uint64_t)slm_bytes_per_lane, lane_alignment);
-    uint64_t warp_crs = align64_pow2((uint64_t)crs_bytes_per_warp, warp_alignment);
+    uint64_t lane_slm = align64_pow2((uint64_t)slm_bytes_per_lane, slm_lane_alignment);
+    uint64_t warp_crs = align64_pow2((uint64_t)crs_bytes_per_warp, slm_warp_alignment);
     uint64_t bytes_per_warp = lane_slm * NVAIR_WARP_SIZE + warp_crs;
-    if (bytes_per_warp < warp_alignment) {
-        bytes_per_warp = warp_alignment;
+    if (bytes_per_warp < slm_warp_alignment) {
+        bytes_per_warp = slm_warp_alignment;
     }
-    bytes_per_warp = align64_pow2(bytes_per_warp, warp_alignment);
+    bytes_per_warp = align64_pow2(bytes_per_warp, slm_warp_alignment);
     if (bytes_per_warp > DRF_MASK(NV9097_SET_SHADER_LOCAL_MEMORY_E_DEFAULT_SIZE_PER_WARP)) {
         return false;
     }
@@ -228,8 +246,8 @@ bool nvmtl_compute_slm_layout(const NVMTLDeviceInfo *dev,
     uint64_t warps_per_tpc = (uint64_t)nvdev->max_warps_per_mp * (uint64_t)nvdev->mp_per_tpc;
     if (!warps_per_tpc || !nvdev->tpc_count)
         return false;
-    uint64_t bytes_per_tpc = align64_pow2(bytes_per_warp * warps_per_tpc, tpc_alignment);
-    uint64_t total_bytes = align64_pow2(bytes_per_tpc * nvdev->tpc_count, allocation_alignment);
+    uint64_t bytes_per_tpc = align64_pow2(bytes_per_warp * warps_per_tpc, slm_tpc_alignment);
+    uint64_t total_bytes = align64_pow2(bytes_per_tpc * nvdev->tpc_count, slm_allocation_alignment);
 
     *out_bytes_per_warp = bytes_per_warp;
     *out_bytes_per_tpc = bytes_per_tpc;

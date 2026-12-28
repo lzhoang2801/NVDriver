@@ -288,7 +288,9 @@ struct AirMetadata {
 
 struct AirParamAttr {
     uint32_t align = 0;
+    uint32_t byval_type = kInvalidId;
     uint64_t deref_bytes = 0;
+    bool is_byval = false;
     bool is_readonly = false;
     bool is_readnone = false;
     bool is_writeonly = false;
@@ -305,6 +307,9 @@ struct AirParamAttrGroup {
 struct AirModule {
     const uint8_t *source_bitcode = nullptr;
     size_t source_bitcode_size = 0;
+    bool is_raytracing_runtime = false;
+    uint32_t query_data_size = 0;
+    uint32_t query_stack_size = 0;
     std::string target_triple;
     std::string data_layout;
     std::string source_filename;
@@ -330,7 +335,7 @@ struct AirModule {
 enum class ArgSemantic : uint8_t {
     Unknown = 0,
     Buffer,
-    IndirectBuffer,
+    ResourceHandle,
     Texture,
     Sampler,
     Threadgroup,
@@ -370,7 +375,21 @@ enum class ArgSemantic : uint8_t {
     ObjectPayload,
     Mesh,
     MeshGridProperties,
-    VisibleFunctionTable,
+    RayOrigin,
+    RayDirection,
+    WorldSpaceOrigin,
+    WorldSpaceDirection,
+    WorldToObjectTransform,
+    ObjectToWorldTransform,
+    OpaquePrimitive,
+    MinDistance,
+    MaxDistance,
+    Distance,
+    GeometryId,
+    GeometryTableOffset,
+    InstanceTableOffset,
+    UserInstanceId,
+    PrimitiveData,
     Unused,
 };
 
@@ -380,12 +399,16 @@ enum class OutSemantic : uint8_t {
     PointSize,
     RenderTarget,
     Depth,
+    Stencil,
     SampleMask,
     ClipDistance,
     CullDistance,
     Layer,
     ViewportIndex,
     CullPrimitive,
+    AcceptIntersection,
+    ContinueSearch,
+    Distance,
     UserOutput,
 };
 
@@ -404,8 +427,10 @@ enum class DepthQual : uint8_t {
 struct AirArgDesc {
     uint32_t predicate = kInvalidId;
     bool disabled = false;
+    bool raster_order_group = false;
     uint32_t arg_index = 0;
     ArgSemantic semantic = ArgSemantic::Unknown;
+    NVAirBindingKind binding_kind = NVAIR_BINDING_BUFFER;
     NVAirAccess access = NVAIR_ACCESS_READ;
     bool declared_read = false;
     NVAirInterpMode interp = NVAIR_INTERP_SMOOTH;
@@ -426,6 +451,7 @@ struct AirArgDesc {
     bool is_gl_uniform = false;
     bool is_gl_tf_buffer = false;
     bool is_interp_func = false;
+    bool has_structure = false;
     bool unused = false;
     std::string name;
     std::string attr_name;
@@ -436,6 +462,7 @@ struct AirOutDesc {
     uint32_t location_global_val = kInvalidId;
     uint32_t predicate = kInvalidId;
     bool disabled = false;
+    bool raster_order_group = false;
     uint32_t field_index = 0;
     OutSemantic semantic = OutSemantic::Unknown;
     uint32_t index = 0;
@@ -450,7 +477,13 @@ struct AirOutDesc {
     std::string type_name;
 };
 
+enum class IntersectionKind : uint8_t { None, Triangle, BoundingBox, Unsupported };
+
 struct AirEntryPoint {
+    IntersectionKind intersection = IntersectionKind::None;
+    bool instancing = false;
+    bool triangle_data = false;
+    bool world_space_data = false;
     uint32_t max_mesh_workgroups = 0;
     NVAirObjectStorage object_storage {};
     uint8_t patch_points = 0;

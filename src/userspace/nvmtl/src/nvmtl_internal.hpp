@@ -64,6 +64,17 @@ static inline void nvmtlSampleMasks(uint32_t (&masks)[NV_ROOT_CBUF_SAMPLE_MASK_W
         masks[i] = perSample ? kFirstPair << (2u * i) : UINT32_MAX;
 }
 
+static constexpr NSUInteger kNVMTLAttributeStrideStatic = NSUIntegerMax;
+
+static inline bool nvmtlAttributeStride(NSUInteger value, uint32_t &stride) {
+    if (value == kNVMTLAttributeStrideStatic)
+        value = 0;
+    if (value >= UINT32_MAX)
+        return false;
+    stride = static_cast<uint32_t>(value);
+    return true;
+}
+
 static constexpr uint32_t kNVMTLPageBytes = 4096;
 static constexpr uint32_t kNVMTLSlabAlignment = 256;
 static constexpr uint32_t kNVMTLSlabMask = kNVMTLSlabAlignment - 1;
@@ -217,20 +228,10 @@ struct NVMTLRenderTemplateRecord {
 };
 
 struct NVMTLRenderTemplateFrontier {
-    size_t count;
     uint32_t slmBytesPerLane;
     uint32_t crsBytesPerWarp;
     NSArray<NVMTLBuffer *> *templates;
     NSArray<NVMTLBuffer *> *shaders;
-};
-
-struct NVMTLRenderTemplateSnapshot {
-    std::vector<NVMTLRenderTemplateRecord> records;
-    NSArray<NVMTLBuffer *> *templates;
-    NSArray<NVMTLBuffer *> *shaders;
-
-    // Published templates live for the device lifetime, so the append count is the generation.
-    size_t generation() const { return records.size(); }
 };
 
 // Native submission can synchronously trigger another commit. Only submitters wait for forwarding.
@@ -245,6 +246,7 @@ struct NVMTLFenceOrder {
 
 @property(nonatomic, readonly) const NVMTLDeviceInfo *hwInfo;
 @property(nonatomic, readonly) NVAirCompiler *airCompiler;
+@property(nonatomic, readonly, nullable) NSData *raytracingRuntime;
 @property(nonatomic, readonly) uint32_t qmdSizeBytes;
 @property(nonatomic, readonly) const char *shaderCacheDir;
 - (BOOL)emitChannelInit:(NVMTLPushBuf *)pb computeOnly:(BOOL)computeOnly;
@@ -270,9 +272,8 @@ struct NVMTLFenceOrder {
 - (void)notifyDirtyVendorCommandForResource:(MTLIOAccelResource *)resource
                                      opcode:(uint32_t)opcode
                                     payload:(uint64_t)payload;
-- (uint32_t)allocTicSlotWithDescriptor:(const NVMTLTicDesc *)tic cubeFaces:(const NVMTLTicDesc *_Nullable)faces;
-- (void)updateTicSlot:(uint32_t)slot descriptor:(const NVMTLTicDesc *)tic;
-- (void)freeTicSlot:(uint32_t)slot;
+- (uint32_t)allocTicSlotsWithDescriptors:(const NVMTLTicDesc *)tics count:(uint32_t)count;
+- (void)freeTicSlots:(uint32_t)slot count:(uint32_t)count;
 - (uint32_t)allocTscSlotWithDescriptor:(const NVMTLTscDesc *)tsc;
 - (void)freeTscSlot:(uint32_t)slot;
 - (uint32_t)allocateInlineSamplerHandle:(const NVAirInlineSampler *)desc;
@@ -287,7 +288,10 @@ struct NVMTLFenceOrder {
 - (BOOL)syncVramIOSurfaceTexture:(NVMTLTexture *)tex toSysmem:(BOOL)toSysmem;
 - (void)getDefaultSamplePositions:(MTLSamplePosition *)positions count:(NSUInteger)count;
 
-- (NVMTLShaderCodeSlice)uploadShaderResult:(const NVAirShaderResult *)result includeSph:(BOOL)includeSph;
+- (NVMTLShaderCodeSlice)uploadShaderResult:(const NVAirShaderResult *_Nullable)result
+                                includeSph:(BOOL)includeSph
+                                     error:(NSError *_Nullable *_Nullable)error;
+- (NVMTLShaderCodeSlice)builtinShaderSlice:(NVAirBuiltinShader)kind error:(NSError *_Nullable *_Nullable)error;
 - (NVMTLShaderCodeSlice)builtinShaderSlice:(NVAirBuiltinShader)kind;
 - (const NVAirShaderResult *_Nullable)builtinIndirectDispatchPrepResult;
 - (const NVAirShaderResult *_Nullable)builtinIcbComputePrepResult;
@@ -295,12 +299,14 @@ struct NVMTLFenceOrder {
 - (const NVAirShaderResult *_Nullable)builtinBufferCopyResult;
 - (const NVAirShaderResult *_Nullable)builtinBufferFillResult;
 
-- (NVMTLGpuSlabAlloc)allocPersistentGpuBytes:(size_t)size align:(size_t)align;
-- (uint64_t)publishComputeTemplate:(const NVAirIcbComputeTemplate *)data shader:(const NVAirShaderResult *)shader;
+- (NVMTLGpuSlabAlloc)allocIcbTemplateForRender:(BOOL)render backing:(NVMTLBuffer *__strong _Nullable *_Nullable)backing;
+- (uint64_t)publishComputeTemplate:(const NVAirIcbComputeTemplate *)data
+                            shader:(const NVAirShaderResult *)shader
+                           backing:(NVMTLBuffer *__strong _Nullable *_Nonnull)backing;
 - (void)trackComputeTemplates:(NVMTLCommandBuffer *)commandBuffer;
-- (nullable NVMTLBuffer *)publishRenderTemplate:(NVMTLRenderTemplateRecord)record NS_RETURNS_RETAINED;
+- (nullable NVMTLBuffer *)publishRenderTemplate:(NVMTLRenderTemplateRecord)record
+                               explicitPipeline:(nullable NVMTLRenderPipelineState *)pipeline NS_RETURNS_RETAINED;
 - (NVMTLRenderTemplateFrontier)renderTemplateFrontier;
-- (NVMTLRenderTemplateSnapshot)renderTemplateSnapshot;
 
 - (nullable NVMTLBuffer *)acquireTransientSlabMinBytes:(size_t)minBytes NS_RETURNS_RETAINED;
 - (void)recycleTransientSlab:(nullable NVMTLBuffer *)slab;
@@ -356,7 +362,7 @@ struct NVMTLFenceOrder {
                                                                       error:(NSError *_Nullable *_Nullable)error;
 - (uint64_t)queryTimestampFrequency;
 - (void)sampleTimestamps:(MTLTimestamp *)cpuTimestamp gpuTimestamp:(MTLTimestamp *)gpuTimestamp;
-- (BOOL)fillPrivateBuffer:(NVMTLBuffer *)dstBuffer value:(uint8_t)value length:(NSUInteger)length;
+- (BOOL)fillPrivateBuffer:(NVMTLBuffer *)dstBuffer value:(uint8_t)value header:(nullable id<MTLBuffer>)header;
 - (nullable id<MTLBinaryArchive>)newBinaryArchiveWithDescriptor:(MTLBinaryArchiveDescriptor *)descriptor
                                                           error:(NSError *_Nullable *_Nullable)error;
 - (nullable id<MTLBinaryArchive>)newBinaryArchiveWithDescriptor:(MTLBinaryArchiveDescriptor *)descriptor
@@ -602,6 +608,9 @@ struct NVMTLLinearShadowLayout {
 - (NSArray<id<MTLResource>> *)trackedResources;
 @end
 
+bool NVMTLVisitPipelineBuffers(id allocation, void(NS_NOESCAPE ^ visit)(NVMTLBuffer *));
+uint64_t NVMTLAllocationSize(NSArray *allocations);
+
 @interface NVMTLResidencySet : NSObject
 @property(nonatomic, readonly) id<MTLDevice> device;
 @property(nonatomic, readonly, nullable) NSString *label;
@@ -790,6 +799,7 @@ struct NVMTLFenceOp {
 @property(nonatomic, readonly) NVAirStage stage;
 @property(nonatomic, readonly) id pipeline;
 - (nullable instancetype)initWithName:(NSString *)name
+                         functionType:(MTLFunctionType)type
                                device:(NVMTLDevice *)device
                              pipeline:(id)pipeline
                                 stage:(NVAirStage)stage
@@ -811,7 +821,8 @@ static inline bool functionTableRangeFits(NSRange range, NSUInteger count) {
 @property(nonatomic, readonly) NVAirStage stage;
 @property(nonatomic, readonly, nullable) id pipeline;
 - (nullable instancetype)initWithDevice:(NVMTLDevice *)device
-                             descriptor:(MTLVisibleFunctionTableDescriptor *)descriptor
+                          functionCount:(NSUInteger)count
+                           functionType:(MTLFunctionType)type
                                pipeline:(nullable id)pipeline
                                   stage:(NVAirStage)stage;
 - (uint64_t)bufferAddressAtIndex:(NSUInteger)index;
@@ -913,6 +924,7 @@ struct NVMTLMeshBindings {
 };
 
 @interface NVMTLRenderPipelineState : _MTLRenderPipelineState
+@property(nonatomic, readonly) NSUInteger allocatedSize;
 @property(nonatomic, readonly) NVMTLDevice *nvDevice;
 @property(nonatomic, readonly) const NVMTLRenderPipelineHW *hwPipeline;
 @property(nonatomic, readonly, nullable) NVMTLBuffer *vertexShaderBuffer;
@@ -940,6 +952,7 @@ struct NVMTLMeshBindings {
 @property(nonatomic, readonly) uint64_t reflectionUsageFlags;
 - (uint64_t)icbNoHwCbufTemplateGpuVa;
 - (NVMTLRenderPipelineState *)icbNoHwCbufPipeline;
+- (nullable NVMTLRenderPipelineState *)existingIcbNoHwCbufVariant;
 - (MTLResourceID)gpuResourceID;
 - (uint64_t)uniqueIdentifier;
 - (const NVMTLRenderPipelineHW *_Nullable)hwPipelineForObjectThreads:(MTLSize)objThreads
@@ -970,6 +983,9 @@ struct NVMTLMeshBindings {
 - (nullable id<MTLFunctionHandle>)tileFunctionHandleWithFunction:(id<MTLFunction>)function;
 - (nullable id<MTLFunctionHandle>)objectFunctionHandleWithFunction:(id<MTLFunction>)function;
 - (nullable id<MTLFunctionHandle>)meshFunctionHandleWithFunction:(id<MTLFunction>)function;
+- (nullable id<MTLIntersectionFunctionTable>)newIntersectionFunctionTableWithDescriptor:
+                                                 (MTLIntersectionFunctionTableDescriptor *)descriptor
+                                                                                  stage:(MTLRenderStages)stage;
 - (nullable id<MTLVisibleFunctionTable>)newVisibleFunctionTableWithDescriptor:
                                             (MTLVisibleFunctionTableDescriptor *)descriptor
                                                                         stage:(MTLRenderStages)stage;
@@ -986,6 +1002,7 @@ struct NVMTLMeshBindings {
 @end
 
 @interface NVMTLComputePipelineState : _MTLComputePipelineState
+@property(nonatomic, readonly) NSUInteger allocatedSize;
 - (nullable MTLComputePipelineReflection *)reflectionWithOptions:(MTLPipelineOption)options;
 @property(nonatomic, readonly) NVMTLDevice *nvDevice;
 @property(nonatomic, readonly) const NVAirShaderResult *airResult;
@@ -996,6 +1013,8 @@ struct NVMTLMeshBindings {
 @property(nonatomic, readonly) NSUInteger threadExecutionWidth;
 @property(nonatomic, readonly) NSUInteger staticThreadgroupMemoryLength;
 @property(nonatomic, readonly) uint64_t icbTemplateGpuVa;
+@property(nonatomic, readonly, nullable) NVMTLBuffer *icbTemplateBacking;
+@property(nonatomic, readonly, nullable) NVMTLBuffer *icbShaderBuffer;
 - (MTLResourceID)gpuResourceID;
 - (uint64_t)uniqueIdentifier;
 
@@ -1025,6 +1044,8 @@ struct NVMTLMeshBindings {
 - (nullable id<MTLFunctionHandle>)functionHandleWithFunction:(id<MTLFunction>)function;
 - (nullable id<MTLFunctionHandle>)functionHandleWithBinaryFunction:(id<MTLFunction>)function;
 - (nullable id<MTLFunctionHandle>)functionHandleWithName:(NSString *)name;
+- (nullable id<MTLIntersectionFunctionTable>)newIntersectionFunctionTableWithDescriptor:
+    (MTLIntersectionFunctionTableDescriptor *)descriptor;
 - (nullable id<MTLVisibleFunctionTable>)newVisibleFunctionTableWithDescriptor:
     (MTLVisibleFunctionTableDescriptor *)descriptor;
 - (nullable id<MTLComputePipelineState>)
@@ -1094,6 +1115,7 @@ template <class T> static bool appendCommandRecord(std::vector<T> &records, T va
 - (void)markNeedsSysmemWrite;
 - (void)markUsedComputeEngine;
 - (void)markUsedGraphicsEngine;
+- (void)markUsedFragmentInterlock;
 - (void)recordRenderTemplateDemand:(NVAirIcbRenderPrepParams *)params;
 - (NVMTLComputeHazardState *)computeHazardState;
 - (void)resetComputeHazardState;
