@@ -115,6 +115,10 @@ NVRM_EXPORT void nvrm_kpi_channel_free(NVRMOpenAdapter *adapter, NVRMChannelHand
     NVRMOpenRegistry::rmChannelFree(adapter, channel);
 }
 
+NVRM_EXPORT IOReturn nvrm_kpi_channel_interlock(NVRMChannelHandle *channel, uint64_t *outGpuVa) {
+    return NVRMOpenRegistry::rmChannelInterlock(channel, outGpuVa);
+}
+
 NVRM_EXPORT void nvrm_kpi_channel_kick_doorbell(NVRMOpenAdapter *adapter, NVRMChannelHandle *channel, uint32_t gpPut) {
     NVRMOpenRegistry::rmChannelKickDoorbell(adapter, channel, gpPut);
 }

@@ -54,6 +54,7 @@ static constexpr uint32_t kNVSubmitFlagComputeOnly = (1U << 4);
 static constexpr uint32_t kNVSubmitFlagReuseChannel = (1U << 5);
 static constexpr uint32_t kNVSubmitFlagInitChannel = (1U << 6);
 static constexpr uint32_t kNVSubmitFlagNoCompute = (1U << 7);
+static constexpr uint32_t kNVSubmitFlagFragmentInterlock = (1U << 8);
 
 class NVBlockFence : public IOAccelBlockFence {
     OSDeclareDefaultStructors(NVBlockFence);
@@ -258,6 +259,9 @@ private:
     uint32_t _extendedBase = 0;
     bool _extBaseValid = false;
     bool _needSubchBind = true;
+    uint64_t _interlockVa = 0;
+    bool _interlockInitialized = false;
+    bool _interlockBound = false;
     bool _metalReady[2] {};
     bool _hasSubmittedStamp = false;
     uint32_t _lastSubmittedStamp = 0;

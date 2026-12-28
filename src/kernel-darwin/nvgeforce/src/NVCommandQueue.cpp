@@ -9,6 +9,8 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include <kern/clock.h>
+#include <drf.h>
+#include <nvidia/classes/clc597.h>
 #ifdef DEBUG
 #include <pexpert/pexpert.h>
 #endif
@@ -17,6 +19,7 @@
 #include "NVGeForce/NVAccelerator.hpp"
 #include "NVGeForce/NVDisplayAndMemory.hpp"
 #include "NVGeForce/NVEventMachine.hpp"
+#include "../../../NVGpuCapabilities.h"
 
 OSDefineMetaClassAndStructors(NVSegmentResourceList, super);
 
@@ -1080,6 +1083,47 @@ bool NVChannel::validBarrier(const vendevtBarrierRec *barrier) const {
     return true;
 }
 
+static constexpr uint32_t kInterlockSetupDwords = 13U + 5U + 1U;
+
+static void emitFragmentInterlock(uint32_t *pb, uint32_t &n, uint64_t bank, uint64_t tickets, bool clear) {
+    if (clear) {
+        constexpr uint32_t rowEntries = 1U << 15;
+        constexpr uint32_t pitch = rowEntries * sizeof(uint32_t);
+        static_assert(NVRM_INTERLOCK_ENTRIES % rowEntries == 0);
+        pb[n++] = makeIncMethodHeader(kCopySubch, kCopyMethodRemapConstA, 3);
+        pb[n++] = 0;
+        pb[n++] = 0;
+        pb[n++] = kRemapConstA4B;
+        pb[n++] = makeIncMethodHeader(kCopySubch, kCopyMethodOffsetOutUpper, 6);
+        pb[n++] = static_cast<uint32_t>(tickets >> 32);
+        pb[n++] = static_cast<uint32_t>(tickets);
+        pb[n++] = pitch;
+        pb[n++] = pitch;
+        pb[n++] = rowEntries;
+        pb[n++] = NVRM_INTERLOCK_ENTRIES / rowEntries;
+        pb[n++] = makeImmdMethodHeader(kCopySubch,
+                                       kCopyMethodLaunchDma,
+                                       kLaunchDmaNonPipelined |
+                                           kLaunchDmaFlushEnable |
+                                           kLaunchDmaSrcPitch |
+                                           kLaunchDmaDstPitch |
+                                           kLaunchDmaRemapEnable |
+                                           kLaunchDmaMultiLine);
+        pb[n++] = makeImmdMethodHeader(0, kHostMethodWfi, 1U);
+    }
+    constexpr uint32_t fragmentGroup = 4;
+    pb[n++] = makeIncMethodHeader(0, NVC597_SET_CONSTANT_BUFFER_SELECTOR_A, 3);
+    pb[n++] = NVRM_INTERLOCK_CBUF_BYTES;
+    pb[n++] = static_cast<uint32_t>(bank >> 32);
+    pb[n++] = static_cast<uint32_t>(bank);
+    pb[n++] = makeImmdMethodHeader(
+        0,
+        NVC597_BIND_GROUP_CONSTANT_BUFFER(fragmentGroup),
+        NVDEF(NVC597, BIND_GROUP_CONSTANT_BUFFER, VALID, TRUE) |
+            NVVAL(NVC597, BIND_GROUP_CONSTANT_BUFFER, SHADER_SLOT, NV_FRAGMENT_INTERLOCK_CBUF_INDEX));
+    pb[n++] = makeImmdMethodHeader(0, k3DMethodInvalShCachesNoWfi, kInvalGlobalAndConst);
+}
+
 IOReturn NVChannel::emitPrologueAndBarrierLocked(const vendevtBarrierRec *barrier,
                                                  bool needSysmemRead,
                                                  bool needInterSegmentWfi,
@@ -1103,13 +1147,16 @@ IOReturn NVChannel::emitPrologueAndBarrierLocked(const vendevtBarrierRec *barrie
     const uint32_t barrierCount = barrier ? barrier->count : 0U;
     const uint64_t startTsVa = getTimestampStartGpuVa(startTsSlot);
     const bool hasStartTs = (startTsVa != 0);
-    const uint32_t maxDwords = 6U + 1U + (barrierCount * 6U) + 4U + 5U + (hasStartTs ? 6U : 0U);
+    const bool bindInterlock = (submitFlags & kNVSubmitFlagFragmentInterlock) && !_interlockBound;
+    const uint32_t maxDwords =
+        6U + 1U + (barrierCount * 6U) + 4U + 5U + (hasStartTs ? 6U : 0U) + (bindInterlock ? kInterlockSetupDwords : 0U);
     if (maxDwords > _usablePushbufDwords) {
         return kIOReturnBadArgument;
     }
 
     const bool deferredCompute = needsComputeInvalidate() && !(submitFlags & kNVSubmitFlagNoCompute);
     if (!_needSubchBind &&
+        !bindInterlock &&
         !deferredCompute &&
         barrierCount == 0 &&
         !needSysmemRead &&
@@ -1181,6 +1228,11 @@ IOReturn NVChannel::emitPrologueAndBarrierLocked(const vendevtBarrierRec *barrie
         emitSysmemInvalidate(pb, n, _chanInfo.clsGpfifo);
     }
 
+    if (bindInterlock) {
+        const uint64_t bank = _chanInfo.pushbufGpuVa + _chanInfo.pushbufDwords * sizeof(uint32_t);
+        emitFragmentInterlock(pb, n, bank, _interlockVa, !_interlockInitialized);
+    }
+
     if (hasStartTs) {
         pb[n++] = makeIncMethodHeader(0, kHostMethodSemAddrLo, 5);
         pb[n++] = static_cast<uint32_t>(startTsVa & 0xFFFFFFFFULL);
@@ -1193,9 +1245,14 @@ IOReturn NVChannel::emitPrologueAndBarrierLocked(const vendevtBarrierRec *barrie
     IOReturn rc = kIOReturnSuccess;
     if (n > 0) {
         const uint64_t segGpuVa = _chanInfo.pushbufGpuVa + static_cast<uint64_t>(startDword) * sizeof(uint32_t);
-        rc = appendGpfifoLocked(segGpuVa, n, (invalidate || deferredCompute || needSysmemRead || boundSubch), submit);
+        rc = appendGpfifoLocked(
+            segGpuVa, n, (invalidate || deferredCompute || needSysmemRead || boundSubch || bindInterlock), submit);
         if (rc == kIOReturnSuccess) {
             _pbPutTotal = baseTotal + static_cast<uint64_t>(n);
+            if (bindInterlock) {
+                _interlockInitialized = true;
+                _interlockBound = true;
+            }
             if (_engineType == NVRM_ENGINE_GR && (invalidate || deferredCompute)) {
                 __atomic_store_n(&_computeCachesStale, (submitFlags & kNVSubmitFlagNoCompute) != 0, __ATOMIC_RELEASE);
             }
@@ -1233,7 +1290,18 @@ IOReturn NVChannel::submitGpfifoWithPrologue(const NVGpfifoWireEntry *entries,
         return kIOReturnNotReady;
     }
 
+    const bool interlock = (submitFlags & kNVSubmitFlagFragmentInterlock) != 0;
+    if (interlock &&
+        (_engineType != NVRM_ENGINE_GR || (submitFlags & (kNVSubmitFlagComputeOnly | kNVSubmitFlagAsyncCopy))))
+        return kIOReturnBadArgument;
     IOLockLock(_submitLock);
+    if (interlock && !_interlockVa) {
+        const auto status = nvrm_kpi_channel_interlock(_rmChannel, &_interlockVa);
+        if (status != kIOReturnSuccess) {
+            IOLockUnlock(_submitLock);
+            return status;
+        }
+    }
     IOLockLock(_ringLock);
     const bool computeOnly = (submitFlags & kNVSubmitFlagComputeOnly) != 0;
     const SubmitContext submit {fence, nullptr};
@@ -1245,7 +1313,9 @@ IOReturn NVChannel::submitGpfifoWithPrologue(const NVGpfifoWireEntry *entries,
     const uint32_t startGen = _resetGeneration;
     IOReturn rc = kIOReturnSuccess;
     const uint32_t startPut = _gpPut;
-    if (emitPrologue || (needsComputeInvalidate() && !(submitFlags & kNVSubmitFlagNoCompute))) {
+    if (emitPrologue ||
+        (interlock && !_interlockBound) ||
+        (needsComputeInvalidate() && !(submitFlags & kNVSubmitFlagNoCompute))) {
         rc = emitPrologueAndBarrierLocked(barrier,
                                           needSysmemRead,
                                           needInterSegmentWfi,
@@ -2395,6 +2465,8 @@ void NVChannel::resumeFromSleep() {
     }
     IOLockLock(_ringLock);
     _extBaseValid = false;
+    // Sleep restores the existing GR context and its ticket counters.
+    _interlockBound = false;
     for (auto &ready : _metalReady)
         __atomic_store_n(&ready, false, __ATOMIC_RELEASE);
     __atomic_store_n(&_computeCachesStale, false, __ATOMIC_RELEASE);
@@ -2562,6 +2634,8 @@ bool NVChannel::resetLocked(uint32_t error) {
     _pbFenceHead = 0;
     _pbFenceTail = 0;
     _extBaseValid = false;
+    _interlockInitialized = false;
+    _interlockBound = false;
     for (auto &ready : _metalReady)
         __atomic_store_n(&ready, false, __ATOMIC_RELEASE);
     __atomic_store_n(&_computeCachesStale, false, __ATOMIC_RELEASE);

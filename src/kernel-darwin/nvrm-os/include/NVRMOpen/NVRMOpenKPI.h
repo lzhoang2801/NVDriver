@@ -21,7 +21,7 @@ extern "C" {
 #define NVRM_EXPORT __attribute__((visibility("default")))
 #endif
 
-#define NVRM_OPEN_KPI_VERSION 16U
+#define NVRM_OPEN_KPI_VERSION 18U
 
 #define NVRM_EVENT_MASK_FIFO_COMPLETE (1U << 0)
 #define NVRM_EVENT_MASK_RC_ERROR (1U << 31)
@@ -97,7 +97,9 @@ typedef struct NVRMGpuInfo {
     NVRMGpuClassTable classes;
     char chipName[64];
     uint16_t chipset;
+    uint8_t rtCoreCountValid;
     NVRMZcullInfo zcull;
+    uint32_t rtCoreCount;
 } NVRMGpuInfo;
 
 typedef struct NVRMOpenAdapter NVRMOpenAdapter;
@@ -119,6 +121,10 @@ typedef struct NVRMChannelCreateParams {
     uint32_t engineType;        // 0 = GR/Compute, 1 = Copy, 2 = NVDEC, 3 = NVENC, 4 = Async Compute
     NVRMVASpaceHandle *vaspace; // nullptr = default kernel GMMU VA space
 } NVRMChannelCreateParams;
+
+// AFFINITY and ORDERING_TICKET each contribute an eight-bit index.
+#define NVRM_INTERLOCK_ENTRIES (1U << 16)
+#define NVRM_INTERLOCK_CBUF_BYTES 64U
 
 typedef struct NVRMChannelInfo {
     uint64_t gpfifoGpuVa;
@@ -368,6 +374,8 @@ NVRM_EXPORT IOReturn nvrm_kpi_channel_alloc(NVRMOpenAdapter *adapter,
                                             NVRMChannelInfo *outInfo);
 
 NVRM_EXPORT void nvrm_kpi_channel_free(NVRMOpenAdapter *adapter, NVRMChannelHandle *channel);
+
+NVRM_EXPORT IOReturn nvrm_kpi_channel_interlock(NVRMChannelHandle *channel, uint64_t *outGpuVa);
 
 NVRM_EXPORT void nvrm_kpi_channel_kick_doorbell(NVRMOpenAdapter *adapter, NVRMChannelHandle *channel, uint32_t gpPut);
 

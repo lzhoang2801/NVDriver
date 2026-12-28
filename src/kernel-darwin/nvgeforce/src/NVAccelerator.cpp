@@ -2955,6 +2955,9 @@ void NVAccelerator::publishPropertyMirror() {
         "NVSMVersion",
         "NVPMCBoot0",
         "NVHasTensorCores",
+        // An absent count is unknown. Only a successful GR query can report zero cores.
+        "NVRTCoreCount",
+        "NVFragmentInterlockCbuf",
         "NVWcSysmemUncached",
         "NVBar1Length",
         "NVBar1WcRingCap",
@@ -3053,6 +3056,9 @@ void NVAccelerator::applyAcceleratorProperties() {
     const auto *profile = nv_gpu_profile_for_chipset(chipset);
     const bool hasTensorCores = profile && profile->sm == _gpuInfo.smVersion && nv_gpu_matrix_k(profile, chipset);
     setProperty("NVHasTensorCores", hasTensorCores ? kOSBooleanTrue : kOSBooleanFalse);
+    if (_gpuInfo.rtCoreCountValid)
+        setProperty("NVRTCoreCount", static_cast<uint64_t>(_gpuInfo.rtCoreCount), 32);
+    setProperty("NVFragmentInterlockCbuf", static_cast<uint64_t>(NV_FRAGMENT_INTERLOCK_CBUF_INDEX), 32);
     setProperty("NVBar1Length", static_cast<uint64_t>(_gpuInfo.bar1Length), 64);
     setProperty("NVBar1WcRingCap", static_cast<uint64_t>(_gpuInfo.bar1WcBudgetBytes), 64);
     if (_gpuInfo.zcull.subregionCount)

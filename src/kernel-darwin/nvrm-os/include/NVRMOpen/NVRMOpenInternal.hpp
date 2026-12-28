@@ -1166,6 +1166,7 @@ IOReturn rmChannelAlloc(NVRMOpenAdapter *adapter,
                         NVRMChannelInfo *outInfo);
 void rmChannelFree(NVRMOpenAdapter *adapter, NVRMChannelHandle *channel);
 void rmChannelKickDoorbell(NVRMOpenAdapter *adapter, NVRMChannelHandle *channel, uint32_t gpPut);
+IOReturn rmChannelInterlock(NVRMChannelHandle *channel, uint64_t *outGpuVa);
 IOReturn rmChannelReset(NVRMOpenAdapter *adapter, NVRMChannelHandle *channel, uint32_t resetReason, uint32_t *outGpGet);
 IOReturn rmChannelSetPriority(NVRMOpenAdapter *adapter, NVRMChannelHandle *channel, uint32_t priorityLevel);
 bool rmChannelGetError(NVRMOpenAdapter *adapter, NVRMChannelHandle *channel, uint32_t *outErrorCode);

@@ -172,6 +172,8 @@ struct NVRMChannelHandle {
     NVRMChannelHandle *nextDeferred;
     NVRMMemoryHandle *zcullMemory;
     uint64_t zcullMapBase;
+    NVRMMemoryHandle *interlockMemory;
+    uint64_t interlockVa;
     bool zcullReady;
     NvHandle hEngineObjs[4];
     uint32_t engineObjCount;
@@ -1098,6 +1100,21 @@ static __attribute__((noinline)) void rmClientProbeDeviceCaps(NVRMOpenAdapter *a
     }
 
     queryZcullInfo(adapter);
+
+    // TU10x and TU11x share SM75 but differ in RT hardware.
+    adapter->info.rtCoreCountValid = 0;
+    adapter->info.rtCoreCount = 0;
+    using GrInfo = NV2080_CTRL_GR_GET_INFO_V2_PARAMS;
+    auto *grInfo = static_cast<GrInfo *>(IOMallocZero(sizeof(GrInfo)));
+    if (grInfo) {
+        grInfo->grInfoListSize = 1;
+        grInfo->grInfoList[0].index = NV2080_CTRL_GR_INFO_INDEX_RT_CORE_COUNT;
+        if (rmControl(hClient, hSubDevice, NV2080_CTRL_CMD_GR_GET_INFO_V2, grInfo, sizeof(*grInfo)) == NV_OK) {
+            adapter->info.rtCoreCount = grInfo->grInfoList[0].data;
+            adapter->info.rtCoreCountValid = 1;
+        }
+        IOFree(grInfo, sizeof(*grInfo));
+    }
 
     adapter->copyEngineCount = 0;
     adapter->asyncCopyEngineCount = 0;
@@ -2957,6 +2974,9 @@ IOReturn rmChannelAlloc(NVRMOpenAdapter *adapter,
     ch->pushbufGpuVa = pbGpuVa + gpfifoBytes;
     ch->pushbufCpuAddr = reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(pbCpu) + gpfifoBytes);
     ch->pushbufDwords = pushbufBytes / sizeof(uint32_t);
+    // Keep the immutable fragment constant bank outside the kernel's circular pushbuffer.
+    if (params->vaspace && params->engineType == NVRM_ENGINE_GR)
+        ch->pushbufDwords -= NVRM_INTERLOCK_CBUF_BYTES / sizeof(uint32_t);
 
     // USERD lives in contiguous PCIe-coherent sysmem (4 KiB >= sizeof(Nvc46fControl)) so channel control avoids BAR1.
     ch->hUserdMem = rmAllocHandle(adapter);
@@ -3003,6 +3023,33 @@ IOReturn rmChannelAlloc(NVRMOpenAdapter *adapter,
     return kIOReturnSuccess;
 }
 
+IOReturn rmChannelInterlock(NVRMChannelHandle *ch, uint64_t *outGpuVa) {
+    if (!ch || !outGpuVa || !ch->vaspace || ch->engineType != NVRM_ENGINE_GR)
+        return kIOReturnBadArgument;
+    // Serialized by the actual channel's submission lock, including shared queues.
+    if (!ch->interlockMemory) {
+        NVRMMemoryDesc desc {};
+        NVRMMemoryHandle *memory = nullptr;
+        auto rc = rmMemoryAlloc(ch->adapter,
+                                NVRM_INTERLOCK_ENTRIES * sizeof(uint32_t),
+                                NVRM_MEM_FLAG_VIDMEM | NVRM_MEM_FLAG_GPU_CACHED,
+                                &memory,
+                                &desc);
+        if (rc != kIOReturnSuccess)
+            return rc;
+        rc = rmMemoryMapGpuVa(ch->adapter, ch->vaspace, memory, 0, 0, 0, 0, &ch->interlockVa);
+        if (rc != kIOReturnSuccess) {
+            rmMemoryRelease(ch->adapter, memory);
+            return rc;
+        }
+        ch->interlockMemory = memory;
+        memcpy(ch->pushbufCpuAddr + ch->pushbufDwords, &ch->interlockVa, sizeof(ch->interlockVa));
+        __asm__ __volatile__("sfence" ::: "memory");
+    }
+    *outGpuVa = ch->interlockVa;
+    return kIOReturnSuccess;
+}
+
 void rmChannelFree(NVRMOpenAdapter *adapter, NVRMChannelHandle *ch) {
     if (!ch)
         return;
@@ -3020,10 +3067,13 @@ void rmChannelFree(NVRMOpenAdapter *adapter, NVRMChannelHandle *ch) {
     auto detach = [&](NvHandle memory, NvU64 va) {
         return !va || rmUnmapMemDma(hClient, hDevice, ch->hVirtCtx, memory, 0, va) == NV_OK;
     };
-    if (hClient && (!live ||
-                    !releaseChannelHwObjects(adapter, ch) ||
-                    !detach(ch->hPushbufMem, ch->pushbufBaseGpuVa) ||
-                    !detach(ch->hErrorMem, ch->errorGpuVa))) {
+    if (hClient &&
+        (!live ||
+         !releaseChannelHwObjects(adapter, ch) ||
+         !detach(ch->hPushbufMem, ch->pushbufBaseGpuVa) ||
+         !detach(ch->hErrorMem, ch->errorGpuVa) ||
+         (ch->interlockMemory &&
+          rmMemoryUnmapGpuVa(adapter, ch->vaspace, ch->interlockMemory, ch->interlockVa) != kIOReturnSuccess))) {
         // Partial teardown keeps the backing and VAS until confirmed client destruction.
         adapter->clientReleases.quarantined.channels.push(ch);
         NVRM_LOG("Channel teardown unconfirmed, retaining channel mappings");
@@ -3057,6 +3107,8 @@ void rmChannelFree(NVRMOpenAdapter *adapter, NVRMChannelHandle *ch) {
     } else {
         rmMemoryRelease(ch->adapter, ch->zcullMemory);
     }
+    if (ch->interlockMemory)
+        rmMemoryRelease(ch->adapter, ch->interlockMemory);
     rmVaspaceFree(ch->adapter, ch->vaspace);
     IOFree(ch, sizeof(NVRMChannelHandle));
 }
