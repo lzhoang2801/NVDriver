@@ -41,7 +41,6 @@
 @class NVMTLFunctionHandle;
 @class NVMTLVisibleFunctionTable;
 @class NVMTLDynamicLibrary;
-@class NVMTLLibrary;
 @class NVMTLFunction;
 @class NVMTLRenderPipelineState;
 @class NVMTLComputePipelineState;
@@ -859,45 +858,20 @@ static inline bool functionTableRangeFits(NSRange range, NSUInteger count) {
 @property(nonatomic, readonly) NSString *name;
 @property(nonatomic, readonly) MTLFunctionType functionType;
 @property(nonatomic, readonly) NSData *bitcodeData;
-@property(nonatomic, readonly) BOOL isMetallib;
 @property(nonatomic, readonly) BOOL isGLIR;
 @property(nonatomic, readonly, nullable) NSData *pluginData;
 @property(nonatomic, readonly, nullable) NSData *inputsDescription;
 @property(nonatomic, readonly) uint8_t bitcodeType;
-@property(nonatomic, readonly) const std::vector<NVAirFunctionConstant> *functionConstants;
 @property(nullable, copy) NSString *label;
 
 - (instancetype)initWithDevice:(NVMTLDevice *)device
                           name:(NSString *)name
                          stage:(NVAirStage)stage
                    bitcodeData:(NSData *)bitcodeData
-                    isMetallib:(BOOL)isMetallib
-             functionConstants:(const std::vector<NVAirFunctionConstant> *)constants;
-- (instancetype)initWithDevice:(NVMTLDevice *)device
-                          name:(NSString *)name
-                         stage:(NVAirStage)stage
-                   bitcodeData:(NSData *)bitcodeData
-                    isMetallib:(BOOL)isMetallib
                         isGLIR:(BOOL)isGLIR
-             inputsDescription:(nullable NSData *)inputsDescription
-             functionConstants:(const std::vector<NVAirFunctionConstant> *)constants;
+             inputsDescription:(nullable NSData *)inputsDescription;
 - (nullable id<MTLFunction>)newFunctionWithPluginData:(nullable NSData *)pluginData bitcodeType:(uint8_t)bitcodeType;
 - (nullable id)reflectionWithOptions:(MTLPipelineOption)options;
-@end
-
-@interface NVMTLLibrary : NSObject
-@property(nonatomic, readonly) NVMTLDevice *nvDevice;
-@property(nonatomic, readonly) NSArray<NSString *> *functionNames;
-@property(nonatomic, readonly) NSData *metallibData;
-@property(nullable, copy) NSString *label;
-
-- (nullable instancetype)initWithDevice:(NVMTLDevice *)device
-                           metallibData:(NSData *)data
-                                  error:(NSError *_Nullable *_Nullable)error;
-- (nullable id<MTLFunction>)newFunctionWithName:(NSString *)functionName;
-- (nullable id<MTLFunction>)newFunctionWithName:(NSString *)name
-                                 constantValues:(MTLFunctionConstantValues *)constantValues
-                                          error:(NSError *_Nullable *_Nullable)error;
 @end
 
 struct NVMTLStageHwCbufs {

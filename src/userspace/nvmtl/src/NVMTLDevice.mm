@@ -291,8 +291,6 @@ static void attachRuntimeMetalProtocols(void) {
     attachProtocolByName("NVMTLRenderPipelineState", "MTLRenderPipelineStateSPI");
     attachProtocolByName("NVMTLComputePipelineState", "MTLComputePipelineState");
     attachProtocolByName("NVMTLComputePipelineState", "MTLComputePipelineStateSPI");
-    attachProtocolByName("NVMTLLibrary", "MTLLibrary");
-    attachProtocolByName("NVMTLLibrary", "MTLLibrarySPI");
     attachProtocolByName("NVMTLFunction", "MTLFunction");
     attachProtocolByName("NVMTLFunction", "MTLFunctionSPI");
     attachProtocolByName("NVMTLBinaryArchive", "MTLBinaryArchive");
@@ -2723,9 +2721,6 @@ NSData *extractLibraryContainerData(id<MTLLibrary> library) {
     if (!library) {
         return nil;
     }
-    if ([library isKindOfClass:[NVMTLLibrary class]]) {
-        return static_cast<NVMTLLibrary *>(library).metallibData;
-    }
     SEL ldcSel = sel_registerName("libraryDataContents");
     if ([library respondsToSelector:ldcSel]) {
         id obj = reinterpret_cast<id (*)(id, SEL)>(objc_msgSend)(library, ldcSel);
@@ -3186,10 +3181,8 @@ static NVAirStage airStageFromMtlFunctionType(MTLFunctionType fnType) {
                                                                          name:name
                                                                         stage:stage
                                                                   bitcodeData:airData
-                                                                   isMetallib:NO
                                                                        isGLIR:YES
-                                                            inputsDescription:inputsData
-                                                            functionConstants:nullptr]);
+                                                            inputsDescription:inputsData]);
 }
 
 - (nullable id<MTLFunction>)newFunctionWithGLCoreIR:(void *)ir functionType:(MTLFunctionType)functionType {

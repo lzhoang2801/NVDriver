@@ -651,7 +651,7 @@ static std::string keyToHexString(const uint8_t key[kNVMTLCacheKeyBytes]) {
     NSString *_filePath;
     BOOL _disableRunTimeCompilation;
     NVMTLBinaryArchive *_archive;
-    NVMTLLibrary *_metallib;
+    id<MTLLibrary> _metallib;
     NSArray<NSString *> *_pipelineNames;
 }
 
@@ -721,7 +721,9 @@ static std::string keyToHexString(const uint8_t key[kNVMTLCacheKeyBytes]) {
     }
 
     if (memcmp(fileData.bytes, "MTLB", sizeof(magic)) == 0) {
-        _metallib = [[NVMTLLibrary alloc] initWithDevice:device metallibData:fileData error:error];
+        dispatch_data_t data =
+            dispatch_data_create(fileData.bytes, fileData.length, nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+        _metallib = [self.device newLibraryWithData:data error:error];
         if (!_metallib) {
             return nil;
         }

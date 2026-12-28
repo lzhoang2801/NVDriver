@@ -270,8 +270,6 @@ static bool extractFunctionConstants(MTLFunctionConstantValues *values,
                                      NSData *payload,
                                      const char *entryName,
                                      std::vector<NVAirFunctionConstant> &out) {
-    if (!values)
-        return true;
     auto append = [&](id<NVMTLConstantValueEntrySPI> entry, NSUInteger index) {
         if (index > UINT32_MAX ||
             ![entry respondsToSelector:@selector(dataType)] ||
@@ -351,51 +349,24 @@ static bool payloadMayReferenceGLDBuiltins(NSData *payload) {
            memmem(base, len, "round_rt", 8u) != nullptr;
 }
 
-static void extractFunctionPayload(id<MTLFunction> fn,
-                                   NSData *_Nullable *outPayload,
-                                   BOOL *outIsMetallib,
-                                   NSString *_Nullable *outEntryName,
-                                   std::vector<NVAirFunctionConstant> &outConsts) {
-    if (!fn) {
-        return;
-    }
+static NSData *functionPayload(id<MTLFunction> fn, std::vector<NVAirFunctionConstant> &constants) {
     NSData *payload = nil;
-    BOOL isMetallib = NO;
-    NSString *entryName = [fn name];
-
-    if ([fn isKindOfClass:[NVMTLFunction class]]) {
-        NVMTLFunction *nvfn = static_cast<NVMTLFunction *>(fn);
-        payload = nvfn.bitcodeData;
-        isMetallib = nvfn.isMetallib;
-        entryName = nvfn.name;
-        if (nvfn.functionConstants) {
-            outConsts = *nvfn.functionConstants;
-        }
-    } else {
-        id<NVMTLFunctionBitcodeSPI> spi = static_cast<id<NVMTLFunctionBitcodeSPI>>(fn);
-        const bool linked = fn.functionType == MTLFunctionTypeVisible || fn.functionType == MTLFunctionTypeIntersection;
-        if (linked && [fn respondsToSelector:@selector(precompiledOutput)])
-            payload = extractNSDataFromBitcodeObj([spi precompiledOutput]);
-        if (!payload.length && [fn respondsToSelector:@selector(bitcodeData)])
-            payload = extractNSDataFromBitcodeObj([spi bitcodeData]);
-        if (!linked && !payload.length && [fn respondsToSelector:@selector(precompiledOutput)])
-            payload = extractNSDataFromBitcodeObj([spi precompiledOutput]);
-        if ([fn respondsToSelector:@selector(functionConstantValues)]) {
-            id fcvObj = [spi functionConstantValues];
-            if ([fcvObj isKindOfClass:[MTLFunctionConstantValues class]]) {
-                if (!extractFunctionConstants(
-                        static_cast<MTLFunctionConstantValues *>(fcvObj), fn, payload, entryName.UTF8String, outConsts))
-                    return;
-            }
-        }
+    id<NVMTLFunctionBitcodeSPI> spi = static_cast<id<NVMTLFunctionBitcodeSPI>>(fn);
+    const bool linked = fn.functionType == MTLFunctionTypeVisible || fn.functionType == MTLFunctionTypeIntersection;
+    if (linked && [fn respondsToSelector:@selector(precompiledOutput)])
+        payload = extractNSDataFromBitcodeObj([spi precompiledOutput]);
+    if (!payload.length && [fn respondsToSelector:@selector(bitcodeData)])
+        payload = extractNSDataFromBitcodeObj([spi bitcodeData]);
+    if (!linked && !payload.length && [fn respondsToSelector:@selector(precompiledOutput)])
+        payload = extractNSDataFromBitcodeObj([spi precompiledOutput]);
+    if ([fn respondsToSelector:@selector(functionConstantValues)]) {
+        id fcvObj = [spi functionConstantValues];
+        if ([fcvObj isKindOfClass:[MTLFunctionConstantValues class]] &&
+            !extractFunctionConstants(
+                static_cast<MTLFunctionConstantValues *>(fcvObj), fn, payload, fn.name.UTF8String, constants))
+            return nil;
     }
-
-    if (outPayload)
-        *outPayload = payload;
-    if (outIsMetallib)
-        *outIsMetallib = isMetallib;
-    if (outEntryName)
-        *outEntryName = entryName;
+    return payload;
 }
 
 static NSError *linkedFunctionError(NSString *message) {
@@ -439,10 +410,9 @@ static NSError *compileLinkedFunction(NVMTLDevice *device,
         return linkedFunctionError(@"Unsupported linked function options");
     }
 
-    NSData *payload = nil;
-    NSString *name = nil;
     std::vector<NVAirFunctionConstant> constants;
-    extractFunctionPayload(fn, &payload, nullptr, &name, constants);
+    NSData *payload = functionPayload(fn, constants);
+    NSString *name = fn.name;
     if (!payload.length || !name.length || constants.size() > UINT32_MAX)
         return linkedFunctionError(@"Missing linked AIR or invalid function constants");
 
@@ -553,11 +523,9 @@ static uint64_t linkedFunctionId(NVMTLDevice *device, MTLLinkedFunctions *linked
     }
     if (!exported)
         return 0;
-    NSData *payload = nil;
-    BOOL isMetallib = NO;
-    NSString *entryName = nil;
     std::vector<NVAirFunctionConstant> fconsts;
-    extractFunctionPayload(fn, &payload, &isMetallib, &entryName, fconsts);
+    NSData *payload = functionPayload(fn, fconsts);
+    NSString *entryName = fn.name;
     if (!entryName.length || !payload.length)
         return 0;
     return nvair_visible_function_id(entryName.UTF8String,
@@ -632,13 +600,10 @@ static bool prepareAirInput(NVMTLAirInput &input,
                             NSError **error) {
     auto &[opts, payload, isMetallib, entryName, fconsts, linkedPayloads, linkedNames, linkedConsts, linkedEntries] =
         input;
-    NSData *data = nil;
-    NSString *name = nil;
-    extractFunctionPayload(fn, &data, &isMetallib, &name, fconsts);
-    payload = data;
-    entryName = name;
+    payload = functionPayload(fn, fconsts);
+    entryName = fn.name;
 
-    if (!payload || payload.length == 0u) {
+    if (!payload.length) {
         if (error) {
             *error = [NSError errorWithDomain:@"NVMTLDriver"
                                          code:NVAIR_ERR_PARSE_BITCODE
@@ -676,8 +641,7 @@ static bool prepareAirInput(NVMTLAirInput &input,
         }
         if (linkedFunctions.binaryFunctions.count > 0u) {
             for (id<MTLFunction> binary in linkedFunctions.binaryFunctions) {
-                if (![binary respondsToSelector:@selector(options)] ||
-                    !(binary.options & MTLFunctionOptionCompileToBinary) ||
+                if (!(binary.options & MTLFunctionOptionCompileToBinary) ||
                     (binary.functionType != MTLFunctionTypeVisible &&
                      binary.functionType != MTLFunctionTypeIntersection) ||
                     ![binary respondsToSelector:@selector(precompiledOutput)] ||
@@ -698,10 +662,9 @@ static bool prepareAirInput(NVMTLAirInput &input,
             }
         }
         for (id<MTLFunction> lf in allLinked) {
-            NSData *lpayload = nil;
-            NSString *lname = nil;
             std::vector<NVAirFunctionConstant> lconsts;
-            extractFunctionPayload(lf, &lpayload, nullptr, &lname, lconsts);
+            NSData *lpayload = functionPayload(lf, lconsts);
+            NSString *lname = lf.name;
             if (!lpayload.length || lf.device != fn.device) {
                 if (error)
                     *error = linkedFunctionError(@"Invalid linked function payload or device");
@@ -815,10 +778,7 @@ static bool prepareAirInput(NVMTLAirInput &input,
         }
     }
 
-    const uint8_t *bytes = static_cast<const uint8_t *>(payload.bytes);
-    if (!isMetallib && payload.length >= 4u && memcmp(bytes, "MTLB", 4u) == 0) {
-        isMetallib = YES;
-    }
+    isMetallib = payload.length >= 4u && memcmp(payload.bytes, "MTLB", 4u) == 0;
 
     return true;
 }
@@ -1105,12 +1065,10 @@ static void copyReflectionHwCbufs(const NVAirReflection &refl,
     NSString *_name;
     MTLFunctionType _functionType;
     NSData *_bitcodeData;
-    BOOL _isMetallib;
     BOOL _isGLIR;
     NSData *_pluginData;
     NSData *_inputsDescription;
     uint8_t _bitcodeType;
-    std::vector<NVAirFunctionConstant> _constants;
 }
 
 @synthesize label = _label;
@@ -1130,9 +1088,6 @@ static void copyReflectionHwCbufs(const NVAirReflection &refl,
 - (NSData *)bitcodeData {
     return _bitcodeData;
 }
-- (BOOL)isMetallib {
-    return _isMetallib;
-}
 - (BOOL)isGLIR {
     return _isGLIR;
 }
@@ -1145,34 +1100,25 @@ static void copyReflectionHwCbufs(const NVAirReflection &refl,
 - (uint8_t)bitcodeType {
     return _bitcodeType;
 }
-- (const std::vector<NVAirFunctionConstant> *)functionConstants {
-    return &_constants;
+- (MTLFunctionOptions)options {
+    return MTLFunctionOptionNone;
+}
+- (NSDictionary<NSString *, MTLFunctionConstant *> *)functionConstantsDictionary {
+    return @{};
+}
+- (nullable NSArray<MTLVertexAttribute *> *)vertexAttributes {
+    return nil;
+}
+- (nullable NSArray<MTLAttribute *> *)stageInputAttributes {
+    return nil;
 }
 
 - (instancetype)initWithDevice:(NVMTLDevice *)device
                           name:(NSString *)name
                          stage:(NVAirStage)stage
                    bitcodeData:(NSData *)bitcodeData
-                    isMetallib:(BOOL)isMetallib
-             functionConstants:(const std::vector<NVAirFunctionConstant> *)constants {
-    return [self initWithDevice:device
-                           name:name
-                          stage:stage
-                    bitcodeData:bitcodeData
-                     isMetallib:isMetallib
-                         isGLIR:NO
-              inputsDescription:nil
-              functionConstants:constants];
-}
-
-- (instancetype)initWithDevice:(NVMTLDevice *)device
-                          name:(NSString *)name
-                         stage:(NVAirStage)stage
-                   bitcodeData:(NSData *)bitcodeData
-                    isMetallib:(BOOL)isMetallib
                         isGLIR:(BOOL)isGLIR
-             inputsDescription:(nullable NSData *)inputsDescription
-             functionConstants:(const std::vector<NVAirFunctionConstant> *)constants {
+             inputsDescription:(nullable NSData *)inputsDescription {
     self = [super init];
     if (!self) {
         return nil;
@@ -1182,14 +1128,10 @@ static void copyReflectionHwCbufs(const NVAirReflection &refl,
     _functionType = toMtlFunctionType(stage);
     _patchControlPointCount = -1;
     _bitcodeData = bitcodeData;
-    _isMetallib = isMetallib;
     _isGLIR = isGLIR;
     _pluginData = nil;
     _inputsDescription = inputsDescription ? [inputsDescription copy] : nil;
     _bitcodeType = 0u;
-    if (constants) {
-        _constants = *constants;
-    }
     return self;
 }
 
@@ -1208,10 +1150,8 @@ static void copyReflectionHwCbufs(const NVAirReflection &refl,
                                                             name:_name
                                                            stage:stage
                                                      bitcodeData:_bitcodeData
-                                                      isMetallib:_isMetallib
                                                           isGLIR:_isGLIR
-                                               inputsDescription:_inputsDescription
-                                               functionConstants:&_constants];
+                                               inputsDescription:_inputsDescription];
     if (!clone) {
         return nil;
     }
@@ -1245,7 +1185,7 @@ static void copyReflectionHwCbufs(const NVAirReflection &refl,
     NVAirArgBufferReflection *refl = nullptr;
     NVAirStatus st = nvair_reflect_arg_buffer(_bitcodeData.bytes,
                                               _bitcodeData.length,
-                                              _isMetallib ? true : false,
+                                              false,
                                               _name ? _name.UTF8String : nullptr,
                                               static_cast<uint32_t>(bufferIndex),
                                               &refl);
@@ -1271,131 +1211,6 @@ static void copyReflectionHwCbufs(const NVAirReflection &refl,
     return [self newArgumentEncoderWithBufferIndex:bufferIndex];
 }
 #pragma clang diagnostic pop
-
-@end
-
-@implementation NVMTLLibrary {
-    NVMTLDevice *_nvDevice;
-    NSData *_metallibData;
-    std::vector<NVAirMetallibEntry> _entries;
-    NSArray<NSString *> *_functionNames;
-}
-
-@synthesize label = _label;
-
-- (NVMTLDevice *)nvDevice {
-    return _nvDevice;
-}
-- (id)device {
-    return _nvDevice;
-}
-- (NSArray<NSString *> *)functionNames {
-    return _functionNames;
-}
-- (NSData *)metallibData {
-    return _metallibData;
-}
-
-- (nullable instancetype)initWithDevice:(NVMTLDevice *)device
-                           metallibData:(NSData *)data
-                                  error:(NSError *_Nullable *_Nullable)error {
-    if (!device || !data || data.length == 0u) {
-        if (error) {
-            *error = [NSError errorWithDomain:@"NVMTLDriver"
-                                         code:NVAIR_ERR_PARSE_METALLIB
-                                     userInfo:@{NSLocalizedDescriptionKey : @"Invalid metallib payload"}];
-        }
-        return nil;
-    }
-
-    uint32_t total = 0u;
-    NVAirStatus st = nvair_metallib_list(data.bytes, data.length, nullptr, 0u, &total);
-    if (st != NVAIR_OK) {
-        if (error) {
-            *error = [NSError errorWithDomain:@"NVMTLDriver"
-                                         code:static_cast<NSInteger>(st)
-                                     userInfo:@{NSLocalizedDescriptionKey : @"Failed to parse metallib container"}];
-        }
-        return nil;
-    }
-
-    self = [super init];
-    if (!self) {
-        return nil;
-    }
-
-    _nvDevice = device;
-    _metallibData = [data copy];
-    if (total > 0u) {
-        _entries.resize(total);
-        uint32_t readCount = 0u;
-        st = nvair_metallib_list(_metallibData.bytes, _metallibData.length, _entries.data(), total, &readCount);
-        if (st != NVAIR_OK) {
-            if (error) {
-                *error =
-                    [NSError errorWithDomain:@"NVMTLDriver"
-                                        code:static_cast<NSInteger>(st)
-                                    userInfo:@{NSLocalizedDescriptionKey : @"Failed to enumerate metallib entries"}];
-            }
-            return nil;
-        }
-        _entries.resize(readCount);
-    }
-
-    NSMutableArray<NSString *> *names = [NSMutableArray arrayWithCapacity:_entries.size()];
-    for (const NVAirMetallibEntry &e : _entries) {
-        [names addObject:[NSString stringWithUTF8String:e.name]];
-    }
-    _functionNames = [names copy];
-    return self;
-}
-
-- (nullable id<MTLFunction>)newFunctionWithName:(NSString *)functionName {
-    return [self newFunctionWithName:functionName constantValues:nil error:nil];
-}
-
-- (nullable id<MTLFunction>)newFunctionWithName:(NSString *)name
-                                 constantValues:(MTLFunctionConstantValues *)constantValues
-                                          error:(NSError *_Nullable *_Nullable)error {
-    if (!name) {
-        return nil;
-    }
-
-    const char *target = name.UTF8String;
-    for (const NVAirMetallibEntry &e : _entries) {
-        if (strcmp(e.name, target) == 0) {
-            std::vector<NVAirFunctionConstant> consts;
-            if (!extractFunctionConstants(constantValues, nil, _metallibData, e.name, consts)) {
-                if (error)
-                    *error =
-                        [NSError errorWithDomain:@"NVMTLDriver"
-                                            code:NVAIR_ERR_INVALID_ARG
-                                        userInfo:@{NSLocalizedDescriptionKey : @"Invalid Metal function constants"}];
-                return nil;
-            }
-            NVMTLFunction *fn = [[NVMTLFunction alloc] initWithDevice:_nvDevice
-                                                                 name:name
-                                                                stage:e.stage
-                                                          bitcodeData:_metallibData
-                                                           isMetallib:YES
-                                                    functionConstants:(consts.empty() ? nullptr : &consts)];
-            fn.patchType = static_cast<MTLPatchType>(e.patch_type);
-            if (e.patch_type)
-                fn.patchControlPointCount = e.patch_points;
-            return static_cast<id<MTLFunction>>(fn);
-        }
-    }
-
-    if (error) {
-        *error = [NSError errorWithDomain:@"NVMTLDriver"
-                                     code:NVAIR_ERR_ENTRY_NOT_FOUND
-                                 userInfo:@{
-                                     NSLocalizedDescriptionKey :
-                                         [NSString stringWithFormat:@"Function '%@' not found in library", name]
-                                 }];
-    }
-    return nil;
-}
 
 @end
 
@@ -3710,9 +3525,7 @@ struct NVMTLComputeVariant {
         return NO;
     }
     id<MTLFunction> fn = nil;
-    if ([library isKindOfClass:[NVMTLLibrary class]]) {
-        fn = [library newFunctionWithName:descriptor.name constantValues:descriptor.constantValues error:error];
-    } else if ([library respondsToSelector:@selector(newFunctionWithDescriptor:destinationArchive:error:)]) {
+    if ([library respondsToSelector:@selector(newFunctionWithDescriptor:destinationArchive:error:)]) {
         fn = [static_cast<id<NVMTLLibraryArchiveSPI>>(library) newFunctionWithDescriptor:descriptor
                                                                       destinationArchive:self
                                                                                    error:error];
