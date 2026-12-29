@@ -1369,9 +1369,14 @@ bool NVDisplayHeadController::deferReplay(bool connected) {
 }
 
 IOReturn NVDisplayHeadController::applyDpms(NVDisplaySink sink, bool dpmsOff, NVHeadTeardownHandles &td) {
+    const bool previous = _dpmsOff;
     _dpmsOff = dpmsOff;
     const auto *mode = current();
     const auto rc = sink.display && mode ? reconcile(sink, *mode, _depth, td, HeadChange::Power) : kIOReturnSuccess;
+    if (dpmsOff && rc != kIOReturnSuccess) {
+        _dpmsOff = previous;
+        return rc;
+    }
     // A blank request supersedes the previous wake, even if the head is already blank.
     NVScopedLock guard(_adapter->displayFlipLock);
     _adapter->heads[_headIndex].replayFailed = !dpmsOff && rc != kIOReturnSuccess;

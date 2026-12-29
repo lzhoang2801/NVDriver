@@ -1,6 +1,6 @@
 # NVDriver
 
-A macOS GPU driver stack for modern GSP-RM NVIDIA GPUs, built over unmodified upstream [NVIDIA/open-gpu-kernel-modules](https://github.com/NVIDIA/open-gpu-kernel-modules) and [Mesa](https://gitlab.freedesktop.org/mesa/mesa) (`NIR` / `NAK` / `NIL`).
+A macOS GPU driver stack for modern GSP-RM NVIDIA GPUs.
 
 > [!NOTE]
 > NVDriver is under active development. Use at your own risk and keep a working recovery path available.
@@ -9,7 +9,7 @@ A macOS GPU driver stack for modern GSP-RM NVIDIA GPUs, built over unmodified up
 
 | Component | Role |
 |---|---|
-| `NVRMOpen.kext` | GSP-RM core, PCI/BAR management, and firmware loader over upstream OGKM |
+| `NVRMOpen.kext` | GSP-RM core, PCI/BAR management, firmware loading, display and native HDMI/DisplayPort SST audio |
 | `NVGeForce.kext` | Darwin accelerator, command queues, and VRAM/GART paging |
 | `NVMTLDriver.bundle` | Metal userspace plugin and AIR-to-NAK shader compiler over upstream Mesa |
 | `NVVADriver.bundle` | AppleGVA and VideoToolbox support for H.264, HEVC and VP9 decoding (NVDEC) and H.264 and HEVC encoding (NVENC) |

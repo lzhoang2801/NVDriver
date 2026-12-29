@@ -1350,6 +1350,70 @@ IOService *NVRMOpen::probe(IOService *provider, SInt32 *score) {
     return super::probe(provider, score);
 }
 
+IOPCIDevice *NVRMOpenRegistry::copyDisplayAudioFunction(IOPCIDevice *gpu) {
+    if (!gpu || gpu->getFunctionNumber() != 0 || !gpu->getProvider())
+        return nullptr;
+    OSIterator *siblings = gpu->getProvider()->getChildIterator(gIOServicePlane);
+    if (!siblings)
+        return nullptr;
+    IOPCIDevice *result = nullptr;
+    while (auto *entry = siblings->getNextObject()) {
+        auto *audio = OSDynamicCast(IOPCIDevice, entry);
+        if (!audio ||
+            audio->getFunctionNumber() != 1 ||
+            audio->getBusNumber() != gpu->getBusNumber() ||
+            audio->getDeviceNumber() != gpu->getDeviceNumber() ||
+            audio->isInactive())
+            continue;
+        audio->retain();
+        result = audio;
+        break;
+    }
+    siblings->release();
+    return result;
+}
+
+NVRMDisplayAudioPower NVRMOpenRegistry::queryDisplayAudioPower(IOPCIDevice *audio, NvKmsKapiDisplay display) {
+    if (!audio || !display || !gRegistryLock)
+        return NVRMDisplayAudioPower::On;
+    NVScopedLock guard(gRegistryLock);
+    for (uint32_t i = 0; i < kNVRMMaxAdapters; ++i) {
+        NVRMOpenAdapter *adapter = gAdapters[i];
+        if (!adapter ||
+            !adapter->pciDevice ||
+            adapter->pciDevice->getProvider() != audio->getProvider() ||
+            adapter->pciDevice->getBusNumber() != audio->getBusNumber() ||
+            adapter->pciDevice->getDeviceNumber() != audio->getDeviceNumber())
+            continue;
+        if (!adapter->displayTopologyLock)
+            break;
+        NVScopedLock topo(adapter->displayTopologyLock);
+        for (const auto &hold : adapter->audioHolds) {
+            if (hold.display == display && hold.state != NVRMDisplayAudioPower::On)
+                return hold.state;
+        }
+        break;
+    }
+    return NVRMDisplayAudioPower::On;
+}
+
+static void setDisplayAudioMatching(IOPCIDevice *gpu, bool enabled) {
+    auto *audio = NVRMOpenRegistry::copyDisplayAudioFunction(gpu);
+    if (!audio)
+        return;
+    if (!enabled) {
+        audio->removeProperty("NVDisplayAudio");
+        if (auto *client = audio->copyClientWithCategory(gIODefaultMatchCategoryKey)) {
+            if (client->metaCast("NVHDADevice"))
+                client->terminate(kIOServiceRequired);
+            client->release();
+        }
+    } else if (!audio->isOpen() && audio->setProperty("NVDisplayAudio", kOSBooleanTrue)) {
+        audio->registerService();
+    }
+    audio->release();
+}
+
 bool NVRMOpen::start(IOService *provider) {
     if (!super::start(provider)) {
         return false;
@@ -1554,6 +1618,8 @@ bool NVRMOpen::start(IOService *provider) {
     }
 
     publishGpuRegistryProperties();
+    if (displayReady && _fbCount && _adapter->info.displayCapability == NVRM_DISPLAY_CAPABLE)
+        setDisplayAudioMatching(_pciDevice, true);
 
     if (!_adapter->displayOnly) {
         NVRMOpenRegistry::rmSetUploadBudget(_adapter);
@@ -1594,6 +1660,7 @@ void NVRMOpen::teardown() {
     }
     if (_pciDevice != nullptr) {
         _pciDevice->removeProperty("LoadAccelerator");
+        setDisplayAudioMatching(_pciDevice, false);
     }
 
     teardownPowerSourceMonitoring();

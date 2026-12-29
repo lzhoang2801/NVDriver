@@ -214,6 +214,13 @@ struct NVRMDisplayBinding {
     bool yuv420;
 };
 
+enum class NVRMDisplayAudioPower : uint8_t { On, Off, Restoring };
+
+struct NVRMDisplayAudioHold {
+    NvKmsKapiDisplay display;
+    NVRMDisplayAudioPower state;
+};
+
 // The event worker and submitter serialize on displayFlipLock. Only the completion query is lock-free.
 struct NVRMFlipState {
     uint64_t attempt;
@@ -895,6 +902,7 @@ struct NVRMOpenAdapter {
     NVRMPhysicalPortEntry physicalPorts[NVKMS_KAPI_MAX_CONNECTORS];
     uint32_t physicalPortCount;
     NVRMDisplayBinding bindings[NVKMS_KAPI_MAX_HEADS];
+    NVRMDisplayAudioHold audioHolds[NVKMS_KAPI_MAX_HEADS];
     NVRMHeadDisplayState heads[NVKMS_KAPI_MAX_HEADS];
     uint32_t numHeads;
     uint32_t numHwHeads;
@@ -1038,6 +1046,9 @@ void unregisterAdapter(NVRMOpenAdapter *adapter);
 
 NVRMOpenAdapter *findByBDF(uint32_t domain, uint8_t bus, uint8_t dev, uint8_t func);
 IOPCIDevice *findPciDeviceByBDF(uint32_t domain, uint8_t bus, uint8_t dev, uint8_t func);
+IOPCIDevice *copyDisplayAudioFunction(IOPCIDevice *gpu);
+NVRMDisplayAudioPower queryDisplayAudioPower(IOPCIDevice *audio, NvKmsKapiDisplay display);
+void notifyDisplayAudio(NVRMOpenAdapter *adapter, NvKmsKapiDisplay pauseDisplay = 0);
 NVRMOpenAdapter *findByIndex(uint32_t index);
 NVRMOpenAdapter *findByGpuId(uint32_t gpuId);
 uint32_t enumerateAdapters(nv_gpu_info_t *outInfo, uint32_t maxEntries);

@@ -1492,6 +1492,7 @@
 					"$(OGKM_ROOT)/src/nvidia-modeset/kapi/interface",
 				);
 				INFOPLIST_FILE = "src/kernel-darwin/nvrm-os/Info.plist";
+				SYSTEM_HEADER_SEARCH_PATHS = "$(SDKROOT)/System/Library/Frameworks/Kernel.framework/Headers/IOKit/audio";
 				LIBRARY_SEARCH_PATHS = (
 					"$(inherited)",
 					"$(PROJECT_DIR)/MacKernelSDK/Library/x86_64",
@@ -1568,6 +1569,7 @@
 					"$(OGKM_ROOT)/src/nvidia-modeset/kapi/interface",
 				);
 				INFOPLIST_FILE = "src/kernel-darwin/nvrm-os/Info.plist";
+				SYSTEM_HEADER_SEARCH_PATHS = "$(SDKROOT)/System/Library/Frameworks/Kernel.framework/Headers/IOKit/audio";
 				LIBRARY_SEARCH_PATHS = (
 					"$(inherited)",
 					"$(PROJECT_DIR)/MacKernelSDK/Library/x86_64",

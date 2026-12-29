@@ -22,6 +22,26 @@
 	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>IOKitPersonalities</key>
 	<dict>
+		<key>NVHDADevice</key>
+		<dict>
+			<key>CFBundleIdentifier</key>
+			<string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+			<key>IOClass</key>
+			<string>NVHDADevice</string>
+			<key>IOPCIClassMatch</key>
+			<string>0x04030000&amp;0xffffff00</string>
+			<key>IOPCIPrimaryMatch</key>
+			<string>0x000010de&amp;0x0000ffff</string>
+			<key>IOPCIUseDeviceMapper</key>
+			<true/>
+			<key>IOPropertyMatch</key>
+			<dict>
+				<key>NVDisplayAudio</key>
+				<true/>
+			</dict>
+			<key>IOProviderClass</key>
+			<string>IOPCIDevice</string>
+		</dict>
 		<key>NVRMOpen</key>
 		<dict>
 			<key>CFBundleIdentifier</key>
@@ -50,6 +70,8 @@
 	<dict>
 		<key>com.apple.AppleGraphicsDeviceControl</key>
 		<string>1.0.0</string>
+		<key>com.apple.iokit.IOAudioFamily</key>
+		<string>200.5</string>
 		<key>com.apple.iokit.IOGraphicsFamily</key>
 		<string>1.0.0b1</string>
 		<key>com.apple.iokit.IOPCIFamily</key>

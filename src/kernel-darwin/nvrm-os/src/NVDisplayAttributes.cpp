@@ -144,12 +144,27 @@ NVDisplayOutput::Choice NVDisplayOutput::choose(NvKmsKapiDevice *dev,
 
 IOReturn NVDADisplayFramebuffer::changePower(bool off) {
     if (!off) {
-        const auto rc = replayHead();
+        auto rc = replayHead();
         // A rejected preserved scanout can be retried with fresh storage.
-        return rc == kIOReturnIOError ? replayHead() : rc;
+        if (rc == kIOReturnIOError)
+            rc = replayHead();
+        return rc;
     }
+    // Hold and pause audio before disabling the link so blanking never races a Detect or HDA scan.
+    NvKmsKapiDisplay pauseDisplay = 0;
+    bool blanking = false;
+    {
+        NVScopedLock guard(_fbLock);
+        if (!_stopping) {
+            ++_blankingAudio;
+            blanking = true;
+            syncAudioHoldLocked(&pauseDisplay);
+        }
+    }
+    if (pauseDisplay)
+        NVRMOpenRegistry::notifyDisplayAudio(_adapter, pauseDisplay);
     auto refresh = _topology.serializeRefresh();
-    return transition(refresh, [&](NVHeadTeardownHandles &td) { return _head.applyDpms(sink(), true, td); });
+    return transition(refresh, [&](NVHeadTeardownHandles &td) { return _head.applyDpms(sink(), true, td); }, blanking);
 }
 
 IOReturn NVDADisplayFramebuffer::setSystemPowerState(unsigned long state) {

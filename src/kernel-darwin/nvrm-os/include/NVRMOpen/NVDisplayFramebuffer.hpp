@@ -489,24 +489,43 @@ private:
     static bool hasExternalDisplay(NVRMOpenAdapter *adapter);
     void stopControllers();
     IOReturn replayHead();
+    bool syncAudioHoldLocked(NvKmsKapiDisplay *heldDisplay = nullptr);
     bool finishTransition(const NVHeadTeardownHandles &td);
-    template <typename Apply> IOReturn transition(NVScopedLock &refresh, Apply apply) {
+    template <typename Apply> IOReturn transition(NVScopedLock &refresh, Apply apply, bool blanking = false) {
         NVHeadTeardownHandles td {};
         NVScopedLock guard(_fbLock);
         if (_stopping) {
+            bool audioChanged = false;
+            if (blanking) {
+                --_blankingAudio;
+                audioChanged = syncAudioHoldLocked();
+            }
+            guard.unlock();
+            refresh.unlock();
+            if (audioChanged) {
+                NVRMOpenRegistry::notifyDisplayAudio(_adapter);
+            }
             return kIOReturnNotReady;
         }
         const auto rc = apply(td);
+        if (blanking) {
+            --_blankingAudio;
+        }
+        const bool audioChanged = syncAudioHoldLocked();
         const bool restore = rc == kIOReturnSuccess && finishTransition(td);
         guard.unlock();
         refresh.unlock();
         _head.releaseTeardown(td);
+        if (audioChanged) {
+            NVRMOpenRegistry::notifyDisplayAudio(_adapter);
+        }
         if (restore) {
             _panel.restore();
         }
         return rc;
     }
 
+    uint32_t _blankingAudio = 0;
     uint32_t _pendingHandback = kIOWSAA_DriverOpen;
     IODeviceMemory *_bindingHandback = nullptr;
     void retireFirmwareConsole();

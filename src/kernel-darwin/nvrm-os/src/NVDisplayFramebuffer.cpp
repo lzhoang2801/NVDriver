@@ -114,10 +114,12 @@ bool NVDADisplayFramebuffer::start(IOService *provider) {
 
 void NVDADisplayFramebuffer::stopControllers() {
     NVHeadTeardownHandles td {};
+    bool notifyAudio = false;
     {
         auto refreshGuard = _topology.serializeRefresh();
         NVScopedLock fbGuard(_fbLock);
         _stopping = true;
+        notifyAudio = syncAudioHoldLocked();
         refreshGuard.unlock();
         _topology.stopInterrupts(_fbLock);
         _panel.disable();
@@ -125,6 +127,8 @@ void NVDADisplayFramebuffer::stopControllers() {
         _head.disable(td);
     }
     _head.releaseTeardown(td);
+    if (notifyAudio)
+        NVRMOpenRegistry::notifyDisplayAudio(_adapter);
     NVRMOpenRegistry::nvkmsResetBacklight(_adapter, _headIndex);
     _panel.publishHandler(this);
 }
@@ -159,6 +163,34 @@ void NVDADisplayFramebuffer::prepareDisplays(NVRMOpenAdapter *adapter,
                  adapter->info.bar1Length >> 20);
     }
     reconcileDisplays(adapter, Request::Detect, nullptr, 0, heads);
+}
+
+bool NVDADisplayFramebuffer::syncAudioHoldLocked(NvKmsKapiDisplay *heldDisplay) {
+    bool replayFailed = false;
+    {
+        NVScopedLock flip(_adapter->displayFlipLock);
+        replayFailed = _adapter->heads[_headIndex].replayFailed;
+    }
+    const bool off = _blankingAudio > 0 || _powerState != On || _head.dpmsOff();
+    const auto nextState = _stopping      ? NVRMDisplayAudioPower::On
+                           : off          ? NVRMDisplayAudioPower::Off
+                           : replayFailed ? NVRMDisplayAudioPower::Restoring
+                                          : NVRMDisplayAudioPower::On;
+    NVScopedLock guard(_adapter->displayTopologyLock);
+    auto &hold = _adapter->audioHolds[_headIndex];
+    const auto &binding = _adapter->bindings[_headIndex];
+    const NvKmsKapiDisplay sst = binding.display && !binding.stream ? binding.display : 0;
+    NVRMDisplayAudioHold next {};
+    if (nextState != NVRMDisplayAudioPower::On) {
+        const auto display = hold.display ? hold.display : sst;
+        if (display)
+            next = NVRMDisplayAudioHold {display, nextState};
+    }
+    const bool changed = hold.display != next.display || hold.state != next.state;
+    hold = next;
+    if (heldDisplay)
+        *heldDisplay = hold.display;
+    return changed;
 }
 
 bool NVDADisplayFramebuffer::finishTransition(const NVHeadTeardownHandles &td) {
@@ -203,6 +235,7 @@ struct NVDADisplayFramebuffer::Refresh {
     bool retire;
     bool restore;
     bool replay;
+    bool notifyAudio;
     bool selected;
 };
 
@@ -289,6 +322,7 @@ IOReturn NVDADisplayFramebuffer::publishDisplay(Refresh &update, Request request
             _head.applyDpms(NVDisplaySink {}, false, td);
         }
     }
+    update.notifyAudio = syncAudioHoldLocked();
     if (!update.snap.resolved()) {
         // Pending retirement can complete while the replacement panel is still unpowered.
         if (td.syncRouting)
@@ -358,6 +392,7 @@ IOReturn NVDADisplayFramebuffer::reconcileDisplays(NVRMOpenAdapter *adapter,
     Refresh *updates[NVKMS_KAPI_MAX_HEADS] {};
     NVDisplayTopologySnapshot *snapshots[NVKMS_KAPI_MAX_HEADS] {};
     bool notify[NVKMS_KAPI_MAX_HEADS] {};
+    bool notifyAudio = false;
     IOReturn result = kIOReturnSuccess;
     // All transactions take the retained set in head order. Never wait for a refresh while holding a reader gate.
     NVDisplayGateSet refresh;
@@ -410,6 +445,7 @@ IOReturn NVDADisplayFramebuffer::reconcileDisplays(NVRMOpenAdapter *adapter,
                 const bool pending = fb->_head.deferReplay(fb->_topology.connected());
                 if (pending && result == kIOReturnSuccess)
                     result = kIOReturnNotReady;
+                notifyAudio |= fb->syncAudioHoldLocked();
             }
             continue;
         }
@@ -490,6 +526,7 @@ IOReturn NVDADisplayFramebuffer::reconcileDisplays(NVRMOpenAdapter *adapter,
             continue;
         if (auto *update = updates[h]) {
             fb->_head.releaseTeardown(update->teardown);
+            notifyAudio |= update->notifyAudio;
             if (update->restore)
                 fb->_panel.restore();
             if (update->retired || (!starting && update->changed))
@@ -497,6 +534,8 @@ IOReturn NVDADisplayFramebuffer::reconcileDisplays(NVRMOpenAdapter *adapter,
             IOFree(update, sizeof(*update));
         }
     }
+    if (notifyAudio)
+        NVRMOpenRegistry::notifyDisplayAudio(adapter);
     // A connect callback may immediately need a peer's retired BAR1 range.
     for (uint32_t h = 0; h < NVKMS_KAPI_MAX_HEADS; ++h) {
         auto *fb = heads[h];
@@ -563,6 +602,7 @@ IOReturn NVDADisplayFramebuffer::replayHead() {
     }
     NVHeadTeardownHandles td {};
     const auto rc = _head.applyDpms(sink(), false, td);
+    const bool notifyAudio = syncAudioHoldLocked();
     if (rc == kIOReturnSuccess && td.syncRouting) {
         _vblank.syncRouting(false);
     }
@@ -573,6 +613,8 @@ IOReturn NVDADisplayFramebuffer::replayHead() {
     guard.unlock();
     refresh.unlock();
     _head.releaseTeardown(td);
+    if (notifyAudio)
+        NVRMOpenRegistry::notifyDisplayAudio(_adapter);
     if (rc == kIOReturnNoDevice)
         return reconcileDisplays(_adapter, Request::Wake, this, 0);
     if (rc == kIOReturnSuccess)
