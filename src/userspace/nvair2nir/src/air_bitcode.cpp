@@ -1998,24 +1998,39 @@ struct BitcodeParser {
                             grp.attr.is_writeonly = true;
                         }
                     }
-                } else if (tag == 3) {
-                    while (i < ops.size() && ops[i] != 0) {
+                } else if (tag == 3 || tag == 4) {
+                    const size_t name = i;
+                    while (i < ops.size() && ops[i] != 0)
                         ++i;
-                    }
-                    if (i < ops.size()) {
-                        ++i;
-                    }
-                } else if (tag == 4) {
-                    while (i < ops.size() && ops[i] != 0) {
-                        ++i;
-                    }
-                    if (i < ops.size()) {
-                        ++i;
-                    }
-                    while (i < ops.size() && ops[i] != 0) {
-                        ++i;
-                    }
-                    if (i < ops.size()) {
+                    if (i == ops.size())
+                        return false;
+                    constexpr char shape[] = "work-group-size";
+                    const bool required = grp.param_index == kInvalidId &&
+                                          i - name == sizeof(shape) - 1 &&
+                                          std::equal(ops.begin() + name, ops.begin() + i, shape);
+                    ++i;
+                    if (required) {
+                        if (tag == 3 || grp.workgroup_size[0])
+                            return false;
+                        for (unsigned axis = 0; axis < 3; ++axis) {
+                            uint32_t n = 0;
+                            while (i < ops.size() && ops[i] >= '0' && ops[i] <= '9') {
+                                n = n * 10 + static_cast<uint32_t>(ops[i++] - '0');
+                                if (n > NVAIR_MAX_WORKGROUP_THREADS)
+                                    return false;
+                            }
+                            if (!n || i == ops.size() || ops[i++] != (axis == 2 ? 0u : ','))
+                                return false;
+                            grp.workgroup_size[axis] = static_cast<uint16_t>(n);
+                        }
+                        const auto &size = grp.workgroup_size;
+                        if (!nvair_workgroup_threads(size[0], size[1], size[2]))
+                            return false;
+                    } else if (tag == 4) {
+                        while (i < ops.size() && ops[i] != 0)
+                            ++i;
+                        if (i == ops.size())
+                            return false;
                         ++i;
                     }
                 } else if (tag == 5) {

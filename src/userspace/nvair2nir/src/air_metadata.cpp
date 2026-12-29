@@ -1039,7 +1039,7 @@ static NVAirStatus parse_stage_entries(const AirModule &mod,
                        tag == "reqd_work_group_size" ||
                        tag == "air.work_group_size") {
                 uint64_t x = 1, y = 1, z = 1;
-                const bool parsed = extra->operands.size() >= 4 &&
+                const bool parsed = extra->operands.size() == 4 &&
                                     md_as_u64(mod, extra->operands[1], x) &&
                                     md_as_u64(mod, extra->operands[2], y) &&
                                     md_as_u64(mod, extra->operands[3], z);
@@ -1201,6 +1201,27 @@ NVAirStatus decode_air_entry_points(AirModule &mod, std::vector<AirEntryPoint> &
                 std::memcpy(ep.metal_version, metal_ver, sizeof(ep.metal_version));
                 out_entries.push_back(std::move(ep));
             }
+        }
+    }
+
+    // The compute limit gives only the product. The function attribute also carries the shape in raw bitcode.
+    for (auto &ep : out_entries) {
+        if (ep.stage != NVAIR_STAGE_COMPUTE)
+            continue;
+        const uint32_t attrs = mod.functions[ep.func_index].param_attr_id;
+        if (!attrs || attrs > mod.param_attr_lists.size())
+            continue;
+        for (uint32_t id : mod.param_attr_lists[attrs - 1]) {
+            auto group = mod.param_attr_groups.find(id);
+            if (group == mod.param_attr_groups.end() || !group->second.workgroup_size[0])
+                continue;
+            const auto &size = group->second.workgroup_size;
+            if (ep.has_fixed_workgroup_size && memcmp(ep.workgroup_size, size, sizeof(size))) {
+                out_err = "Conflicting required threadgroup sizes";
+                return NVAIR_ERR_UNSUPPORTED_IR;
+            }
+            memcpy(ep.workgroup_size, size, sizeof(size));
+            ep.has_fixed_workgroup_size = true;
         }
     }
 

@@ -301,6 +301,7 @@ struct AirParamAttr {
 struct AirParamAttrGroup {
     uint32_t group_id = 0;
     uint32_t param_index = 0;
+    uint16_t workgroup_size[3] {};
     AirParamAttr attr;
 };
 
