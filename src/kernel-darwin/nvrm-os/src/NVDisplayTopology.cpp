@@ -16,12 +16,6 @@
 #include <ctrl/ctrl0073/ctrl0073dp.h>
 #include <ctrl/ctrl402c.h>
 
-struct NVProbeTopologyScratch {
-    struct NvKmsKapiDynamicDisplayParams dyn;
-    struct NvKmsKapiStaticDisplayInfo si;
-    NvKmsKapiDisplay displays[NV_DPY_ID_MAX_DPYS_IN_LIST];
-};
-
 static const NVRMConnectorEntry *findConnectorInfo(const NVRMOpenAdapter *adapter, NvKmsKapiConnector handle) {
     if (!handle) {
         return nullptr;
@@ -124,206 +118,356 @@ void NVDisplayTopologyController::destroy() {
     }
 }
 
-bool NVDisplayTopologyController::probe(NVRMOpenAdapter *adapter,
-                                        uint32_t headIndex,
-                                        bool ownsBootConsole,
+using ProbeState = NVDisplayTopologySnapshot::State;
+
+struct NVProbeTopologyScratch {
+    struct Candidate {
+        NvKmsKapiDisplay display;
+        NvKmsKapiStaticDisplayInfo info;
+        const NVRMConnectorEntry *connector;
+        uint32_t stream;
+        bool panel;
+        ProbeState state;
+    };
+
+    NVRMOpenAdapter *adapter;
+    NvKmsKapiDevice *device;
+    NvKmsKapiDynamicDisplayParams dyn;
+    NvKmsKapiDisplay displays[NV_DPY_ID_MAX_DPYS_IN_LIST];
+    Candidate candidates[NV_DPY_ID_MAX_DPYS_IN_LIST];
+    NvU32 count;
+    NvU32 pendingDpDisplays;
+    NVRMDisplayBinding reserved[NVKMS_KAPI_MAX_HEADS];
+
+    Candidate *find(NvKmsKapiDisplay display) {
+        for (NvU32 i = 0; i < count; ++i) {
+            if (displays[i] == display)
+                return &candidates[i];
+        }
+        return nullptr;
+    }
+
+    void include(NvKmsKapiDisplay display) {
+        if (count < NV_DPY_ID_MAX_DPYS_IN_LIST && !find(display))
+            displays[count++] = display;
+    }
+
+    void includeStreams();
+    void readStatic(NvU32 first);
+    bool enumerate(NvKmsKapiDisplay filter);
+    bool available(const Candidate &candidate, uint32_t head) const;
+    ProbeState inspect(Candidate &candidate, NVDisplayTopologySnapshot &snap, bool retained);
+    void select(NVDisplayTopologySnapshot *(&snapshots)[NVKMS_KAPI_MAX_HEADS],
+                NvKmsKapiDisplay filter,
+                NvU32 bootDisplays);
+};
+
+enum class DisplayQuery { List, Static, Dynamic, Output, Connector, Snapshot, Panel, Count };
+
+static void reportDisplayFailure(DisplayQuery stage, NvU32 handle) {
+    static constexpr const char *names[] {"getDisplays",
+                                          "getStaticDisplayInfo",
+                                          "getDynamicDisplayInfo",
+                                          "nvkmsReadOutput",
+                                          "DP detection",
+                                          "snapshot allocation",
+                                          "panel route"};
+    static uint32_t failures[static_cast<unsigned>(DisplayQuery::Count)];
+    static_assert(sizeof(names) / sizeof(*names) == sizeof(failures) / sizeof(*failures));
+    const auto index = static_cast<unsigned>(stage);
+    const auto n = __atomic_add_fetch(&failures[index], 1U, __ATOMIC_RELAXED);
+    // Report the first failure of each kind and back off exponentially during an event storm.
+    if (!(n & (n - 1U)))
+        NVRM_LOG("Display probe failed at %s for 0x%x (%u failures)", names[index], handle, n);
+}
+
+template <typename Query> static bool queryDisplay(DisplayQuery stage, NvU32 handle, Query query) {
+    if (query() || query())
+        return true;
+    reportDisplayFailure(stage, handle);
+    return false;
+}
+
+bool NVProbeTopologyScratch::enumerate(NvKmsKapiDisplay filter) {
+    const auto &kapi = adapter->nvkmsKapiTable;
+    if (!queryDisplay(DisplayQuery::List, filter, [&] {
+            count = NV_DPY_ID_MAX_DPYS_IN_LIST;
+            return kapi.getDisplays(device, &count, displays) && count <= NV_DPY_ID_MAX_DPYS_IN_LIST;
+        }))
+        return false;
+
+    // QUERY_DISP excludes dynamic IDs. Targeted events name the changed ID directly.
+    if (filter) {
+        bool knownStatic = false;
+        for (const auto &binding : reserved) {
+            knownStatic |= binding.display == filter && !binding.stream;
+            if (binding.stream)
+                include(binding.display);
+        }
+        if (!knownStatic)
+            include(filter);
+    } else {
+        includeStreams();
+    }
+    readStatic(0);
+    return true;
+}
+
+void NVProbeTopologyScratch::includeStreams() {
+    const auto &kapi = adapter->nvkmsKapiTable;
+    for (uint32_t i = 0; i < adapter->connectorCount; ++i) {
+        const auto &connector = adapter->connectors[i];
+        if (connector.signalFormat != NVKMS_CONNECTOR_SIGNAL_FORMAT_DP)
+            continue;
+        NvKmsKapiConnectorInfo info {};
+        // A full scan can see a negative SST or MST reply while DP detection is still pending.
+        if (!kapi.getConnectorInfo(device, connector.handle, &info) || !info.dynamicDpyIdListValid) {
+            reportDisplayFailure(DisplayQuery::Connector, connector.handle);
+            for (const auto &binding : reserved) {
+                if (binding.display && binding.connector == connector.handle) {
+                    pendingDpDisplays |= binding.display;
+                    include(binding.display);
+                }
+            }
+            continue;
+        }
+        NVDpyId id;
+        FOR_ALL_DPY_IDS(id, info.dynamicDpyIdList) { include(nvDpyIdToNvU32(id)); }
+    }
+}
+
+void NVProbeTopologyScratch::readStatic(NvU32 first) {
+    const auto &kapi = adapter->nvkmsKapiTable;
+    for (NvU32 i = first; i < count; ++i) {
+        auto &c = candidates[i];
+        c.display = displays[i];
+        if (!queryDisplay(DisplayQuery::Static, c.display, [&] {
+                return kapi.getStaticDisplayInfo(device, c.display, &c.info);
+            })) {
+            c.state = ProbeState::QueryFailed;
+            continue;
+        }
+        c.connector = findConnectorInfo(adapter, c.info.connectorHandle);
+        c.panel = isInternalPanel(c.info, c.connector);
+        if (c.info.isDpMST) {
+            c.stream = mstStream(c.info);
+            if (!c.stream || !c.connector || c.connector->signalFormat != NVKMS_CONNECTOR_SIGNAL_FORMAT_DP)
+                c.state = ProbeState::Disconnected;
+        }
+        if (c.info.internal && !c.panel)
+            c.state = ProbeState::Disconnected;
+    }
+}
+
+bool NVProbeTopologyScratch::available(const Candidate &c, uint32_t head) const {
+    if (!(c.info.headMask & (1U << head)))
+        return false;
+    for (uint32_t h = 0; h < NVKMS_KAPI_MAX_HEADS; ++h) {
+        const auto &other = reserved[h];
+        if (h == head || !other.display)
+            continue;
+        if (other.display == c.display)
+            return false;
+        if (c.stream && other.stream && c.stream != other.stream && other.connector == c.info.connectorHandle)
+            continue;
+        if (connectorsIncompatible(adapter, c.info.connectorHandle, other.connector))
+            return false;
+    }
+    return true;
+}
+
+ProbeState NVProbeTopologyScratch::inspect(Candidate &c, NVDisplayTopologySnapshot &snap, bool retained) {
+    const auto &kapi = adapter->nvkmsKapiTable;
+    if (c.panel) {
+        NvMuxState route = MUX_STATE_UNKNOWN;
+        if (!queryDisplay(DisplayQuery::Panel, c.display, [&] {
+                route = NVRMOpenRegistry::nvkmsPanelRoute(adapter, c.display);
+                return route == MUX_STATE_DISCRETE || route == MUX_STATE_INTEGRATED;
+            }))
+            return ProbeState::QueryFailed;
+        if (route == MUX_STATE_INTEGRATED)
+            return ProbeState::Disconnected;
+    }
+    const bool confirmLoss = retained && c.connector && c.connector->signalFormat == NVKMS_CONNECTOR_SIGNAL_FORMAT_TMDS;
+    bool failed = false;
+    bool negative = false;
+    // Allow one query retry and one independent TMDS loss confirmation, in either order.
+    for (;;) {
+        memset(&dyn, 0, sizeof(dyn));
+        dyn.handle = c.display;
+        const bool probed = kapi.getDynamicDisplayInfo(device, &dyn);
+        NVRM_DBG("Display 0x%x attempt %u: query=%u connected=%u EDID=%u",
+                 c.display,
+                 1U + failed + negative,
+                 probed,
+                 dyn.connected,
+                 dyn.edid.bufferSize);
+        if (probed && !dyn.connected) {
+            if (pendingDpDisplays & c.display)
+                return ProbeState::QueryFailed;
+            if (!confirmLoss || negative)
+                return ProbeState::Disconnected;
+            negative = true;
+            continue;
+        }
+        if (probed && NVRMOpenRegistry::nvkmsReadOutput(adapter, device, dyn, c.connector, snap.output))
+            break;
+        snap.output = NVRMOutputCaps {};
+        if (failed) {
+            reportDisplayFailure(probed ? DisplayQuery::Output : DisplayQuery::Dynamic, c.display);
+            return ProbeState::QueryFailed;
+        }
+        failed = true;
+    }
+
+    snap.displayHandle = c.display;
+    snap.connectorHandle = c.info.connectorHandle;
+    snap.internal = c.panel;
+    snap.stream = c.stream;
+    if (c.connector) {
+        snap.portId = c.connector->portId;
+        snap.signalFormat = c.connector->signalFormat;
+        snap.avSignalType = avSignalType(*c.connector);
+    }
+    snap.vrrSupported = dyn.vrrSupported != NV_FALSE;
+    snap.edidLength =
+        dyn.edid.bufferSize <= NVKMS_KAPI_EDID_BUFFER_SIZE ? dyn.edid.bufferSize : NVKMS_KAPI_EDID_BUFFER_SIZE;
+    memcpy(snap.edidData, dyn.edid.buffer, snap.edidLength);
+    snap.modeCount = NVDisplayModeCatalog::collectStandard(kapi, device, c.display, snap.modes);
+    return ProbeState::Connected;
+}
+
+void NVProbeTopologyScratch::select(NVDisplayTopologySnapshot *(&snapshots)[NVKMS_KAPI_MAX_HEADS],
+                                    NvKmsKapiDisplay filter,
+                                    NvU32 bootDisplays) {
+    const auto *changed = filter ? find(filter) : nullptr;
+    bool released = false;
+    // Keep unprobed and uncertain routes reserved. Release only confirmed losses in the private plan.
+    for (uint32_t h = 0; h < NVKMS_KAPI_MAX_HEADS; ++h) {
+        auto *snap = snapshots[h];
+        if (!snap)
+            continue;
+        auto &binding = reserved[h];
+        snap->state = ProbeState::Disconnected;
+        if (!binding.display)
+            continue;
+        if (changed &&
+            changed->display != binding.display &&
+            changed->state != ProbeState::QueryFailed &&
+            !connectorsIncompatible(adapter, binding.connector, changed->info.connectorHandle)) {
+            snap->state = ProbeState::Skipped;
+            continue;
+        }
+        auto *c = find(binding.display);
+        if (c) {
+            if (c->state == ProbeState::Skipped && available(*c, h))
+                c->state = inspect(*c, *snap, true);
+            if (c->state == ProbeState::Connected || c->state == ProbeState::QueryFailed) {
+                snap->state = c->state;
+                if (c->state == ProbeState::Connected)
+                    binding = snap->binding();
+                continue;
+            }
+        }
+        binding = NVRMDisplayBinding {};
+        released = true;
+    }
+
+    // A stream that arrived while all heads were taken may have no further event of its own.
+    if (filter && released) {
+        const auto first = count;
+        includeStreams();
+        readStatic(first);
+    }
+
+    enum Priority : unsigned { Boot, Panel, Digital, Analog };
+    constexpr Priority priorities[] {Boot, Panel, Digital, Analog};
+    for (uint32_t h = 0; h < NVKMS_KAPI_MAX_HEADS; ++h) {
+        auto *snap = snapshots[h];
+        if (!snap || snap->state != ProbeState::Disconnected)
+            continue;
+        for (auto priority : priorities) {
+            for (NvU32 i = 0; i < count; ++i) {
+                auto &c = candidates[i];
+                if (c.state != ProbeState::Skipped)
+                    continue;
+                const bool boot = !h && (bootDisplays & c.display);
+                const bool analog = c.connector && c.connector->signalFormat == NVKMS_CONNECTOR_SIGNAL_FORMAT_VGA;
+                const auto rank = boot ? Boot : c.panel ? Panel : analog ? Analog : Digital;
+                if (priority != rank || !available(c, h))
+                    continue;
+                c.state = inspect(c, *snap, false);
+                if (c.state == ProbeState::Connected) {
+                    snap->state = c.state;
+                    reserved[h] = snap->binding();
+                    break;
+                }
+            }
+            if (snap->state == ProbeState::Connected)
+                break;
+        }
+    }
+}
+
+void NVDisplayTopologyController::probe(NVRMOpenAdapter *adapter,
                                         NvKmsKapiDisplay filterDisplay,
-                                        NVDisplayTopologySnapshot *outSnap,
-                                        Scan scan) {
-    if (adapter == nullptr ||
-        outSnap == nullptr ||
-        headIndex >= adapter->numHwHeads ||
-        headIndex >= NVKMS_KAPI_MAX_HEADS ||
-        adapter->displayTopologyLock == nullptr) {
-        return false;
+                                        bool ownsBootConsole,
+                                        NVDisplayTopologySnapshot *(&snapshots)[NVKMS_KAPI_MAX_HEADS]) {
+    NVNvkmsDeviceRef dev(adapter);
+    if (!dev.get() ||
+        !__atomic_load_n(&adapter->numHwHeads, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&adapter->suspended, __ATOMIC_ACQUIRE))
+        return;
+    const auto &kapi = adapter->nvkmsKapiTable;
+    if (!kapi.getDisplays || !kapi.getStaticDisplayInfo || !kapi.getDynamicDisplayInfo)
+        return;
+    for (auto *snap : snapshots) {
+        if (snap)
+            snap->state = ProbeState::QueryFailed;
     }
-    NVNvkmsDeviceRef devRef(adapter);
-    struct NvKmsKapiDevice *dev = devRef.get();
-    if (dev == nullptr) {
-        return false;
+    auto *scan = static_cast<NVProbeTopologyScratch *>(IOMallocZero(sizeof(NVProbeTopologyScratch)));
+    if (!scan) {
+        reportDisplayFailure(DisplayQuery::Snapshot, filterDisplay);
+        return;
     }
-    memset(outSnap, 0, sizeof(*outSnap));
-    outSnap->signalFormat = NVKMS_CONNECTOR_SIGNAL_FORMAT_UNKNOWN;
-
-    const struct NvKmsKapiFunctionsTable &kapi = adapter->nvkmsKapiTable;
-    if (!kapi.getDisplays || !kapi.getStaticDisplayInfo || !kapi.getDynamicDisplayInfo) {
-        return false;
+    scan->adapter = adapter;
+    scan->device = dev.get();
+    {
+        NVScopedLock guard(adapter->displayTopologyLock);
+        memcpy(scan->reserved, adapter->bindings, sizeof(scan->reserved));
     }
-
-    auto *scratch = static_cast<NVProbeTopologyScratch *>(IOMallocZero(sizeof(NVProbeTopologyScratch)));
-    if (scratch == nullptr) {
-        return false;
+    if (scan->enumerate(filterDisplay)) {
+        const auto boot = ownsBootConsole && !__atomic_load_n(&adapter->consoleDisabled, __ATOMIC_ACQUIRE)
+                              ? NVRMOpenRegistry::getNvkmsBootDisplays(dev.get())
+                              : 0U;
+        scan->select(snapshots, filterDisplay, boot);
+        NVScopedLock guard(adapter->displayTopologyLock);
+        for (NvU32 i = 0; i < scan->count; ++i) {
+            const auto &c = scan->candidates[i];
+            if (c.panel && c.connector->portId && c.connector->portId <= adapter->physicalPortCount)
+                adapter->physicalPorts[c.connector->portId - 1U].internal = true;
+        }
     }
+    IOFree(scan, sizeof(*scan));
+}
 
-    bool probed = false;
-    do {
-        NVScopedLock topoGuard(adapter->displayTopologyLock);
-        if (!__atomic_load_n(&adapter->nvkmsKapiReady, __ATOMIC_ACQUIRE) ||
-            __atomic_load_n(&adapter->suspended, __ATOMIC_ACQUIRE)) {
-            break;
-        }
-        const auto &binding = adapter->bindings[headIndex];
-        const auto prevAssigned = binding.display;
-
-        if ((scan == Scan::Retain && !prevAssigned) || (scan == Scan::Assign && prevAssigned)) {
-            break;
-        }
-
-        // Skip untouched active heads when an unrelated display fires a hotplug event.
-        if (filterDisplay &&
-            prevAssigned &&
-            prevAssigned != filterDisplay &&
-            (!binding.stream || kapi.getStaticDisplayInfo(dev, prevAssigned, &scratch->si)) &&
-            kapi.getStaticDisplayInfo(dev, filterDisplay, &scratch->si) &&
-            !connectorsIncompatible(adapter, binding.connector, scratch->si.connectorHandle)) {
-            break;
-        }
-
-        // A growing list can return success with only a new count. Fetch the entire ID space in one call.
-        NvU32 numDisplays = NV_DPY_ID_MAX_DPYS_IN_LIST;
-        if (!kapi.getDisplays(dev, &numDisplays, scratch->displays) || numDisplays > NV_DPY_ID_MAX_DPYS_IN_LIST) {
-            break;
-        }
-
-        // The first modeset takes every head, so prefer the live firmware output on the console framebuffer.
-        const NVRMConnectorEntry *connector = nullptr;
-        const NvKmsKapiDisplay preferredDisplay = prevAssigned ? prevAssigned : _displayHandle;
-        const uint32_t bootDisplays =
-            ownsBootConsole && !preferredDisplay && !__atomic_load_n(&adapter->consoleDisabled, __ATOMIC_ACQUIRE)
-                ? NVRMOpenRegistry::getNvkmsBootDisplays(dev)
-                : 0U;
-
-        // Keep a live assignment, then prefer the firmware boot output, then the internal panel, then external outputs.
-        const bool hasPass0 = preferredDisplay != 0 || bootDisplays != 0U;
-        for (uint32_t pass = hasPass0 ? 0U : 1U; pass < (scan == Scan::Retain ? 1U : 4U) && !outSnap->connected;
-             ++pass) {
-            for (NvU32 i = 0; i < numDisplays; ++i) {
-                const NvKmsKapiDisplay dpy = scratch->displays[i];
-                const bool preferred = preferredDisplay ? (dpy == preferredDisplay) : ((bootDisplays & dpy) != 0U);
-                if (hasPass0 && (pass == 0U) != preferred) {
-                    continue;
-                }
-
-                // Skip displays already bound to another head.
-                bool claimedByOther = false;
-                for (uint32_t h = 0; h < adapter->numHwHeads && h < NVKMS_KAPI_MAX_HEADS; ++h) {
-                    if (h != headIndex && adapter->bindings[h].display == dpy) {
-                        claimedByOther = true;
-                        break;
-                    }
-                }
-                if (claimedByOther) {
-                    continue;
-                }
-
-                if (!kapi.getStaticDisplayInfo(dev, dpy, &scratch->si)) {
-                    if (scan == Scan::Retain && !binding.stream) {
-                        IOFree(scratch, sizeof(*scratch));
-                        return false;
-                    }
-                    continue;
-                }
-                if (!(scratch->si.headMask & (1U << headIndex))) {
-                    continue;
-                }
-                connector = findConnectorInfo(adapter, scratch->si.connectorHandle);
-                const bool panel = isInternalPanel(scratch->si, connector);
-                const bool analog = connector && connector->signalFormat == NVKMS_CONNECTOR_SIGNAL_FORMAT_VGA;
-                if (pass && pass != (panel ? 1U : analog ? 3U : 2U)) {
-                    continue;
-                }
-                if (scratch->si.internal && (!panel || !NVRMOpenRegistry::nvkmsOwnsPanel(adapter, dpy))) {
-                    continue;
-                }
-                const auto stream = scratch->si.isDpMST ? mstStream(scratch->si) : 0U;
-                if (scratch->si.isDpMST &&
-                    (!stream || !connector || connector->signalFormat != NVKMS_CONNECTOR_SIGNAL_FORMAT_DP)) {
-                    continue;
-                }
-                bool conflict = false;
-                for (uint32_t h = 0; h < adapter->numHwHeads && h < NVKMS_KAPI_MAX_HEADS; ++h) {
-                    const auto &other = adapter->bindings[h];
-                    if (h == headIndex || !other.display) {
-                        continue;
-                    }
-                    if (stream &&
-                        other.stream &&
-                        stream != other.stream &&
-                        other.connector == scratch->si.connectorHandle) {
-                        continue;
-                    }
-                    if (connectorsIncompatible(adapter, scratch->si.connectorHandle, other.connector)) {
-                        conflict = true;
-                        break;
-                    }
-                }
-                if (conflict) {
-                    continue;
-                }
-
-                memset(&scratch->dyn, 0, sizeof(scratch->dyn));
-                scratch->dyn.handle = dpy;
-                if (!kapi.getDynamicDisplayInfo(dev, &scratch->dyn)) {
-                    if (scan == Scan::Retain && !binding.stream) {
-                        IOFree(scratch, sizeof(*scratch));
-                        return false;
-                    }
-                    continue;
-                }
-                if (!scratch->dyn.connected) {
-                    continue;
-                }
-
-                outSnap->internal = panel;
-                outSnap->connected = true;
-                outSnap->displayHandle = dpy;
-                outSnap->connectorHandle = scratch->si.connectorHandle;
-                outSnap->stream = stream;
-                if (connector) {
-                    outSnap->portId = connector->portId;
-                    outSnap->signalFormat = connector->signalFormat;
-                    outSnap->avSignalType = avSignalType(*connector);
-                }
-                break;
-            }
-        }
-
-        if (outSnap->connected) {
-            outSnap->vrrSupported = (scratch->dyn.vrrSupported != NV_FALSE);
-            if (scratch->dyn.edid.bufferSize > 0) {
-                outSnap->edidLength = (scratch->dyn.edid.bufferSize <= NVKMS_KAPI_EDID_BUFFER_SIZE)
-                                          ? scratch->dyn.edid.bufferSize
-                                          : NVKMS_KAPI_EDID_BUFFER_SIZE;
-                memcpy(outSnap->edidData, scratch->dyn.edid.buffer, outSnap->edidLength);
-            }
-
-            if (!NVRMOpenRegistry::nvkmsReadOutput(adapter, dev, scratch->dyn, connector, outSnap->output)) {
-                break;
-            }
-            outSnap->modeCount =
-                NVDisplayModeCatalog::collectStandard(kapi, dev, outSnap->displayHandle, outSnap->modes);
-        }
-        setAssignmentLocked(adapter, headIndex, outSnap->connected ? outSnap : nullptr);
-        probed = true;
-    } while (false);
-
-    IOFree(scratch, sizeof(NVProbeTopologyScratch));
-    return probed;
+bool NVDisplayTopologyController::sameSink(const NVDisplayTopologySnapshot &snap) const {
+    return _displayHandle == snap.displayHandle &&
+           _connectorHandle == snap.connectorHandle &&
+           _stream == snap.stream &&
+           _signalFormat == snap.signalFormat &&
+           _edidLength == snap.edidLength &&
+           !memcmp(_edidData, snap.edidData, _edidLength);
 }
 
 NVDisplayTopologyController::Delta NVDisplayTopologyController::applySnapshot(const NVDisplayTopologySnapshot &snap,
                                                                               bool hotplug) {
     const auto length =
         snap.edidLength <= sizeof(_edidData) ? snap.edidLength : static_cast<uint32_t>(sizeof(_edidData));
-    const bool newSink = _displayHandle != snap.displayHandle ||
-                         _connectorHandle != snap.connectorHandle ||
-                         _stream != snap.stream ||
-                         _signalFormat != snap.signalFormat ||
-                         _edidLength != length ||
-                         memcmp(_edidData, snap.edidData, length) ||
-                         (hotplug && snap.connected && !_connected);
-    const bool changed = newSink || _connected != snap.connected;
-    _connected = snap.connected;
+    const bool connected = snap.state == NVDisplayTopologySnapshot::State::Connected;
+    const bool newSink = !sameSink(snap) || (hotplug && connected && !_connected);
+    const bool changed = newSink || _connected != connected;
+    _connected = connected;
     _displayHandle = snap.displayHandle;
     _connectorHandle = snap.connectorHandle;
     _portId = snap.portId;
@@ -335,29 +479,6 @@ NVDisplayTopologyController::Delta NVDisplayTopologyController::applySnapshot(co
     }
 
     return {newSink, changed};
-}
-
-void NVDisplayTopologyController::clearAssignment(NVRMOpenAdapter *adapter, uint32_t headIndex) {
-    if (adapter == nullptr || headIndex >= NVKMS_KAPI_MAX_HEADS || adapter->displayTopologyLock == nullptr) {
-        return;
-    }
-    NVScopedLock topoGuard(adapter->displayTopologyLock);
-    setAssignmentLocked(adapter, headIndex, nullptr);
-}
-
-void NVDisplayTopologyController::setAssignmentLocked(NVRMOpenAdapter *adapter,
-                                                      uint32_t headIndex,
-                                                      const NVDisplayTopologySnapshot *sink) {
-    auto &binding = adapter->bindings[headIndex];
-    if (!sink) {
-        binding = NVRMDisplayBinding {};
-        return;
-    }
-    binding = NVRMDisplayBinding {
-        sink->displayHandle, sink->connectorHandle, sink->portId, sink->stream, sink->output.yuv420};
-    if (sink->portId && sink->portId <= adapter->physicalPortCount) {
-        adapter->physicalPorts[sink->portId - 1U].internal = sink->internal;
-    }
 }
 
 // IODisplay keys preferences by seed-zero XXH64 over whole EDID blocks, including extensions.

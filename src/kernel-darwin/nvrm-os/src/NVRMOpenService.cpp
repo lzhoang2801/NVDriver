@@ -885,7 +885,6 @@ static IOReturn resumeDisplays(NVScopedLock &pmGuard, NVRMOpenAdapter *requester
             if (auto *fb = head.framebuffer) {
                 fb->retain();
                 heads[count++] = fb;
-                fb->clearTopologyAssignment();
             }
         }
         markNvkmsDeviceReady(adapter);
@@ -2963,9 +2962,10 @@ void NVRMOpen::nvkmsEventCallback(const struct NvKmsKapiEvent *event) {
         changed = event->u.displayChanged.display;
     } else if (event->type == NVKMS_EVENT_TYPE_DYNAMIC_DPY_CONNECTED) {
         changed = event->u.dynamicDisplayConnected.display;
-    } else if (event->type != NVKMS_EVENT_TYPE_DYNAMIC_DPY_DISCONNECTED) {
+    } else {
         return;
     }
+    NVRM_DBG("NVKMS event %u for display 0x%x", static_cast<unsigned>(event->type), changed);
     if (!__atomic_load_n(&adapter->numHeads, __ATOMIC_ACQUIRE)) {
         self->startDisplayClients(false);
     }
@@ -2997,7 +2997,9 @@ void NVRMOpen::populateConnectorTopology() {
         (res->numConnectors <= NVKMS_KAPI_MAX_CONNECTORS) ? res->numConnectors : NVKMS_KAPI_MAX_CONNECTORS;
     for (uint32_t i = 0; i < totalConn; ++i) {
         struct NvKmsKapiConnectorInfo ci {};
-        if (!kapi.getConnectorInfo(dev, res->connectorHandles[i], &ci)) {
+        if (!kapi.getConnectorInfo(dev, res->connectorHandles[i], &ci) &&
+            !kapi.getConnectorInfo(dev, res->connectorHandles[i], &ci)) {
+            NVRM_LOG("Unable to identify display connector 0x%x after retry", res->connectorHandles[i]);
             continue;
         }
         NVRMConnectorEntry &ce = _adapter->connectors[_adapter->connectorCount++];
@@ -3142,12 +3144,14 @@ void NVRMOpen::startDisplayClients(bool initial) {
 
     // CGL and OpenCL need an offline framebuffer for renderer discovery even without a hardware head.
     const uint32_t headCount = hwHeadCount ? hwHeadCount : 1U;
+    NVDADisplayFramebuffer *heads[NVKMS_KAPI_MAX_HEADS] {};
+    for (uint32_t h = 0; h < headCount; ++h)
+        heads[h] = NVDADisplayFramebuffer::withAdapter(_adapter, h);
+    NVDADisplayFramebuffer::prepareDisplays(_adapter, heads);
     for (uint32_t h = 0; h < headCount; ++h) {
-        auto *fb = NVDADisplayFramebuffer::withAdapter(_adapter, h);
-        if (!fb) {
+        auto *fb = heads[h];
+        if (!fb)
             continue;
-        }
-        fb->prepareDisplay();
         if (fb->attach(this)) {
             // IOFramebuffer can match a display pipe during start.
             __atomic_store_n(&_adapter->heads[h].framebuffer, fb, __ATOMIC_RELEASE);
@@ -3166,13 +3170,18 @@ void NVRMOpen::startDisplayClients(bool initial) {
             fb->detach(this);
         }
         NVRMOpenRegistry::nvkmsResetBacklight(_adapter, h);
-        fb->clearTopologyAssignment();
+        {
+            NVScopedLock topologyGuard(_adapter->displayTopologyLock);
+            _adapter->bindings[h] = NVRMDisplayBinding {};
+        }
         fb->release();
     }
     if (!_fbCount) {
         return;
     }
     __atomic_store_n(&_adapter->numHeads, headCount, __ATOMIC_RELEASE);
+    if (_fbCount < headCount)
+        NVDADisplayFramebuffer::refreshDisplays(_adapter, 0);
     if (hwHeadCount > 0 && _adapter->physicalPortCount && _fbCount == headCount && _pciDevice != nullptr) {
         NVDC *agdc = NVDC::withAdapter(_adapter);
         if (agdc != nullptr) {

@@ -519,6 +519,7 @@ public:
         retireLayers(td);
         td.scanout = _state.scanout;
         _state = Committed {};
+        retirePending = false;
         replayFailed = false;
         vrrMinHz = 0;
         resetCursor();
@@ -529,6 +530,7 @@ public:
     bool cpuApertureOptional;
     bool clearing;
     bool replayFailed;
+    bool retirePending;
 
     void setAperture(NVHeadTeardownHandles::Aperture aperture) {
         _state.scanout.aperture = aperture;
@@ -754,6 +756,7 @@ public:
         _state.limitedRgb = limitedRgb;
         _state.storage = Storage::Ready;
         _state.modeActive = true;
+        retirePending = false;
         replayFailed = false;
         _state.dpmsOff = false;
         _validatedPrimary.valid = false;
@@ -1086,7 +1089,7 @@ void clearKernelKapiCopyinRange();
 bool nvkmsAllocQueryClient(NVRMOpenAdapter *adapter);
 void nvkmsFreeQueryClient(NVRMOpenAdapter *adapter);
 void detachSuspendedNvkmsDevice(NVRMOpenAdapter *adapter, NvKmsKapiDevice *dev);
-bool nvkmsOwnsPanel(NVRMOpenAdapter *adapter, NvKmsKapiDisplay display);
+NvMuxState nvkmsPanelRoute(NVRMOpenAdapter *adapter, NvKmsKapiDisplay display);
 void nvkmsResetBacklight(NVRMOpenAdapter *adapter, uint32_t head = NVKMS_KAPI_MAX_HEADS);
 bool nvkmsProbeBacklight(
     NVRMOpenAdapter *adapter, NvKmsKapiDisplay display, uint32_t head, bool isDp, uint32_t *percent);

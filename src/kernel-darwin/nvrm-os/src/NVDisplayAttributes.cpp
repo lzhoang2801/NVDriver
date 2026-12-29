@@ -617,6 +617,7 @@ IOReturn NVDADisplayFramebuffer::setAttributeForConnection(IOIndex connectIndex,
     case kConnectionPower:
         return changePower(value == kIODisplayPowerStateOff);
     case kConnectionProbe:
+        NVRM_DBG("head[%u] connection probe", _headIndex);
         refreshDisplays(_adapter, 0, this);
         return kIOReturnSuccess;
     case kConnectionHandleDisplayPortEvent:

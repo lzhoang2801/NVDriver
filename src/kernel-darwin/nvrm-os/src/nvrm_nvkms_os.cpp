@@ -28,9 +28,16 @@
 #include "NVRMOpen/NVRMOpenInternal.hpp"
 
 extern "C" {
-#include <os-interface.h>
+#include <os/nv_memory_type.h>
+// os-interface.h and the RM API pull in distinct copies of rs_access.h.
+NvU64 NV_API_CALL os_get_monotonic_time_ns(void);
+NV_STATUS NV_API_CALL os_delay_us(NvU32);
+NV_STATUS NV_API_CALL os_schedule(void);
+void NV_API_CALL os_dump_stack(void);
 #include <nvidia-modeset-os-interface.h>
 #include <nv-modeset-interface.h>
+#include <nv-kernel-rmapi-ops.h>
+#include <ctrl/ctrl0073/ctrl0073system.h>
 #include <nvmisc.h>
 #include <displayport/dpcd.h>
 #include <../modeset/timing/nvtiming.h>
@@ -298,6 +305,16 @@ void nvkms_extcon_report_hdmi_audio(NvBool state) { (void)state; }
 void nvkms_call_rm(void *ops) {
     if (ops != nullptr) {
         rm_kernel_rmapi_op(nullptr, ops);
+        const auto &op = *static_cast<const nvidia_kernel_rmapi_ops_t *>(ops);
+        if (op.op == NV04_CONTROL &&
+            op.params.control.cmd == NV0073_CTRL_CMD_SYSTEM_GET_HOTPLUG_UNPLUG_STATE &&
+            op.params.control.status != NV_OK) {
+            // This read consumes the HPD masks. Report the original status without issuing another control.
+            static uint32_t failures;
+            const auto n = __atomic_add_fetch(&failures, 1U, __ATOMIC_RELAXED);
+            if (!(n & (n - 1U)))
+                NVRM_LOG("RM hotplug mask query failed: 0x%x (%u failures)", op.params.control.status, n);
+        }
     }
 }
 
@@ -1118,33 +1135,28 @@ bool nvkmsNeeds420(NvKmsKapiDevice *device, NvKmsKapiDisplay display, const NvKm
     return mode && mode->needs420;
 }
 
-static bool ownsPanelLocked(NVRMOpenAdapter *adapter, NvKmsKapiDisplay display) {
+static NvMuxState panelRouteLocked(NVRMOpenAdapter *adapter, NvKmsKapiDisplay display) {
     NvKmsQueryDispParams disp {};
     const auto id = nvNvU32ToDpyId(display);
-    if (!displayIoctlLocked(adapter, NVKMS_IOCTL_QUERY_DISP, disp) || !nvDpyIdIsInDpyIdList(id, disp.reply.validDpys)) {
-        NVRM_DBG("Panel route unavailable in NVKMS");
-        return false;
-    }
+    if (!displayIoctlLocked(adapter, NVKMS_IOCTL_QUERY_DISP, disp) || !nvDpyIdIsInDpyIdList(id, disp.reply.validDpys))
+        return MUX_STATE_UNKNOWN;
     // NVKMS reports MUX state only for routes that completed MUX initialization.
-    if (!nvDpyIdIsInDpyIdList(id, disp.reply.muxDpys)) {
-        return true;
-    }
+    if (!nvDpyIdIsInDpyIdList(id, disp.reply.muxDpys))
+        return MUX_STATE_DISCRETE;
     NvKmsGetMuxStateParams mux {};
     mux.request.dpyId = id;
-    if (!displayIoctlLocked(adapter, NVKMS_IOCTL_GET_MUX_STATE, mux)) {
-        NVRM_DBG("Panel MUX query failed");
-        return false;
-    }
-    if (mux.reply.state != MUX_STATE_DISCRETE) {
-        NVRM_DBG("Panel MUX is not discrete (state=%u)", mux.reply.state);
-        return false;
-    }
-    return true;
+    if (!displayIoctlLocked(adapter, NVKMS_IOCTL_GET_MUX_STATE, mux))
+        return MUX_STATE_UNKNOWN;
+    return mux.reply.state;
 }
 
-bool nvkmsOwnsPanel(NVRMOpenAdapter *adapter, NvKmsKapiDisplay display) {
+static bool ownsPanelLocked(NVRMOpenAdapter *adapter, NvKmsKapiDisplay display) {
+    return panelRouteLocked(adapter, display) == MUX_STATE_DISCRETE;
+}
+
+NvMuxState nvkmsPanelRoute(NVRMOpenAdapter *adapter, NvKmsKapiDisplay display) {
     NVScopedLock guard(getNvkmsLock());
-    return ownsPanelLocked(adapter, display);
+    return panelRouteLocked(adapter, display);
 }
 
 static bool getDpyAttributeLocked(NVRMOpenAdapter *adapter,
