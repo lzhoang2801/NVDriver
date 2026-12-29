@@ -1128,8 +1128,11 @@ void nvmtl_sampler_pack_tsc(const NVMTLDeviceInfo *dev, const NVMTLSamplerDesc *
     } else {
         TSC_E(out, NVA097, 1, CUBEMAP_INTERFACE_FILTERING, AUTO_SPAN_SEAM);
     }
-    TSC_E(out, NVB197, 1, REDUCTION_FILTER, RED_NONE);
-    TSC_SF(out, NV9097, 1, MIP_LOD_BIAS, 0.0f);
+    if (desc->min_filter == NVMTL_FILTER_LINEAR &&
+        desc->mag_filter == NVMTL_FILTER_LINEAR &&
+        desc->mip_filter == NVMTL_MIP_FILTER_LINEAR)
+        TSC_U(out, NVB197, 1, REDUCTION_FILTER, desc->reduction_filter);
+    TSC_SF(out, NV9097, 1, MIP_LOD_BIAS, desc->lod_bias);
 
     if (desc->normalized_coords) {
         TSC_E(out, NVA097, 1, FLOAT_COORD_NORMALIZATION, USE_HEADER_SETTING);

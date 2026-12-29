@@ -365,6 +365,8 @@ typedef struct NVMTLSamplerDesc {
     bool force_seams_on_cubemaps;
     bool integer_border;
     uint32_t border_components[4];
+    uint32_t reduction_filter;
+    float lod_bias;
 } NVMTLSamplerDesc;
 
 typedef struct NVMTLTscDesc {

@@ -2314,11 +2314,22 @@ static bool copySurfaceRows(IOSurfaceRef surface,
 - (BOOL)supportsShaderBarycentricCoordinates {
     return YES;
 }
+- (BOOL)areBarycentricCoordsSupported {
+    return [self supportsShaderBarycentricCoordinates];
+}
 - (BOOL)supportsCustomBorderColor {
     return YES;
 }
 - (BOOL)supportsSamplerAddressModeClampToHalfBorder {
     return YES;
+}
+- (BOOL)supportsSamplerReductionMode {
+    if (@available(macOS 26.0, *))
+        return YES;
+    return NO;
+}
+- (NSUInteger)samplerReductionModeSupport {
+    return [self supportsSamplerReductionMode];
 }
 - (BOOL)supportsQueryTextureLOD {
     return YES;

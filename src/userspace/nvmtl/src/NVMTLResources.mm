@@ -12,6 +12,7 @@
 #include "cl9097.h"
 #include "cl9297.h"
 #include "clb097tex.h"
+#include "clb197tex.h"
 #include "clcb97.h"
 #include "clcb97tex.h"
 #include "clcd97.h"
@@ -19,6 +20,7 @@
 #include "nvidia/hwref/turing/tu102/dev_mmu.h"
 #include "drf.h"
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 
 extern "C" size_t IOSurfaceGetSizeOfPlane(IOSurfaceRef surface, size_t plane) __attribute__((weak_import));
@@ -1911,11 +1913,13 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
                                         levels:(NSRange)levelRange
                                         slices:(NSRange)sliceRange
                                        swizzle:(MTLTextureSwizzleChannels)swizzle {
+    const MTLTextureSwizzleChannels effSwizzle = composeSwizzleChannels(parent.ticSwizzle, swizzle);
     self = [super initWithTexture:parent
                       pixelFormat:pixelFormat
                       textureType:textureType
                            levels:levelRange
-                           slices:sliceRange];
+                           slices:sliceRange
+                          swizzle:effSwizzle];
     if (!self) {
         return nil;
     }
@@ -1928,8 +1932,6 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
     _isDualBackedManaged = parent.isDualBackedManaged;
     _baseGpuVa = parent.textureGpuVa;
     _cpuBase = parent.mappedCpuBase;
-
-    const MTLTextureSwizzleChannels effSwizzle = composeSwizzleChannels(parent.ticSwizzle, swizzle);
 
     if (![self registerTicWithDevice:device
                          pixelFormat:pixelFormat
@@ -2313,27 +2315,34 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
     [self getBytes:pixelBytes bytesPerRow:bytesPerRow bytesPerImage:0u fromRegion:region mipmapLevel:level slice:0u];
 }
 
+- (nullable id<MTLTexture>)newTextureViewWithDescriptor:(MTLTextureViewDescriptor *)descriptor
+    API_AVAILABLE(macos(26.0)) {
+    if (!descriptor)
+        return nil;
+    return [self newTextureViewWithPixelFormat:descriptor.pixelFormat
+                                   textureType:descriptor.textureType
+                                        levels:descriptor.levelRange
+                                        slices:descriptor.sliceRange
+                                       swizzle:descriptor.swizzle];
+}
+
 - (nullable id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)pixelFormat {
-    MTLTextureSwizzleChannels defSwizzle {
-        MTLTextureSwizzleRed, MTLTextureSwizzleGreen, MTLTextureSwizzleBlue, MTLTextureSwizzleAlpha};
     return [self newTextureViewWithPixelFormat:pixelFormat
                                    textureType:[self textureType]
                                         levels:NSMakeRange(0u, _ticNumLevels)
                                         slices:NSMakeRange(0u, _ticSliceCount)
-                                       swizzle:defSwizzle];
+                                       swizzle:MTLTextureSwizzleChannelsDefault];
 }
 
 - (nullable id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)pixelFormat
                                              textureType:(MTLTextureType)textureType
                                                   levels:(NSRange)levelRange
                                                   slices:(NSRange)sliceRange {
-    MTLTextureSwizzleChannels defSwizzle {
-        MTLTextureSwizzleRed, MTLTextureSwizzleGreen, MTLTextureSwizzleBlue, MTLTextureSwizzleAlpha};
     return [self newTextureViewWithPixelFormat:pixelFormat
                                    textureType:textureType
                                         levels:levelRange
                                         slices:sliceRange
-                                       swizzle:defSwizzle];
+                                       swizzle:MTLTextureSwizzleChannelsDefault];
 }
 
 - (nullable id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)pixelFormat
@@ -2344,6 +2353,18 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
     // A rejected view must not release an uninitialized MTLIOAccelTexture.
     if (!textureRangeFits(levelRange, _ticNumLevels))
         return nil;
+    if (swizzle.red > MTLTextureSwizzleAlpha ||
+        swizzle.green > MTLTextureSwizzleAlpha ||
+        swizzle.blue > MTLTextureSwizzleAlpha ||
+        swizzle.alpha > MTLTextureSwizzleAlpha) {
+#ifdef DEBUG
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            NSLog(@"NVMTLDriver rejected an invalid texture view swizzle");
+        });
+#endif
+        return nil;
+    }
     const auto parentType = _ticTextureType;
     const bool sliced =
         parentType == MTLTextureType3D && (textureType == MTLTextureType2D || textureType == MTLTextureType2DArray);
@@ -2356,7 +2377,9 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
         return nil;
     const NSRange slices = NSMakeRange(_ticBaseSlice + sliceRange.location, sliceRange.length);
     if (!validTextureViewGeometry(_layout, textureType, levels, slices) ||
-        !supportsTextureFormat(static_cast<NVMTLDevice *>(self.device), pixelFormat))
+        !supportsTextureFormat(static_cast<NVMTLDevice *>(self.device), pixelFormat) ||
+        ![MTLIOAccelTexture instancesRespondToSelector:@selector(initWithTexture:
+                                                                     pixelFormat:textureType:levels:slices:swizzle:)])
         return nil;
     return static_cast<id<MTLTexture>>([[NVMTLTexture alloc] initWithParentTexture:self
                                                                        pixelFormat:pixelFormat
@@ -2431,6 +2454,30 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
     if (!device || !descriptor) {
         return nil;
     }
+    NVMTLSamplerDesc sd {};
+    if (@available(macOS 26.0, *)) {
+        constexpr float kLodBiasMin = -16.0f;
+        constexpr float kLodBiasMax = 15.999f;
+        constexpr float kLodBiasScale = 1 << 6;
+        const float bias = descriptor.lodBias;
+        const MTLSamplerReductionMode reduction = descriptor.reductionMode;
+        if (!(bias >= kLodBiasMin && bias <= kLodBiasMax) || reduction > MTLSamplerReductionModeMaximum) {
+#ifdef DEBUG
+            static dispatch_once_t once;
+            dispatch_once(&once, ^{
+                NSLog(@"NVMTLDriver rejected sampler reduction mode %lu or LOD bias %g", reduction, bias);
+            });
+#endif
+            return nil;
+        }
+        // Metal specifies S4.6, while the TSC stores eight fractional bits.
+        constexpr float kMaxEncodedBias = -kLodBiasMin - 1.0f / kLodBiasScale;
+        sd.lod_bias = std::min(std::round(bias * kLodBiasScale) / kLodBiasScale, kMaxEncodedBias);
+        static_assert(MTLSamplerReductionModeWeightedAverage == NVB197_TEXSAMP1_REDUCTION_FILTER_RED_NONE);
+        static_assert(MTLSamplerReductionModeMinimum == NVB197_TEXSAMP1_REDUCTION_FILTER_RED_MINIMUM);
+        static_assert(MTLSamplerReductionModeMaximum == NVB197_TEXSAMP1_REDUCTION_FILTER_RED_MAXIMUM);
+        sd.reduction_filter = static_cast<uint32_t>(reduction);
+    }
     self = [super initWithDevice:device samplerDescriptor:descriptor];
     if (!self) {
         return nil;
@@ -2438,7 +2485,6 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
 
     _nvDevice = device;
 
-    NVMTLSamplerDesc sd {};
     sd.addr_u = toHwAddressMode(descriptor.sAddressMode);
     sd.addr_v = toHwAddressMode(descriptor.tAddressMode);
     sd.addr_w = toHwAddressMode(descriptor.rAddressMode);
@@ -2507,6 +2553,11 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
 
 @implementation NVMTLDepthStencilState {
     NVMTLDepthStencilStateHW _hwState;
+}
+
+- (MTLResourceID)gpuResourceID {
+    // The render encoder emits registers directly. There is no GPU-addressable depth/stencil record.
+    return {};
 }
 
 - (NVMTLDepthStencilStateHW)hwState {
@@ -3769,6 +3820,12 @@ static MTLDataType airSlotKindToMtlDataType(NVAirArgSlotKind kind) {
         return nil;
     self = [super init];
     [self setStructType:structType withDevice:static_cast<id<MTLDevice>>(device)];
+    if (@available(macOS 26.0, *)) {
+        // The direct encoder programs depth registers. There is no indirect state handle to encode.
+        for (const auto &slot : _slots)
+            if (slot.second.dataType == MTLDataTypeDepthStencilState)
+                return nil;
+    }
     return self;
 }
 

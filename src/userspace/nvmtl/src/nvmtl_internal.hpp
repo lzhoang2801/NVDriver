@@ -567,6 +567,8 @@ struct NVMTLLinearShadowLayout {
      bytesPerRow:(NSUInteger)bytesPerRow
       fromRegion:(MTLRegion)region
      mipmapLevel:(NSUInteger)level;
+- (nullable id<MTLTexture>)newTextureViewWithDescriptor:(MTLTextureViewDescriptor *)descriptor
+    API_AVAILABLE(macos(26.0));
 - (nullable id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)pixelFormat;
 - (nullable id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)pixelFormat
                                              textureType:(MTLTextureType)textureType
@@ -588,6 +590,7 @@ struct NVMTLLinearShadowLayout {
 
 @interface NVMTLDepthStencilState : _MTLDepthStencilState
 @property(nonatomic, readonly) NVMTLDepthStencilStateHW hwState;
+- (MTLResourceID)gpuResourceID;
 - (nullable instancetype)initWithDevice:(NVMTLDevice *)device descriptor:(MTLDepthStencilDescriptor *)descriptor;
 @end
 

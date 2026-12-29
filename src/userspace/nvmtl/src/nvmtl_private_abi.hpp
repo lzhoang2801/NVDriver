@@ -563,7 +563,8 @@ static inline NVMTLSegmentProvider nvmtl_segment_provider(bool begin, bool end, 
                              pixelFormat:(MTLPixelFormat)pixelFormat
                              textureType:(MTLTextureType)textureType
                                   levels:(NSRange)levelRange
-                                  slices:(NSRange)sliceRange;
+                                  slices:(NSRange)sliceRange
+                                 swizzle:(MTLTextureSwizzleChannels)swizzle;
 - (nullable instancetype)initWithBuffer:(MTLIOAccelBuffer *)buffer
                              descriptor:(MTLTextureDescriptor *)descriptor
                            sysMemOffset:(NSUInteger)sysMemOffset
