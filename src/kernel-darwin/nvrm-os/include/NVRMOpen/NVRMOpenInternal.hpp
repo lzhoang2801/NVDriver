@@ -82,6 +82,7 @@ private:
 };
 
 struct NVRMOpenAdapter;
+struct NVRMPlatformPower;
 
 struct nv_dma_device {
     NVRMOpenAdapter *adapter;
@@ -935,6 +936,8 @@ struct NVRMOpenAdapter {
     uint32_t rmNextHandle;
     uint32_t rmDeviceInstance;
     uint32_t rmSubDeviceInstance;
+    NVRMPlatformPower *platformPower;
+    bool mobileConfig;
     bool rmClientReady;
     bool pmumonClkUnsupported;
     bool gpumonUtilUnsupported;
@@ -1046,8 +1049,12 @@ void enableBootConsoleForRm();
 
 void notifyAdapterEvents(NVRMOpenAdapter *adapter, uint32_t engineMask);
 
-void queryPowerSource(bool *outAcPlugged, bool *outBatteryPresent, bool forceRefresh = false);
-bool updatePowerSourceCache(bool acPlugged, bool batteryPresent);
+bool queryPowerSource(bool *outAcPlugged, bool *outBatteryPresent);
+bool isNotebookChassis();
+NV_STATUS rmSyncPowerSource(NVRMOpenAdapter *adapter, bool ac);
+#ifdef DEBUG
+void rmProbeNvpcf(NVRMOpenAdapter *adapter);
+#endif
 
 bool rmClientInit(NVRMOpenAdapter *adapter);
 void rmClientShutdown(NVRMOpenAdapter *adapter);
@@ -1091,6 +1098,7 @@ void nvkmsResetBacklight(NVRMOpenAdapter *adapter, uint32_t head = NVKMS_KAPI_MA
 bool nvkmsProbeBacklight(
     NVRMOpenAdapter *adapter, NvKmsKapiDisplay display, uint32_t head, bool isDp, uint32_t *percent);
 bool nvkmsSetBacklight(NVRMOpenAdapter *adapter, NvKmsKapiDisplay display, uint32_t percent, bool restore);
+IOACPIPlatformDevice *findPlatformBus();
 IOACPIPlatformDevice *findPciAcpiDevice(IOPCIDevice *pci);
 bool nvkmsReadOutput(NVRMOpenAdapter *adapter,
                      NvKmsKapiDevice *device,
@@ -1184,6 +1192,7 @@ IOReturn rmRegisterVblankCallback(NVRMOpenAdapter *adapter,
 IOReturn rmSetVblankNotification(NVRMOpenAdapter *adapter, NvHandle handle, bool enable);
 void rmUnregisterVblankCallback(NVRMOpenAdapter *adapter, NvHandle handle);
 IOReturn rmQueryTelemetry(NVRMOpenAdapter *adapter, NVRMGpuTelemetry *outTelemetry, bool queryLive);
+NV_STATUS rmReadCurrentPstate(NVRMOpenAdapter *adapter, uint32_t *pstate = nullptr);
 IOReturn resumeAdapter(NVRMOpenAdapter *adapter);
 
 IOReturn nvkmsDisplayGetHeadForFramebuffer(NVRMOpenAdapter *adapter, const void *ioFramebuffer, uint32_t *outHeadIndex);

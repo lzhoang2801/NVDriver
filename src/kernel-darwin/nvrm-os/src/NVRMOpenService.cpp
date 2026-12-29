@@ -28,6 +28,7 @@
 
 extern "C" {
 #include <os-interface.h>
+#include <pfmReqHndlr.h>
 }
 
 static constexpr uint32_t kBar1MiBShift = 20U;
@@ -65,6 +66,32 @@ static bool readBootConsolePhysical(PE_Video *outInfo, uint64_t *outPhysBase) {
     return true;
 }
 
+struct NVRMPowerWatch {
+    IOService *service;
+    IONotifier *notifier;
+    NVRMPowerWatch *next;
+};
+
+struct NVRMPlatformPower {
+    IOLock *lock;
+    thread_call_t call;
+    IONotifier *published;
+    IONotifier *gpuInterest;
+    IOACPIPlatformDevice *gpu;
+    NVRMPowerWatch *sources;
+#ifdef DEBUG
+    IOACPIPlatformDevice *bus;
+    IONotifier *busInterest;
+    bool platformDirty;
+#endif
+    unsigned pending;
+    bool stopping;
+    bool sourceDirty;
+    bool statusDirty;
+    uint32_t auxiliary;
+    uint32_t delivered;
+};
+
 namespace NVRMOpenRegistry {
 
 #ifdef DEBUG
@@ -83,66 +110,170 @@ static uint32_t gRmRefCount = 0;
 static uint32_t gNvkmsRefCount = 0;
 static bool gNvkmsStopping = false;
 static bool gInitialized = false;
-static volatile SInt32 gPowerStateBits = 1; // bit 0: AC plugged (default 1), bit 1: battery present, bit 2: probed
+enum : uint32_t { SourceAC = 1U, BatteryPresent = 2U, SourceValid = 4U };
+static uint32_t gPowerStateBits = SourceAC;
+static bool gNotebookChassis;
 
-static bool readPowerSourceProperties(IOService *ps, bool *outAcPlugged, bool *outBatteryPresent) {
-    if (ps == nullptr) {
+static bool mobileProfile(const OSData *table) {
+    // ACPI FADT, Preferred_PM_Profile is byte 45 starting with revision 2.
+    constexpr size_t profileOffset = 45U;
+    constexpr uint8_t mobile = 2U;
+    if (!table || table->getLength() <= profileOffset)
         return false;
-    }
-    bool batteryPresent = false;
-    bool acPlugged = true;
+    const auto *bytes = static_cast<const uint8_t *>(table->getBytesNoCopy());
+    uint32_t length = 0;
+    memcpy(&length, bytes + 4, sizeof(length));
+    if (memcmp(bytes, "FACP", 4) || bytes[8] < 2 || length <= profileOffset || length > table->getLength())
+        return false;
+    uint8_t checksum = 0;
+    for (uint32_t i = 0; i < length; ++i)
+        checksum += bytes[i];
+    return !checksum && bytes[profileOffset] == mobile;
+}
 
-    OSObject *battObj = ps->copyProperty("BatteryInstalled");
-    if (OSBoolean *battBool = OSDynamicCast(OSBoolean, battObj)) {
-        batteryPresent = battBool->getValue();
-    }
-    OSSafeReleaseNULL(battObj);
+bool isNotebookChassis() { return __atomic_load_n(&gNotebookChassis, __ATOMIC_ACQUIRE); }
 
-    if (batteryPresent) {
-        OSObject *extObj = ps->copyProperty("ExternalConnected");
-        if (OSBoolean *extBool = OSDynamicCast(OSBoolean, extObj)) {
-            acPlugged = extBool->getValue();
-        }
-        OSSafeReleaseNULL(extObj);
-    }
+// ACPI_NOTIFY_POWER_LEVEL_D1 through D5 select auxiliary states P0 through P4.
+static constexpr UInt32 kAuxPowerD1 = 0xD1U;
+static constexpr UInt32 kAuxPowerD5 = 0xD5U;
 
-    if (outAcPlugged != nullptr) {
-        *outAcPlugged = acPlugged;
-    }
-    if (outBatteryPresent != nullptr) {
-        *outBatteryPresent = batteryPresent;
-    }
+static void queuePowerEvent(NVRMPlatformPower *power, uint32_t event = 0, bool platform = false) {
+    NVScopedLock guard(power->lock);
+    if (power->stopping)
+        return;
+    if (platform) {
+#ifdef DEBUG
+        if (event != PFM_REQ_HNDLR_EVENT_STATUS_CHANGE)
+            return;
+        power->platformDirty = true;
+#else
+        return;
+#endif
+    } else if (!event)
+        power->sourceDirty = true;
+    else if (event == PFM_REQ_HNDLR_EVENT_STATUS_CHANGE)
+        power->statusDirty = true;
+    else if (event >= kAuxPowerD1 && event <= kAuxPowerD5)
+        power->auxiliary = event;
+    else
+        return;
+    // A coalesced submission shares the pending invocation's reference.
+    if (!thread_call_enter(power->call))
+        ++power->pending;
+}
+
+static bool powerSourcePublished(void *target, void *, IOService *, IONotifier *) {
+    queuePowerEvent(static_cast<NVRMPlatformPower *>(target));
     return true;
 }
 
-bool updatePowerSourceCache(bool acPlugged, bool batteryPresent) {
-    const SInt32 bits = (acPlugged ? 1 : 0) | (batteryPresent ? 2 : 0) | 4;
-    const SInt32 prev = __atomic_exchange_n(&gPowerStateBits, bits, __ATOMIC_ACQ_REL);
-    return (prev != bits);
+static IOReturn powerSourceInterest(void *target, void *, UInt32 type, IOService *, void *, vm_size_t) {
+    if (type == kIOPMMessageBatteryStatusHasChanged || type == kIOMessageServiceIsTerminated)
+        queuePowerEvent(static_cast<NVRMPlatformPower *>(target));
+    return kIOReturnSuccess;
 }
 
-void queryPowerSource(bool *outAcPlugged, bool *outBatteryPresent, bool forceRefresh) {
-    SInt32 bits = __atomic_load_n(&gPowerStateBits, __ATOMIC_ACQUIRE);
-    if (forceRefresh || (bits & 4) == 0) {
-        bool acPlugged = true;
-        bool batteryPresent = false;
-        if (OSDictionary *matching = IOService::serviceMatching("IOPMPowerSource")) {
-            IOService *ps = IOService::copyMatchingService(matching);
-            matching->release();
-            if (ps != nullptr) {
-                readPowerSourceProperties(ps, &acPlugged, &batteryPresent);
-                ps->release();
-                (void)updatePowerSourceCache(acPlugged, batteryPresent);
-                bits = __atomic_load_n(&gPowerStateBits, __ATOMIC_ACQUIRE);
-            }
+static IOReturn acpiPowerInterest(void *target, void *, UInt32 type, IOService *provider, void *arg, vm_size_t size) {
+    auto *power = static_cast<NVRMPlatformPower *>(target);
+    if (type == kIOACPIMessageDeviceNotification && arg && (!size || size == sizeof(UInt32))) {
+        UInt32 event = 0;
+        memcpy(&event, arg, sizeof(event));
+        if (provider == power->gpu) {
+            if (event)
+                queuePowerEvent(power, event);
         }
+#ifdef DEBUG
+        else if (provider == power->bus)
+            queuePowerEvent(power, event, true);
+#endif
     }
-    if (outAcPlugged != nullptr) {
-        *outAcPlugged = ((bits & 1) != 0);
+    return kIOReturnSuccess;
+}
+
+static void removeSourceWatches(NVRMPlatformPower *power, bool all) {
+    auto **link = &power->sources;
+    while (auto *watch = *link) {
+        if (!all && !watch->service->isInactive()) {
+            link = &watch->next;
+            continue;
+        }
+        *link = watch->next;
+        watch->notifier->remove();
+        watch->service->release();
+        IOFree(watch, sizeof(*watch));
     }
-    if (outBatteryPresent != nullptr) {
-        *outBatteryPresent = ((bits & 2) != 0);
+}
+
+static void watchPowerSource(NVRMPlatformPower *power, IOService *source) {
+    for (auto *watch = power->sources; watch; watch = watch->next)
+        if (watch->service == source)
+            return;
+    auto *watch = static_cast<NVRMPowerWatch *>(IOMallocZero(sizeof(NVRMPowerWatch)));
+    if (!watch) {
+        NVRM_LOG("Cannot allocate battery status watch");
+        return;
     }
+    watch->notifier = source->registerInterest(gIOGeneralInterest, powerSourceInterest, power, nullptr);
+    if (!watch->notifier) {
+        IOFree(watch, sizeof(*watch));
+        NVRM_LOG("Cannot monitor battery status");
+        return;
+    }
+    source->retain();
+    watch->service = source;
+    watch->next = power->sources;
+    power->sources = watch;
+}
+
+static uint32_t refreshPowerSource(NVRMPlatformPower *power = nullptr) {
+    if (power)
+        removeSourceWatches(power, false);
+    auto *match = IOService::serviceMatching("IOPMPowerSource");
+    auto *sources = match ? IOService::getMatchingServices(match) : nullptr;
+    OSSafeReleaseNULL(match);
+    uint32_t bits = SourceAC;
+    bool conflicting = false;
+    if (sources) {
+        while (auto *obj = sources->getNextObject()) {
+            auto *source = OSDynamicCast(IOService, obj);
+            if (!source || source->isInactive())
+                continue;
+            if (power)
+                watchPowerSource(power, source);
+            auto *battery = source->copyProperty(kIOPMPSBatteryInstalledKey);
+            const auto *installed = OSDynamicCast(OSBoolean, battery);
+            if (installed) {
+                if (installed->getValue())
+                    bits |= BatteryPresent;
+                auto *external = source->copyProperty(kIOPMPSExternalConnectedKey);
+                if (auto *ac = OSDynamicCast(OSBoolean, external)) {
+                    if (installed->getValue() || (isNotebookChassis() && ac->getValue())) {
+                        if ((bits & SourceValid) && bool(bits & SourceAC) != ac->getValue())
+                            conflicting = true;
+                        bits = (bits & BatteryPresent) | SourceValid | (ac->getValue() ? SourceAC : 0U);
+                    }
+                } else if (installed->getValue()) {
+                    conflicting = true;
+                }
+                OSSafeReleaseNULL(external);
+            }
+            OSSafeReleaseNULL(battery);
+        }
+        sources->release();
+    }
+    if (conflicting)
+        bits = (bits & BatteryPresent) | SourceAC;
+    __atomic_store_n(&gPowerStateBits, bits, __ATOMIC_RELEASE);
+    return bits;
+}
+
+bool queryPowerSource(bool *outAcPlugged, bool *outBatteryPresent) {
+    const auto bits = __atomic_load_n(&gPowerStateBits, __ATOMIC_ACQUIRE);
+    if (outAcPlugged)
+        *outAcPlugged = (bits & SourceAC) != 0;
+    if (outBatteryPresent)
+        *outBatteryPresent = (bits & BatteryPresent) != 0;
+    return (bits & SourceValid) != 0;
 }
 
 bool initialize() {
@@ -214,9 +345,18 @@ bool retainGlobalRm() {
     if (!initialize()) {
         return false;
     }
+    NVScopedLock pmGuard(pmTransitionLock);
     NVScopedLock guard(gRegistryLock);
     bool ok = true;
     if (gRmRefCount == 0) {
+        guard.unlock();
+        // RM snapshots notebook identity during global construction, before adapter probe.
+        auto *device = findPlatformBus();
+        __atomic_store_n(
+            &gNotebookChassis, device && mobileProfile(device->getACPITableData("FACP")), __ATOMIC_RELEASE);
+        OSSafeReleaseNULL(device);
+        refreshPowerSource();
+        guard.lock();
         ok = (rm_init_rm(nullptr) != NV_FALSE);
         // Export cleanup walks the control device's event list even for adapter-owned memory.
         if (ok && !rm_init_event_locks(nullptr, &gControlState)) {
@@ -977,6 +1117,7 @@ static bool restartClientChannels(NVRMOpenAdapter *adapter) {
 
 static IOReturn resumeRm(NVRMOpenAdapter *adapter, NVScopedLock &pmGuard) {
     if (adapter->nv.flags & NV_FLAG_SUSPENDED) {
+        refreshPowerSource();
         const NV_STATUS status = restorePower(adapter);
         if (status != NV_OK) {
             disableInterrupts(adapter);
@@ -999,12 +1140,12 @@ static IOReturn resumeRm(NVRMOpenAdapter *adapter, NVScopedLock &pmGuard) {
             adapter->postResumeHook(adapter->pmHookContext, adapter->vramPreserved);
         }
     }
+    if (adapter->platformPower)
+        adapter->platformPower->delivered = 0;
     if (!anyAdapterSuspended()) {
-        bool acPlugged = true, batteryPresent = false;
-        queryPowerSource(&acPlugged, &batteryPresent, true);
-        if (batteryPresent) {
-            rm_power_source_change_event(nullptr, !acPlugged);
-        }
+        for (auto *peer : gAdapters)
+            if (peer && peer->platformPower)
+                queuePowerEvent(peer->platformPower);
     }
     return resumeDisplays(pmGuard, adapter);
 }
@@ -1386,24 +1527,17 @@ bool NVRMOpen::start(IOService *provider) {
         return false;
     }
 
-    setupPowerSourceMonitoring();
-
+    {
+        NVScopedLock guard(NVRMOpenRegistry::pmTransitionLock);
+        NVRMOpenRegistry::refreshPowerSource();
+    }
     if (!bringupGspRm()) {
         NVRM_LOG("GSP-RM initialization failed for %s", _adapter->info.chipName);
         teardown();
         return false;
     }
 
-    if (_powerSourceService != nullptr) {
-        refreshPowerSourceFromService(_powerSourceService);
-    } else {
-        bool acPlugged = true, batteryPresent = false;
-        NVScopedLock pmGuard(NVRMOpenRegistry::pmTransitionLock);
-        NVRMOpenRegistry::queryPowerSource(&acPlugged, &batteryPresent);
-        if (batteryPresent && !NVRMOpenRegistry::anyAdapterSuspended()) {
-            rm_power_source_change_event(nullptr, !acPlugged);
-        }
-    }
+    setupPowerSourceMonitoring();
 
     PMinit();
     provider->joinPMtree(this);
@@ -1645,74 +1779,151 @@ void NVRMOpen::systemWillShutdown(IOOptionBits specifier) {
     super::systemWillShutdown(specifier);
 }
 
-void NVRMOpen::refreshPowerSourceFromService(IOService *service) {
-    bool acPlugged = true, batteryPresent = false;
-    if (!NVRMOpenRegistry::readPowerSourceProperties(service, &acPlugged, &batteryPresent)) {
-        return;
-    }
-    NVScopedLock pmGuard(NVRMOpenRegistry::pmTransitionLock);
-    if (NVRMOpenRegistry::updatePowerSourceCache(acPlugged, batteryPresent) &&
-        _adapter &&
-        _adapter->rmAdapterInit &&
-        !NVRMOpenRegistry::anyAdapterSuspended()) {
-        rm_power_source_change_event(nullptr, !acPlugged);
-        NVNvkmsDeviceRef dev(_adapter);
-        if (dev.get()) {
-            NVRMOpenRegistry::finishNvkmsPreflight(dev.get());
+static void platformPowerWorker(thread_call_param_t context, thread_call_param_t) {
+    using namespace NVRMOpenRegistry;
+    auto *adapter = static_cast<NVRMOpenAdapter *>(context);
+    auto *power = adapter->platformPower;
+    NVScopedLock pmGuard(pmTransitionLock);
+    NVScopedLock guard(power->lock);
+    if (!power->stopping &&
+        !adapter->stopping &&
+        !adapter->nv.is_shutdown &&
+        adapter->rmClientReady &&
+        !anyAdapterSuspended()) {
+        const bool refresh = power->sourceDirty;
+        const bool status = power->statusDirty;
+        const auto auxiliary = power->auxiliary;
+#ifdef DEBUG
+        bool probe = power->platformDirty;
+        power->platformDirty = false;
+#endif
+        power->sourceDirty = power->statusDirty = false;
+        power->auxiliary = 0;
+        guard.unlock();
+
+        if (refresh) {
+            const auto bits = refreshPowerSource(power);
+            if (!(bits & SourceValid)) {
+                power->delivered = 0;
+            } else if (adapter->mobileConfig && bits != power->delivered) {
+                const auto rc = rmSyncPowerSource(adapter, bits & SourceAC);
+                power->delivered = rc == NV_OK ? bits : 0;
+                NVRM_DBG("GPU %u power source %s, RM status 0x%x",
+                         adapter->info.gpuIndex,
+                         bits & SourceAC ? "AC" : "battery",
+                         rc);
+                if (rc == NV_OK) {
+                    NVNvkmsDeviceRef dev(adapter);
+                    if (dev.get())
+                        finishNvkmsPreflight(dev.get());
+                } else if (rc != NV_ERR_NOT_SUPPORTED) {
+                    NVRM_LOG("GPU %u power source reconciliation failed (0x%x)", adapter->info.gpuIndex, rc);
+                }
+#ifdef DEBUG
+                probe = true;
+#endif
+            }
         }
+        if (auxiliary || status)
+            NVRM_DBG("GPU %u ACPI auxiliary=0x%x PRH change=%u", adapter->info.gpuIndex, auxiliary, status);
+        if (auxiliary)
+            rm_acpi_notify(nullptr, &adapter->nv, auxiliary);
+        if (status)
+            rm_acpi_notify(nullptr, &adapter->nv, PFM_REQ_HNDLR_EVENT_STATUS_CHANGE);
+#ifdef DEBUG
+        if (probe && power->bus)
+            rmProbeNvpcf(adapter);
+#endif
+        guard.lock();
     }
-}
-
-bool NVRMOpen::powerSourcePublished(void *target, void *refCon, IOService *newService, IONotifier *notifier) {
-    (void)refCon;
-    (void)notifier;
-    auto *self = static_cast<NVRMOpen *>(target);
-    if (self == nullptr || newService == nullptr) {
-        return true;
-    }
-    if (self->_powerSourceService == nullptr) {
-        newService->retain();
-        self->_powerSourceService = newService;
-        self->_powerSourceInterestNotifier =
-            newService->registerInterest(gIOGeneralInterest, &NVRMOpen::powerSourceInterest, self, nullptr);
-    }
-    self->refreshPowerSourceFromService(newService);
-    return true;
-}
-
-IOReturn NVRMOpen::powerSourceInterest(
-    void *target, void *refCon, UInt32 messageType, IOService *provider, void *messageArgument, vm_size_t argSize) {
-    (void)refCon;
-    (void)messageType;
-    (void)messageArgument;
-    (void)argSize;
-    auto *self = static_cast<NVRMOpen *>(target);
-    if (self != nullptr && provider != nullptr) {
-        self->refreshPowerSourceFromService(provider);
-    }
-    return kIOReturnSuccess;
+    if (!--power->pending)
+        IOLockWakeup(power->lock, power, false);
 }
 
 void NVRMOpen::setupPowerSourceMonitoring() {
-    bool acPlugged = true, batteryPresent = false;
-    NVRMOpenRegistry::queryPowerSource(&acPlugged, &batteryPresent);
-
-    if (OSDictionary *matching = IOService::serviceMatching("IOPMPowerSource")) {
-        _powerSourceMatchNotifier = IOService::addMatchingNotification(
-            gIOPublishNotification, matching, &NVRMOpen::powerSourcePublished, this, nullptr, 0);
+    using namespace NVRMOpenRegistry;
+    auto *power = static_cast<NVRMPlatformPower *>(IOMallocZero(sizeof(NVRMPlatformPower)));
+    if (!power ||
+        !(power->lock = IOLockAlloc()) ||
+        !(power->call = thread_call_allocate_with_options(
+              platformPowerWorker, _adapter, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE))) {
+        if (power) {
+            if (power->lock)
+                IOLockFree(power->lock);
+            IOFree(power, sizeof(*power));
+        }
+        NVRM_LOG("Cannot allocate power notification worker");
+        return;
     }
+    NVScopedLock pmGuard(pmTransitionLock);
+    _adapter->platformPower = power;
+    if (auto *matching = IOService::serviceMatching("IOPMPowerSource")) {
+        power->published = IOService::addMatchingNotification(
+            gIOPublishNotification, matching, powerSourcePublished, power, nullptr, 0);
+        matching->release();
+    }
+    if (!power->published)
+        NVRM_LOG("Cannot monitor power source publication");
+    if (_adapter->mobileConfig && isNotebookChassis()) {
+        power->gpu = findPciAcpiDevice(_pciDevice);
+        if (power->gpu) {
+            power->gpuInterest = power->gpu->registerInterest(gIOGeneralInterest, acpiPowerInterest, power, nullptr);
+            if (power->gpuInterest)
+                rm_request_dnotifier_state(nullptr, &_adapter->nv);
+            else
+                NVRM_LOG("Cannot monitor GPU power notifications");
+        }
+#ifdef DEBUG
+        if (gDebugLogging) {
+            power->bus = findPlatformBus();
+            if (power->bus && power->bus->validateObject("NPCF._DSM") != kIOReturnSuccess)
+                OSSafeReleaseNULL(power->bus);
+            if (power->bus) {
+                power->busInterest =
+                    power->bus->registerInterest(gIOGeneralInterest, acpiPowerInterest, power, nullptr);
+                if (!power->busInterest)
+                    NVRM_DBG("Cannot monitor NVPCF status");
+                queuePowerEvent(power, PFM_REQ_HNDLR_EVENT_STATUS_CHANGE, true);
+            }
+        }
+#endif
+    }
+    queuePowerEvent(power);
 }
 
 void NVRMOpen::teardownPowerSourceMonitoring() {
-    if (_powerSourceInterestNotifier != nullptr) {
-        _powerSourceInterestNotifier->remove();
-        _powerSourceInterestNotifier = nullptr;
+    if (!_adapter || !_adapter->platformPower)
+        return;
+    auto *power = _adapter->platformPower;
+    NVScopedLock guard(power->lock);
+    power->stopping = true;
+    guard.unlock();
+    if (power->published)
+        power->published->remove();
+    if (power->gpuInterest)
+        power->gpuInterest->remove();
+#ifdef DEBUG
+    if (power->busInterest)
+        power->busInterest->remove();
+#endif
+    guard.lock();
+    if (thread_call_cancel(power->call))
+        --power->pending;
+    while (power->pending)
+        IOLockSleep(power->lock, power, THREAD_UNINT);
+    guard.unlock();
+    NVRMOpenRegistry::removeSourceWatches(power, true);
+    OSSafeReleaseNULL(power->gpu);
+#ifdef DEBUG
+    OSSafeReleaseNULL(power->bus);
+#endif
+    {
+        NVScopedLock pmGuard(NVRMOpenRegistry::pmTransitionLock);
+        _adapter->platformPower = nullptr;
     }
-    if (_powerSourceMatchNotifier != nullptr) {
-        _powerSourceMatchNotifier->remove();
-        _powerSourceMatchNotifier = nullptr;
-    }
-    OSSafeReleaseNULL(_powerSourceService);
+    thread_call_free(power->call);
+    IOLockFree(power->lock);
+    IOFree(power, sizeof(*power));
 }
 
 // XNU bounds the rounded end page of a physical descriptor to UINT32_MAX.

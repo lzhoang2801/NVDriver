@@ -747,7 +747,7 @@ void NVAccelerator::writeTelemetryStats(OSDictionary *dict) {
     if (!use || dict == nullptr || _rmAdapter == nullptr) {
         return;
     }
-    static_assert(sizeof(NVRMGpuTelemetry) == 64);
+    static_assert(sizeof(NVRMGpuTelemetry) == 80);
     NVRMGpuTelemetry tel {};
     if (nvrm_kpi_get_live_telemetry(_rmAdapter, &tel) != kIOReturnSuccess) {
         return;
@@ -774,15 +774,27 @@ void NVAccelerator::writeTelemetryStats(OSDictionary *dict) {
         }
     }
     if ((tel.validMask & NVRM_TELEMETRY_VALID_POWER) != 0) {
-        if (tel.avgPowerMilliW != 0) {
-            setDictNumber32(dict, "Total Power(mW)", tel.avgPowerMilliW);
-        }
-        if (tel.powerLimitMilliW != 0) {
-            setDictNumber32(dict, "Power Limit(mW)", tel.powerLimitMilliW);
-        }
+        const auto measured = tel.avgPowerMilliW ? tel.avgPowerMilliW : tel.instPowerMilliW;
+        if (measured || tel.policyTgpMilliW)
+            setDictNumber32(dict, "Total Power(mW)", measured ? measured : tel.policyTgpMilliW);
+        if (tel.enforcedLimitMilliW)
+            setDictNumber32(dict, "Power Limit(mW)", tel.enforcedLimitMilliW);
+#ifdef DEBUG
+        if (tel.avgPowerMilliW)
+            setDictNumber32(dict, "Average Power(mW)", tel.avgPowerMilliW);
+        if (tel.instPowerMilliW)
+            setDictNumber32(dict, "Instantaneous Power(mW)", tel.instPowerMilliW);
+        if (tel.policyTgpMilliW)
+            setDictNumber32(dict, "Policy TGP(mW)", tel.policyTgpMilliW);
+        if (tel.requestedLimitMilliW)
+            setDictNumber32(dict, "Requested Power Limit(mW)", tel.requestedLimitMilliW);
+#endif
     }
     if ((tel.validMask & NVRM_TELEMETRY_VALID_PSTATE) != 0 && tel.currentPstate != 0) {
         setDictNumber32(dict, "Performance State", static_cast<uint32_t>(__builtin_ctz(tel.currentPstate)));
+    }
+    if ((tel.validMask & NVRM_TELEMETRY_VALID_THROTTLE) != 0) {
+        setDictNumber32(dict, "Throttle Reasons", tel.throttleReasons);
     }
     if ((tel.validMask & NVRM_TELEMETRY_VALID_VRAM) != 0 && tel.totalVramBytes != 0) {
         const uint64_t used =
@@ -802,8 +814,43 @@ void NVAccelerator::writeTelemetryStats(OSDictionary *dict) {
     setDictNumber64(dict, "BAR1 WC reserved bytes", reserved);
     bool acPlugged = true;
     bool batteryPresent = false;
-    nvrm_kpi_get_power_source(_rmAdapter, &acPlugged, &batteryPresent);
-    setDictNumber32(dict, "PowerSourceAC", (acPlugged || !batteryPresent) ? 1U : 0U);
+    if (nvrm_kpi_get_power_source(_rmAdapter, &acPlugged, &batteryPresent))
+        setDictNumber32(dict, "PowerSourceAC", acPlugged ? 1U : 0U);
+    setDictNumber32(dict, "BatteryPresent", batteryPresent ? 1U : 0U);
+    if (tel.validMask & NVRM_TELEMETRY_NOTEBOOK_DIAGNOSTICS) {
+        // Sample each owner independently. Missing data means the lock was busy.
+        if (IOLockTryLock(_stampAllocLock)) {
+            // Stop may already have released the service reference while this reader is pinned.
+            const bool active = !__atomic_load_n(&_pmQuiesced, __ATOMIC_ACQUIRE);
+            const uint32_t producers = active ? _gpuUsers - 2U : 0;
+            uint32_t channels = 0;
+            for (auto *channel : _stampChannels)
+                channels += channel != nullptr;
+            IOLockUnlock(_stampAllocLock);
+            if (active)
+                setDictNumber32(dict, "Other GPU users", producers);
+            setDictNumber32(dict, "Registered GPU channels", channels);
+        }
+        if (IOLockTryLock(_mappingLock)) {
+            const uint32_t operations = _externalMapOperations;
+            const bool video = _deferredVideo != nullptr;
+            uint32_t users = 0, apertures = 0;
+            for (auto *res = _bar1Resources; res; res = res->_bar1Next) {
+                users += res->_bar1UserDesc != nullptr;
+                apertures += res->_apertureDesc != nullptr;
+            }
+            IOLockUnlock(_mappingLock);
+            setDictNumber32(dict, "Active map operations", operations);
+            setDictNumber32(dict, "Deferred video teardown", video);
+            setDictNumber32(dict, "BAR1 user descriptors", users);
+            setDictNumber32(dict, "BAR1 aperture descriptors", apertures);
+        }
+        if (IOLockTryLock(_pagingLock)) {
+            const auto outstanding = _pagingRetireTail - _pagingRetireHead;
+            IOLockUnlock(_pagingLock);
+            setDictNumber64(dict, "Pending paging retirements", outstanding);
+        }
+    }
     setDictNumber64(dict, "Paging mapping cache hits", __atomic_load_n(&_sysPagingCacheHits, __ATOMIC_RELAXED));
     setDictNumber64(dict,
                     "Paging mappings retained on promotion",

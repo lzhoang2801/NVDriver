@@ -34,8 +34,15 @@
 extern "C" {
 #include <os-interface.h>
 #include <nv-reg.h>
+#include <nvmisc.h>
 #include <nvlink_os.h>
 #include <nbci.h>
+#include <nvop.h>
+#include <jt.h>
+#include <pfmReqHndlr.h>
+#include <nvhybridacpi.h>
+#include <kernel/platform/nvpcf.h>
+#include <kernel/platform/platform_request_handler_utils.h>
 #include <../interface/acpidsmguids.h>
 }
 
@@ -767,6 +774,13 @@ static NV_STATUS nvrmExtractAcpiObject(
 }
 
 namespace NVRMOpenRegistry {
+IOACPIPlatformDevice *findPlatformBus() {
+    auto *entry = IORegistryEntry::fromPath("IOACPIPlane:/_SB");
+    if (entry && (!entry->metaCast("IOACPIPlatformDevice") || static_cast<IOACPIPlatformDevice *>(entry)->isInactive()))
+        OSSafeReleaseNULL(entry);
+    return static_cast<IOACPIPlatformDevice *>(entry);
+}
+
 IOACPIPlatformDevice *findPciAcpiDevice(IOPCIDevice *pci) {
     if (!pci) {
         return nullptr;
@@ -797,6 +811,149 @@ IOACPIPlatformDevice *findPciAcpiDevice(IOPCIDevice *pci) {
 
 extern "C" {
 
+static bool postPowerCallback(const void *data, NvU16 size) {
+    // ACPI CALLBACKS_ARG contains the post-power notification bit and the auxiliary state in bits 7:4.
+    constexpr NvU32 postPower = 1U << 2;
+    constexpr NvU32 state = 0xFU << 4;
+    NvU32 value = 0;
+    if (size != sizeof(value))
+        return false;
+    memcpy(&value, data, sizeof(value));
+    return !value || (value & ~state) == postPower;
+}
+
+// Firmware can omit the trailing cTGP and PPMD words from RM's sensor buffer.
+static constexpr NvU16 kPshareBaseSize = 9U * sizeof(NvU32);
+static constexpr NvU16 kPshareCtgpSize = kPshareBaseSize + sizeof(NvU32);
+static constexpr NvU16 kPshareSize = kPshareCtgpSize + sizeof(NvU32);
+
+static bool prhRequest(NvU32 rev, NvU32 function, const void *data, NvU16 size, NvU16 &minimum) {
+    if (rev != PRH_2X_REVISION_ID && rev != PRH_REVISION_ID)
+        return false;
+    minimum = sizeof(NvU32);
+    switch (function) {
+    case PFM_REQ_HNDLR_FUNC_SUPPORT:
+        minimum = 1;
+        return size == sizeof(NvU32) || size == sizeof(NvU64);
+    case PFM_REQ_HNDLR_FUNC_REQUESTDXSTATE:
+        return rev == PRH_2X_REVISION_ID && size == sizeof(NvU32);
+    case PFM_REQ_HNDLR_FUNC_GETCALLBACKS:
+        return postPowerCallback(data, size);
+    case PFM_REQ_HNDLR_FUNC_PCONTROL:
+    case PFM_REQ_HNDLR_FUNC_PSHARESTATUS:
+    case PFM_REQ_HNDLR_FUNC_GETEDPPLIMIT:
+        return size == sizeof(NvU32);
+    case PFM_REQ_HNDLR_FUNC_PSHAREPARAMS:
+        minimum = kPshareBaseSize;
+        return size == kPshareSize;
+    case PFM_REQ_HNDLR_FUNC_SETEDPPLIMITINFO: {
+        NvU32 version = 0;
+        if (size != sizeof(NV0000_CTRL_PFM_REQ_HNDLR_EDPP_LIMIT_INFO_V1))
+            return false;
+        memcpy(&version, data, sizeof(version));
+        return version == NV0000_CTRL_PFM_REQ_HNDLR_EDPP_VERSION_V10;
+    }
+    default:
+        return false;
+    }
+}
+
+static bool nvpcfQuery(NvU32 rev, NvU32 function, const void *data, NvU16 size, NvU16 &minimum) {
+    const bool v1 = rev == NVPCF_ACPI_DSM_REVISION_ID;
+    const bool v2 = rev == NVPCF_2X_ACPI_DSM_REVISION_ID;
+    if (!v1 && !v2 && rev != NVPCF_3X_ACPI_DSM_REVISION_ID)
+        return false;
+    minimum = sizeof(NvU32);
+    if (function == NVPCF0100_CTRL_CONFIG_DSM_2X_FUNC_GET_SUPPORTED)
+        return size == minimum || size == sizeof(NvU64);
+    if (!v1 && !v2)
+        return false;
+    switch (function) {
+    case NVPCF0100_CTRL_CONFIG_DSM_2X_FUNC_GET_STATIC_CONFIG_TABLES:
+        return size == NVPCF0100_CTRL_CONFIG_2X_BUFF_SIZE_MAX;
+    case NVPCF0100_CTRL_CONFIG_DSM_2X_FUNC_GET_DYNAMIC_PARAMS: {
+        if (v1) {
+            CONTROLLER_DYNAMIC_TABLE_1X_ACPI request {};
+            minimum = sizeof(request);
+            if (size != minimum)
+                return false;
+            memcpy(&request, data, size);
+            return request.header.version == NVPCF0100_CTRL_DYNAMIC_TABLE_1X_VERSION &&
+                   request.header.size == sizeof(request.header) &&
+                   request.header.entryCnt == 2 &&
+                   request.entries[0] == NVPCF0100_CTRL_DYNAMIC_TABLE_1X_INPUT_CMD_GET_TPP;
+        }
+        minimum = NVPCF_DYNAMIC_PARAMS_2X_HEADER_SIZE_05 + NVPCF_DYNAMIC_PARAMS_2X_COMMON_SIZE_10;
+        const auto *bytes = static_cast<const NvU8 *>(data);
+        return size == minimum + NVPCF_DYNAMIC_PARAMS_2X_ENTRY_MAX * NVPCF_DYNAMIC_PARAMS_2X_ENTRY_SIZE_1C &&
+               bytes[1] == NVPCF_DYNAMIC_PARAMS_2X_HEADER_SIZE_05 &&
+               bytes[2] == NVPCF_DYNAMIC_PARAMS_2X_COMMON_SIZE_10 &&
+               bytes[3] == NVPCF_DYNAMIC_PARAMS_2X_ENTRY_SIZE_1C &&
+               !bytes[4] &&
+               bytes[NVPCF_DYNAMIC_PARAMS_2X_HEADER_SIZE_05] == NVPCF_DYNAMIC_PARAMS_COMMON_2X_INPUT_PARAM0_CMD_GET;
+    }
+    case NVPCF0100_CTRL_CONFIG_DSM_2X_FUNC_GET_DC_SYSTEM_POWER_LIMITS_TABLE:
+        minimum = NVPCF_DC_SYSTEM_POWER_LIMITS_TABLE_1X_HEADER_SIZE_04;
+        return v2 && size == minimum + NVPCF_DC_SYSTEM_POWER_LIMITS_TABLE_VERSION_10_MAX_ENTRIES *
+                                           NVPCF_DC_SYSTEM_POWER_LIMITS_TABLE_1X_ENTRY_SIZE_11;
+    default:
+        return false;
+    }
+}
+
+static bool validPowerReply(OSObject *result, NvU16 minimum, bool prh, bool pcf, NvU32 rev, NvU32 function) {
+    const auto *data = OSDynamicCast(OSData, result);
+    const auto *number = OSDynamicCast(OSNumber, result);
+    const auto *bytes = data ? static_cast<const NvU8 *>(data->getBytesNoCopy()) : nullptr;
+    const auto length = data ? data->getLength() : 0;
+    if (number) {
+        if (minimum > sizeof(NvU32) || (pcf && number->unsigned64BitValue() > UINT32_MAX))
+            return false;
+    } else if (!bytes || length < minimum) {
+        return false;
+    }
+    if (prh && function == PFM_REQ_HNDLR_FUNC_PSHAREPARAMS) {
+        constexpr NvU32 version1 = 0x00010000;
+        NvU32 status, version;
+        memcpy(&status, bytes, sizeof(status));
+        memcpy(&version, bytes + sizeof(status), sizeof(version));
+        if (status >= NVHG_ERROR_UNSPECIFIED && status <= NVHG_ERROR_PARM_INVALID)
+            return false;
+        if (length == kPshareSize)
+            return true;
+        if (version != version1 || FLD_TEST_DRF(0000_CTRL_PFM_REQ_HNDLR, _PSHARE_PARAMS, _STATUS_PPMD, _TRUE, status))
+            return false;
+        return length == kPshareCtgpSize ||
+               (length == kPshareBaseSize &&
+                !FLD_TEST_DRF(0000_CTRL_PFM_REQ_HNDLR, _PSHARE_PARAMS, _STATUS_CTGP, _TRUE, status));
+    }
+    if (number || length == sizeof(NvU32)) {
+        NvU32 value = 0;
+        if (number)
+            value = number->unsigned32BitValue();
+        else
+            memcpy(&value, bytes, sizeof(value));
+        if (value >= NVHG_ERROR_UNSPECIFIED && value <= NVHG_ERROR_PARM_INVALID)
+            return false;
+    }
+    if (!pcf)
+        return true;
+    switch (function) {
+    case NVPCF0100_CTRL_CONFIG_DSM_2X_FUNC_GET_SUPPORTED:
+        return number || length == sizeof(NvU32);
+    case NVPCF0100_CTRL_CONFIG_DSM_1X_FUNC_GET_DYNAMIC_PARAMS:
+        // RM validates the 2.x header but reads the 1.x entries unconditionally.
+        return rev != NVPCF_ACPI_DSM_REVISION_ID || (bytes &&
+                                                     bytes[0] == NVPCF0100_CTRL_DYNAMIC_TABLE_1X_VERSION &&
+                                                     bytes[1] == sizeof(NVPCF0100_CTRL_DYNAMIC_TABLE_1X_HEADER) &&
+                                                     bytes[2] == NVPCF0100_CTRL_DYNAMIC_TABLE_1X_ENTRY_MAX);
+    case NVPCF0100_CTRL_CONFIG_DSM_2X_FUNC_GET_DC_SYSTEM_POWER_LIMITS_TABLE:
+        return bytes && bytes[1] == minimum && bytes[3] && minimum + bytes[2] * bytes[3] <= length;
+    default:
+        return data != nullptr;
+    }
+}
+
 NV_STATUS NV_API_CALL nv_acpi_dsm_method(nv_state_t *nv,
                                          NvU8 *pAcpiDsmGuid,
                                          NvU32 acpiDsmRev,
@@ -810,40 +967,79 @@ NV_STATUS NV_API_CALL nv_acpi_dsm_method(nv_state_t *nv,
     if (outStatus) {
         *outStatus = 0;
     }
-    if (!os_semaphore_may_sleep() || acpiNvpcfDsmFunction) {
+    if (!os_semaphore_may_sleep()) {
         return NV_ERR_NOT_SUPPORTED;
     }
     if (!nv || !pAcpiDsmGuid || !pInParams || inParamSize > 1024U || !pOutData || !pSize) {
         return NV_ERR_INVALID_ARGUMENT;
     }
     const bool nbci = memcmp(pAcpiDsmGuid, &NBCI_DSM_GUID, sizeof(GUID)) == 0;
-    if (!nbci && memcmp(pAcpiDsmGuid, &NVHG_DSM_GUID, sizeof(GUID)) != 0) {
+    const bool optimus = memcmp(pAcpiDsmGuid, &NVOP_DSM_GUID, sizeof(GUID)) == 0;
+    const bool jt = memcmp(pAcpiDsmGuid, &JT_DSM_GUID, sizeof(GUID)) == 0;
+    const bool prh = memcmp(pAcpiDsmGuid, &PRH_DSM_GUID, sizeof(GUID)) == 0;
+    const bool pcf = memcmp(pAcpiDsmGuid, &NVPCF_ACPI_DSM_GUID, sizeof(GUID)) == 0;
+    if (pcf != bool(acpiNvpcfDsmFunction))
         return NV_ERR_NOT_SUPPORTED;
-    }
-    // NBCI and NVHG share these query IDs. Keep power and policy controls out of the display path.
-    switch (acpiDsmSubFunction) {
-    case NV_NBCI_FUNC_SUPPORT:
-    case NV_NBCI_FUNC_PLATCAPS:
-    case NV_NBCI_FUNC_DISPLAYSTATUS:
-    case NV_NBCI_FUNC_MDTL:
-    case NV_NBCI_FUNC_GETOBJBYTYPE:
-    case NV_NBCI_FUNC_GETALLOBJS:
-    case NV_NBCI_FUNC_GETBACKLIGHT:
-        break;
-    default:
-        return NV_ERR_NOT_SUPPORTED;
+    NvU16 minimum = 0;
+    if (optimus || jt) {
+        if (!NVRMOpenRegistry::isNotebookChassis() ||
+            acpiDsmRev != (jt ? JT_REVISION_ID : NVOP_REVISION_ID) ||
+            inParamSize != sizeof(NvU32))
+            return NV_ERR_NOT_SUPPORTED;
+        // NVOP OPTIMUSCAPS also writes configuration ownership and power flags with nonzero inputs.
+        minimum = 1;
+        if (acpiDsmSubFunction != 0) {
+            NvU32 input = 0;
+            memcpy(&input, pInParams, sizeof(input));
+            if (input || acpiDsmSubFunction != (jt ? JT_FUNC_CAPS : NVOP_FUNC_OPTIMUSCAPS))
+                return NV_ERR_NOT_SUPPORTED;
+            minimum = sizeof(NvU32);
+        }
+    } else if (prh || pcf) {
+        if (!NVRMOpenRegistry::isNotebookChassis() ||
+            !(pcf ? nvpcfQuery(acpiDsmRev, acpiDsmSubFunction, pInParams, inParamSize, minimum)
+                  : prhRequest(acpiDsmRev, acpiDsmSubFunction, pInParams, inParamSize, minimum)))
+            return NV_ERR_NOT_SUPPORTED;
+    } else {
+        if (nbci ? acpiDsmRev != NBCI_REVISION_ID
+                 : (memcmp(pAcpiDsmGuid, &NVHG_DSM_GUID, sizeof(GUID)) != 0 || acpiDsmRev != NVHG_REVISION_ID))
+            return NV_ERR_NOT_SUPPORTED;
+        switch (acpiDsmSubFunction) {
+        case NV_NBCI_FUNC_SUPPORT:
+        case NV_NBCI_FUNC_PLATCAPS:
+        case NV_NBCI_FUNC_DISPLAYSTATUS:
+        case NV_NBCI_FUNC_MDTL:
+        case NV_NBCI_FUNC_GETOBJBYTYPE:
+        case NV_NBCI_FUNC_GETALLOBJS:
+        case NV_NBCI_FUNC_GETBACKLIGHT:
+            break;
+        case NV_NBCI_FUNC_CALLBACKS:
+            if (!NVRMOpenRegistry::isNotebookChassis() || !postPowerCallback(pInParams, inParamSize))
+                return NV_ERR_NOT_SUPPORTED;
+            minimum = sizeof(NvU32);
+            break;
+        default:
+            return NV_ERR_NOT_SUPPORTED;
+        }
     }
 #ifdef DEBUG
-    const bool trace = NVRMOpenRegistry::gDebugLogging &&
-                       (acpiDsmSubFunction == NV_NBCI_FUNC_SUPPORT || acpiDsmSubFunction == NV_NBCI_FUNC_GETBACKLIGHT);
-    const char *guid = nbci ? "NBCI" : "NVHG";
+    const bool trace =
+        NVRMOpenRegistry::gDebugLogging &&
+        (minimum || acpiDsmSubFunction == NV_NBCI_FUNC_SUPPORT || acpiDsmSubFunction == NV_NBCI_FUNC_GETBACKLIGHT);
+    const char *guid = pcf ? "NVPCF" : prh ? "PRH" : jt ? "JT" : optimus ? "NVOP" : nbci ? "NBCI" : "NVHG";
 #endif
     auto *adapter = static_cast<NVRMOpenAdapter *>(nv->os_state);
-    auto *acpiDev = adapter ? NVRMOpenRegistry::findPciAcpiDevice(adapter->pciDevice) : nullptr;
+    if (!adapter || !adapter->pciDevice)
+        return NV_ERR_NOT_SUPPORTED;
+    auto *acpiDev = pcf ? NVRMOpenRegistry::findPlatformBus() : NVRMOpenRegistry::findPciAcpiDevice(adapter->pciDevice);
     if (!acpiDev) {
 #ifdef DEBUG
         if (trace) {
-            NVRM_DBG("_DSM %s rev=0x%x func=0x%x: no PCI ACPI device", guid, acpiDsmRev, acpiDsmSubFunction);
+            NVRM_DBG("_DSM %s rev=0x%x func=0x%x: %s",
+                     guid,
+                     acpiDsmRev,
+                     acpiDsmSubFunction,
+                     pcf ? "no platform ACPI device" : "no PCI ACPI device");
         }
 #endif
         return NV_ERR_NOT_SUPPORTED;
@@ -851,7 +1047,13 @@ NV_STATUS NV_API_CALL nv_acpi_dsm_method(nv_state_t *nv,
     OSData *arg0 = OSData::withBytes(pAcpiDsmGuid, sizeof(GUID));
     OSNumber *arg1 = OSNumber::withNumber(static_cast<uint64_t>(acpiDsmRev), 32);
     OSNumber *arg2 = OSNumber::withNumber(static_cast<uint64_t>(acpiDsmSubFunction), 32);
-    OSData *arg3 = OSData::withBytes(pInParams, inParamSize);
+    // RM supplies uninitialized output storage for table reads. Never send its contents to AML.
+    const bool table =
+        pcf && (acpiDsmSubFunction == NVPCF0100_CTRL_CONFIG_DSM_2X_FUNC_GET_SUPPORTED ||
+                acpiDsmSubFunction == NVPCF0100_CTRL_CONFIG_DSM_2X_FUNC_GET_STATIC_CONFIG_TABLES ||
+                acpiDsmSubFunction == NVPCF0100_CTRL_CONFIG_DSM_2X_FUNC_GET_DC_SYSTEM_POWER_LIMITS_TABLE);
+    static const NvU8 emptyTable[NVPCF0100_CTRL_CONFIG_2X_BUFF_SIZE_MAX] {};
+    OSData *arg3 = OSData::withBytes(table ? emptyTable : pInParams, inParamSize);
     if (!arg0 || !arg1 || !arg2 || !arg3) {
         OSSafeReleaseNULL(arg0);
         OSSafeReleaseNULL(arg1);
@@ -862,7 +1064,7 @@ NV_STATUS NV_API_CALL nv_acpi_dsm_method(nv_state_t *nv,
     }
     OSObject *params[4] {arg0, arg1, arg2, arg3};
     OSObject *result = nullptr;
-    const IOReturn rc = acpiDev->evaluateObject("_DSM", &result, params, 4);
+    const IOReturn rc = acpiDev->evaluateObject(pcf ? "NPCF._DSM" : "_DSM", &result, params, 4);
     arg0->release();
     arg1->release();
     arg2->release();
@@ -881,6 +1083,33 @@ NV_STATUS NV_API_CALL nv_acpi_dsm_method(nv_state_t *nv,
 #endif
         OSSafeReleaseNULL(result);
         return NV_ERR_NOT_SUPPORTED;
+    }
+    if (minimum && !validPowerReply(result, minimum, prh, pcf, acpiDsmRev, acpiDsmSubFunction)) {
+#ifdef DEBUG
+        if (trace) {
+            auto *data = OSDynamicCast(OSData, result);
+            auto *number = OSDynamicCast(OSNumber, result);
+            auto *array = OSDynamicCast(OSArray, result);
+            const char *type = data ? "buffer" : number ? "integer" : array ? "package" : "object";
+            NvU32 first = number ? number->unsigned32BitValue() : 0;
+            if (data && data->getLength() >= sizeof(first) && data->getBytesNoCopy())
+                memcpy(&first, data->getBytesNoCopy(), sizeof(first));
+            NVRM_DBG("_DSM %s rev=0x%x func=0x%x: invalid %s bytes=%u minimum=%u count=%u low32=0x%08x",
+                     guid,
+                     acpiDsmRev,
+                     acpiDsmSubFunction,
+                     type,
+                     data ? data->getLength() : 0U,
+                     minimum,
+                     array ? array->getCount() : 0U,
+                     first);
+        }
+#endif
+        if (acpiDsmSubFunction)
+            NVRM_LOG("Invalid power _DSM response, revision 0x%x function 0x%x", acpiDsmRev, acpiDsmSubFunction);
+        result->release();
+        *pSize = 0;
+        return NV_ERR_INVALID_DATA;
     }
     if (outStatus) {
         if (auto *data = OSDynamicCast(OSData, result); data && data->getLength() >= 4U) {
@@ -917,9 +1146,23 @@ NV_STATUS NV_API_CALL nv_acpi_dsm_method(nv_state_t *nv,
                      acpiDsmSubFunction,
                      status);
         } else if (status == NV_OK && acpiDsmSubFunction == NV_NBCI_FUNC_SUPPORT) {
-            uint32_t low32 = 0;
-            memcpy(&low32, pOutData, *pSize < sizeof(low32) ? *pSize : sizeof(low32));
-            NVRM_DBG("_DSM %s rev=0x%x func=0x0: bytes=%u low32=0x%08x", guid, acpiDsmRev, *pSize, low32);
+            NvU32 mask[2] {};
+            memcpy(mask, pOutData, *pSize < sizeof(mask) ? *pSize : sizeof(mask));
+            NVRM_DBG("_DSM %s rev=0x%x func=0x0: bytes=%u low32=0x%08x high32=0x%08x",
+                     guid,
+                     acpiDsmRev,
+                     *pSize,
+                     mask[0],
+                     mask[1]);
+        } else if (status == NV_OK && prh && acpiDsmSubFunction == PFM_REQ_HNDLR_FUNC_PSHAREPARAMS) {
+            NvU32 header[2];
+            memcpy(header, pOutData, sizeof(header));
+            NVRM_DBG("_DSM PRH rev=0x%x func=0x%x: bytes=%u status=0x%08x version=0x%08x",
+                     acpiDsmRev,
+                     acpiDsmSubFunction,
+                     *pSize,
+                     header[0],
+                     header[1]);
         } else {
             NVRM_DBG("_DSM %s rev=0x%x func=0x%x: extract=0x%x bytes=%u required=%u",
                      guid,
@@ -996,20 +1239,19 @@ NV_STATUS NV_API_CALL nv_acpi_rom_method(nv_state_t *nv, NvU32 *pOut, NvU32 *pLe
     return NV_ERR_NOT_SUPPORTED;
 }
 NV_STATUS NV_API_CALL nv_acpi_get_powersource(NvU32 *ac) {
-    if (ac != nullptr) {
-        bool acPlugged = true;
-        bool batteryPresent = false;
-        NVRMOpenRegistry::queryPowerSource(&acPlugged, &batteryPresent);
-        *ac = acPlugged ? 1U : 0U;
-    }
+    if (!ac)
+        return NV_ERR_INVALID_ARGUMENT;
+    bool plugged = false;
+    if (!NVRMOpenRegistry::queryPowerSource(&plugged, nullptr))
+        return NV_ERR_NOT_SUPPORTED;
+    *ac = plugged ? 1U : 0U;
     return NV_OK;
 }
 
 NvBool NV_API_CALL nv_acpi_is_battery_present(void) {
-    bool acPlugged = true;
-    bool batteryPresent = false;
-    NVRMOpenRegistry::queryPowerSource(&acPlugged, &batteryPresent);
-    return batteryPresent ? NV_TRUE : NV_FALSE;
+    bool present = false;
+    NVRMOpenRegistry::queryPowerSource(nullptr, &present);
+    return present ? NV_TRUE : NV_FALSE;
 }
 NV_STATUS NV_API_CALL nv_acpi_mux_method(nv_state_t *nv, NvU32 *a, NvU32 b, const char *c) {
     (void)nv;
@@ -1209,12 +1451,7 @@ NV_STATUS NV_API_CALL nv_pci_read_gpu_pdi_from_dvsec(nv_state_t *nv, NvU64 *pdi)
     (void)pdi;
     return NV_ERR_NOT_SUPPORTED;
 }
-NvBool NV_API_CALL nv_is_chassis_notebook(void) {
-    bool acPlugged = true;
-    bool batteryPresent = false;
-    NVRMOpenRegistry::queryPowerSource(&acPlugged, &batteryPresent);
-    return batteryPresent ? NV_TRUE : NV_FALSE;
-}
+NvBool NV_API_CALL nv_is_chassis_notebook(void) { return NVRMOpenRegistry::isNotebookChassis() ? NV_TRUE : NV_FALSE; }
 void NV_API_CALL nv_allow_runtime_suspend(nv_state_t *nv) { (void)nv; }
 void NV_API_CALL nv_disallow_runtime_suspend(nv_state_t *nv) { (void)nv; }
 NV_STATUS NV_API_CALL nv_get_num_phys_pages(void *p, NvU32 *n) {

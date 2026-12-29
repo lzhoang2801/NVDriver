@@ -146,9 +146,9 @@ NVRM_EXPORT IOReturn nvrm_kpi_read_ptimer(NVRMOpenAdapter *adapter, uint64_t *ou
     return NVRMOpenRegistry::rmReadPtimer(adapter, outGpuNs);
 }
 
-NVRM_EXPORT void nvrm_kpi_get_power_source(NVRMOpenAdapter *adapter, bool *outAcPlugged, bool *outBatteryPresent) {
+NVRM_EXPORT bool nvrm_kpi_get_power_source(NVRMOpenAdapter *adapter, bool *outAcPlugged, bool *outBatteryPresent) {
     (void)adapter;
-    NVRMOpenRegistry::queryPowerSource(outAcPlugged, outBatteryPresent, false);
+    return NVRMOpenRegistry::queryPowerSource(outAcPlugged, outBatteryPresent);
 }
 
 NVRM_EXPORT IOReturn nvrm_kpi_get_telemetry(NVRMOpenAdapter *adapter, NVRMGpuTelemetry *outTelemetry) {

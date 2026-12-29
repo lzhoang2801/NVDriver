@@ -53,6 +53,7 @@ extern NvBool NV_API_CALL os_is_administrator(void);
 #include <class/clc96f.h>
 #include <class/clca6f.h>
 #include <ctrl/ctrl0000/ctrl0000gpu.h>
+#include <ctrl/ctrl0000/ctrl0000system.h>
 #include <ctrl/ctrl0000/ctrl0000unix.h>
 #include <ctrl/ctrl0073/ctrl0073specific.h>
 #include <ctrl/ctrl0073/ctrl0073system.h>
@@ -279,6 +280,99 @@ static NV_STATUS rmControl(NvHandle hClient, NvHandle hObject, NvV32 cmd, void *
     return ops.params.control.status;
 }
 
+NV_STATUS rmSyncPowerSource(NVRMOpenAdapter *adapter, bool ac) {
+    const NvU32 source = ac ? NV2080_CTRL_PERF_POWER_SOURCE_AC : NV2080_CTRL_PERF_POWER_SOURCE_BATTERY;
+    NV2080_CTRL_PERF_GET_POWERSTATE_PARAMS current {};
+    const auto rc = rmControl(
+        adapter->rmClient, adapter->rmSubDevice, NV2080_CTRL_CMD_PERF_GET_POWERSTATE, &current, sizeof(current));
+    if (rc != NV_OK)
+        return rc;
+    if (current.powerStateInfo.powerState != NV2080_CTRL_PERF_POWER_SOURCE_AC &&
+        current.powerStateInfo.powerState != NV2080_CTRL_PERF_POWER_SOURCE_BATTERY)
+        return NV_ERR_INVALID_DATA;
+    if (current.powerStateInfo.powerState == source)
+        return NV_OK;
+    NV2080_CTRL_PERF_SET_POWERSTATE_PARAMS request {};
+    request.powerStateInfo.powerState = source;
+    return rmControl(
+        adapter->rmClient, adapter->rmSubDevice, NV2080_CTRL_CMD_PERF_SET_POWERSTATE, &request, sizeof(request));
+}
+
+NV_STATUS rmReadCurrentPstate(NVRMOpenAdapter *adapter, uint32_t *pstate) {
+    if (!__atomic_load_n(&adapter->rmClientReady, __ATOMIC_ACQUIRE))
+        return NV_ERR_INVALID_STATE;
+    NV2080_CTRL_PERF_GET_CURRENT_PSTATE_PARAMS params {};
+    const auto rc = rmControl(
+        adapter->rmClient, adapter->rmSubDevice, NV2080_CTRL_CMD_PERF_GET_CURRENT_PSTATE, &params, sizeof(params));
+    if (rc == NV_OK && pstate)
+        *pstate = params.currPstate;
+    return rc;
+}
+
+#ifdef DEBUG
+void rmProbeNvpcf(NVRMOpenAdapter *adapter) {
+    using Params = NV0000_CTRL_SYSTEM_NVPCF_GET_POWER_MODE_INFO_PARAMS;
+    auto *info = static_cast<Params *>(IOMallocZero(sizeof(Params)));
+    if (!info)
+        return;
+    const auto query = [&](NvU32 function) {
+        info->gpuId = adapter->nv.gpu_id;
+        info->subFunc = function;
+        return rmControl(adapter->rmClient,
+                         adapter->rmClient,
+                         NV0000_CTRL_CMD_SYSTEM_NVPCF_GET_POWER_MODE_INFO,
+                         info,
+                         sizeof(*info));
+    };
+    auto status = query(NVPCF0100_CTRL_CONFIG_DSM_2X_FUNC_GET_SUPPORTED_CASE);
+    const bool v2 = status != NV_ERR_NOT_SUPPORTED;
+    if (!v2) {
+        memset(info, 0, sizeof(*info));
+        status = query(NVPCF0100_CTRL_CONFIG_DSM_1X_FUNC_GET_SUPPORTED_CASE);
+    }
+    const auto supported = status == NV_OK ? info->supportedFuncs : 0U;
+    NVRM_DBG("GPU %u NVPCF %ux discovery=0x%x functions=0x%x", adapter->info.gpuIndex, v2 ? 2U : 1U, status, supported);
+    if (status == NV_OK && (supported & NVBIT(NVPCF0100_CTRL_CONFIG_DSM_2X_FUNC_GET_STATIC_CONFIG_TABLES))) {
+        status = query(v2 ? NVPCF0100_CTRL_CONFIG_DSM_2X_FUNC_GET_STATIC_CASE
+                          : NVPCF0100_CTRL_CONFIG_DSM_1X_FUNC_GET_STATIC_CASE);
+        NVRM_DBG("GPU %u NVPCF static=0x%x table=0x%x boostController=%u cpuTdpControl=%u mode=%u",
+                 adapter->info.gpuIndex,
+                 status,
+                 info->version,
+                 info->bIsBoostController,
+                 v2 && (supported & NVBIT(NVPCF0100_CTRL_CONFIG_DSM_2X_FUNC_CPU_TDP_LIMIT_CONTROL)),
+                 info->cpuTdpControlType);
+        if (status == NV_OK && (supported & NVBIT(NVPCF0100_CTRL_CONFIG_DSM_2X_FUNC_GET_DYNAMIC_PARAMS))) {
+            status = query(v2 ? NVPCF0100_CTRL_CONFIG_DSM_2X_FUNC_GET_DYNAMIC_CASE
+                              : NVPCF0100_CTRL_CONFIG_DSM_1X_FUNC_GET_DYNAMIC_CASE);
+            if (v2) {
+                NVRM_DBG("GPU %u NVPCF dynamic=0x%x AC=%u DC=%u cTGP offsets(mW)=%d/%d",
+                         adapter->info.gpuIndex,
+                         status,
+                         info->bEnableForAC,
+                         info->bEnableForDC,
+                         info->ctgpOffsetmW,
+                         info->ctgpBattOffsetmW);
+            } else {
+                NVRM_DBG("GPU %u NVPCF dynamic=0x%x TPP=%u ratedTGP=%u",
+                         adapter->info.gpuIndex,
+                         status,
+                         info->tpp,
+                         info->ratedTgp);
+            }
+        }
+    }
+    if (v2 && (supported & NVBIT(NVPCF0100_CTRL_CONFIG_DSM_2X_FUNC_GET_DC_SYSTEM_POWER_LIMITS_TABLE))) {
+        status = query(NVPCF0100_CTRL_CONFIG_DSM_2X_FUNC_GET_DC_SYSTEM_POWER_LIMITS_CASE);
+        NVRM_DBG("GPU %u NVPCF battery limits=0x%x table=0x%x",
+                 adapter->info.gpuIndex,
+                 status,
+                 info->sysPwrLimitsTableVersion);
+    }
+    IOFree(info, sizeof(*info));
+}
+#endif
+
 static NV_STATUS rmFreeObj(NvHandle hRoot, NvHandle hParent, NvHandle hObject) {
     if (hObject == 0) {
         return NV_OK;
@@ -474,32 +568,41 @@ static void readRusdClockPower(NV00DE_SHARED_DATA *rusd, NVRMGpuTelemetry *outTe
         }
     }
     if ((outTelemetry->validMask & NVRM_TELEMETRY_VALID_POWER) == 0) {
-        uint32_t pwrMw = 0U;
-        RUSD_AVG_POWER_USAGE avgPwr {};
-        if (RUSD_READ_DATA(rusd, avgPowerUsage, &avgPwr) && avgPwr.info.averageGpuPower != 0U) {
-            pwrMw = avgPwr.info.averageGpuPower;
+        RUSD_AVG_POWER_USAGE avg {};
+        RUSD_INST_POWER_USAGE inst {};
+        RUSD_POWER_POLICY_STATUS policy {};
+        RUSD_POWER_LIMITS limits {};
+        if (RUSD_READ_DATA(rusd, avgPowerUsage, &avg))
+            outTelemetry->avgPowerMilliW = avg.info.averageGpuPower;
+        if (RUSD_READ_DATA(rusd, instPowerUsage, &inst))
+            outTelemetry->instPowerMilliW = inst.info.instGpuPower;
+        if (RUSD_READ_DATA(rusd, powerPolicyStatus, &policy))
+            outTelemetry->policyTgpMilliW = policy.info.tgpmW;
+        if (RUSD_READ_DATA(rusd, powerLimitGpu, &limits)) {
+            outTelemetry->enforcedLimitMilliW = limits.info.enforcedmW;
+            outTelemetry->requestedLimitMilliW = limits.info.requestedmW;
         }
-        if (pwrMw == 0U) {
-            RUSD_INST_POWER_USAGE instPwr {};
-            if (RUSD_READ_DATA(rusd, instPowerUsage, &instPwr) && instPwr.info.instGpuPower != 0U) {
-                pwrMw = instPwr.info.instGpuPower;
-            }
-        }
-        if (pwrMw == 0U) {
-            RUSD_POWER_POLICY_STATUS polPwr {};
-            if (RUSD_READ_DATA(rusd, powerPolicyStatus, &polPwr) && polPwr.info.tgpmW != 0U) {
-                pwrMw = polPwr.info.tgpmW;
-            }
-        }
-        uint32_t limMw = 0U;
-        RUSD_POWER_LIMITS pwrLim {};
-        if (RUSD_READ_DATA(rusd, powerLimitGpu, &pwrLim)) {
-            limMw = (pwrLim.info.enforcedmW != 0U) ? pwrLim.info.enforcedmW : pwrLim.info.requestedmW;
-        }
-        if (pwrMw != 0U || limMw != 0U) {
-            outTelemetry->avgPowerMilliW = pwrMw;
-            outTelemetry->powerLimitMilliW = limMw;
+        if (outTelemetry->avgPowerMilliW ||
+            outTelemetry->instPowerMilliW ||
+            outTelemetry->policyTgpMilliW ||
+            outTelemetry->enforcedLimitMilliW ||
+            outTelemetry->requestedLimitMilliW)
             outTelemetry->validMask |= NVRM_TELEMETRY_VALID_POWER;
+    }
+    if ((outTelemetry->validMask & NVRM_TELEMETRY_VALID_THROTTLE) == 0) {
+        // Copy only the 16-byte header prefix to avoid placing the 1.8 KiB violation table on the kernel stack.
+        struct RusdThrottlePrefix {
+            NvU64 lastModifiedTimestamp;
+            NvU32 reasonMask;
+        };
+        static_assert(offsetof(RUSD_CLK_THROTTLE_INFO, lastModifiedTimestamp) ==
+                      offsetof(RusdThrottlePrefix, lastModifiedTimestamp));
+        static_assert(offsetof(RUSD_CLK_THROTTLE_INFO, reasonMask) == offsetof(RusdThrottlePrefix, reasonMask));
+        static_assert(sizeof(RusdThrottlePrefix) <= sizeof(RUSD_CLK_THROTTLE_INFO));
+        RusdThrottlePrefix throttle {};
+        if (RUSD_READ_DATA(rusd, clkThrottleInfo, &throttle)) {
+            outTelemetry->throttleReasons = throttle.reasonMask;
+            outTelemetry->validMask |= NVRM_TELEMETRY_VALID_THROTTLE;
         }
     }
 }
@@ -555,13 +658,8 @@ IOReturn rmQueryTelemetry(NVRMOpenAdapter *adapter, NVRMGpuTelemetry *outTelemet
     const NvHandle hSubDevice = adapter->rmSubDevice;
 
     // Query live P-state, clocks, temperature, power, and utilization strictly on demand.
-    {
-        NV2080_CTRL_PERF_GET_CURRENT_PSTATE_PARAMS ps {};
-        if (rmControl(hClient, hSubDevice, NV2080_CTRL_CMD_PERF_GET_CURRENT_PSTATE, &ps, sizeof(ps)) == NV_OK) {
-            outTelemetry->currentPstate = ps.currPstate;
-            outTelemetry->validMask |= NVRM_TELEMETRY_VALID_PSTATE;
-        }
-    }
+    if (rmReadCurrentPstate(adapter, &outTelemetry->currentPstate) == NV_OK)
+        outTelemetry->validMask |= NVRM_TELEMETRY_VALID_PSTATE;
 
     if ((outTelemetry->validMask & NVRM_TELEMETRY_VALID_CLOCKS) == 0 && !adapter->pmumonClkUnsupported) {
         auto *clk = static_cast<NV2080_CTRL_CLK_PMUMON_CLK_DOMAINS_GET_SAMPLES_PARAMS *>(
@@ -661,6 +759,9 @@ IOReturn rmQueryTelemetry(NVRMOpenAdapter *adapter, NVRMGpuTelemetry *outTelemet
         if ((outTelemetry->validMask & NVRM_TELEMETRY_VALID_POWER) == 0) {
             wantMask |= NV00DE_RUSD_POLL_POWER;
         }
+        if ((outTelemetry->validMask & NVRM_TELEMETRY_VALID_THROTTLE) == 0) {
+            wantMask |= NV00DE_RUSD_POLL_PERF;
+        }
         if (wantMask != 0ULL) {
             NV00DE_CTRL_REQUEST_DATA_POLL_PARAMS pollOn {};
             pollOn.polledDataMask = wantMask;
@@ -680,6 +781,10 @@ IOReturn rmQueryTelemetry(NVRMOpenAdapter *adapter, NVRMGpuTelemetry *outTelemet
     }
 
     readRusdNonPolling(rusd, outTelemetry);
+#ifdef DEBUG
+    if (gDebugLogging && adapter->mobileConfig && isNotebookChassis())
+        outTelemetry->validMask |= NVRM_TELEMETRY_NOTEBOOK_DIAGNOSTICS;
+#endif
     adapter->rmLiveTelemetryCache = *outTelemetry;
     adapter->rmLiveTelemetryNs = monotonicNowNs();
     return kIOReturnSuccess;
@@ -1159,19 +1264,22 @@ static __attribute__((noinline)) void rmClientProbeDeviceCaps(NVRMOpenAdapter *a
         }
         IOFree(engParams, sizeof(NV2080_CTRL_GPU_GET_ENGINES_V2_PARAMS));
     }
-    if (adapter->secondaryGrEngineCount) {
-        // SMC mode requires a MIG subscription for secondary GR engines.
+    {
+        // Query the same mobile configuration bit RM uses for its initial AC/DC notification.
         auto *gpuInfoParams =
             static_cast<NV2080_CTRL_GPU_GET_INFO_V2_PARAMS *>(IOMallocZero(sizeof(NV2080_CTRL_GPU_GET_INFO_V2_PARAMS)));
         if (gpuInfoParams != nullptr) {
-            gpuInfoParams->gpuInfoListSize = 1U;
-            gpuInfoParams->gpuInfoList[0].index = NV2080_CTRL_GPU_INFO_INDEX_GPU_SMC_MODE;
+            gpuInfoParams->gpuInfoListSize = adapter->secondaryGrEngineCount ? 2U : 1U;
+            gpuInfoParams->gpuInfoList[0].index = NV2080_CTRL_GPU_INFO_INDEX_MOBILE_CONFIG_ENABLED;
+            gpuInfoParams->gpuInfoList[1].index = NV2080_CTRL_GPU_INFO_INDEX_GPU_SMC_MODE;
             if (rmControl(
                     hClient, hSubDevice, NV2080_CTRL_CMD_GPU_GET_INFO_V2, gpuInfoParams, sizeof(*gpuInfoParams)) ==
                 NV_OK) {
-                const NvU32 smcMode = gpuInfoParams->gpuInfoList[0].data;
-                if (smcMode == NV2080_CTRL_GPU_INFO_GPU_SMC_MODE_UNSUPPORTED ||
-                    smcMode == NV2080_CTRL_GPU_INFO_GPU_SMC_MODE_DISABLED) {
+                adapter->mobileConfig =
+                    gpuInfoParams->gpuInfoList[0].data == NV2080_CTRL_GPU_INFO_INDEX_MOBILE_CONFIG_ENABLED_YES;
+                const NvU32 smcMode = gpuInfoParams->gpuInfoList[1].data;
+                if (adapter->secondaryGrEngineCount && (smcMode == NV2080_CTRL_GPU_INFO_GPU_SMC_MODE_UNSUPPORTED ||
+                                                        smcMode == NV2080_CTRL_GPU_INFO_GPU_SMC_MODE_DISABLED)) {
                     adapter->info.asyncComputeSupported = 1U;
                 }
             }
