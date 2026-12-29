@@ -972,6 +972,39 @@ static bool lower_ordered_reads(nir_shader *shader, uint32_t limit) {
     return true;
 }
 
+struct FragmentLoadState {
+    nir_def *helper;
+    bool mutable_load;
+};
+
+static bool guard_fragment_load(nir_builder *b, nir_intrinsic_instr *op, void *data) {
+    const bool constant = op->intrinsic == nir_intrinsic_load_global_constant;
+    if ((!constant && op->intrinsic != nir_intrinsic_load_global) || !(nir_intrinsic_access(op) & ACCESS_SKIP_HELPERS))
+        return false;
+
+    // A discard changes the helper mask, including logical discards before interlock retirement.
+    auto &state = *static_cast<FragmentLoadState *>(data);
+    state.mutable_load |= !constant;
+    auto &helper = state.helper;
+    if (!helper || b->shader->info.fs.uses_discard) {
+        b->cursor = b->shader->info.fs.uses_discard ? nir_before_instr(&op->instr) : nir_before_impl(b->impl);
+        helper = nir_is_helper_invocation(b, 1);
+    }
+
+    // NAK predicates every chunk of a bounded load, including accesses it must split for alignment.
+    b->cursor = nir_before_instr(&op->instr);
+    auto *addr = op->src[0].ssa;
+    auto *zero = nir_imm_int(b, 0);
+    const auto count = op->def.num_components;
+    const auto bits = op->def.bit_size;
+    auto *size = nir_bcsel(b, helper, zero, nir_imm_int(b, count * bits / CHAR_BIT));
+    auto *value = constant ? nir_load_global_constant_bounded(b, count, bits, addr, zero, size)
+                           : nir_load_global_bounded(b, count, bits, addr, zero, size);
+    nir_intrinsic_copy_const_indices(nir_def_as_intrinsic(value), op);
+    nir_def_replace(&op->def, value);
+    return true;
+}
+
 static void emit_fragment_ticket(nir_builder *b, bool release) {
     constexpr auto modes = static_cast<nir_variable_mode>(nir_var_image | nir_var_mem_global | nir_var_mem_ssbo);
     if (release)
@@ -1499,6 +1532,23 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
         nak_lower_nir_before_linking(cand, compiler->nak);
         cand->info.io_lowered = true;
         lower_nvair_mesh_task_payload(cand, has_task);
+        if (cand->info.stage == MESA_SHADER_FRAGMENT) {
+            // Expose private stores to helper analysis before vectorization can merge unrelated loads.
+            if (!exec_list_is_empty(&cimpl->locals)) {
+                nir_lower_vars_to_explicit_types(cand, nir_var_function_temp, glsl_get_natural_size_align_bytes);
+                nir_lower_explicit_io(cand, nir_var_function_temp, nir_address_format_32bit_offset);
+                nir_remove_dead_variables(cand, nir_var_function_temp, nullptr);
+            }
+            nir_convert_to_lcssa(cand, true, true);
+            nir_divergence_analysis(cand);
+            nir_opt_load_skip_helpers_options helpers {};
+            helpers.no_add_divergence = true;
+            helpers.intrinsic_cb = [](nir_intrinsic_instr *op, void *) {
+                return op->intrinsic == nir_intrinsic_load_global ||
+                       op->intrinsic == nir_intrinsic_load_global_constant;
+            };
+            nir_opt_load_skip_helpers(cand, &helpers);
+        }
         if (!lower_ordered_reads(cand, nv_max_slm_per_lane(compiler->dev.cls_compute))) {
             preflight_err_st = NVAIR_ERR_UNSUPPORTED_IR;
             preflight_err_msg = "Ordered read exceeds the per-lane scratch limit";
@@ -1506,6 +1556,23 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
             return nullptr;
         }
         [[maybe_unused]] const unsigned triples = nvair_opt_global_chunks(cand);
+        if (cand->info.stage == MESA_SHADER_FRAGMENT) {
+            FragmentLoadState state {};
+            nir_shader_intrinsics_pass(cand, guard_fragment_load, nir_metadata_control_flow, &state);
+            if (state.mutable_load) {
+                // The late NAK vectorizer cannot see an aliasing bounded read between two stores.
+                nir_foreach_block(block, nir_shader_get_entrypoint(cand)) {
+                    nir_foreach_instr(ins, block) {
+                        if (ins->type != nir_instr_type_intrinsic)
+                            continue;
+                        auto *op = nir_instr_as_intrinsic(ins);
+                        if (op->intrinsic == nir_intrinsic_store_global)
+                            nir_intrinsic_set_access(
+                                op, static_cast<gl_access_qualifier>(nir_intrinsic_access(op) | ACCESS_KEEP_SCALAR));
+                    }
+                }
+            }
+        }
         if (cand->info.stage == MESA_SHADER_FRAGMENT && cand->info.fs.pixel_interlock_ordered) {
             cand->info.fs.sample_interlock_ordered = cand->info.fs.uses_sample_shading;
             cand->info.fs.pixel_interlock_ordered = !cand->info.fs.sample_interlock_ordered;
