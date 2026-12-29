@@ -112,6 +112,18 @@ static bool validRenderStages(MTLRenderPipelineDescriptor *descriptor, NSError *
 }
 
 static bool validRenderStages(MTLMeshRenderPipelineDescriptor *descriptor, NSError **error) {
+    if (@available(macOS 14.0, *)) {
+        if (descriptor.supportIndirectCommandBuffers) {
+            if (error)
+                *error = [NSError
+                    errorWithDomain:@"NVMTLDriver"
+                               code:NVAIR_ERR_INVALID_ARG
+                           userInfo:@ {
+                               NSLocalizedDescriptionKey : @"Mesh pipelines do not support indirect command buffers"
+                           }];
+            return false;
+        }
+    }
     if (descriptor.maxTotalThreadsPerObjectThreadgroup > NVAIR_MAX_WORKGROUP_THREADS ||
         descriptor.maxTotalThreadsPerMeshThreadgroup > NVAIR_MAX_WORKGROUP_THREADS) {
         if (error)
@@ -1487,14 +1499,6 @@ static NSArray<id<MTLDynamicLibrary>> *meshPreloaded(MTLMeshRenderPipelineDescri
     return reinterpret_cast<id (*)(id, SEL)>(objc_msgSend)(descriptor, selector);
 }
 
-static BOOL meshIndirectCommands(MTLMeshRenderPipelineDescriptor *descriptor) {
-    if (@available(macOS 14.0, *)) {
-        return [descriptor respondsToSelector:@selector(supportIndirectCommandBuffers)] &&
-               descriptor.supportIndirectCommandBuffers;
-    }
-    return NO;
-}
-
 static constexpr NSUInteger kMaxMeshGrid = UINT16_MAX;
 
 struct NVMTLMeshProgram {
@@ -1539,7 +1543,6 @@ struct NVMTLMeshProgram {
             auto libraries = meshPreloaded(
                 descriptor, sel_registerName(task ? "objectPreloadedLibraries" : "meshPreloadedLibraries"));
             input.opts.cache_dir = device.shaderCacheDir;
-            input.opts.disable_hw_cbufs = meshIndirectCommands(descriptor);
             input.opts.has_object_shader = !task && descriptor.objectFunction;
             input.opts.max_total_threads_per_threadgroup = static_cast<uint16_t>(
                 task ? descriptor.maxTotalThreadsPerObjectThreadgroup : descriptor.maxTotalThreadsPerMeshThreadgroup);
@@ -1746,7 +1749,6 @@ bool NVMTLVisitPipelineBuffers(id allocation, void(NS_NOESCAPE ^ visit)(NVMTLBuf
     NVMTLBuffer *_fragmentShaderBuffer;
     NVMTLMeshBindings _meshBindings;
     NSUInteger _meshGridLimit;
-    BOOL _meshDisableHwCbufs;
     MTLPipelineOption _archivePolicy;
     NSArray<id<MTLBinaryArchive>> *_meshArchives;
     id<MTLFunction> _objectFunction;
@@ -1967,7 +1969,7 @@ bool NVMTLVisitPipelineBuffers(id allocation, void(NS_NOESCAPE ^ visit)(NVMTLBuf
                                       nullptr,
                                       nullptr,
                                       nil,
-                                      _meshDisableHwCbufs,
+                                      NO,
                                       object && key.partial);
     };
     if (changeObject && !uploadMeshStage(_nvDevice, compile(true), entry->hw.object_shader, entry->bindings.object))
@@ -2444,8 +2446,6 @@ bool NVMTLVisitPipelineBuffers(id allocation, void(NS_NOESCAPE ^ visit)(NVMTLBuf
     if (@available(macOS 15.0, *)) {
         _meshArchives = [descriptor.binaryArchives copy];
     }
-    const BOOL disableHwCbufs = meshIndirectCommands(descriptor);
-    _meshDisableHwCbufs = disableHwCbufs;
     const bool wantReflection = options & (MTLPipelineOptionBindingInfo | MTLPipelineOptionBufferTypeInfo);
     NSArray *objectArgs = nil, *meshArgs = nil, *fragmentArgs = nil;
     if (descriptor.objectFunction) {
@@ -2532,8 +2532,7 @@ bool NVMTLVisitPipelineBuffers(id allocation, void(NS_NOESCAPE ^ visit)(NVMTLBuf
                                                        _hwPipeline.mesh_shader.has_gs_sph ? meshPrimOmap : nullptr,
                                                        nullptr,
                                                        nullptr,
-                                                       error,
-                                                       disableHwCbufs);
+                                                       error);
         if (!fs) {
             return nil;
         }
@@ -3675,7 +3674,6 @@ struct NVMTLComputeVariant {
     if (!validRenderStages(descriptor, error) ||
         !validRasterSampleCount(static_cast<NVMTLDevice *>(self.device), descriptor.rasterSampleCount, error))
         return NO;
-    BOOL disableHwCbufs = meshIndirectCommands(descriptor);
     NVMTLMeshProgram program;
     if (!program.prepare(static_cast<NVMTLDevice *>(self.device), descriptor, MTLPipelineOptionNone, error))
         return NO;
@@ -3731,8 +3729,7 @@ struct NVMTLComputeVariant {
                                    hasGs ? meshPrimOmap : nullptr,
                                    nullptr,
                                    key,
-                                   error,
-                                   disableHwCbufs);
+                                   error);
         if (!fs) {
             return NO;
         }

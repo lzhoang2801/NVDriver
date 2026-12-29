@@ -317,21 +317,21 @@ bool AirToNirConverter::callee_matches_call(const AirInst &inst,
         if (!callee_mod.is_raytracing_runtime || callee.name.find(".triangle_data") == std::string::npos)
             return false;
         const auto &a = mod.types[inst.type_id].fields;
-        const auto &b = callee_mod.types[callee_ret_ty].fields;
+        const auto &callee_fields = callee_mod.types[callee_ret_ty].fields;
         constexpr size_t transform_columns = 2 * 4;
         const size_t tail = callee.name.ends_with(".world_space_data") ? transform_columns : 0;
-        if (a.size() <= tail || a.size() != b.size())
+        if (a.size() <= tail || a.size() != callee_fields.size())
             return false;
         const size_t facing = a.size() - tail - 1;
         if (a[facing] >= mod.types.size() ||
-            b[facing] >= callee_mod.types.size() ||
+            callee_fields[facing] >= callee_mod.types.size() ||
             mod.types[a[facing]].kind != TypeKind::Integer ||
             mod.types[a[facing]].bit_width != 1 ||
-            callee_mod.types[b[facing]].kind != TypeKind::Integer ||
-            callee_mod.types[b[facing]].bit_width != 8)
+            callee_mod.types[callee_fields[facing]].kind != TypeKind::Integer ||
+            callee_mod.types[callee_fields[facing]].bit_width != 8)
             return false;
         for (size_t i = 0; i < a.size(); ++i)
-            if (i != facing && !air_type_shape_compatible(mod, a[i], callee_mod, b[i]))
+            if (i != facing && !air_type_shape_compatible(mod, a[i], callee_mod, callee_fields[i]))
                 return false;
     }
     for (size_t k = 0; k < call_argc; ++k) {
@@ -1267,7 +1267,7 @@ bool AirToNirConverter::validate_collectives() {
     return true;
 }
 
-struct OpenCLShape {
+struct NumericShape {
     unsigned lanes = 1;
     unsigned bits = 0;
     bool floating = false;
@@ -1349,7 +1349,7 @@ bool AirToNirConverter::lower_opencl_copy(const AirInst &inst, std::string_view 
         const auto &t = mod.types[type];
         return (t.kind == TypeKind::Pointer || t.kind == TypeKind::OpaquePointer) && t.addrspace == space;
     };
-    auto matches = [&](size_t i, unsigned space, const OpenCLShape *shape = nullptr) {
+    auto matches = [&](size_t i, unsigned space, const NumericShape *shape = nullptr) {
         const auto *v = get_value(mod, &fn, args[i]);
         return v &&
                pointer(v->type_id, space) &&
@@ -1406,7 +1406,7 @@ bool AirToNirConverter::lower_opencl_copy(const AirInst &inst, std::string_view 
         !name.substr(dot + 1).starts_with(toShared ? "p1" : "p3") ||
         name.substr(2, dot - 2) != name.substr(dot + 3))
         return false;
-    OpenCLShape shape;
+    NumericShape shape;
     if (!shape.parse(name.substr(2, dot - 2)))
         return false;
     const unsigned local = toShared ? 1 : 2, global = toShared ? 2 : 1;
@@ -1515,7 +1515,7 @@ bool AirToNirConverter::lower_opencl_vector(const AirInst &inst, const std::stri
             return false;
         suffix.remove_prefix(dot + 1);
     }
-    OpenCLShape shape;
+    NumericShape shape;
     if (!shape.parse(suffix) ||
         !shape.matches(mod, type) ||
         shape.lanes > NIR_MAX_VEC_COMPONENTS ||
@@ -1524,7 +1524,7 @@ bool AirToNirConverter::lower_opencl_vector(const AirInst &inst, const std::stri
         return false;
     const unsigned lanes = shape.lanes;
     const unsigned memBits = convert ? 16 : shape.bits;
-    const OpenCLShape scalar {1, memBits, shape.floating};
+    const NumericShape scalar {1, memBits, shape.floating};
     const unsigned bytes = memBits / CHAR_BIT;
     if (!scalar.matchesPointer(mod, mod.types[pointer->type_id]) ||
         !valid_opencl_access(inst, load ? 2 : 3, bytes, !load))
@@ -1980,7 +1980,12 @@ static bool valid_icb_signature(const AirModule &mod,
         inst.explicit_type_id != mod.functions[callee.func_index].func_type_id)
         return false;
     const auto &sig = mod.types[inst.explicit_type_id];
-    if (sig.kind != TypeKind::Function || sig.is_vararg || sig.fields.size() + 1 != inst.operands.size())
+    if (sig.kind != TypeKind::Function ||
+        sig.is_vararg ||
+        sig.ret_type >= mod.types.size() ||
+        mod.types[sig.ret_type].kind != TypeKind::Void ||
+        sig.fields.size() < 2 ||
+        sig.fields.size() + 1 != inst.operands.size())
         return false;
     for (size_t i = 0; i < sig.fields.size(); ++i) {
         const auto *v = get_value(mod, &fn, inst.operands[i + 1]);
@@ -1999,18 +2004,15 @@ static bool valid_icb_signature(const AirModule &mod,
     return true;
 }
 
-static bool consume_icb_pointer(const AirModule &mod, uint32_t id, std::string_view &suffix, bool indices) {
+static bool consume_icb_pointer(const AirModule &mod, uint32_t id, std::string_view &suffix, unsigned bits) {
     if (!is_pointer_type(mod, id))
         return false;
     const auto &type = mod.types[id];
     if (type.addrspace != kAddrSpaceDevice && type.addrspace != kAddrSpaceConstant)
         return false;
-    if (type.kind == TypeKind::Pointer && (type.elem_type >= mod.types.size() ||
-                                           mod.types[type.elem_type].kind != TypeKind::Integer ||
-                                           mod.types[type.elem_type].bit_width != (indices ? 32 : 8)))
+    if (!NumericShape {1, bits}.matchesPointer(mod, type) || scalar_bit_size(mod, id) != 64)
         return false;
-    const bool device = type.addrspace == kAddrSpaceDevice;
-    const std::string_view tag = indices ? (device ? ".p1i32" : ".p2i32") : (device ? ".p1i8" : ".p2i8");
+    const auto tag = ".p" + std::to_string(type.addrspace) + "i" + std::to_string(bits);
     if (!suffix.starts_with(tag))
         return false;
     suffix.remove_prefix(tag.size());
@@ -2024,7 +2026,7 @@ static bool valid_patch_command(const AirModule &mod, const AirType &sig, std::s
     for (unsigned i = 2; i <= 10 + extra; ++i) {
         const auto &type = mod.types[sig.fields[i]];
         if (i == 5 || (indexed && i == 6) || i == 8 + extra) {
-            if (!consume_icb_pointer(mod, sig.fields[i], suffix, i == 5))
+            if (!consume_icb_pointer(mod, sig.fields[i], suffix, i == 5 ? 32 : 8))
                 return false;
         } else if (i == 10 + extra ? type.kind != TypeKind::Float
                                    : type.kind != TypeKind::Integer || type.bit_width != 32) {
@@ -2263,8 +2265,7 @@ void AirToNirConverter::lower_call(const AirInst &inst) {
     }
 
     if ((cname.find("_compute_command") != std::string::npos || cname.find("_render_command") != std::string::npos) &&
-        cname.find("air.") == 0 &&
-        inst.operands.size() >= 3) {
+        cname.starts_with("air.")) {
         const std::string_view name = cname;
         constexpr std::string_view end = "_command";
         const auto command = name.substr(0, name.find(end) + end.size());
@@ -2274,34 +2275,70 @@ void AirToNirConverter::lower_call(const AirInst &inst) {
         const bool vertex = command == "air.set_vertex_buffer_render_command";
         const bool fragment = command == "air.set_fragment_buffer_render_command";
         const bool buffer = vertex || fragment || command == "air.set_kernel_buffer_compute_command";
-        auto integer = [&](unsigned operand, unsigned bits) {
-            const auto *v = get_value(mod, &fn, inst.operands[operand]);
-            return v &&
-                   v->type_id < mod.types.size() &&
-                   mod.types[v->type_id].kind == TypeKind::Integer &&
-                   mod.types[v->type_id].bit_width == bits;
-        };
+        const bool pipeline =
+            cname == "air.set_pipeline_state_compute_command" || cname == "air.set_pipeline_state_render_command";
+        const bool tg_memory = cname == "air.set_threadgroup_memory_length_compute_command";
+        const bool reset = cname == "air.reset_compute_command" || cname == "air.reset_render_command";
+        const bool set_barrier =
+            cname == "air.set_barrier_compute_command" || cname == "air.set_barrier_render_command";
+        const bool clear_barrier =
+            cname == "air.clear_barrier_compute_command" || cname == "air.clear_barrier_render_command";
+        const bool region = cname == "air.set_stage_in_region_compute_command";
+        const bool threads = cname == "air.concurrent_dispatch_threads_compute_command";
+        const bool groups = cname == "air.concurrent_dispatch_threadgroups_compute_command";
+        const bool draw = cname == "air.draw_primitives_render_command";
+        const bool draw_indexed = command == "air.draw_indexed_primitives_render_command";
+        const bool is16 = suffix.ends_with("i16");
         auto valid_operands = [&] {
             if (!valid_icb_signature(mod, fn, inst, *cv))
                 return false;
             const auto &sig = mod.types[inst.explicit_type_id];
+            const auto &args = sig.fields;
+            auto handle = [&](uint32_t id, std::string_view expected) {
+                const auto &ptr = mod.types[id];
+                return is_pointer_type(mod, id) &&
+                       ptr.addrspace == kAddrSpaceDevice &&
+                       scalar_bit_size(mod, id) == 64 &&
+                       (ptr.kind == TypeKind::OpaquePointer || (ptr.elem_type < mod.types.size() &&
+                                                                mod.types[ptr.elem_type].kind == TypeKind::Opaque &&
+                                                                mod.types[ptr.elem_type].name == expected));
+            };
+            auto i32 = [&](unsigned i) { return NumericShape {1, 32}.matches(mod, args[i]); };
+            if (!handle(args[0], "struct._command_buffer_t") || !i32(1))
+                return false;
             if (patch)
                 return valid_patch_command(mod, sig, suffix, indexed);
-            return sig.fields.size() == (fragment ? 4 : 5) &&
-                   consume_icb_pointer(mod, sig.fields[2], suffix, false) &&
-                   suffix.empty() &&
-                   (fragment || integer(4, 64)) &&
-                   integer(fragment ? 4 : 5, 32);
+            if (buffer)
+                return args.size() == (fragment ? 4 : 5) &&
+                       consume_icb_pointer(mod, args[2], suffix, 8) &&
+                       suffix.empty() &&
+                       (fragment || NumericShape {1, 64}.matches(mod, args[3])) &&
+                       i32(fragment ? 3 : 4);
+            if (pipeline)
+                return args.size() == 3 &&
+                       handle(args[2],
+                              command.ends_with("_compute_command") ? "struct._compute_pipeline_state_t"
+                                                                    : "struct._render_pipeline_state_t");
+            if (tg_memory)
+                return args.size() == 4 && i32(2) && i32(3);
+            if (region || threads || groups) {
+                constexpr NumericShape dims {3, 32};
+                return args.size() == 4 && dims.matches(mod, args[2]) && dims.matches(mod, args[3]);
+            }
+            if (draw)
+                return args.size() == 7 && i32(2) && i32(3) && i32(4) && i32(5) && i32(6);
+            if (draw_indexed)
+                return args.size() == 8 &&
+                       i32(2) &&
+                       i32(3) &&
+                       consume_icb_pointer(mod, args[4], suffix, is16 ? 16 : 32) &&
+                       suffix.empty() &&
+                       i32(5) &&
+                       i32(6) &&
+                       i32(7);
+            return (reset || set_barrier || clear_barrier) && args.size() == 2;
         };
-        const auto *handle = get_value(mod, &fn, inst.operands[1]);
-        if (!handle ||
-            !is_pointer_type(mod, handle->type_id) ||
-            mod.types[handle->type_id].addrspace != kAddrSpaceDevice ||
-            scalar_bit_size(mod, handle->type_id) != 64 ||
-            !integer(2, 32) ||
-            inst.type_id >= mod.types.size() ||
-            mod.types[inst.type_id].kind != TypeKind::Void ||
-            ((buffer || patch) && !valid_operands())) {
+        if (!valid_operands()) {
             fatal_status = NVAIR_ERR_UNSUPPORTED_IR;
             err = "Invalid indirect command: " + cname;
             return;
@@ -2327,7 +2364,34 @@ void AirToNirConverter::lower_call(const AirInst &inst) {
             return emit_load_global(&b, 1, 32, nir_iadd_imm(&b, slot_va, off), 4, false);
         };
 
-        if (cname == "air.reset_compute_command" || cname == "air.reset_render_command") {
+        if (!reset)
+            nir_push_if(&b, nir_ine_imm(&b, ld32(NV_ICB_OFF_CMD_TYPE), NV_ICB_CMD_REJECTED));
+        nir_def *allowed = nullptr;
+        if (pipeline) {
+            allowed = nir_ieq_imm(&b, header(offsetof(NVAirIcbHeader, inherit_pipeline)), 0);
+        } else if (buffer || tg_memory) {
+            const uint32_t field = tg_memory  ? offsetof(NVAirIcbHeader, max_tg_bindings)
+                                   : vertex   ? offsetof(NVAirIcbHeader, max_vertex_bindings)
+                                   : fragment ? offsetof(NVAirIcbHeader, max_fragment_bindings)
+                                              : offsetof(NVAirIcbHeader, max_kernel_bindings);
+            auto *index = arg(tg_memory || fragment ? 3 : 4);
+            auto *limit = nir_umin(
+                &b, header(field), nir_imm_int(&b, tg_memory ? NV_ROOT_CBUF_MAX_TG_BUFFERS : NV_ROOT_CBUF_MAX_BUFFERS));
+            allowed = nir_ult(&b, index, limit);
+            if (buffer)
+                allowed = nir_iand(&b, allowed, nir_ieq_imm(&b, header(offsetof(NVAirIcbHeader, inherit_buffers)), 0));
+        } else if (threads || groups || draw || draw_indexed || patch) {
+            const auto mask = threads        ? NV_ICB_ALLOW_DISPATCH_THREADS
+                              : groups       ? NV_ICB_ALLOW_DISPATCH_GROUPS
+                              : draw         ? NV_ICB_ALLOW_DRAW
+                              : draw_indexed ? NV_ICB_ALLOW_DRAW_INDEXED
+                              : indexed      ? NV_ICB_ALLOW_PATCH_INDEXED
+                                             : NV_ICB_ALLOW_PATCH;
+            allowed = nir_ine_imm(&b, nir_iand_imm(&b, header(offsetof(NVAirIcbHeader, command_types)), mask), 0);
+        }
+        if (allowed)
+            nir_push_if(&b, allowed);
+        if (reset) {
             nir_def *z32 = nir_imm_int(&b, 0);
             st32(z32, NV_ICB_OFF_CMD_TYPE);
             st32(z32, NV_ICB_OFF_FLAGS);
@@ -2335,15 +2399,12 @@ void AirToNirConverter::lower_call(const AirInst &inst) {
             st32(z32, NV_ICB_OFF_BUF_MASK_A);
             st32(z32, NV_ICB_OFF_BUF_MASK_B);
             st32(z32, NV_ICB_OFF_TG_MEM_MASK);
-        } else if ((cname == "air.set_pipeline_state_compute_command" ||
-                    cname == "air.set_pipeline_state_render_command") &&
-                   inst.operands.size() >= 4) {
-            st64(coerce_bits(&b, arg(2), 64, false), NV_ICB_OFF_PIPELINE_ID);
+        } else if (pipeline) {
+            st64(arg(2), NV_ICB_OFF_PIPELINE_ID);
             st32(nir_ior_imm(&b, ld32(NV_ICB_OFF_FLAGS), NV_ICB_FLAG_HAS_PIPELINE), NV_ICB_OFF_FLAGS);
         } else if (buffer) {
             auto *buf_va = arg(2);
             auto *bidx = arg(fragment ? 3 : 4);
-            nir_push_if(&b, nir_ult_imm(&b, bidx, NV_ROOT_CBUF_MAX_BUFFERS));
             const unsigned buffers = fragment ? NV_ICB_OFF_BUFS_B : NV_ICB_OFF_BUFS_A;
             const unsigned mask = fragment ? NV_ICB_OFF_BUF_MASK_B : NV_ICB_OFF_BUF_MASK_A;
             auto *elem_off = nir_ishl_imm(&b, nir_u2u64(&b, bidx), 3);
@@ -2361,19 +2422,15 @@ void AirToNirConverter::lower_call(const AirInst &inst) {
                 const unsigned sizes = vertex ? NV_ICB_OFF_VTX_SIZES : NV_ICB_OFF_KERNEL_SIZES;
                 emit_store_global(&b, size, nir_iadd(&b, nir_iadd_imm(&b, slot_va, sizes), soff), 4);
             }
-            nir_pop_if(&b, nullptr);
-        } else if (cname == "air.set_threadgroup_memory_length_compute_command" && inst.operands.size() >= 5) {
-            nir_def *len = coerce_bits(&b, arg(2), 32, false);
-            nir_def *tidx = coerce_bits(&b, arg(3), 32, false);
-            nir_push_if(&b, nir_ult_imm(&b, tidx, NV_ROOT_CBUF_MAX_TG_BUFFERS));
+        } else if (tg_memory) {
+            nir_def *tidx = arg(3);
             nir_def *toff = nir_ishl_imm(&b, nir_u2u64(&b, tidx), 2);
-            emit_store_global(&b, len, nir_iadd(&b, nir_iadd_imm(&b, slot_va, NV_ICB_OFF_TG_MEM_LENS), toff), 4);
+            emit_store_global(&b, arg(2), nir_iadd(&b, nir_iadd_imm(&b, slot_va, NV_ICB_OFF_TG_MEM_LENS), toff), 4);
             nir_def *bit = nir_ishl(&b, nir_imm_int(&b, 1), tidx);
             st32(nir_ior(&b, ld32(NV_ICB_OFF_TG_MEM_MASK), bit), NV_ICB_OFF_TG_MEM_MASK);
-            nir_pop_if(&b, nullptr);
-        } else if (cname == "air.set_stage_in_region_compute_command" && inst.operands.size() >= 5) {
-            nir_def *orig = resize_vec(&b, coerce_bits(&b, arg(2), 32, false), 3);
-            nir_def *sz = resize_vec(&b, coerce_bits(&b, arg(3), 32, false), 3);
+        } else if (region) {
+            nir_def *orig = arg(2);
+            nir_def *sz = arg(3);
             st32(nir_channel(&b, orig, 0), NV_ICB_OFF_P6);
             st32(nir_channel(&b, orig, 1), NV_ICB_OFF_P7);
             st32(nir_channel(&b, orig, 2), NV_ICB_OFF_P8);
@@ -2381,45 +2438,40 @@ void AirToNirConverter::lower_call(const AirInst &inst) {
             st32(nir_channel(&b, sz, 1), NV_ICB_OFF_P10);
             st32(nir_channel(&b, sz, 2), NV_ICB_OFF_P11);
             st32(nir_ior_imm(&b, ld32(NV_ICB_OFF_FLAGS), NV_ICB_FLAG_HAS_STAGE_IN), NV_ICB_OFF_FLAGS);
-        } else if (cname == "air.set_barrier_compute_command" || cname == "air.set_barrier_render_command") {
+        } else if (set_barrier) {
             st32(nir_ior_imm(&b, ld32(NV_ICB_OFF_FLAGS), NV_ICB_FLAG_BARRIER), NV_ICB_OFF_FLAGS);
-        } else if (cname == "air.clear_barrier_compute_command" || cname == "air.clear_barrier_render_command") {
+        } else if (clear_barrier) {
             st32(nir_iand_imm(&b, ld32(NV_ICB_OFF_FLAGS), ~NV_ICB_FLAG_BARRIER), NV_ICB_OFF_FLAGS);
-        } else if ((cname == "air.concurrent_dispatch_threadgroups_compute_command" ||
-                    cname == "air.concurrent_dispatch_threads_compute_command") &&
-                   inst.operands.size() >= 5) {
-            nir_def *grid = resize_vec(&b, coerce_bits(&b, arg(2), 32, false), 3);
-            nir_def *tg = resize_vec(&b, coerce_bits(&b, arg(3), 32, false), 3);
+        } else if (threads || groups) {
+            nir_def *grid = arg(2);
+            nir_def *tg = arg(3);
             st32(nir_channel(&b, grid, 0), NV_ICB_OFF_P0);
             st32(nir_channel(&b, grid, 1), NV_ICB_OFF_P1);
             st32(nir_channel(&b, grid, 2), NV_ICB_OFF_P2);
             st32(nir_channel(&b, tg, 0), NV_ICB_OFF_P3);
             st32(nir_channel(&b, tg, 1), NV_ICB_OFF_P4);
             st32(nir_channel(&b, tg, 2), NV_ICB_OFF_P5);
-            const uint32_t kind = (cname == "air.concurrent_dispatch_threads_compute_command")
-                                      ? NV_ICB_CMD_DISPATCH_THREADS
-                                      : NV_ICB_CMD_DISPATCH_GROUPS;
+            const uint32_t kind = threads ? NV_ICB_CMD_DISPATCH_THREADS : NV_ICB_CMD_DISPATCH_GROUPS;
             st32(nir_imm_int(&b, kind), NV_ICB_OFF_CMD_TYPE);
-        } else if (cname == "air.draw_primitives_render_command" && inst.operands.size() >= 8) {
-            st32(coerce_bits(&b, arg(2), 32, false), NV_ICB_OFF_P0);
+        } else if (draw) {
+            st32(arg(2), NV_ICB_OFF_P0);
             st32(nir_imm_int(&b, 0), NV_ICB_OFF_P1);
-            st32(coerce_bits(&b, arg(3), 32, false), NV_ICB_OFF_P2);
-            st32(coerce_bits(&b, arg(4), 32, false), NV_ICB_OFF_P3);
-            st32(coerce_bits(&b, arg(5), 32, false), NV_ICB_OFF_P4);
+            st32(arg(3), NV_ICB_OFF_P2);
+            st32(arg(4), NV_ICB_OFF_P3);
+            st32(arg(5), NV_ICB_OFF_P4);
             st32(nir_imm_int(&b, 0), NV_ICB_OFF_P5);
-            st32(coerce_bits(&b, arg(6), 32, false), NV_ICB_OFF_P6);
+            st32(arg(6), NV_ICB_OFF_P6);
             st32(nir_imm_int(&b, NV_ICB_CMD_DRAW), NV_ICB_OFF_CMD_TYPE);
-        } else if (cname.find("air.draw_indexed_primitives_render_command") == 0 && inst.operands.size() >= 9) {
-            const bool is16 = (cname.find("i16") != std::string::npos);
-            st32(coerce_bits(&b, arg(2), 32, false), NV_ICB_OFF_P0);
+        } else if (draw_indexed) {
+            st32(arg(2), NV_ICB_OFF_P0);
             st32(nir_imm_int(&b, is16 ? 0 : 1), NV_ICB_OFF_P1);
-            st32(coerce_bits(&b, arg(3), 32, false), NV_ICB_OFF_P2);
+            st32(arg(3), NV_ICB_OFF_P2);
             st32(nir_imm_int(&b, 0), NV_ICB_OFF_P3);
-            st64(coerce_bits(&b, arg(4), 64, false), NV_ICB_OFF_INDEX_VA);
+            st64(arg(4), NV_ICB_OFF_INDEX_VA);
             st64(nir_imm_int64(&b, uint64_t {1} << 32), NV_ICB_OFF_INDEX_SIZE);
-            st32(coerce_bits(&b, arg(5), 32, false), NV_ICB_OFF_P4);
-            st32(coerce_bits(&b, arg(6), 32, true), NV_ICB_OFF_P5);
-            st32(coerce_bits(&b, arg(7), 32, false), NV_ICB_OFF_P6);
+            st32(arg(5), NV_ICB_OFF_P4);
+            st32(arg(6), NV_ICB_OFF_P5);
+            st32(arg(7), NV_ICB_OFF_P6);
             st32(nir_imm_int(&b, NV_ICB_CMD_DRAW_INDEXED), NV_ICB_OFF_CMD_TYPE);
         } else if (patch) {
             const unsigned extra = indexed ? 1 : 0;
@@ -2432,18 +2484,15 @@ void AirToNirConverter::lower_call(const AirInst &inst) {
             auto *patch_count = nir_ushr_imm(&b, icb_buffer_bytes(inst.operands[6], patches), 2);
             auto *point_bytes = indexed ? icb_buffer_bytes(inst.operands[7], points) : nir_imm_int(&b, 0);
 
-            auto *types = header(offsetof(NVAirIcbHeader, command_types));
-            const auto allowed = indexed ? NV_ICB_ALLOW_PATCH_INDEXED : NV_ICB_ALLOW_PATCH;
-            auto *accept = nir_ine_imm(&b, nir_iand_imm(&b, types, allowed), 0);
-            auto require = [&](nir_def *condition) { accept = nir_iand(&b, accept, condition); };
             auto *aligned = nir_ior(&b, nir_ior(&b, factors, patches), nir_u2u64(&b, stride));
-            require(nir_ieq_imm(&b, nir_iand_imm(&b, aligned, alignof(uint32_t) - 1), 0));
+            auto *accept = nir_ieq_imm(&b, nir_iand_imm(&b, aligned, alignof(uint32_t) - 1), 0);
+            auto require = [&](nir_def *condition) { accept = nir_iand(&b, accept, condition); };
             require(nir_ine_imm(&b, factor_bytes, 0));
             require(nir_ult_imm(&b, arg(2), NVAIR_MAX_PATCH_POINTS + 1));
             if (indexed)
                 require(nir_ine_imm(&b, point_bytes, 0));
-            auto *end = nir_iadd(&b, nir_u2u64(&b, arg(3)), nir_u2u64(&b, arg(4)));
-            require(nir_ior(&b, nir_ieq_imm(&b, patches, 0), nir_uge(&b, nir_u2u64(&b, patch_count), end)));
+            auto *patch_end = nir_iadd(&b, nir_u2u64(&b, arg(3)), nir_u2u64(&b, arg(4)));
+            require(nir_ior(&b, nir_ieq_imm(&b, patches, 0), nir_uge(&b, nir_u2u64(&b, patch_count), patch_end)));
 
             st32(arg(2), NV_ICB_OFF_P1);
             st32(arg(3), NV_ICB_OFF_P2);
@@ -2461,10 +2510,14 @@ void AirToNirConverter::lower_call(const AirInst &inst) {
             st32(nir_ior_imm(&b, ld32(NV_ICB_OFF_FLAGS), NV_ICB_FLAG_HAS_PATCH_SCALE), NV_ICB_OFF_FLAGS);
             auto *kind = nir_imm_int(&b, indexed ? NV_ICB_CMD_PATCH_INDEXED : NV_ICB_CMD_PATCH);
             st32(nir_bcsel(&b, accept, kind, nir_imm_int(&b, NV_ICB_CMD_NONE)), NV_ICB_OFF_CMD_TYPE);
-        } else {
-            fatal_status = NVAIR_ERR_UNSUPPORTED_IR;
-            err = "Unsupported indirect command: " + cname;
         }
+        if (allowed) {
+            nir_push_else(&b, nullptr);
+            st32(nir_imm_int(&b, NV_ICB_CMD_REJECTED), NV_ICB_OFF_CMD_TYPE);
+            nir_pop_if(&b, nullptr);
+        }
+        if (!reset)
+            nir_pop_if(&b, nullptr);
         nir_pop_if(&b, nullptr);
         nir_pop_if(&b, nullptr);
         return;

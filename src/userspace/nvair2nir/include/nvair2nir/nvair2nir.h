@@ -8,7 +8,7 @@
 #ifndef NVAIR2NIR_NVAIR2NIR_H
 #define NVAIR2NIR_NVAIR2NIR_H
 
-#define NVAIR_CODEGEN_REVISION 136u
+#define NVAIR_CODEGEN_REVISION 139u
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -94,12 +94,22 @@ typedef struct NVAirIcbHeader {
     uint32_t command_types;
     uint32_t max_count;
     uint32_t slot_bytes;
+    uint32_t max_tg_bindings;
+    uint32_t inherit_pipeline;
+    uint32_t inherit_buffers;
+    uint32_t max_kernel_bindings;
+    uint32_t max_vertex_bindings;
+    uint32_t max_fragment_bindings;
 } NVAirIcbHeader;
 
 #define NV_ICB_HEADER_MAGIC 0x4E564943u
 #define NV_ICB_HEADER_BYTES 0x100u
+#define NV_ICB_ALLOW_DRAW (1u << 0)
+#define NV_ICB_ALLOW_DRAW_INDEXED (1u << 1)
 #define NV_ICB_ALLOW_PATCH (1u << 2)
 #define NV_ICB_ALLOW_PATCH_INDEXED (1u << 3)
+#define NV_ICB_ALLOW_DISPATCH_GROUPS (1u << 5)
+#define NV_ICB_ALLOW_DISPATCH_THREADS (1u << 6)
 #define NV_ICB_SLOT_BYTES 0x400u
 #define NV_ICB_SLOT_SHIFT 10u
 
@@ -110,6 +120,8 @@ typedef struct NVAirIcbHeader {
 #define NV_ICB_CMD_DISPATCH_THREADS 4u
 #define NV_ICB_CMD_PATCH 5u
 #define NV_ICB_CMD_PATCH_INDEXED 6u
+// Shared by CPU and shader recorders. Only a reset permits another command in this slot.
+#define NV_ICB_CMD_REJECTED UINT32_MAX
 
 #define NV_ICB_FLAG_BARRIER (1u << 0)
 #define NV_ICB_FLAG_HAS_PIPELINE (1u << 1)

@@ -2654,6 +2654,34 @@ static bool copySurfaceRows(IOSurfaceRef surface,
                                              (MTLIndirectCommandBufferDescriptor *)descriptor
                                                                 maxCommandCount:(NSUInteger)maxCount
                                                                         options:(MTLResourceOptions)options {
+    if (descriptor.maxKernelBufferBindCount > NV_ROOT_CBUF_MAX_BUFFERS ||
+        descriptor.maxVertexBufferBindCount > NV_ROOT_CBUF_MAX_BUFFERS ||
+        descriptor.maxFragmentBufferBindCount > NV_ROOT_CBUF_MAX_BUFFERS)
+        return nil;
+    if (@available(macOS 14.0, *)) {
+        if (descriptor.maxKernelThreadgroupMemoryBindCount > NV_ROOT_CBUF_MAX_TG_BUFFERS ||
+            (descriptor.commandTypes &
+             (MTLIndirectCommandTypeDrawMeshThreadgroups | MTLIndirectCommandTypeDrawMeshThreads)))
+            return nil;
+    }
+    if (@available(macOS 26.0, *)) {
+        // Replay emits the parent encoder's raster and depth state once for the entire range.
+        if (!descriptor.inheritDepthStencilState ||
+            !descriptor.inheritDepthBias ||
+            !descriptor.inheritDepthClipMode ||
+            !descriptor.inheritCullMode ||
+            !descriptor.inheritFrontFacingWinding ||
+            !descriptor.inheritTriangleFillMode ||
+            descriptor.supportColorAttachmentMapping) {
+#ifdef DEBUG
+            static dispatch_once_t once;
+            dispatch_once(&once, ^{
+                NSLog(@"NVMTLDriver rejected an ICB requesting per-command render state or color attachment mapping");
+            });
+#endif
+            return nil;
+        }
+    }
     return static_cast<id<MTLIndirectCommandBuffer>>([[NVMTLIndirectCommandBuffer alloc] initWithDevice:self
                                                                                              descriptor:descriptor
                                                                                         maxCommandCount:maxCount

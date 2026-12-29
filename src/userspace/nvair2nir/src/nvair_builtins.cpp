@@ -142,6 +142,17 @@ NVAirStatus nvair_compile_builtin_shader(NVAirCompiler *compiler,
         return &ld->def;
     };
 
+    // A blit transfers only the slot. Recheck its command and every bound index against the destination header.
+    auto icb_field = [&](nir_def *icb, uint32_t offset) { return load_glob(1, 32, nir_iadd_imm(&b, icb, offset), 4); };
+    auto icb_command = [&](nir_def *types, nir_def *type, uint32_t kind, uint32_t mask) {
+        return nir_iand(&b, nir_ieq_imm(&b, type, kind), nir_ine_imm(&b, nir_iand_imm(&b, types, mask), 0));
+    };
+    auto icb_bindings = [&](nir_def *icb, nir_def *mask, uint32_t offset) {
+        static_assert(NV_ROOT_CBUF_MAX_BUFFERS < std::numeric_limits<uint32_t>::digits);
+        auto *limit = icb_field(icb, offset);
+        return nir_iand(
+            &b, nir_ult_imm(&b, limit, NV_ROOT_CBUF_MAX_BUFFERS + 1), nir_ieq_imm(&b, nir_ushr(&b, mask, limit), 0));
+    };
     auto is_buffer_word = [&](nir_def *i) {
         return nir_ior(&b,
                        nir_ult_imm(&b, i, NV_ROOT_CBUF_TEXTURES_OFFSET / sizeof(uint32_t)),
@@ -477,10 +488,17 @@ NVAirStatus nvair_compile_builtin_shader(NVAirCompiler *compiler,
                     &b,
                     icb_va,
                     nir_iadd_imm(&b, nir_ishl_imm(&b, nir_u2u64(&b, cmd_idx), NV_ICB_SLOT_SHIFT), NV_ICB_HEADER_BYTES));
-                nir_def *cmd_type = load_glob(1, 32, nir_iadd_imm(&b, slot_va, NV_ICB_OFF_CMD_TYPE), 4);
-                nir_def *is_groups = nir_ieq_imm(&b, cmd_type, NV_ICB_CMD_DISPATCH_GROUPS);
-                nir_def *is_threads = nir_ieq_imm(&b, cmd_type, NV_ICB_CMD_DISPATCH_THREADS);
-                nir_push_if(&b, nir_ior(&b, is_groups, nir_iand(&b, is_threads, nir_ine_imm(&b, shift, 0))));
+                auto *cmd_type = icb_field(slot_va, NV_ICB_OFF_CMD_TYPE);
+                auto *types = icb_field(icb_va, offsetof(NVAirIcbHeader, command_types));
+                auto *is_groups =
+                    icb_command(types, cmd_type, NV_ICB_CMD_DISPATCH_GROUPS, NV_ICB_ALLOW_DISPATCH_GROUPS);
+                auto *is_threads =
+                    icb_command(types, cmd_type, NV_ICB_CMD_DISPATCH_THREADS, NV_ICB_ALLOW_DISPATCH_THREADS);
+                auto *bmask = icb_field(slot_va, NV_ICB_OFF_BUF_MASK_A);
+                auto *allowed = nir_ior(&b, is_groups, nir_iand(&b, is_threads, nir_ine_imm(&b, shift, 0)));
+                nir_push_if(
+                    &b,
+                    nir_iand(&b, allowed, icb_bindings(icb_va, bmask, offsetof(NVAirIcbHeader, max_kernel_bindings))));
                 {
                     nir_def *sflags = load_glob(1, 32, nir_iadd_imm(&b, slot_va, NV_ICB_OFF_FLAGS), 4);
                     nir_def *pipe_id = load_glob(1, 64, nir_iadd_imm(&b, slot_va, NV_ICB_OFF_PIPELINE_ID), 8);
@@ -495,7 +513,11 @@ NVAirStatus nvair_compile_builtin_shader(NVAirCompiler *compiler,
                         return load_glob(1, 32, nir_iadd_imm(&b, src_qmd_va, offset), 4);
                     };
                     nir_def *tg[3], *grid[3], *logical[3], *groups[3], *local[3], *origin[3];
-                    nir_def *valid = nir_imm_true(&b);
+                    auto *bound = icb_field(slot_va, NV_ICB_OFF_TG_MEM_MASK);
+                    auto *required_tg = field(offsetof(NVAirIcbComputeTemplate, tg_mask));
+                    static_assert(NV_ROOT_CBUF_MAX_TG_BUFFERS == NV_ROOT_CBUF_MAX_BUFFERS);
+                    auto *valid = icb_bindings(icb_va, bound, offsetof(NVAirIcbHeader, max_tg_bindings));
+                    valid = nir_iand(&b, valid, nir_ieq(&b, nir_iand(&b, bound, required_tg), required_tg));
                     // One bit per axis picks the short group. A short-only axis stays in box zero.
                     for (unsigned i = 0; i < 3; ++i) {
                         nir_def *n = load_glob(1, 32, nir_iadd_imm(&b, slot_va, NV_ICB_OFF_P0 + i * 4), 4);
@@ -581,7 +603,6 @@ NVAirStatus nvair_compile_builtin_shader(NVAirCompiler *compiler,
                         }
                         nir_pop_if(&b, nullptr);
 
-                        nir_def *bmask = load_glob(1, 32, nir_iadd_imm(&b, slot_va, NV_ICB_OFF_BUF_MASK_A), 4);
                         bmask = nir_bcsel(&b, inherit_bufs, nir_imm_int(&b, 0), bmask);
                         nir_variable *bi = nir_local_variable_create(b.impl, glsl_uint_type(), "bi");
                         nir_store_var(&b, bi, nir_imm_int(&b, 0), 1);
@@ -626,12 +647,10 @@ NVAirStatus nvair_compile_builtin_shader(NVAirCompiler *compiler,
                         store_size(NV_ROOT_CBUF_GROUP_ORIGIN_OFFSET, origin);
                         store_size(NV_ROOT_CBUF_DISPATCH_TG_OFFSET, tg);
 
-                        nir_def *required = field(offsetof(NVAirIcbComputeTemplate, tg_mask));
-                        nir_def *bound = load_glob(1, 32, nir_iadd_imm(&b, slot_va, NV_ICB_OFF_TG_MEM_MASK), 4);
                         nir_def *limit = field(offsetof(NVAirIcbComputeTemplate, smem_limit));
                         nir_variable *mask = nir_local_variable_create(b.impl, glsl_uint_type(), "mask");
                         nir_variable *cursor = nir_local_variable_create(b.impl, glsl_uint64_t_type(), "cursor");
-                        nir_store_var(&b, mask, required, 1);
+                        nir_store_var(&b, mask, required_tg, 1);
                         nir_store_var(&b, cursor, nir_u2u64(&b, field(offsetof(NVAirIcbComputeTemplate, smem))), 1);
                         nir_push_loop(&b);
                         {
@@ -652,10 +671,7 @@ NVAirStatus nvair_compile_builtin_shader(NVAirCompiler *compiler,
                             nir_store_var(&b, mask, nir_iand(&b, bits, nir_iadd_imm(&b, bits, -1)), 1);
                         }
                         nir_pop_loop(&b, nullptr);
-                        nir_push_if(&b,
-                                    nir_iand(&b,
-                                             nir_ieq(&b, nir_iand(&b, bound, required), required),
-                                             nir_uge(&b, nir_u2u64(&b, limit), nir_load_var(&b, cursor))));
+                        nir_push_if(&b, nir_uge(&b, nir_u2u64(&b, limit), nir_load_var(&b, cursor)));
 
                         // Copy template QMD and patch grid_size, local_size, and CB0 using nak layout metadata.
                         const uint32_t qmd_dws = nak_qmd_size_B(&compiler->dev) / 4u;
@@ -861,13 +877,22 @@ NVAirStatus nvair_compile_builtin_shader(NVAirCompiler *compiler,
                     &b,
                     icb_va,
                     nir_iadd_imm(&b, nir_ishl_imm(&b, nir_u2u64(&b, cmd_idx), NV_ICB_SLOT_SHIFT), NV_ICB_HEADER_BYTES));
-                nir_def *cmd_type = load_glob(1, 32, nir_iadd_imm(&b, slot_va, NV_ICB_OFF_CMD_TYPE), 4);
-                nir_def *indexed_patch = nir_ieq_imm(&b, cmd_type, NV_ICB_CMD_PATCH_INDEXED);
-                nir_def *patch = nir_ior(&b, indexed_patch, nir_ieq_imm(&b, cmd_type, NV_ICB_CMD_PATCH));
+                auto *cmd_type = icb_field(slot_va, NV_ICB_OFF_CMD_TYPE);
+                auto *types = icb_field(icb_va, offsetof(NVAirIcbHeader, command_types));
+                auto *indexed_patch =
+                    icb_command(types, cmd_type, NV_ICB_CMD_PATCH_INDEXED, NV_ICB_ALLOW_PATCH_INDEXED);
+                auto *patch =
+                    nir_ior(&b, indexed_patch, icb_command(types, cmd_type, NV_ICB_CMD_PATCH, NV_ICB_ALLOW_PATCH));
                 // Patch indexing is a TES fetch. The hardware draws one non-indexed vertex per patch.
-                nir_def *is_draw = nir_ior(&b, patch, nir_ieq_imm(&b, cmd_type, NV_ICB_CMD_DRAW));
-                nir_def *is_draw_idx = nir_ieq_imm(&b, cmd_type, NV_ICB_CMD_DRAW_INDEXED);
-                nir_push_if(&b, nir_ior(&b, is_draw, is_draw_idx));
+                auto *is_draw = nir_ior(&b, patch, icb_command(types, cmd_type, NV_ICB_CMD_DRAW, NV_ICB_ALLOW_DRAW));
+                auto *is_draw_idx = icb_command(types, cmd_type, NV_ICB_CMD_DRAW_INDEXED, NV_ICB_ALLOW_DRAW_INDEXED);
+                auto *bmask_a = icb_field(slot_va, NV_ICB_OFF_BUF_MASK_A);
+                auto *bmask_b = icb_field(slot_va, NV_ICB_OFF_BUF_MASK_B);
+                auto *bindings =
+                    nir_iand(&b,
+                             icb_bindings(icb_va, bmask_a, offsetof(NVAirIcbHeader, max_vertex_bindings)),
+                             icb_bindings(icb_va, bmask_b, offsetof(NVAirIcbHeader, max_fragment_bindings)));
+                nir_push_if(&b, nir_iand(&b, bindings, nir_ior(&b, is_draw, is_draw_idx)));
                 {
                     nir_def *sflags = load_glob(1, 32, nir_iadd_imm(&b, slot_va, NV_ICB_OFF_FLAGS), 4);
                     nir_def *pipe_id = load_glob(1, 64, nir_iadd_imm(&b, slot_va, NV_ICB_OFF_PIPELINE_ID), 8);
@@ -1089,8 +1114,6 @@ NVAirStatus nvair_compile_builtin_shader(NVAirCompiler *compiler,
                                   sizeof(NVAirIcbRenderTemplate::fs_inline));
                         nir_pop_if(&b, nullptr);
                         // Apply vertex (bufs_a) and fragment (bufs_b) buffer overrides.
-                        nir_def *bmask_a = load_glob(1, 32, nir_iadd_imm(&b, slot_va, NV_ICB_OFF_BUF_MASK_A), 4);
-                        nir_def *bmask_b = load_glob(1, 32, nir_iadd_imm(&b, slot_va, NV_ICB_OFF_BUF_MASK_B), 4);
                         bmask_a = nir_bcsel(&b, inherit_bufs, nir_imm_int(&b, 0), bmask_a);
                         bmask_b = nir_bcsel(&b, inherit_bufs, nir_imm_int(&b, 0), bmask_b);
                         nir_variable *bi = nir_local_variable_create(b.impl, glsl_uint_type(), "bi");
