@@ -8,7 +8,7 @@
 #ifndef NVAIR2NIR_NVAIR2NIR_H
 #define NVAIR2NIR_NVAIR2NIR_H
 
-#define NVAIR_CODEGEN_REVISION 133u
+#define NVAIR_CODEGEN_REVISION 136u
 
 #include <stdbool.h>
 #include <stddef.h>

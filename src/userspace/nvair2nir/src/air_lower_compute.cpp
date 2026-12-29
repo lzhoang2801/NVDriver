@@ -11,6 +11,7 @@
 #include "nouveau/compiler/nak_private.h"
 
 #include <bit>
+#include <limits>
 
 namespace nvair {
 
@@ -2845,6 +2846,155 @@ static nir_def *pack_rg11b10f(nir_builder *b, nir_def *rgb) {
     return nir_format_pack_uint_unmasked(b, value, widths, std::size(widths));
 }
 
+static nir_def *precise_atan2(nir_builder *b, nir_def *y, nir_def *x, bool half) {
+    auto *ax = nir_iand_imm(b, x, INT32_MAX);
+    auto *ay = nir_iand_imm(b, y, INT32_MAX);
+    // Nonzero finite half inputs widen to normal floats with normal reciprocals.
+    if (!half) {
+        // Scale both operands by 2^24 when either is tiny. Decode subnormals as integers before any FTZ operation.
+        auto *tiny = nir_ult_imm(b, nir_umin(b, ax, ay), 1u << 23);
+        auto normalize = [&](nir_def *a) {
+            auto *scaled = nir_bcsel(b,
+                                     nir_ult_imm(b, a, 1u << 23),
+                                     nir_fmul_imm(b, nir_u2f32(b, a), 0x1p-125f),
+                                     nir_fmul_imm(b, a, 0x1p24f));
+            return nir_bcsel(b, tiny, scaled, a);
+        };
+        ax = normalize(ax);
+        ay = normalize(ay);
+    }
+    auto *swap = nir_flt(b, ax, ay);
+    auto *num = nir_bcsel(b, swap, ax, ay);
+    auto *den = nir_bcsel(b, swap, ay, ax);
+    auto *one = nir_imm_float(b, 1);
+
+    if (!half) {
+        constexpr float max_den = 1.0f / std::numeric_limits<float>::min();
+        auto *scale = nir_bcsel(b, nir_fgt_imm(b, den, max_den), nir_imm_float(b, 0.25f), one);
+        num = nir_fmul(b, num, scale);
+        den = nir_fmul(b, den, scale);
+    }
+    // Equal magnitudes give slope one even at infinity, except at the origin.
+    auto *equal = nir_feq(b, ax, ay);
+    auto *diagonal = nir_bcsel(b, nir_feq_imm(b, ax, 0), nir_imm_float(b, 0), one);
+    num = nir_bcsel(b, equal, diagonal, num);
+    den = nir_bcsel(b, equal, one, den);
+    auto *z = nir_fdiv(b, num, den);
+
+    // Chebyshev interpolation of (atan(z) - z) / z³ in z² on [0, 1].
+    auto *t = nir_fmul(b, z, z);
+    auto *p = nir_imm_float(b, -0.0023869973124f);
+    for (float c : {0.0135077714079f,
+                    -0.0358715389469f,
+                    0.0625016944127f,
+                    -0.0865688042815f,
+                    0.1103376411464f,
+                    -0.1427856874808f,
+                    0.1999973932982f,
+                    -0.3333333173306f})
+        p = nir_ffma(b, p, t, nir_imm_float(b, c));
+    auto *angle = nir_ffma(b, nir_fmul(b, p, t), z, z);
+    angle = nir_bcsel(b, swap, nir_fsub_imm(b, M_PI_2, angle), angle);
+    angle = nir_bcsel(b, nir_ilt_imm(b, x, 0), nir_fsub_imm(b, M_PI, angle), angle);
+    return nir_copysign(b, angle, y);
+}
+
+static nir_def *precise_pow_magnitude(nir_builder *b, nir_def *x, nir_def *y, bool half) {
+    // Integer conversion keeps the subnormal significand intact through NAK's FP32 flush-to-zero operations.
+    nir_def *tiny = nullptr;
+    if (!half) {
+        tiny = nir_ult_imm(b, x, 1u << 23);
+        x = nir_bcsel(b, tiny, nir_fmul_imm(b, nir_u2f32(b, x), 0x1p-125f), x);
+    }
+    // Strict multiplication preserves powr's indeterminate cases (zero times infinity).
+    auto *simple = nir_fexp2(b, nir_fmul(b, nir_flog2(b, x), y));
+
+    // Center the significand at one so log(m) = 2 atanh(q) with |q| <= 3 - 2 sqrt(2).
+    auto *m = nir_frexp_sig(b, x);
+    auto *adjust = nir_flt_imm(b, m, M_SQRT1_2);
+    auto *e = nir_i2f32(b, nir_isub(b, nir_frexp_exp(b, x), nir_b2i32(b, adjust)));
+    if (tiny)
+        e = nir_bcsel(b, tiny, nir_fadd_imm(b, e, -24), e);
+    m = nir_bcsel(b, adjust, nir_fadd(b, m, m), m);
+    auto *d = nir_fadd_imm(b, m, -1);
+    auto *r = nir_frcp(b, nir_fadd_imm(b, m, 1));
+    auto *q = nir_fmul(b, d, r);
+    auto *residual = nir_ffma(b, nir_fneg(b, q), d, nir_fsub(b, d, nir_fadd(b, q, q)));
+    auto *t = nir_fmul(b, q, q);
+    constexpr float k = 2 * M_LOG2E;
+    auto *p = nir_imm_float(b, k / 15);
+    for (int i : {13, 11, 9, 7, 5})
+        p = nir_ffma(b, p, t, nir_imm_float(b, k / i));
+
+    // Keep the low part of log2(x) until the integral exponent is removed to avoid magnifying rounding error.
+    auto *hi = nir_ffma(b, q, nir_imm_float(b, k), e);
+    auto *lo = nir_ffma(b, q, nir_imm_float(b, k), nir_fsub(b, e, hi));
+    // Split the cubic term so its rounding error cannot move a power across the FP32 overflow midpoint.
+    constexpr float cubic = 2 * M_LOG2E / 3;
+    auto *tail = nir_fmul_imm(b, t, cubic);
+    auto *rem = nir_ffma(b, t, nir_imm_float(b, cubic), nir_fneg(b, tail));
+    rem = nir_ffma(b, nir_ffma(b, q, q, nir_fneg(b, t)), nir_imm_float(b, cubic), rem);
+    rem = nir_ffma(b, t, nir_ffma(b, t, p, nir_imm_float(b, 2 * M_LOG2E / 3 - cubic)), rem);
+    auto *sum = nir_ffma(b, q, tail, hi);
+    lo = nir_fadd(b, lo, nir_ffma(b, q, tail, nir_fsub(b, hi, sum)));
+    hi = sum;
+    // Propagate the division residual through atanh'(q) before multiplying by a large exponent.
+    auto *dq = nir_fmul(b, residual, r);
+    auto *correction = nir_fmul(b, nir_fmul_imm(b, dq, k), nir_frcp(b, nir_fsub_imm(b, 1, t)));
+    lo = nir_fadd(b, lo, nir_ffma(b, q, nir_fadd_imm(b, rem, 2 * M_LOG2E - k), correction));
+    auto *whole = nir_fclamp(b,
+                             nir_fround_even(b, nir_fmul(b, y, hi)),
+                             nir_imm_float(b, std::numeric_limits<float>::min_exponent - 1),
+                             nir_imm_float(b, std::numeric_limits<float>::max_exponent));
+    auto *frac = nir_ffma(b, y, lo, nir_ffma(b, y, hi, nir_fneg(b, whole)));
+    // Keep the small remainder around 2^128 and defer the last factor of two until after rounding.
+    auto *high = nir_feq_imm(b, whole, std::numeric_limits<float>::max_exponent);
+    auto *scale = nir_fexp2(b, nir_fsub(b, whole, nir_b2f32(b, high)));
+    auto *mantissa = nir_fexp2(b, frac);
+    if (!half) {
+        // MUFU.EX2 can round a near-unity result up to one. Here the quadratic term is below 2^-34.
+        auto *near = nir_flt_imm(b, nir_fabs(b, frac), 0x1p-16f);
+        mantissa = nir_bcsel(b, near, nir_ffma(b, frac, nir_imm_float(b, M_LN2), nir_imm_float(b, 1)), mantissa);
+    }
+    auto *value = nir_fmul(b, scale, nir_bcsel(b, high, nir_fadd(b, mantissa, mantissa), mantissa));
+    if (half) {
+        // A rounded float at half the least binary16 subnormal loses which side of the tie it was on.
+        auto *tie = nir_iand(b, nir_feq_imm(b, whole, -25.0f), nir_fgt_imm(b, frac, 0));
+        value = nir_bcsel(b, tie, nir_imm_float(b, 0x1p-24f), value);
+    }
+    auto *regular = nir_iand(b, nir_fgt_imm(b, x, 0), nir_iand(b, nir_fisfinite(b, x), nir_fisfinite(b, y)));
+    return nir_bcsel(b, regular, value, simple);
+}
+
+static nir_def *precise_pow(nir_builder *b, nir_def *x, nir_def *y, bool powr) {
+    const unsigned bits = x->bit_size;
+    x = nir_f2f32(b, x);
+    y = nir_f2f32(b, y);
+    auto *ax = nir_iand_imm(b, x, INT32_MAX);
+    if (bits == 32) {
+        // Any finite nonzero base raised to a subnormal exponent rounds to unit magnitude. Preserve its sign at zero.
+        auto *ay = nir_iand_imm(b, y, INT32_MAX);
+        auto *tiny = nir_ult_imm(b, nir_iadd_imm(b, ay, -1), (1u << 23) - 1);
+        y = nir_bcsel(b, tiny, nir_copysign(b, nir_imm_float(b, std::numeric_limits<float>::min()), y), y);
+    }
+    auto *value = precise_pow_magnitude(b, ax, y, bits == 16);
+    // A log/exp round trip can overflow at FLT_MAX even for the identity exponent.
+    value = nir_bcsel(b, nir_feq_imm(b, y, 1), ax, value);
+    auto *invalid = nir_iand(b, nir_ilt_imm(b, x, 0), nir_ine_imm(b, ax, 0));
+    if (!powr) {
+        // Test parity in floating point, including exponents outside the integer conversion range.
+        auto *integer = nir_feq(b, y, nir_ftrunc(b, y));
+        auto *half_y = nir_fmul_imm(b, y, 0.5);
+        auto *odd = nir_iand(b, integer, nir_fneu(b, half_y, nir_ftrunc(b, half_y)));
+        value = nir_bcsel(b, odd, nir_copysign(b, value, x), value);
+        invalid = nir_iand(b, invalid, nir_iand(b, nir_fisfinite(b, x), nir_inot(b, integer)));
+        auto *unit = nir_ior(b, nir_feq_imm(b, y, 0), nir_feq_imm(b, x, 1));
+        auto *limit = nir_iand(b, nir_feq_imm(b, ax, 1), nir_feq_imm(b, nir_fabs(b, y), INFINITY));
+        value = nir_bcsel(b, nir_ior(b, unit, limit), nir_imm_float(b, 1), value);
+    }
+    return nir_f2fN(b, nir_bcsel(b, invalid, nir_imm_float(b, NAN), value), bits);
+}
+
 void AirToNirConverter::lower_math_call(const AirInst &inst, const std::string &cname) {
     std::string m = cname;
     const bool native = opts && opts->opencl_mode && m.find("air.native_") == 0;
@@ -2862,6 +3012,10 @@ void AirToNirConverter::lower_math_call(const AirInst &inst, const std::string &
     const uint32_t saved_fp = b.fp_math_ctrl;
     const bool is_fast_call =
         is_fast_prefix || (!is_precise_prefix && ((inst.fast_math & (Fast | AllowReciprocal)) != 0u));
+    // Relaxed MSL marks even precise functions arcp.
+    const bool precise = !is_fast_prefix &&
+                         (is_precise_prefix || !(inst.fast_math & Fast)) &&
+                         (m.ends_with("f16") || m.ends_with("f32"));
     if (is_precise_prefix) {
         b.fp_math_ctrl = nir_fp_no_fast_math;
     } else if (native) {
@@ -3041,7 +3195,20 @@ void AirToNirConverter::lower_math_call(const AirInst &inst, const std::string &
                     nir_bcsel(&b, nir_flt(&b, zero, y), half_pi, nir_bcsel(&b, y_neg, nir_fneg(&b, half_pi), zero));
                 return nir_bcsel(&b, x_zero, z_res, nz);
             };
-            if (m.find("atan2.") == 0) {
+            if (precise) {
+                b.fp_math_ctrl = nir_fp_no_fast_math;
+                auto *input = arg(0);
+                auto *y = convert_float_width(input, 32);
+                auto *x = nir_imm_float(&b, 1);
+                if (m.starts_with("atan2.")) {
+                    x = convert_float_width(arg(1), 32);
+                } else if (!m.starts_with("atan.")) {
+                    x = nir_fsqrt(&b, nir_ffma(&b, nir_fneg(&b, y), y, x));
+                    if (m.starts_with("acos."))
+                        std::swap(x, y);
+                }
+                res = convert_float_width(precise_atan2(&b, y, x, input->bit_size == 16), input->bit_size);
+            } else if (m.find("atan2.") == 0) {
                 res = build_atan2(arg(0), arg(1));
             } else if (m.find("atan.") == 0) {
                 res = build_atan1(arg(0));
@@ -3179,7 +3346,12 @@ void AirToNirConverter::lower_math_call(const AirInst &inst, const std::string &
         } else if (m.find("log.") == 0) {
             res = nir_fmul_imm(&b, nir_flog2(&b, arg(0)), 0.6931471805599453);
         } else if (m.find("pow.") == 0 || m.find("powr.") == 0) {
-            res = nir_fpow(&b, arg(0), arg(1));
+            if (precise) {
+                b.fp_math_ctrl = nir_fp_no_fast_math;
+                res = precise_pow(&b, arg(0), arg(1), m.starts_with("powr."));
+            } else {
+                res = nir_fpow(&b, arg(0), arg(1));
+            }
         } else if (m.find("sign.") == 0) {
             res = nir_fsign(&b, arg(0));
         } else if (m.find("mix.") == 0) {
