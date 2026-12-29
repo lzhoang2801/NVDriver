@@ -358,6 +358,9 @@ static bool supportsRejectionCallbacks() {
         [self initQueueCommonStateWithDevice:device asyncCopy:NO];
         return self;
     }
+    // The legacy initializer has no way to preserve a shader log destination.
+    if (descriptor.logState)
+        return nil;
     NSUInteger count = descriptor ? descriptor.maxCommandBufferCount : 64u;
     return [self initWithDevice:device maxCommandBufferCount:(count ? count : 64u)];
 }
@@ -1565,6 +1568,12 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
         if (csb.backingBuffer) {
             [self trackResource:csb.backingBuffer access:reqAcc];
         }
+    } else if (nvmtl_is_acceleration_structure(resource)) {
+        auto *buffer = static_cast<MTLIOAccelAccelerationStructure *>(resource).buffer;
+        if (!buffer)
+            [self markPushBufferError];
+        else
+            [self trackResource:buffer access:reqAcc];
     } else {
         [self addResourceToActiveSegment:resource access:reqAcc];
         if (reqAcc & kNVMTLResAccessRead)

@@ -772,7 +772,13 @@ typedef struct {
 
 @interface MTLIOAccelAccelerationStructure : MTLIOAccelResource
 @property(readonly) MTLIOAccelBuffer *buffer;
+@property(readonly) NSUInteger bufferOffset;
 @end
+
+static inline bool nvmtl_is_acceleration_structure(id resource) {
+    static Class cls = objc_lookUpClass("MTLIOAccelAccelerationStructure");
+    return [resource isKindOfClass:cls] && [resource respondsToSelector:@selector(buffer)];
+}
 
 @interface _MTLDynamicLibrary : NSObject
 - (nullable instancetype)initWithLibrary:(id<MTLLibrary>)library

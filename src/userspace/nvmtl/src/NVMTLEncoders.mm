@@ -322,6 +322,28 @@ static bool emitFullscreenBlitPass(NVMTLDevice *dev,
     return !shadow.linear || shadow.copy(cmdBuf, false);
 }
 
+static constexpr MTLStages kQueueRenderStages API_AVAILABLE(macos(26.0)) =
+    MTLStageVertex | MTLStageFragment | MTLStageTile | MTLStageObject | MTLStageMesh;
+
+static bool needsQueueBarrier(MTLStages after, MTLStages before, MTLStages consumers) API_AVAILABLE(macos(26.0)) {
+#ifdef DEBUG
+    constexpr auto known = kQueueRenderStages |
+                           MTLStageResourceState |
+                           MTLStageDispatch |
+                           MTLStageBlit |
+                           MTLStageAccelerationStructure |
+                           MTLStageMachineLearning;
+    if ((after != MTLStageAll && (after & ~known)) || (before != MTLStageAll && (before & ~known))) {
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            NSLog(@"NVMTLDriver unknown queue barrier stages after=%#lx before=%#lx", after, before);
+        });
+    }
+#endif
+    // Queue stamps order channel switches. Drain all producers locally for the requested consumer stages.
+    return after && (before & consumers);
+}
+
 static uint32_t toFenceRenderStages(MTLRenderStages stages) {
     uint32_t mask = 0u;
     if ((stages & MTLRenderStageVertex) != 0u) {
@@ -738,12 +760,16 @@ struct NVMTLRenderBuffers {
     uint64_t _visBufVa;
     uint64_t _visBufLen;
     bool _visActive;
+    bool _visBoolean;
+    bool _visAccumulate;
     uint64_t _visOffset;
     std::unique_ptr<NVMTLRenderPass> _pass;
     std::unique_ptr<NVMTLRenderPass::ResolveChanges> _resolveChanges;
     std::vector<NVMTLRenderPass::ColorShadow> _detachedShadows;
     uint32_t _sampleCount;
     NVAirRenderTargetFormats _formats;
+    bool _supportsColorMapping;
+    uint8_t _colorMap[NVMTL_MAX_COLOR_TARGETS];
 }
 
 - (id)device {
@@ -792,10 +818,64 @@ struct NVMTLRenderBuffers {
     auto matches = [](uint16_t format, uint16_t attachment) {
         return format == MTLPixelFormatInvalid || format == attachment;
     };
-    for (unsigned i = 0; i < NVMTL_MAX_COLOR_TARGETS; ++i)
-        if (!matches(requested.color[i], _formats.color[i]))
+    unsigned used = 0;
+    for (unsigned i = 0; i < NVMTL_MAX_COLOR_TARGETS; ++i) {
+        if (!requested.color[i])
+            continue;
+        const unsigned physical = _colorMap[i];
+        if (requested.color[i] != _formats.color[physical] || (used & (1u << physical)))
             return false;
+        used |= 1u << physical;
+    }
     return matches(requested.depth, _formats.depth) && matches(requested.stencil, _formats.stencil);
+}
+
+- (void)setColorAttachmentMap:(MTLLogicalToPhysicalColorAttachmentMap *)mapping API_AVAILABLE(macos(26.0)) {
+    if (!_supportsColorMapping) {
+        [self markEncodingError];
+        return;
+    }
+    uint8_t map[NVMTL_MAX_COLOR_TARGETS];
+    for (unsigned i = 0; i < NVMTL_MAX_COLOR_TARGETS; ++i) {
+        const NSUInteger physical = mapping ? [mapping getPhysicalIndexForLogicalIndex:i] : i;
+        if (physical >= NVMTL_MAX_COLOR_TARGETS) {
+            [self markEncodingError];
+            return;
+        }
+        map[i] = static_cast<uint8_t>(physical);
+    }
+    if (memcmp(_colorMap, map, sizeof(map))) {
+        memcpy(_colorMap, map, sizeof(map));
+        _emittedHwPipe = nullptr;
+    }
+}
+
+- (bool)emitRenderPipeline:(NVMTLRenderPipelineHW &)pipe push:(NVMTLPushBuf *)pb {
+    if (_supportsColorMapping) {
+        // SET_CT_SELECT routes shader outputs. Blend and write enables address physical targets.
+        NVMTLBlendAttachmentHW blend[NVMTL_MAX_COLOR_TARGETS] {};
+        uint8_t map[NVMTL_MAX_COLOR_TARGETS];
+        unsigned used = 0;
+        for (unsigned i = 0; i < NVMTL_MAX_COLOR_TARGETS; ++i) {
+            if (pipe.formats.color[i]) {
+                map[i] = _colorMap[i];
+                used |= 1u << map[i];
+                blend[map[i]] = pipe.blend[i];
+            }
+        }
+        for (unsigned i = 0; i < NVMTL_MAX_COLOR_TARGETS; ++i) {
+            if (!pipe.formats.color[i]) {
+                map[i] = __builtin_ctz(~used);
+                used |= 1u << map[i];
+            }
+        }
+        if (!nvmtl_emit_color_map(pb, pipe.color_count, map))
+            return false;
+        memcpy(pipe.blend, blend, sizeof(blend));
+        pipe.color_count = NVMTL_MAX_COLOR_TARGETS;
+    }
+    pipe.opengl_mode |= _hw3d.pass_opengl_mode;
+    return nvmtl_emit_render_pipeline(_nvDevice.hwInfo, pb, &pipe);
 }
 
 - (void)initCommonStateWithPass:(const NVMTLRenderPass &)pass {
@@ -805,6 +885,9 @@ struct NVMTLRenderBuffers {
     const uint32_t renderHeight = pass.hw.render_height;
     id<MTLBuffer> visBuf = pass.visibilityBuffer;
     _sampleCount = pass.hw.sample_count;
+    _supportsColorMapping = pass.supportsColorMapping;
+    for (unsigned i = 0; i < NVMTL_MAX_COLOR_TARGETS; ++i)
+        _colorMap[i] = i;
     for (unsigned i = 0; i < pass.hw.color_count; ++i)
         _formats.color[i] = static_cast<uint16_t>(pass.color[i].texture.pixelFormat);
     _formats.depth = static_cast<uint16_t>(pass.depth.texture.pixelFormat);
@@ -848,6 +931,7 @@ struct NVMTLRenderBuffers {
     _visBufLen = visBuf ? static_cast<uint64_t>(visBuf.length) : 0u;
     _visActive = false;
     _visOffset = 0u;
+    _visAccumulate = pass.accumulateVisibility;
 
     memset(&_vsCbuf, 0, sizeof(_vsCbuf));
     memset(&_fsCbuf, 0, sizeof(_fsCbuf));
@@ -1223,10 +1307,13 @@ struct NVMTLRenderBuffers {
         return;
     }
     NVMTLGpuSlabAlloc scratch = [self allocTempBytes:16u align:16u];
-    if (scratch.valid && scratch.gpuVa != 0u) {
-        NVMTLPushBuf *pb = [self pushBufEnsureDwords:48u];
-        nvmtl_emit_occlusion_end(_nvDevice.hwInfo, pb, scratch.gpuVa, _visBufVa + _visOffset);
-    }
+    if (!scratch.valid || !nvmtl_emit_occlusion_end(_nvDevice.hwInfo,
+                                                    [self pushBufEnsureDwords:24u],
+                                                    scratch.gpuVa,
+                                                    _visBufVa + _visOffset,
+                                                    _visBoolean,
+                                                    _visAccumulate))
+        [self markEncodingError];
     _visActive = false;
 }
 
@@ -1379,8 +1466,7 @@ struct NVMTLRenderBuffers {
         return false;
     if (_pipeline && !_pipeline.isMeshPipeline && _emittedHwPipe != _pipeline.hwPipeline) {
         NVMTLRenderPipelineHW pipe = *_pipeline.hwPipeline;
-        pipe.opengl_mode |= _hw3d.pass_opengl_mode;
-        if (!nvmtl_emit_render_pipeline(_nvDevice.hwInfo, pb, &pipe)) {
+        if ((_supportsColorMapping && ![self matchesRenderPass:&pipe]) || ![self emitRenderPipeline:pipe push:pb]) {
             return false;
         }
         _emittedHwPipe = _pipeline.hwPipeline;
@@ -1450,10 +1536,6 @@ struct NVMTLRenderBuffers {
                             meshTg:(MTLSize)meshTg
                            partial:(bool)partial
                           indirect:(bool)indirect {
-    if (!objTg.width)
-        objTg = [_pipeline defaultMeshGroup:true];
-    if (!meshTg.width)
-        meshTg = [_pipeline defaultMeshGroup:false];
     if (!_pipeline.isMeshPipeline ||
         (_pipeline.hasObjectShader && !compatibleFunctionTables(_objTableOwners, _pipeline)) ||
         !compatibleFunctionTables(_meshTableOwners, _pipeline) ||
@@ -1471,6 +1553,10 @@ struct NVMTLRenderBuffers {
                                                                        bindings:&bindings];
     if (![self matchesRenderPass:hwPipe])
         return false;
+    if (!objTg.width)
+        objTg = [_pipeline defaultMeshGroup:true];
+    if (!meshTg.width)
+        meshTg = [_pipeline defaultMeshGroup:false];
     [self trackRenderBuffers:_objBuffers stage:indirect ? nullptr : &bindings->object.cbufs];
     [self trackRenderBuffers:_meshBuffers stage:indirect ? nullptr : &bindings->mesh.cbufs];
     [self trackRenderBuffers:_fsBuffers stage:indirect ? nullptr : _pipeline.fsHwCbufs];
@@ -1510,10 +1596,7 @@ struct NVMTLRenderBuffers {
     if (hwPipe != _emittedHwPipe || lines != _objectLines) {
         NVMTLRenderPipelineHW effPipe = *hwPipe;
         effPipe.object_shader.smem_size = total;
-        if (_hw3d.pass_opengl_mode) {
-            effPipe.opengl_mode = true;
-        }
-        if (!nvmtl_emit_render_pipeline(_nvDevice.hwInfo, pb, &effPipe))
+        if (![self emitRenderPipeline:effPipe push:pb])
             return false;
         _hw3d.hw_prim_restart_disabled_by_mesh = true;
         _emittedHwPipe = hwPipe;
@@ -1576,7 +1659,10 @@ struct NVMTLRenderBuffers {
         const uint32_t gtx = gridThreads.width ? static_cast<uint32_t>(gridThreads.width) : (gx * otx);
         const uint32_t gty = gridThreads.height ? static_cast<uint32_t>(gridThreads.height) : (gy * oty);
         const uint32_t gtz = gridThreads.depth ? static_cast<uint32_t>(gridThreads.depth) : (gz * otz);
-        if (_objCbuf.grid_groups[0] != gx ||
+        const auto meshLimit =
+            static_cast<uint32_t>([(id<MTLRenderPipelineState>)_pipeline maxTotalThreadgroupsPerMeshGrid]);
+        if (_objCbuf.mesh_grid_limit != meshLimit ||
+            _objCbuf.grid_groups[0] != gx ||
             _objCbuf.grid_groups[1] != gy ||
             _objCbuf.grid_groups[2] != gz ||
             _objCbuf.tg_threads[0] != otx ||
@@ -1585,6 +1671,7 @@ struct NVMTLRenderBuffers {
             _objCbuf.grid_threads[0] != gtx ||
             _objCbuf.grid_threads[1] != gty ||
             _objCbuf.grid_threads[2] != gtz) {
+            _objCbuf.mesh_grid_limit = meshLimit;
             _objCbuf.grid_groups[0] = gx;
             _objCbuf.grid_groups[1] = gy;
             _objCbuf.grid_groups[2] = gz;
@@ -1658,7 +1745,8 @@ struct NVMTLRenderBuffers {
         return;
     }
     NVMTLRenderPipelineState *newPipe = static_cast<NVMTLRenderPipelineState *>(pipelineState);
-    if (![self matchesRenderPass:newPipe.hwPipeline]) {
+    // Mapping may be set after the pipeline. Validate the final pair at draw time.
+    if (!_supportsColorMapping && ![self matchesRenderPass:newPipe.hwPipeline]) {
         [self markEncodingError];
         return;
     }
@@ -1700,10 +1788,9 @@ struct NVMTLRenderBuffers {
     _hw3d.pipeline_is_mesh = _pipeline.isMeshPipeline ? true : false;
 
     _emittedHwPipe = nullptr;
-    if (!_hw3d.pipeline_is_mesh) {
+    if (!_hw3d.pipeline_is_mesh && !_supportsColorMapping) {
         NVMTLRenderPipelineHW effPipe = *hwPipe;
-        effPipe.opengl_mode |= _hw3d.pass_opengl_mode;
-        if (nvmtl_emit_render_pipeline(_nvDevice.hwInfo, [self pushBufEnsureDwords:512u], &effPipe))
+        if ([self emitRenderPipeline:effPipe push:[self pushBufEnsureDwords:512u]])
             _emittedHwPipe = hwPipe;
         else
             [self markEncodingError];
@@ -1959,6 +2046,35 @@ struct NVMTLRenderBuffers {
     }
 }
 
+- (void)bindAccelerationStructure:(nullable id<MTLAccelerationStructure>)structure
+                    atBufferIndex:(NSUInteger)index
+                            stage:(MTLRenderStages)stage {
+    auto *view = static_cast<MTLIOAccelAccelerationStructure *>(structure);
+    if (index >= NV_ROOT_CBUF_MAX_BUFFERS || (view && (!nvmtl_is_acceleration_structure(view) ||
+                                                       view.device != _nvDevice ||
+                                                       ![view respondsToSelector:@selector(bufferOffset)]))) {
+        [self markEncodingError];
+        return;
+    }
+    auto buffer = static_cast<id<MTLBuffer>>(view.buffer);
+    const NSUInteger offset = view.bufferOffset;
+    if (view && (offset >= buffer.length || !resolveBufferGpuVa(buffer, offset))) {
+        [self markEncodingError];
+        return;
+    }
+    // Keep the AS view alive with the command buffer, including detached parallel draws.
+    [self trackRes:structure access:kNVMTLResAccessRead];
+    if (stage == MTLRenderStageVertex)
+        [self setVertexBuffer:buffer offset:offset atIndex:index];
+    else
+        [self setFragmentBuffer:buffer offset:offset atIndex:index];
+}
+
+- (void)setVertexAccelerationStructure:(nullable id<MTLAccelerationStructure>)structure
+                         atBufferIndex:(NSUInteger)index {
+    [self bindAccelerationStructure:structure atBufferIndex:index stage:MTLRenderStageVertex];
+}
+
 - (void)setVertexBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index {
     [self setVertexBytes:bytes length:length attributeStride:kNVMTLAttributeStrideStatic atIndex:index];
 }
@@ -2152,6 +2268,11 @@ struct NVMTLRenderBuffers {
             return;
         }
     }
+}
+
+- (void)setFragmentAccelerationStructure:(nullable id<MTLAccelerationStructure>)structure
+                           atBufferIndex:(NSUInteger)index {
+    [self bindAccelerationStructure:structure atBufferIndex:index stage:MTLRenderStageFragment];
 }
 
 - (void)setFragmentBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index {
@@ -2666,6 +2787,11 @@ struct NVMTLRenderBuffers {
     if (threadsPerGrid.width == 0u || threadsPerGrid.height == 0u || threadsPerGrid.depth == 0u) {
         return;
     }
+    // A partial object group can be smaller than the required size of the draw argument.
+    if (![_pipeline matchesObjectThreads:threadsPerObjectThreadgroup meshThreads:threadsPerMeshThreadgroup]) {
+        [self markEncodingError];
+        return;
+    }
     const bool object = _pipeline.hasObjectShader;
     MTLSize first = object ? threadsPerObjectThreadgroup : threadsPerMeshThreadgroup;
     if (!first.width)
@@ -2824,10 +2950,27 @@ struct NVMTLRenderBuffers {
     if (_visActive) {
         [self flushActiveVisibilityQuery];
     }
-    if (mode == MTLVisibilityResultModeDisabled || _visBufVa == 0u || offset + 8u > _visBufLen) {
+    if (mode == MTLVisibilityResultModeDisabled)
+        return;
+    if (mode != MTLVisibilityResultModeCounting && mode != MTLVisibilityResultModeBoolean) {
+#ifdef DEBUG
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            NSLog(@"NVMTLDriver unknown visibility mode %#lx", (unsigned long)mode);
+        });
+#endif
+        [self markEncodingError];
         return;
     }
-    nvmtl_emit_occlusion_begin(_nvDevice.hwInfo, [self pushBufEnsureDwords:16u]);
+    if (!_visBufVa ||
+        (offset % sizeof(uint64_t)) ||
+        offset > _visBufLen ||
+        _visBufLen - offset < sizeof(uint64_t) ||
+        !nvmtl_emit_occlusion_begin(_nvDevice.hwInfo, [self pushBufEnsureDwords:16u])) {
+        [self markEncodingError];
+        return;
+    }
+    _visBoolean = mode == MTLVisibilityResultModeBoolean;
     _visOffset = static_cast<uint64_t>(offset);
     _visActive = true;
 }
@@ -3413,6 +3556,22 @@ struct NVMTLRenderBuffers {
         [self markEncodingError];
         return;
     }
+    if (!inheritPipe && _supportsColorMapping) {
+        // Prebuilt ICB templates carry physical blend state and cannot be remapped at replay.
+        uint32_t count = 0;
+        for (unsigned i = 0; i < NVMTL_MAX_COLOR_TARGETS; ++i) {
+            if (_colorMap[i] != i) {
+                [self markEncodingError];
+                return;
+            }
+            if (_formats.color[i])
+                count = i + 1;
+        }
+        if (!nvmtl_emit_color_map(pb, count, _colorMap)) {
+            [self markEncodingError];
+            return;
+        }
+    }
     if (inheritPipe && _emittedHwPipe != icbPipe.hwPipeline) {
         if (icbPipe.hwPipeline->tessellation.enabled) {
             [self trackRes:icbPipe.patchVertexBuffer access:kNVMTLResAccessRead];
@@ -3421,8 +3580,7 @@ struct NVMTLRenderBuffers {
         [self trackRes:icbPipe.vertexShaderBuffer access:kNVMTLResAccessRead];
         [self trackRes:icbPipe.fragmentShaderBuffer access:kNVMTLResAccessRead];
         NVMTLRenderPipelineHW pipe = *icbPipe.hwPipeline;
-        pipe.opengl_mode |= _hw3d.pass_opengl_mode;
-        if (!nvmtl_emit_render_pipeline(_nvDevice.hwInfo, pb, &pipe)) {
+        if (![self emitRenderPipeline:pipe push:pb]) {
             [self markEncodingError];
             return;
         }
@@ -3498,6 +3656,11 @@ struct NVMTLRenderBuffers {
     params.factor_scale = _factorScale;
     params.sample_count = _sampleCount;
     params.formats = _formats;
+    if (_supportsColorMapping) {
+        // The GPU compares against logical PSO formats even for inherited pipelines.
+        for (unsigned i = 0; i < NVMTL_MAX_COLOR_TARGETS; ++i)
+            params.formats.color[i] = _formats.color[_colorMap[i]];
+    }
     params.icb_va = icb.backingGpuVa;
     params.indirect_range_va = rangeVa;
     params.default_pipe_va = requiredPipeline;
@@ -3682,6 +3845,14 @@ struct NVMTLRenderBuffers {
     _meshCbufDirty |= (_copiedHwCbufStages & (NVMTL_STAGE_BIT_OBJECT | NVMTL_STAGE_BIT_MESH)) != 0u;
 }
 
+- (void)barrierAfterQueueStages:(MTLStages)after beforeStages:(MTLStages)before API_AVAILABLE(macos(26.0)) {
+    if (_detachedEnded || _detOverflowError || !needsQueueBarrier(after, before, kQueueRenderStages))
+        return;
+    [self invalidateCopiedHwCbufs];
+    if (!nvmtl_emit_render_queue_barrier(_nvDevice.hwInfo, [self pushBufEnsureDwords:20u]))
+        [self markEncodingError];
+}
+
 - (void)renderBarrierAfter:(MTLRenderStages)after
                     before:(MTLRenderStages)before
                    targets:(BOOL)targets
@@ -3863,6 +4034,14 @@ struct NVMTLRenderBuffers {
     }
     [_subEncoders addObject:sub];
     return static_cast<id<MTLRenderCommandEncoder>>(sub);
+}
+
+- (void)barrierAfterQueueStages:(MTLStages)after beforeStages:(MTLStages)before API_AVAILABLE(macos(26.0)) {
+    if (!needsQueueBarrier(after, before, kQueueRenderStages))
+        return;
+    std::lock_guard<std::mutex> guard(_lock);
+    if (_pass && !nvmtl_emit_render_queue_barrier(_nvDevice.hwInfo, [_cmdBuf ensurePushSpaceDwords:20u]))
+        [_cmdBuf markPushBufferError];
 }
 
 - (void)setColorStoreAction:(MTLStoreAction)storeAction atIndex:(NSUInteger)colorAttachmentIndex {
@@ -5267,14 +5446,13 @@ static bool textureHasExternalBacking(NVMTLTexture *texture) {
         }
     } else {
         // Indirect references alias the buffers used for direct compute bindings.
-        static Class sClsAS = objc_lookUpClass("MTLIOAccelAccelerationStructure");
         MTLIOAccelBuffer *backing = nil;
         if ([resource isKindOfClass:[MTLIOAccelIntersectionFunctionTable class]])
             resource = static_cast<id<MTLResource>>(
                 static_cast<MTLIOAccelIntersectionFunctionTable *>(resource).visibleFunctionTable);
         if ([resource isKindOfClass:[NVMTLVisibleFunctionTable class]])
             backing = static_cast<NVMTLVisibleFunctionTable *>(resource).backingBuffer;
-        else if ([resource isKindOfClass:sClsAS])
+        else if (nvmtl_is_acceleration_structure(resource))
             backing = static_cast<MTLIOAccelAccelerationStructure *>(resource).buffer;
         else if ([resource isKindOfClass:[NVMTLIndirectCommandBuffer class]])
             backing = static_cast<NVMTLIndirectCommandBuffer *>(resource).backingBuffer;
@@ -5336,6 +5514,11 @@ static bool textureHasExternalBacking(NVMTLTexture *texture) {
     for (NSUInteger i = 0u; i < count; ++i) {
         [self useHeap:heaps[i]];
     }
+}
+
+- (void)barrierAfterQueueStages:(MTLStages)after beforeStages:(MTLStages)before API_AVAILABLE(macos(26.0)) {
+    if (_cmdBuf && needsQueueBarrier(after, before, MTLStageDispatch))
+        [self memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
 }
 
 - (void)memoryBarrierWithScope:(MTLBarrierScope)scope {
@@ -5536,6 +5719,16 @@ enum class NVMTLBlitLastEngine : uint8_t {
         return nvmtl_emit_barrier(_nvDevice.hwInfo, pb);
     }
     return true;
+}
+
+- (void)barrierAfterQueueStages:(MTLStages)after beforeStages:(MTLStages)before API_AVAILABLE(macos(26.0)) {
+    if (!needsQueueBarrier(after, before, MTLStageBlit))
+        return;
+    // Stay legal on copy-only channels. A later compute blit also invalidates its shader caches.
+    if (_lastEngine == NVMTLBlitLastEngine::None)
+        _lastEngine = NVMTLBlitLastEngine::Copy;
+    if (![self prepareForCopyOpOnPushBuf:[_cmdBuf ensurePushSpaceDwords:16u]])
+        [_cmdBuf markPushBufferError];
 }
 
 - (bool)prepareForComputeOpOnPushBuf:(NVMTLPushBuf *)pb {

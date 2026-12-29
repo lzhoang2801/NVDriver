@@ -1600,6 +1600,15 @@ bool AirToNirConverter::lower_graphics_call(const AirInst &inst, const std::stri
     if (cname.find("air.set_threadgroups_per_grid") == 0 && inst.operands.size() >= 2) {
         const size_t grid_arg = (inst.operands.size() >= 3) ? 1u : 0u;
         nir_def *g = resize_vec(&b, coerce_bits(&b, arg(grid_arg), 32, false), 3);
+        // Check each child grid before NAK multiplies its dimensions in 32 bits.
+        auto *limit = emit_ldc(&b, 1, 32, NV_ROOT_CBUF_INDEX, nir_imm_int(&b, NV_ROOT_CBUF_MESH_GRID_LIMIT_OFFSET), 4);
+        auto *x = nir_channel(&b, g, 0);
+        auto *y = nir_channel(&b, g, 1);
+        auto *z = nir_channel(&b, g, 2);
+        auto *axes = nir_ult_imm(&b, nir_ior(&b, y, z), UINT16_MAX + 1u);
+        auto *count = nir_umul_2x32_64(&b, x, nir_imul(&b, y, z));
+        auto *valid = nir_iand(&b, axes, nir_uge(&b, nir_u2u64(&b, limit), count));
+        g = nir_bcsel(&b, valid, g, nir_imm_zero(&b, 3, 32));
         nir_intrinsic_instr *lm = nir_intrinsic_instr_create(nir, nir_intrinsic_launch_mesh_workgroups);
         lm->src[0] = nir_src_for_ssa(g);
         nir_builder_instr_insert(&b, &lm->instr);

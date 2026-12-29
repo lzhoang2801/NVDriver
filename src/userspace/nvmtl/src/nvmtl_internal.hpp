@@ -946,6 +946,8 @@ struct NVMTLMeshBindings {
 @property(nonatomic, readonly) const NVMTLStageHwCbufs *meshHwCbufs;
 @property(nonatomic, readonly) BOOL isMeshPipeline;
 @property(nonatomic, readonly) BOOL hasObjectShader;
+@property(nonatomic, readonly) MTLSize requiredThreadsPerObjectThreadgroup;
+@property(nonatomic, readonly) MTLSize requiredThreadsPerMeshThreadgroup;
 @property(nonatomic, readonly) uint32_t objectThreadgroupMask;
 @property(nonatomic, readonly) uint32_t maxSlmBytesPerLane;
 @property(nonatomic, readonly) uint32_t maxCrsBytesPerWarp;
@@ -962,6 +964,7 @@ struct NVMTLMeshBindings {
                                                          meshThreads:(MTLSize)meshThreads
                                                             bindings:(const NVMTLMeshBindings **)bindings;
 - (MTLSize)defaultMeshGroup:(bool)object;
+- (bool)matchesObjectThreads:(MTLSize)objectThreads meshThreads:(MTLSize)meshThreads;
 - (const NVMTLRenderPipelineHW *_Nullable)hwPipelineForObjectThreads:(MTLSize)objThreads
                                                          meshThreads:(MTLSize)meshThreads
                                                              partial:(bool)partial
@@ -981,6 +984,7 @@ struct NVMTLMeshBindings {
                          meshDescriptor:(MTLMeshRenderPipelineDescriptor *)descriptor
                                   error:(NSError *_Nullable *_Nullable)error;
 - (nullable id<MTLFunctionHandle>)functionHandleWithFunction:(id<MTLFunction>)function stage:(MTLRenderStages)stage;
+- (nullable id<MTLFunctionHandle>)functionHandleWithName:(NSString *)name stage:(MTLRenderStages)stage;
 - (nullable id<MTLFunctionHandle>)vertexFunctionHandleWithFunction:(id<MTLFunction>)function;
 - (nullable id<MTLFunctionHandle>)fragmentFunctionHandleWithFunction:(id<MTLFunction>)function;
 - (nullable id<MTLFunctionHandle>)tileFunctionHandleWithFunction:(id<MTLFunction>)function;

@@ -385,7 +385,8 @@ typedef struct NVMTLRootCbuf {
         NVAirPatchDraw patch;
     };
     uint32_t grid_threads[4];
-    uint32_t grid_groups[4];
+    uint32_t grid_groups[3];
+    uint32_t mesh_grid_limit;
     uint32_t tg_threads[4];
     union {
         uint32_t base_draw[4];
@@ -825,6 +826,7 @@ bool nvmtl_emit_zcull_end(NVMTLPushBuf *pb, bool store);
 
 bool nvmtl_emit_render_pass_begin(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, const NVMTLRenderPassDesc *rp);
 
+bool nvmtl_emit_color_map(NVMTLPushBuf *pb, uint32_t count, const uint8_t *map);
 bool nvmtl_emit_render_pipeline(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, const NVMTLRenderPipelineHW *pipe);
 bool nvmtl_emit_render_template(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, const NVMTLRenderPipelineHW *pipe);
 
@@ -905,8 +907,16 @@ bool nvmtl_emit_draw_indexed_indirect(const NVMTLDeviceInfo *dev,
                                       uint64_t indirect_va,
                                       uint64_t vs_cb0_va);
 
+enum { NVMTL_MAX_GRID_GROUPS = 1u << 22, NVMTL_MAX_GRID_YZ = UINT16_MAX };
+
 static inline bool nvmtl_valid_mesh_grid(uint64_t x, uint64_t y, uint64_t z) {
-    return x && y && z && x <= (1u << 22) && y <= UINT16_MAX && z <= UINT16_MAX && x * y * z <= (1u << 22);
+    return x &&
+           y &&
+           z &&
+           x <= NVMTL_MAX_GRID_GROUPS &&
+           y <= NVMTL_MAX_GRID_YZ &&
+           z <= NVMTL_MAX_GRID_YZ &&
+           x * y * z <= NVMTL_MAX_GRID_GROUPS;
 }
 
 bool nvmtl_emit_draw_mesh(
@@ -954,6 +964,7 @@ bool nvmtl_emit_render_transition(NVMTLPushBuf *pb, bool pass_invalidates_textur
 
 bool nvmtl_emit_barrier(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb);
 
+bool nvmtl_emit_render_queue_barrier(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb);
 bool nvmtl_emit_render_stage_barrier(const NVMTLDeviceInfo *dev,
                                      NVMTLPushBuf *pb,
                                      uint32_t after_stages,
@@ -976,7 +987,8 @@ bool nvmtl_emit_fence_acquire(const NVMTLDeviceInfo *dev,
 
 bool nvmtl_emit_occlusion_begin(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb);
 
-bool nvmtl_emit_occlusion_end(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, uint64_t scratch_va, uint64_t dst_va);
+bool nvmtl_emit_occlusion_end(
+    const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, uint64_t scratch_va, uint64_t dst_va, bool boolean, bool accumulate);
 
 bool nvmtl_emit_timestamp_3d(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, uint64_t report_va, bool barrier);
 

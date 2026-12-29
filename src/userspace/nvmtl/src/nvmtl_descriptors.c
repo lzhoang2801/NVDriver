@@ -51,6 +51,8 @@ _Static_assert(offsetof(NVMTLRootCbuf, grid_threads) == NV_ROOT_CBUF_GRID_THREAD
                "root cbuf grid_threads offset mismatch");
 _Static_assert(offsetof(NVMTLRootCbuf, grid_groups) == NV_ROOT_CBUF_GRID_GROUPS_OFFSET,
                "root cbuf grid_groups offset mismatch");
+_Static_assert(offsetof(NVMTLRootCbuf, mesh_grid_limit) == NV_ROOT_CBUF_MESH_GRID_LIMIT_OFFSET,
+               "root cbuf mesh grid limit offset mismatch");
 _Static_assert(offsetof(NVMTLRootCbuf, tg_threads) == NV_ROOT_CBUF_TG_THREADS_OFFSET,
                "root cbuf tg_threads offset mismatch");
 _Static_assert(offsetof(NVMTLRootCbuf, base_draw) == NV_ROOT_CBUF_BASE_DRAW_OFFSET,

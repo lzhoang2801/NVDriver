@@ -97,6 +97,16 @@ static bool renderTargetFormats(const NVMTLDeviceInfo *hw,
 }
 
 static bool validRenderStages(MTLRenderPipelineDescriptor *descriptor, NSError **error) {
+    if (descriptor.isTessellationFactorScaleEnabled && descriptor.supportIndirectCommandBuffers) {
+        if (error)
+            *error = [NSError errorWithDomain:@"NVMTLDriver"
+                                         code:NVAIR_ERR_INVALID_ARG
+                                     userInfo:@ {
+                                         NSLocalizedDescriptionKey :
+                                             @"Indirect command buffers cannot use tessellation factor scaling"
+                                     }];
+        return false;
+    }
     return validFunctionStage(descriptor.vertexFunction, MTLFunctionTypeVertex, error) &&
            validFunctionStage(descriptor.fragmentFunction, MTLFunctionTypeFragment, error);
 }
@@ -407,8 +417,16 @@ static NSError *compileLinkedFunction(NVMTLDevice *device,
         if (descriptor.options & MTLFunctionOptionCompileToBinary)
             allowed |= MTLFunctionOptionPipelineIndependent;
     }
-    if (descriptor.options & ~allowed)
+    if (descriptor.options & ~allowed) {
+#ifdef DEBUG
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            NSLog(@"NVMTLDriver unsupported linked function options %#lx",
+                  (unsigned long)(descriptor.options & ~allowed));
+        });
+#endif
         return linkedFunctionError(@"Unsupported linked function options");
+    }
 
     NSData *payload = nil;
     NSString *name = nil;
@@ -1482,14 +1500,13 @@ static constexpr NSUInteger kMaxMeshGrid = UINT16_MAX;
 struct NVMTLMeshProgram {
     using Shader = std::unique_ptr<NVAirShaderResult, decltype(&nvair_result_destroy)>;
     Shader object {nullptr, nvair_result_destroy}, mesh {nullptr, nvair_result_destroy};
+    MTLSize requiredObject {}, requiredMesh {};
     NSUInteger gridLimit = kMaxMeshGrid;
 
     bool prepare(NVMTLDevice *device,
                  MTLMeshRenderPipelineDescriptor *descriptor,
                  MTLPipelineOption options,
                  NSError **error) {
-        if (!descriptor.objectFunction)
-            return true;
         const auto fail = [&](NSString *reason, NVAirStatus status = NVAIR_ERR_INVALID_ARG) {
             if (error)
                 *error = [NSError errorWithDomain:@"NVMTLDriver"
@@ -1497,6 +1514,19 @@ struct NVMTLMeshProgram {
                                          userInfo:@ {NSLocalizedDescriptionKey : reason}];
             return false;
         };
+        if (@available(macOS 26.0, *)) {
+            requiredObject = descriptor.requiredThreadsPerObjectThreadgroup;
+            requiredMesh = descriptor.requiredThreadsPerMeshThreadgroup;
+            auto valid = [](MTLSize size, NSUInteger limit) {
+                if (!size.width && !size.height && !size.depth)
+                    return true;
+                const uint32_t count = nvair_workgroup_threads(size.width, size.height, size.depth);
+                return count && (!limit || count <= limit);
+            };
+            if (!valid(requiredObject, descriptor.maxTotalThreadsPerObjectThreadgroup) ||
+                !valid(requiredMesh, descriptor.maxTotalThreadsPerMeshThreadgroup))
+                return fail(@"Invalid required object or mesh threadgroup size");
+        }
         NSArray *archives = nil;
         if (@available(macOS 15.0, *))
             archives = descriptor.binaryArchives;
@@ -1510,16 +1540,22 @@ struct NVMTLMeshProgram {
                 descriptor, sel_registerName(task ? "objectPreloadedLibraries" : "meshPreloadedLibraries"));
             input.opts.cache_dir = device.shaderCacheDir;
             input.opts.disable_hw_cbufs = meshIndirectCommands(descriptor);
-            input.opts.has_object_shader = !task;
+            input.opts.has_object_shader = !task && descriptor.objectFunction;
             input.opts.max_total_threads_per_threadgroup = static_cast<uint16_t>(
                 task ? descriptor.maxTotalThreadsPerObjectThreadgroup : descriptor.maxTotalThreadsPerMeshThreadgroup);
+            const MTLSize required = task ? requiredObject : requiredMesh;
+            input.opts.workgroup_size_override[0] = static_cast<uint16_t>(required.width);
+            input.opts.workgroup_size_override[1] = static_cast<uint16_t>(required.height);
+            input.opts.workgroup_size_override[2] = static_cast<uint16_t>(required.depth);
             if (!prepareAirInput(input, fn, linked, libraries, nullptr, error))
                 return false;
             shader.reset(compileAirInput(device, fn, input, archives, options, nullptr, error));
             return shader && shader->stage == (task ? NVAIR_STAGE_OBJECT : NVAIR_STAGE_MESH);
         };
-        if (!select(true, object) || !select(false, mesh))
+        if ((descriptor.objectFunction && !select(true, object)) || !select(false, mesh))
             return false;
+        if (!object)
+            return true;
         const NSUInteger named = object->reflection.entry.max_mesh_workgroups;
         const NSUInteger requested = descriptor.maxTotalThreadgroupsPerMeshGrid;
         if (named > kMaxMeshGrid || requested > kMaxMeshGrid || (named && requested && named != requested))
@@ -1869,6 +1905,15 @@ bool NVMTLVisitPipelineBuffers(id allocation, void(NS_NOESCAPE ^ visit)(NVMTLBuf
     return MTLSizeMake(size[0], size[1], size[2]);
 }
 
+- (bool)matchesObjectThreads:(MTLSize)objectThreads meshThreads:(MTLSize)meshThreads {
+    auto matches = [](MTLSize required, MTLSize actual) {
+        return !required.width ||
+               (required.width == actual.width && required.height == actual.height && required.depth == actual.depth);
+    };
+    return (!_hasObjectShader || matches(_requiredThreadsPerObjectThreadgroup, objectThreads)) &&
+           matches(_requiredThreadsPerMeshThreadgroup, meshThreads);
+}
+
 - (const NVMTLRenderPipelineHW *_Nullable)hwPipelineForObjectThreads:(MTLSize)objThreads
                                                          meshThreads:(MTLSize)meshThreads
                                                             bindings:(const NVMTLMeshBindings **)bindings {
@@ -1881,6 +1926,7 @@ bool NVMTLVisitPipelineBuffers(id allocation, void(NS_NOESCAPE ^ visit)(NVMTLBuf
                                                             bindings:(const NVMTLMeshBindings **)bindings {
     NVMTLMeshWgKey key {};
     if (!_isMeshPipeline ||
+        (!partial && ![self matchesObjectThreads:objThreads meshThreads:meshThreads]) ||
         !meshWorkgroup(_hasObjectShader ? objThreads : MTLSize {}, _defaultObjWg, _objFixedWg, _objLimit, key.obj) ||
         !meshWorkgroup(meshThreads, _defaultMeshWg, _meshFixedWg, _meshLimit, key.mesh))
         return nullptr;
@@ -2368,6 +2414,8 @@ bool NVMTLVisitPipelineBuffers(id allocation, void(NS_NOESCAPE ^ visit)(NVMTLBuf
     }
 
     _meshGridLimit = program.gridLimit;
+    _requiredThreadsPerObjectThreadgroup = program.requiredObject;
+    _requiredThreadsPerMeshThreadgroup = program.requiredMesh;
     _nvDevice = device;
     memset(&_hwPipeline, 0, sizeof(_hwPipeline));
     if (!renderTargetFormats(device.hwInfo, descriptor, _hwPipeline.formats, error))
@@ -2391,9 +2439,6 @@ bool NVMTLVisitPipelineBuffers(id allocation, void(NS_NOESCAPE ^ visit)(NVMTLBuf
     _defaultObjWg[0] = NVAIR_WARP_SIZE;
     _defaultObjWg[1] = 1u;
     _defaultObjWg[2] = 1u;
-    _defaultMeshWg[0] = NVAIR_WARP_SIZE;
-    _defaultMeshWg[1] = 1u;
-    _defaultMeshWg[2] = 1u;
 
     _archivePolicy = options & MTLPipelineOptionFailOnBinaryArchiveMiss;
     if (@available(macOS 15.0, *)) {
@@ -2409,12 +2454,8 @@ bool NVMTLVisitPipelineBuffers(id allocation, void(NS_NOESCAPE ^ visit)(NVMTLBuf
             objectArgs = buildArgumentsFromAirReflection(device, &os->reflection);
         _objectThreadgroupMask = os->reflection.object_storage.mask;
         _objLimit = os->reflection.max_threads_per_threadgroup;
-        if (_objLimit && _objLimit < NVAIR_WARP_SIZE)
-            _defaultObjWg[0] = _objLimit;
         _objFixedWg = os->reflection.has_fixed_workgroup_size ? YES : NO;
-        if (_objFixedWg && os->reflection.workgroup_size[0] > 0u) {
-            memcpy(_defaultObjWg, os->reflection.workgroup_size, sizeof(_defaultObjWg));
-        }
+        memcpy(_defaultObjWg, os->reflection.entry.group.size, sizeof(_defaultObjWg));
         uint32_t objInlineCount = os->reflection.num_inline_samplers;
         if (objInlineCount > NV_ROOT_CBUF_MAX_INLINE_SAMPLERS) {
             objInlineCount = NV_ROOT_CBUF_MAX_INLINE_SAMPLERS;
@@ -2434,37 +2475,12 @@ bool NVMTLVisitPipelineBuffers(id allocation, void(NS_NOESCAPE ^ visit)(NVMTLBuf
     std::vector<NVAirStageIO> meshOutputs;
     uint32_t meshPrimOmap[4] {};
     {
-        NVAirShaderResult *ms =
-            descriptor.objectFunction
-                ? program.mesh.release()
-                : compileFunctionToAirEx(device,
-                                         descriptor.meshFunction,
-                                         _meshLinkedFunctions,
-                                         _meshPreloadedLibraries,
-                                         _meshArchives,
-                                         options,
-                                         static_cast<uint16_t>(descriptor.maxTotalThreadsPerMeshThreadgroup),
-                                         nullptr,
-                                         _hasObjectShader,
-                                         nullptr,
-                                         0u,
-                                         nullptr,
-                                         nullptr,
-                                         nullptr,
-                                         error,
-                                         disableHwCbufs);
-        if (!ms) {
-            return nil;
-        }
+        auto *ms = program.mesh.release();
         if (wantReflection)
             meshArgs = buildArgumentsFromAirReflection(device, &ms->reflection);
         _meshLimit = ms->reflection.max_threads_per_threadgroup;
-        if (_meshLimit && _meshLimit < NVAIR_WARP_SIZE)
-            _defaultMeshWg[0] = _meshLimit;
         _meshFixedWg = ms->reflection.has_fixed_workgroup_size ? YES : NO;
-        if (_meshFixedWg && ms->reflection.workgroup_size[0] > 0u) {
-            memcpy(_defaultMeshWg, ms->reflection.workgroup_size, sizeof(_defaultMeshWg));
-        }
+        memcpy(_defaultMeshWg, ms->reflection.entry.group.size, sizeof(_defaultMeshWg));
         for (uint32_t i = 0u; i < ms->reflection.num_stage_ios; ++i) {
             if (ms->reflection.stage_ios[i].is_output) {
                 meshOutputs.push_back(ms->reflection.stage_ios[i]);
@@ -2673,6 +2689,20 @@ bool NVMTLVisitPipelineBuffers(id allocation, void(NS_NOESCAPE ^ visit)(NVMTLBuf
                                                                                pipeline:self
                                                                                   stage:target.stage
                                                                              functionId:fid]);
+}
+
+- (nullable id<MTLFunctionHandle>)functionHandleWithName:(NSString *)name stage:(MTLRenderStages)stage {
+    if (!name.length)
+        return nil;
+    MTLLinkedFunctions *linked = [self visibleFunctionStage:stage].linked;
+    for (id<MTLFunction> fn in linked.functions)
+        if ([fn.name isEqualToString:name])
+            return [self functionHandleWithFunction:fn stage:stage];
+    for (NSString *key in linked.groups)
+        for (id<MTLFunction> fn in linked.groups[key])
+            if ([fn.name isEqualToString:name])
+                return [self functionHandleWithFunction:fn stage:stage];
+    return nil;
 }
 
 - (nullable id<MTLFunctionHandle>)vertexFunctionHandleWithFunction:(id<MTLFunction>)function {
@@ -3649,11 +3679,8 @@ struct NVMTLComputeVariant {
     NVMTLMeshProgram program;
     if (!program.prepare(static_cast<NVMTLDevice *>(self.device), descriptor, MTLPipelineOptionNone, error))
         return NO;
-    BOOL hasObj = (descriptor.objectFunction != nil);
-    MTLLinkedFunctions *mLinked = nil;
     MTLLinkedFunctions *fLinked = nil;
     if (@available(macOS 14.0, *)) {
-        mLinked = descriptor.meshLinkedFunctions;
         fLinked = descriptor.fragmentLinkedFunctions;
     }
     NSArray<id<MTLBinaryArchive>> *binArchives = nil;
@@ -3671,29 +3698,7 @@ struct NVMTLComputeVariant {
     uint32_t meshPrimOmap[4] {};
     bool hasGs = false;
     {
-        uint8_t key[kNVMTLCacheKeyBytes] {};
-        NVAirShaderResult *ms =
-            descriptor.objectFunction
-                ? program.mesh.release()
-                : compileFunctionToAirEx(static_cast<NVMTLDevice *>(self.device),
-                                         descriptor.meshFunction,
-                                         mLinked,
-                                         meshPreloaded(descriptor, sel_registerName("meshPreloadedLibraries")),
-                                         binArchives,
-                                         MTLPipelineOptionNone,
-                                         static_cast<uint16_t>(descriptor.maxTotalThreadsPerMeshThreadgroup),
-                                         nullptr,
-                                         hasObj,
-                                         nullptr,
-                                         0u,
-                                         nullptr,
-                                         nullptr,
-                                         key,
-                                         error,
-                                         disableHwCbufs);
-        if (!ms) {
-            return NO;
-        }
+        auto *ms = program.mesh.get();
         for (uint32_t i = 0u; i < ms->reflection.num_stage_ios; ++i) {
             if (ms->reflection.stage_ios[i].is_output) {
                 meshOutputs.push_back(ms->reflection.stage_ios[i]);
@@ -3705,9 +3710,7 @@ struct NVMTLComputeVariant {
                 meshPrimOmap[w] = (ms->gs_sph[13u + w] >> 16) | (ms->gs_sph[14u + w] << 16);
             }
         }
-        BOOL ok = [self storeCompiledResult:ms key:ms->cache_key name:descriptor.meshFunction.name error:error];
-        nvair_result_destroy(ms);
-        if (!ok) {
+        if (![self storeCompiledResult:ms key:ms->cache_key name:descriptor.meshFunction.name error:error]) {
             return NO;
         }
     }
