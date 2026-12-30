@@ -84,7 +84,7 @@ void NVVideoContext::processSidebandToken(IOAccelCommandStreamInfo &info) {
     if (token == kNVVideoDecode)
         rc = decode(request);
     else if (token == kNVVideoDecodeRetire)
-        rc = retireDecode(request.fenceIndex);
+        rc = retireDecode(request);
     else
         rc = encode(request, token == kNVVideoEncodeRetire);
     if (token == kNVVideoDecodeRetire && rc == kIOReturnNotReady)

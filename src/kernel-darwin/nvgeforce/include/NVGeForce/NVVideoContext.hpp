@@ -28,7 +28,7 @@ class NVVideoContext : public IOAccelVideoContext2 {
     void releaseEncoder();
     IOAccelEvent *eventSlots(uint32_t index);
     void publish(NVChannel *channel, IOAccelEvent *slot);
-    IOReturn retireDecode(uint32_t index);
+    IOReturn retireDecode(const NVVideoRequest &request);
     IOReturn encode(const NVVideoRequest &request, bool retire);
     IOReturn decode(const NVVideoRequest &request);
 

@@ -8,6 +8,7 @@
 #ifndef nvva_device_hpp
 #define nvva_device_hpp
 
+#include <memory>
 #include <mutex>
 #include <IOKit/IOKitLib.h>
 #include <IOSurface/IOSurface.h>
@@ -16,7 +17,7 @@
 #include "nvva_h264.hpp"
 #include <NVGeForce/NVVideoEncode.hpp>
 #include <NVGeForce/NVVideoHEVC.hpp>
-#include <NVGeForce/NVVideoVP9.hpp>
+#include "nvva_vp9.hpp"
 
 struct NVVAFrame {
     uint32_t frameNum, slices;
@@ -29,6 +30,7 @@ class NVVADevice {
     void *shared = nullptr;
     void *context = nullptr;
     void *input = nullptr;
+    std::unique_ptr<NVVP9Tracker> vp9;
     struct Surface {
         Surface() = default;
         Surface(const Surface &) = delete;
@@ -62,7 +64,8 @@ class NVVADevice {
     bool pending(uint64_t ticket) const { return ticket > retired && ticket <= submitted; }
     bool wait(uint64_t ticket) const;
     bool ensureRoom();
-    bool launch(uint16_t op, uint32_t codec, uint32_t bytes, IOSurfaceRef surface, uint64_t &ticket);
+    bool launch(
+        uint16_t op, uint32_t codec, uint32_t bytes, IOSurfaceRef surface, uint64_t &ticket, uint32_t headerBytes = 0);
     bool stage(size_t size);
     void close();
     bool openContext(io_service_t selected);
@@ -88,7 +91,7 @@ public:
     bool decodeHevc(
         const NVHEVCPicture &picture, const uint8_t *stream, size_t length, IOSurfaceRef surface, uint64_t &ticket);
     bool decodeVp9(
-        const NVVP9Picture &picture, const uint8_t *frame, size_t length, IOSurfaceRef surface, uint64_t &ticket);
+        const NVVP9Session &session, const uint8_t *frame, size_t length, IOSurfaceRef surface, uint64_t &ticket);
     bool finish(uint64_t ticket, std::unique_lock<std::mutex> &guard, bool *busy) {
         if (!busy && pending(ticket)) {
             // Pin the slot before dropping the driver lock. Reuse also takes this lock.

@@ -34,19 +34,14 @@ class NVVAHEVC {
     uint16_t width = 0, height = 0;
     uint8_t bitDepth = 0, slotCount = 0;
     int32_t slotPoc[kNVHEVCMaxSlots] {};
-    uint16_t kept = 0;
+    uint16_t referenceSlots = 0, longTermSlots = 0;
     int32_t prevLsb = 0, prevMsb = 0;
 
-public:
     static bool readFormat(const uint8_t *sps, NVVAHevcFormat &format);
     static bool packScaling(const uint8_t *sps, const uint8_t *pps, uint8_t *out);
+
+public:
     bool build(const NVVAHevcInput &input, NVHEVCPicture &picture, uint8_t *stream, size_t capacity, size_t &length);
-    bool active() const { return started; }
-    uint32_t sessionWidth() const { return width; }
-    uint32_t sessionHeight() const { return height; }
-    uint32_t sessionDepth() const { return bitDepth; }
-    uint16_t keptMask() const { return kept; }
-    int32_t keptPoc(unsigned slot) const { return slot < kNVHEVCMaxSlots ? slotPoc[slot] : 0; }
 };
 
 #endif

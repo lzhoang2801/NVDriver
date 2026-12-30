@@ -1,12 +1,12 @@
 //
-// NVRbspReader.hpp
-// NVGeForce
+// nvva_rbsp.hpp
+// NVVADriver
 //
 // Copyright © 2026 lzhoang2801. All rights reserved.
 //
 
-#ifndef nvgeforce_nvrbspreader_hpp
-#define nvgeforce_nvrbspreader_hpp
+#ifndef nvva_rbsp_hpp
+#define nvva_rbsp_hpp
 
 #include <stddef.h>
 #include <stdint.h>

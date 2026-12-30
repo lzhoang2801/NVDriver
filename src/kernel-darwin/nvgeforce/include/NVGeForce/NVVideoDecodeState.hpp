@@ -32,9 +32,9 @@ public:
                       uint32_t cls) = 0;
     virtual bool describe(NVVideoPlanes &planes) const = 0;
     virtual NVGpfifoWireEntry pack(NVVideoBuffer &upload, const NVVideoBuffer &dpb, uint32_t cls, uint32_t number) = 0;
-    virtual void commit() = 0;
+    virtual bool needsCounts() const { return false; }
     virtual bool validReport(const NVVideoBuffer &upload) const = 0;
-    virtual void finish(const NVVideoBuffer &, bool) {}
+    virtual void finish(const NVVideoBuffer &, bool, uint8_t *) {}
 };
 
 #endif

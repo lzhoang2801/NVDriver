@@ -10,11 +10,9 @@
 
 #include <stddef.h>
 #include <stdint.h>
-#include <string.h>
 #include "NVVideoABI.hpp"
 
 static constexpr uint32_t kNVHEVCMaxSlices = 600;
-static constexpr uint32_t kNVHEVCMaxSets = 64;
 static constexpr uint32_t kNVHEVCMaxSlots = 16;
 static constexpr uint32_t kNVHEVCMaxDimension = 8192;
 static constexpr uint32_t kNVHEVCScalingBytes = 1024;
@@ -22,11 +20,6 @@ static constexpr uint32_t kNVHEVCScalingUsed = 16 + 6 * 16 + 6 * 64 + 6 * 64 + 2
 static constexpr uint32_t kNVHEVCMaxCols = 20;
 static constexpr uint32_t kNVHEVCMaxRows = 22;
 static constexpr uint64_t kNVHEVCMaxSessionBytes = 6ULL << 30;
-
-struct NVHEVCSetInfo {
-    uint8_t numDelta;
-    uint8_t usedCount;
-};
 
 struct NVHEVCPicture {
     uint16_t width, height;
@@ -43,80 +36,71 @@ struct NVHEVCPicture {
     uint8_t numTileCols, numTileRows, loopFilterAcrossTiles, loopFilterAcrossSlices;
     uint8_t deblockingControl, deblockingOverride, deblockingDisabled, listsModification;
     uint8_t log2ParallelMerge, sliceHeaderExtension, weightedPred, weightedBipred;
-    uint8_t transquantBypass, sliceChromaQpOffsets, picQpPad0, picQpPad1;
+    uint8_t transquantBypass, sliceChromaQpOffsets;
     int8_t initQpMinus26, cbQpOffset, crQpOffset, betaOffsetDiv2;
-    int8_t tcOffsetDiv2, pad0, pad1, pad2;
+    int8_t tcOffsetDiv2;
     int32_t poc;
     uint16_t refMask, longTermMask;
     uint16_t swHdrSkip, stRpsBits;
-    uint16_t rpsBits, sliceCount;
-    uint32_t ltSpsUsedMask;
-    uint32_t reserved[3];
+    uint16_t sliceCount;
+    uint16_t cropLeft, cropRight, cropTop, cropBottom;
     int32_t refPoc[16];
     uint8_t initL0[16], initL1[16];
-    NVHEVCSetInfo sets[kNVHEVCMaxSets];
     uint16_t colWidth[kNVHEVCMaxCols], rowHeight[kNVHEVCMaxRows];
     uint8_t scaling[kNVHEVCScalingBytes];
     uint32_t offsets[kNVHEVCMaxSlices + 1];
+
+    bool validBounds(uint32_t bytes) const {
+        if (slotCount < 2 ||
+            slotCount > kNVHEVCMaxSlots ||
+            slot >= slotCount ||
+            (refMask >> slotCount) ||
+            (refMask & (1U << slot)) ||
+            (longTermMask & ~refMask) ||
+            numRefFrames >= slotCount ||
+            !nvVideoSliceBounds(offsets, sliceCount, bytes) ||
+            swHdrSkip > offsets[sliceCount] * 8U ||
+            stRpsBits > swHdrSkip ||
+            ((cropLeft | cropRight | cropTop | cropBottom) & 1U) ||
+            cropLeft + cropRight >= width ||
+            cropTop + cropBottom >= height)
+            return false;
+        for (unsigned i = 0; i < kNVHEVCMaxSlots; ++i)
+            if ((initL0[i] != 0xff && initL0[i] >= slotCount) || (initL1[i] != 0xff && initL1[i] >= slotCount))
+                return false;
+        if (log2MaxCb < 4 ||
+            log2MaxCb > 6 ||
+            !numTileCols ||
+            numTileCols > kNVHEVCMaxCols ||
+            !numTileRows ||
+            numTileRows > kNVHEVCMaxRows)
+            return false;
+        uint32_t cols = 0, rows = 0;
+        for (unsigned i = 0; i < numTileCols; ++i) {
+            if (!colWidth[i])
+                return false;
+            cols += colWidth[i];
+        }
+        for (unsigned i = 0; i < numTileRows; ++i) {
+            if (!rowHeight[i])
+                return false;
+            rows += rowHeight[i];
+        }
+        const uint32_t ctb = 1U << log2MaxCb;
+        return cols == (width + ctb - 1) / ctb && rows == (height + ctb - 1) / ctb;
+    }
+
+    uint32_t visibleWidth() const { return uint32_t(width) - cropLeft - cropRight; }
+    uint32_t visibleHeight() const { return uint32_t(height) - cropTop - cropBottom; }
+    bool matchesSurface(size_t w, size_t h) const {
+        return !((w | h) & 1U) && w >= visibleWidth() && w <= width && h >= visibleHeight() && h <= height;
+    }
 };
-static_assert(sizeof(NVHEVCPicture) % 4 == 0 && offsetof(NVHEVCPicture, offsets) % 4 == 0);
+static_assert(sizeof(NVHEVCPicture) == 3696 && offsetof(NVHEVCPicture, offsets) == 1292);
 
 static inline bool nvHEVCIdr(unsigned nalType) { return nalType == 19 || nalType == 20; }
 static inline bool nvHEVCIrap(unsigned nalType) { return nalType >= 16 && nalType <= 21; }
-static inline bool nvHEVCVcl(unsigned nalType) { return nalType <= 9 || (nalType >= 16 && nalType <= 21); }
-
-static inline unsigned nvHEVCCeilLog2(uint32_t x) {
-    unsigned k = 0;
-    while (k < 32 && (1ULL << k) < x)
-        ++k;
-    return k;
-}
-
 static inline uint64_t nvHEVCAlign(uint64_t n, uint64_t a) { return (n + a - 1) & ~(a - 1); }
-
-static inline unsigned nvHEVCPopcount(uint32_t v) {
-    unsigned n = 0;
-    for (; v; v &= v - 1)
-        ++n;
-    return n;
-}
-
-struct NVHEVCParseCtx {
-    uint8_t log2MaxPocLsb, numStRps, numLtSps, longTermPresent;
-    uint8_t outputFlagPresent, numExtraBits, dependentEnabled, separatePlanes;
-    uint32_t ltSpsUsedMask;
-    uint32_t picSizeInCtbs;
-    const NVHEVCSetInfo *sets;
-};
-
-struct NVHEVCStSyntax {
-    uint8_t inter, sign, numNeg, numPos;
-    uint32_t deltaIdxMinus1, absMinus1;
-    uint8_t used[17], useDelta[17];
-    uint16_t deltaS0[16], deltaS1[16];
-    uint8_t usedS0[16], usedS1[16];
-};
-
-struct NVHEVCLtSyntax {
-    uint32_t idx, pocLsb;
-    uint8_t fromSps, used, msbPresent, pad;
-    uint32_t msbDelta;
-};
-
-struct NVHEVCSliceInfo {
-    uint8_t nalType, temporalId, firstSlice, noOutputPrior, dependent;
-    uint8_t sliceType, stFromSps, curKnown;
-    uint32_t ppsId, address, pocLsb, stIdx;
-    uint32_t numLtSps, numLtPics;
-    uint32_t rpsBits, stRpsBits, numDeltaPocsRef;
-    int32_t numPicTotalCurr;
-    NVHEVCStSyntax st;
-    NVHEVCLtSyntax lt[32];
-};
-
-bool nvHEVCParseSliceHeader(const NVHEVCParseCtx &c, const uint8_t *nal, size_t length, NVHEVCSliceInfo &s);
-
-uint32_t nvHEVCSwHeaderSkip(const NVHEVCParseCtx &c, const NVHEVCSliceInfo &s);
 
 struct NVHEVCLayout {
     uint32_t alignedW, alignedH, bps, pitch;
@@ -167,15 +151,5 @@ struct NVHEVCLayout {
         return bytes <= kNVHEVCMaxSessionBytes;
     }
 };
-
-bool nvHEVCParseCtxFrom(const NVHEVCPicture &p, NVHEVCParseCtx &c);
-
-bool nvValidateHEVCPicture(const NVHEVCPicture &p);
-
-bool nvValidateHEVCScaling(const NVHEVCPicture &p);
-
-bool nvReadHEVCSlices(const NVHEVCPicture &p, const uint8_t *stream, uint32_t bytes, NVHEVCSliceInfo &s);
-
-bool nvValidateHEVC(const NVHEVCPicture &p, const uint8_t *stream, uint32_t bytes, NVHEVCSliceInfo &s);
 
 #endif

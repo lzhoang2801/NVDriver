@@ -11,17 +11,28 @@
 #include <NVGeForce/NVVideoH264.hpp>
 #include <stddef.h>
 
+struct NVH264Slice;
+
+struct NVH264Dpb {
+    NVH264Reference refs[16];
+    int32_t prevPoc2;
+    uint16_t frame;
+    uint8_t count, longLimit, recovery;
+
+    int64_t nextPoc2(const NVH264Picture &p) const;
+    bool fillGaps(const NVH264Picture &p);
+    void writeReferences(NVH264Picture &p) const;
+    bool commit(const NVH264Picture &p, const NVH264Slice &first);
+};
+
 class NVVAH264 {
     uint8_t sequenceID = 0, profile = 0;
     NVH264Picture defaults {};
     uint32_t ppsID = 0;
-    uint32_t sequenceFrame = 0;
     int32_t prevPoc = 0;
-    uint16_t prevFrame = 0;
+    NVH264Dpb dpb {};
     bool configured = false;
-    bool started = false;
-    uint8_t recovery = 0;
-    bool prevWasRef = false;
+    bool gapsAllowed = false;
 
 public:
     bool configureAVD(const uint32_t *sps, const uint32_t *pps);

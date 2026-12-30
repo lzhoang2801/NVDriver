@@ -12,7 +12,6 @@
 #include "nvva_device.hpp"
 #include "nvva_encode.hpp"
 #include "nvva_hevc.hpp"
-#include "nvva_vp9.hpp"
 
 #include <cstdlib>
 #include <memory>
@@ -218,8 +217,6 @@ class Driver {
     Scratch<NVVAHevcSlice> hevcSlices;
     uint32_t codec = 0;
     uint32_t decodeWidth = 0, decodeHeight = 0, decodeDepth = 0;
-    vp9::State vp9;
-    std::unique_ptr<NVVP9Picture> vp9Picture;
     uint32_t contextCount = 0;
     uint8_t *stream = nullptr;
     uint32_t bytes = 0;

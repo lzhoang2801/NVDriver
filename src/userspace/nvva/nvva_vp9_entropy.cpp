@@ -1,11 +1,11 @@
 //
-// NVVideoVP9Entropy.cpp
-// NVGeForce
+// nvva_vp9_entropy.cpp
+// NVVADriver
 //
 // Copyright © 2026 lzhoang2801. All rights reserved.
 //
 
-#include "NVGeForce/NVVideoVP9Decode.hpp"
+#include "nvva_vp9.hpp"
 
 static constexpr uint8_t kf_partition_probs[16][3] {{158, 97, 94},
                                                     {93, 24, 99},
@@ -377,7 +377,7 @@ void nvVP9PackProbs(nvdec_vp9EntropyProbs_t &e, const NVVP9Probs &p, const NVVP9
                         memcpy(coef[t][i][j][k][l], p.coef[t][i][j][k][l], 3);
 }
 
-uint8_t nvVP9MergeProb(unsigned pre, uint64_t ct0, uint64_t ct1, uint64_t sat, uint64_t maxFactor) {
+static uint8_t nvVP9MergeProb(unsigned pre, uint64_t ct0, uint64_t ct1, uint64_t sat, uint64_t maxFactor) {
     const uint64_t den = ct0 + ct1;
     uint64_t prob = 128;
     if (den) {
@@ -400,7 +400,7 @@ static uint64_t nvVP9MergeProbs(
     return l + r;
 }
 
-void nvVP9AdaptTree(const int8_t *tree, uint8_t *probs, const uint32_t *counts) {
+static void nvVP9AdaptTree(const int8_t *tree, uint8_t *probs, const uint32_t *counts) {
     nvVP9MergeProbs(tree, 0, probs, counts, 20, 128);
 }
 
@@ -493,9 +493,7 @@ static void nvVP9AdaptNonCoef(NVVP9Probs &p, const NVVP9Frame &f, const nvdec_vp
     }
 }
 
-bool nvVP9NeedsCounts(const NVVP9Frame &f) { return !f.errorResilient && !f.parallel && f.refreshContext; }
-
-void NVVP9Tracker::finish(const NVVP9Frame &frame, const nvdec_vp9EntropyCounts_t &counts) {
+void NVVP9Tracker::finish(const nvdec_vp9EntropyCounts_t &counts) {
     // Backward adaptation starts from the saved probabilities, before the compressed header.
     auto &fc = st.fc;
     auto &saved = st.ctx[frame.contextIdx];

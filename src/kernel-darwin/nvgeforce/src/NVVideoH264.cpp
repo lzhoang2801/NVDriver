@@ -60,11 +60,12 @@ void NVVideoUpload::pack(const NVH264Picture &p, const NVH264Layout &layout) {
         d.index = r.slot;
         d.col_idx = r.slot;
         d.state = 3;
-        d.top_field_marking = 1;
-        d.bottom_field_marking = 1;
+        d.is_long_term = r.longTerm;
+        d.not_existing = r.nonExisting;
+        d.top_field_marking = d.bottom_field_marking = r.longTerm ? 2 : 1;
         d.FieldOrderCnt[0] = static_cast<uint32_t>(r.top);
         d.FieldOrderCnt[1] = static_cast<uint32_t>(r.bottom);
-        d.FrameIdx = r.frameNum;
+        d.FrameIdx = r.frameIdx;
     }
     memcpy(slices, p.offsets, p.sliceCount * sizeof(uint32_t));
     slices[p.sliceCount] = range;

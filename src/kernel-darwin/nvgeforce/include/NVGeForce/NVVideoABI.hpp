@@ -35,11 +35,21 @@ struct NVVideoRequest {
     uint32_t chromaResource;
     uint32_t fenceIndex;
     uint32_t codec;
-    uint32_t reserved;
+    uint32_t decodeHeaderBytes;
 };
 
 static_assert(sizeof(NVVideoRequest) == 32 && offsetof(NVVideoRequest, codec) == 24);
 static constexpr uint16_t kNVVideoRequestDwords = 2 + sizeof(NVVideoRequest) / sizeof(uint32_t);
+
+template <size_t N>
+static inline bool nvVideoSliceBounds(const uint32_t (&offsets)[N], unsigned count, uint32_t bytes) {
+    if (!count || count >= N || offsets[0] || offsets[count] > bytes || bytes > kNVVideoMaxStream)
+        return false;
+    for (unsigned i = 0; i < count; ++i)
+        if (offsets[i] >= offsets[i + 1])
+            return false;
+    return true;
+}
 
 static constexpr uint32_t kNVEncodeNoRef = UINT32_MAX;
 enum NVEncodeRate : uint32_t { kNVEncodeCQP, kNVEncodeVBR, kNVEncodeCBR };

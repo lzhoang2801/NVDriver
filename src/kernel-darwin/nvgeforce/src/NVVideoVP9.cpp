@@ -8,8 +8,66 @@
 #include "NVGeForce/NVVideoVP9Decode.hpp"
 #include "NVGeForce/NVDecPush.hpp"
 
-void NVVideoVp9Upload::pack(
-    const NVVP9Frame &f, const NVVP9FrameState &st, const NVVP9Plan &plan, const NVVP9Layout &l, uint32_t streamLen) {
+static unsigned nvVP9TileOffset(unsigned n, unsigned mis, unsigned log2) {
+    const unsigned sbs = (mis + 7) >> 3;
+    const unsigned o = ((n * sbs) >> log2) << 3;
+    return o < mis ? o : mis;
+}
+
+void nvVP9TileSizes(const NVVP9FrameParams &f, uint16_t *out) {
+    const unsigned miCols = (f.width + 7) >> 3, miRows = (f.height + 7) >> 3;
+    unsigned k = 0;
+    for (unsigned r = 0; r < (1U << f.tileRowsLog2); ++r) {
+        for (unsigned c = 0; c < (1U << f.tileColsLog2); ++c, ++k) {
+            const unsigned c0 = nvVP9TileOffset(c, miCols, f.tileColsLog2);
+            const unsigned c1 = nvVP9TileOffset(c + 1, miCols, f.tileColsLog2);
+            const unsigned r0 = nvVP9TileOffset(r, miRows, f.tileRowsLog2);
+            const unsigned r1 = nvVP9TileOffset(r + 1, miRows, f.tileRowsLog2);
+            out[2 * k] = static_cast<uint16_t>((c1 - c0 + 7) >> 3);
+            out[2 * k + 1] = static_cast<uint16_t>((r1 - r0 + 7) >> 3);
+        }
+    }
+}
+
+size_t nvVP9GobOffset(unsigned kind, size_t x, size_t y, size_t pitch) {
+    const size_t tile = (y / 16) * pitch * 16 + (x / 64) * 1024 + ((y / 8) % 2) * 512;
+    const size_t cx = x % 64, cy = y % 8;
+    if (kind == 1)
+        return tile + (cx / 8) * 64 + cy * 8 + cx % 8;
+    if (kind == 2)
+        return tile + (cx / 32) * 256 + ((cy / 4) % 2) * 64 + ((cx / 16) % 2) * 128 + (cy % 4) * 16 + cx % 16;
+    return tile + (cx / 32) * 256 + ((cy / 4) % 2) * 128 + ((cx / 16) % 2) * 64 + (cy % 4) * 16 + cx % 16;
+}
+
+unsigned nvVP9GobKind(bool blackwell, unsigned elementBytes) {
+    if (!blackwell)
+        return 0;
+    return elementBytes == 1 ? 1U : elementBytes == 2 ? 2U : 0U;
+}
+
+void nvVP9ExtendPlane(
+    uint8_t *p, unsigned kind, size_t pitch, unsigned w, unsigned h, unsigned aw, unsigned ah, unsigned g) {
+    if (!w || !h)
+        return;
+    if (aw > w) {
+        for (unsigned y = 0; y < h; ++y) {
+            uint8_t group[4] {};
+            for (unsigned k = 0; k < g; ++k)
+                group[k] = p[nvVP9GobOffset(kind, static_cast<size_t>(w - 1) * g + k, y, pitch)];
+            for (size_t x = static_cast<size_t>(w) * g; x < static_cast<size_t>(aw) * g; ++x)
+                p[nvVP9GobOffset(kind, x, y, pitch)] = group[x % g];
+        }
+    }
+    const size_t run = kind == 1 ? 8 : 16;
+    for (unsigned y = h; y < ah; ++y)
+        for (size_t x = 0; x < static_cast<size_t>(aw) * g; x += run)
+            memcpy(p + nvVP9GobOffset(kind, x, y, pitch), p + nvVP9GobOffset(kind, x, h - 1, pitch), run);
+}
+
+void NVVideoVp9Upload::pack(const NVVP9Picture &picture, const NVVP9Layout &l, uint32_t streamLen) {
+    const auto &f = picture.frame;
+    const auto &plan = picture.plan;
+    const auto &st = picture.filter;
     memset(this, 0, sizeof(*this));
     auto &s = pic;
     s.gptimer_timeout_value = 81000000;
@@ -68,7 +126,7 @@ void NVVideoVp9Upload::pack(
     for (unsigned i = 0; i < 2; ++i)
         s.mbModeLfDelta[i] = st.lfModeDeltas[i];
     s.v1.Vp9FltAboveOffset = static_cast<unsigned>(l.fltAbove >> 8);
-    s.v1.bit_depth = f.bitDepth;
+    s.v1.bit_depth = picture.bitDepth;
 }
 
 uint32_t NVVideoVp9Upload::encode(

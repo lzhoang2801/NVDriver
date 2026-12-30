@@ -6,19 +6,22 @@
 //
 
 #include "nvva_hevc.hpp"
+#include "nvva_rbsp.hpp"
+#include <algorithm>
+
+static constexpr uint32_t kNVHEVCMaxSets = 64;
 
 #include <limits.h>
-#include <stdlib.h>
 #include <string.h>
 
 namespace sps_off {
-constexpr size_t chromaFormat = 0xe08, separatePlane = 0xe0c, width = 0xe10, height = 0xe14, depthLuma = 0xe2c,
-                 depthChroma = 0xe30, pocLsbMinus4 = 0xe34, maxDecBuffering = 0xe3c, log2MinCb = 0x113c,
-                 diffCb = 0x1140, log2MinTb = 0x1144, diffTb = 0x1148, thInter = 0x114c, thIntra = 0x1150,
-                 scalingEnabled = 0x1154, scaling = 0x1158, amp = 0x2a34, sao = 0x2a35, pcm = 0x2a36, pcmLuma = 0x2a38,
-                 pcmChroma = 0x2a3c, pcmMinCb = 0x2a40, pcmDiffCb = 0x2a44, pcmLoop = 0x2a48, numStRps = 0x2a4c,
-                 stRps = 0x2a50, longTerm = 0x8dd8, numLtSps = 0x8ddc, ltLsb = 0x8de0, ltUsed = 0x8e60, tmvp = 0x8e80,
-                 strongIntra = 0x8e81;
+constexpr size_t chromaFormat = 0xe08, separatePlane = 0xe0c, width = 0xe10, height = 0xe14, conformanceWindow = 0xe18,
+                 left = 0xe1c, right = 0xe20, top = 0xe24, bottom = 0xe28, depthLuma = 0xe2c, depthChroma = 0xe30,
+                 pocLsbMinus4 = 0xe34, maxDecBuffering = 0xe3c, log2MinCb = 0x113c, diffCb = 0x1140, log2MinTb = 0x1144,
+                 diffTb = 0x1148, thInter = 0x114c, thIntra = 0x1150, scalingEnabled = 0x1154, scaling = 0x1158,
+                 amp = 0x2a34, sao = 0x2a35, pcm = 0x2a36, pcmLuma = 0x2a38, pcmChroma = 0x2a3c, pcmMinCb = 0x2a40,
+                 pcmDiffCb = 0x2a44, pcmLoop = 0x2a48, numStRps = 0x2a4c, stRps = 0x2a50, longTerm = 0x8dd8,
+                 numLtSps = 0x8ddc, ltLsb = 0x8de0, ltUsed = 0x8e60, tmvp = 0x8e80, strongIntra = 0x8e81;
 constexpr size_t stRpsStride = 0x188;
 }
 
@@ -87,16 +90,161 @@ struct NVVAHevcShortTermRefs {
                 return false;
         return true;
     }
-
-    unsigned used() const {
-        unsigned n = 0;
-        for (unsigned i = 0; i < numNeg; ++i)
-            n += u0[i];
-        for (unsigned i = 0; i < numPos; ++i)
-            n += u1[i];
-        return n;
-    }
 };
+
+static inline bool nvHEVCVcl(unsigned nalType) { return nalType <= 9 || (nalType >= 16 && nalType <= 21); }
+
+static inline unsigned nvHEVCCeilLog2(uint32_t x) {
+    unsigned k = 0;
+    while (k < 32 && (1ULL << k) < x)
+        ++k;
+    return k;
+}
+
+struct NVHEVCStSyntax {
+    uint8_t inter, sign, numNeg, numPos;
+    uint32_t deltaIdxMinus1, absMinus1;
+    uint8_t used[17], useDelta[17];
+    uint16_t deltaS0[16], deltaS1[16];
+    uint8_t usedS0[16], usedS1[16];
+    bool operator==(const NVHEVCStSyntax &) const = default;
+};
+
+struct NVHEVCLtSyntax {
+    uint32_t idx, pocLsb;
+    uint8_t fromSps, used, msbPresent;
+    uint32_t msbDelta;
+    bool operator==(const NVHEVCLtSyntax &) const = default;
+};
+
+struct NVHEVCSliceInfo {
+    uint8_t nalType, temporalId, firstSlice, dependent;
+    uint8_t sliceType, stFromSps;
+    uint32_t ppsId, address, pocLsb, stIdx;
+    uint32_t numLtSps, numLtPics;
+    uint32_t rpsBits, stRpsBits, numDeltaPocsRef;
+    NVHEVCStSyntax st;
+    NVHEVCLtSyntax lt[32];
+};
+
+static bool parseSliceHeader(const NVHEVCPicture &p,
+                             const uint8_t *sps,
+                             uint32_t picSizeInCtbs,
+                             const uint8_t *nal,
+                             size_t length,
+                             NVHEVCSliceInfo &s) {
+    if (!nal || length < 4 || (nal[0] & 0x80U))
+        return false;
+    s.nalType = (nal[0] >> 1) & 63U;
+    const unsigned layer = ((nal[0] & 1U) << 5) | (nal[1] >> 3);
+    const unsigned tidPlus1 = nal[1] & 7U;
+    if (!nvHEVCVcl(s.nalType) || layer || !tidPlus1)
+        return false;
+    s.temporalId = static_cast<uint8_t>(tidPlus1 - 1);
+    NVRbspReader b(nal + 2, length - 2);
+    s.firstSlice = static_cast<uint8_t>(b.read(1));
+    if (nvHEVCIrap(s.nalType))
+        b.read(1);
+    s.ppsId = b.ue(63);
+    if (!s.firstSlice) {
+        if (p.dependentSlices)
+            s.dependent = static_cast<uint8_t>(b.read(1));
+        s.address = b.read(nvHEVCCeilLog2(picSizeInCtbs));
+        if (!b.ok() || s.address >= picSizeInCtbs)
+            return false;
+    }
+    if (!s.dependent) {
+        for (unsigned i = 0; i < p.numExtraBits; ++i)
+            b.read(1);
+        s.sliceType = static_cast<uint8_t>(b.ue(2));
+        if (p.outputFlagPresent)
+            b.read(1);
+        if (!nvHEVCIdr(s.nalType)) {
+            s.pocLsb = b.read(p.log2MaxPocLsb);
+            const uint64_t start = b.position();
+            s.stFromSps = static_cast<uint8_t>(b.read(1));
+            if (!s.stFromSps) {
+                const uint64_t stStart = b.position();
+                auto &st = s.st;
+                st.inter = p.numStRps ? static_cast<uint8_t>(b.read(1)) : 0;
+                if (st.inter) {
+                    st.deltaIdxMinus1 = b.ue(p.numStRps - 1U);
+                    const uint32_t ref = p.numStRps - (st.deltaIdxMinus1 + 1U);
+                    if (!b.ok() || ref >= p.numStRps)
+                        return false;
+                    s.numDeltaPocsRef =
+                        rd<uint32_t>(sps, sps_off::stRps + ref * sps_off::stRpsStride + rps_off::numDelta);
+                    if (s.numDeltaPocsRef > 16)
+                        return false;
+                    st.sign = static_cast<uint8_t>(b.read(1));
+                    st.absMinus1 = b.ue(0x7fff);
+                    for (unsigned j = 0; j <= s.numDeltaPocsRef; ++j) {
+                        st.used[j] = static_cast<uint8_t>(b.read(1));
+                        st.useDelta[j] = st.used[j] ? 1 : static_cast<uint8_t>(b.read(1));
+                    }
+                } else {
+                    st.numNeg = static_cast<uint8_t>(b.ue(16));
+                    st.numPos = static_cast<uint8_t>(b.ue(16));
+                    for (unsigned i = 0; b.ok() && i < st.numNeg; ++i) {
+                        st.deltaS0[i] = static_cast<uint16_t>(b.ue(0x7fff));
+                        st.usedS0[i] = static_cast<uint8_t>(b.read(1));
+                    }
+                    for (unsigned i = 0; b.ok() && i < st.numPos; ++i) {
+                        st.deltaS1[i] = static_cast<uint16_t>(b.ue(0x7fff));
+                        st.usedS1[i] = static_cast<uint8_t>(b.read(1));
+                    }
+                }
+                s.stRpsBits = static_cast<uint32_t>(b.position() - stStart);
+            } else {
+                if (p.numStRps > 1)
+                    s.stIdx = b.read(nvHEVCCeilLog2(p.numStRps));
+                if (!b.ok() || s.stIdx >= p.numStRps)
+                    return false;
+            }
+            if (p.longTermPresent) {
+                if (p.numLtSps)
+                    s.numLtSps = b.ue(p.numLtSps);
+                s.numLtPics = b.ue(32);
+                if (!b.ok() || s.numLtSps + s.numLtPics > 32)
+                    return false;
+                for (unsigned i = 0; b.ok() && i < s.numLtSps + s.numLtPics; ++i) {
+                    auto &lt = s.lt[i];
+                    if (i < s.numLtSps) {
+                        lt.fromSps = 1;
+                        if (p.numLtSps > 1)
+                            lt.idx = b.read(nvHEVCCeilLog2(p.numLtSps));
+                        if (lt.idx >= p.numLtSps)
+                            return false;
+                        lt.used = flag(sps, sps_off::ltUsed + lt.idx);
+                    } else {
+                        lt.pocLsb = b.read(p.log2MaxPocLsb);
+                        lt.used = static_cast<uint8_t>(b.read(1));
+                    }
+                    lt.msbPresent = static_cast<uint8_t>(b.read(1));
+                    if (lt.msbPresent)
+                        lt.msbDelta = b.ue(0x7fffffff);
+                }
+            }
+            s.rpsBits = static_cast<uint32_t>(b.position() - start);
+        }
+    }
+    return b.ok();
+}
+
+static uint32_t tileScanAddress(const NVHEVCPicture &p, uint32_t address) {
+    if (p.numTileCols == 1)
+        return address;
+    const uint32_t ctb = 1U << p.log2MaxCb;
+    const uint32_t width = (p.width + ctb - 1) / ctb;
+    const uint32_t x = address % width, y = address / width;
+    uint32_t left = 0, top = 0;
+    unsigned col = 0, row = 0;
+    while (x >= left + p.colWidth[col])
+        left += p.colWidth[col++];
+    while (y >= top + p.rowHeight[row])
+        top += p.rowHeight[row++];
+    return top * width + left * p.rowHeight[row] + (y - top) * p.colWidth[col] + x - left;
+}
 
 static bool deriveFromSyntax(const NVHEVCStSyntax &st, NVVAHevcShortTermRefs &out) {
     memset(&out, 0, sizeof(out));
@@ -319,6 +467,17 @@ bool NVVAHEVC::build(const NVVAHevcInput &in, NVHEVCPicture &p, uint8_t *stream,
     p.height = static_cast<uint16_t>(f.height);
     p.bitDepth = static_cast<uint8_t>(f.bitDepth);
     p.slotCount = sc;
+    if (flag(sps, sps_off::conformanceWindow)) {
+        const uint32_t left = rd<uint32_t>(sps, sps_off::left), right = rd<uint32_t>(sps, sps_off::right);
+        const uint32_t top = rd<uint32_t>(sps, sps_off::top), bottom = rd<uint32_t>(sps, sps_off::bottom);
+        // HEVC 4:2:0 conformance offsets are measured in chroma samples.
+        if (left >= f.width / 2 || right >= f.width / 2 || top >= f.height / 2 || bottom >= f.height / 2)
+            return false;
+        p.cropLeft = static_cast<uint16_t>(2 * left);
+        p.cropRight = static_cast<uint16_t>(2 * right);
+        p.cropTop = static_cast<uint16_t>(2 * top);
+        p.cropBottom = static_cast<uint16_t>(2 * bottom);
+    }
 
     const uint32_t log2MinCbRaw = rd<uint32_t>(sps, sps_off::log2MinCb), diffCb = rd<uint32_t>(sps, sps_off::diffCb),
                    log2MinTbRaw = rd<uint32_t>(sps, sps_off::log2MinTb), diffTb = rd<uint32_t>(sps, sps_off::diffTb),
@@ -356,21 +515,10 @@ bool NVVAHEVC::build(const NVVAHevcInput &in, NVHEVCPicture &p, uint8_t *stream,
     if (numSets > kNVHEVCMaxSets)
         return false;
     p.numStRps = static_cast<uint8_t>(numSets);
-    for (unsigned i = 0; i < numSets; ++i) {
-        NVVAHevcShortTermRefs set;
-        if (!set.read(sps + sps_off::stRps + i * sps_off::stRpsStride))
-            return false;
-        p.sets[i].numDelta = static_cast<uint8_t>(set.numDelta);
-        p.sets[i].usedCount = static_cast<uint8_t>(set.used());
-    }
     const uint32_t numLt = rd<uint32_t>(sps, sps_off::numLtSps);
     if (numLt > 32 || (numLt && !p.longTermPresent))
         return false;
     p.numLtSps = static_cast<uint8_t>(numLt);
-    for (unsigned i = 0; i < numLt; ++i)
-        if (sps[sps_off::ltUsed + i])
-            p.ltSpsUsedMask |= 1U << i;
-
     const uint32_t extra = rd<uint32_t>(pps, pps_off::extraBits), l0 = rd<uint32_t>(pps, pps_off::refL0),
                    l1 = rd<uint32_t>(pps, pps_off::refL1), cuDepth = rd<uint32_t>(pps, pps_off::cuQpDepth),
                    merge = rd<uint32_t>(pps, pps_off::parallelMerge);
@@ -424,6 +572,22 @@ bool NVVAHEVC::build(const NVVAHevcInput &in, NVHEVCPicture &p, uint8_t *stream,
     p.log2ParallelMerge = static_cast<uint8_t>(merge + 2);
     p.sliceHeaderExtension = flag(pps, pps_off::headerExt);
 
+    if (p.log2MaxCb < 4 ||
+        p.log2MaxCb > 6 ||
+        p.log2MinTb >= p.log2MinCb ||
+        p.log2MaxTb > 5 ||
+        p.log2MaxTb > p.log2MaxCb ||
+        p.maxThInter > p.log2MaxCb - p.log2MinTb ||
+        p.maxThIntra > p.log2MaxCb - p.log2MinTb ||
+        p.initQpMinus26 < -(26 + 6 * (p.bitDepth - 8)) ||
+        p.initQpMinus26 > 25 ||
+        p.diffCuQpDeltaDepth > p.log2MaxCb - p.log2MinCb ||
+        p.log2ParallelMerge > p.log2MaxCb ||
+        (p.pcm && (p.pcmBitsLuma > p.bitDepth ||
+                   p.pcmBitsChroma > p.bitDepth ||
+                   p.log2MaxPcm > 5 ||
+                   p.log2MaxPcm > p.log2MaxCb)))
+        return false;
     const uint32_t ctb = 1U << p.log2MaxCb;
     const uint32_t ctbW = (p.width + ctb - 1) / ctb, ctbH = (p.height + ctb - 1) / ctb;
     if (!tileSizes(pps, flag(pps, pps_off::tiles), ctbW, ctbH, p))
@@ -431,10 +595,9 @@ bool NVVAHEVC::build(const NVVAHevcInput &in, NVHEVCPicture &p, uint8_t *stream,
     if (!packScaling(sps, pps, p.scaling))
         return false;
 
-    NVHEVCParseCtx ctx;
-    if (!nvHEVCParseCtxFrom(p, ctx))
-        return false;
-
+    NVHEVCSliceInfo s0 {};
+    uint32_t lastAddress = 0;
+    bool needsRefs = false;
     size_t used = 0;
     for (unsigned i = 0; i < in.sliceCount; ++i) {
         const auto &s = in.slices[i];
@@ -455,6 +618,30 @@ bool NVVAHEVC::build(const NVVAHevcInput &in, NVHEVCPicture &p, uint8_t *stream,
             --n;
         if (used + 3 + n > capacity || used + 3 + n > kNVVideoMaxStream)
             return false;
+        NVHEVCSliceInfo slice {};
+        auto &header = i ? slice : s0;
+        if (!parseSliceHeader(p, sps, ctbW * ctbH, nal, n, header) ||
+            header.firstSlice != (i == 0) ||
+            header.ppsId != s0.ppsId ||
+            header.nalType != s0.nalType)
+            return false;
+        const uint32_t address = tileScanAddress(p, header.address);
+        if (i && address <= lastAddress)
+            return false;
+        lastAddress = address;
+        if (!header.dependent) {
+            needsRefs |= header.sliceType != 2;
+            // NVDEC has one reference set and one header skip for the whole picture.
+            if (i && (header.pocLsb != s0.pocLsb ||
+                      header.rpsBits != s0.rpsBits ||
+                      header.stFromSps != s0.stFromSps ||
+                      header.stIdx != s0.stIdx ||
+                      header.st != s0.st ||
+                      header.numLtPics != s0.numLtPics ||
+                      header.numLtSps != s0.numLtSps ||
+                      !std::equal(header.lt, header.lt + header.numLtPics + header.numLtSps, s0.lt)))
+                return false;
+        }
         p.offsets[i] = static_cast<uint32_t>(used);
         stream[used++] = 0;
         stream[used++] = 0;
@@ -466,11 +653,6 @@ bool NVVAHEVC::build(const NVVAHevcInput &in, NVHEVCPicture &p, uint8_t *stream,
     p.offsets[in.sliceCount] = static_cast<uint32_t>(used);
     length = used;
 
-    NVHEVCSliceInfo s0 {};
-    if (!nvHEVCParseSliceHeader(ctx, stream + p.offsets[0] + 3, p.offsets[1] - p.offsets[0] - 3, s0) ||
-        !s0.firstSlice ||
-        s0.dependent)
-        return false;
     const unsigned type = s0.nalType;
     const bool idr = nvHEVCIdr(type), irap = nvHEVCIrap(type);
     if (!started && !irap)
@@ -494,18 +676,24 @@ bool NVVAHEVC::build(const NVVAHevcInput &in, NVHEVCPicture &p, uint8_t *stream,
     const int32_t poc = static_cast<int32_t>(pocWide);
     p.poc = poc;
 
-    const uint16_t previous = noRasl ? 0 : kept;
+    const uint16_t previous = noRasl ? 0 : referenceSlots;
     uint16_t keep = 0, longTerm = 0;
     int before[16], after[16], ltCurr[16];
     unsigned nBefore = 0, nAfter = 0, nLt = 0;
-    bool missingCurr = false;
-    auto find = [&](int64_t target, bool lsbOnly) {
+    auto find = [&](int64_t target, bool lsbOnly, int &slot) {
+        slot = -1;
         for (unsigned i = 0; i < sc; ++i) {
-            if (((previous >> i) & 1U) &&
-                (lsbOnly ? (slotPoc[i] & (maxLsb - 1)) == target : static_cast<int64_t>(slotPoc[i]) == target))
-                return static_cast<int>(i);
+            if (!((previous >> i) & 1U))
+                continue;
+            const int32_t candidate = slotPoc[i];
+            if ((lsbOnly ? candidate & (maxLsb - 1) : candidate) != target)
+                continue;
+            // Two retained POCs with the same LSB require an explicit MSB cycle.
+            if (slot >= 0)
+                return false;
+            slot = static_cast<int>(i);
         }
-        return -1;
+        return true;
     };
 
     if (!idr) {
@@ -535,22 +723,24 @@ bool NVVAHEVC::build(const NVVAHevcInput &in, NVHEVCPicture &p, uint8_t *stream,
             if (lt.fromSps && lt.idx >= numLt)
                 return false;
             int64_t value = lt.fromSps ? rd<uint32_t>(sps, sps_off::ltLsb + 4 * lt.idx) : lt.pocLsb;
+            if (value >= maxLsb)
+                return false;
             const bool lsbOnly = !lt.msbPresent;
             if (!lsbOnly) {
                 value = value + poc - cycle * maxLsb - (poc & (maxLsb - 1));
                 if (value <= INT_MIN || value > INT_MAX)
                     return false;
             }
-            const int k = find(value, lsbOnly);
+            int k;
+            if (!find(value, lsbOnly, k))
+                return false;
             if (k < 0) {
-                if (lt.used) {
-                    if (nLt >= 16)
-                        return false;
-                    ltCurr[nLt++] = -1;
-                    missingCurr = true;
-                }
+                if (lt.used)
+                    return false;
                 continue;
             }
+            if ((keep >> k) & 1U)
+                return false;
             keep |= static_cast<uint16_t>(1U << k);
             longTerm |= static_cast<uint16_t>(1U << k);
             if (lt.used) {
@@ -563,16 +753,12 @@ bool NVVAHEVC::build(const NVVAHevcInput &in, NVHEVCPicture &p, uint8_t *stream,
             const bool negative = i < st.numNeg;
             const int32_t delta = negative ? st.d0[i] : st.d1[i - st.numNeg];
             const bool use = negative ? st.u0[i] : st.u1[i - st.numNeg];
-            const int k = find(static_cast<int64_t>(poc) + delta, false);
-            if (k < 0 || ((longTerm >> k) & 1U)) {
-                if (use) {
-                    unsigned &n = negative ? nBefore : nAfter;
-                    int *list = negative ? before : after;
-                    if (n >= 16)
-                        return false;
-                    list[n++] = -1;
-                    missingCurr = true;
-                }
+            int k;
+            if (!find(static_cast<int64_t>(poc) + delta, false, k))
+                return false;
+            if (k < 0 || (((longTerm | longTermSlots) >> k) & 1U)) {
+                if (use)
+                    return false;
                 continue;
             }
             keep |= static_cast<uint16_t>(1U << k);
@@ -583,31 +769,6 @@ bool NVVAHEVC::build(const NVVAHevcInput &in, NVHEVCPicture &p, uint8_t *stream,
                     return false;
                 list[n++] = k;
             }
-        }
-        if (missingCurr) {
-            int fallback = -1;
-            int64_t best = INT64_MAX;
-            for (unsigned i = 0; i < sc; ++i) {
-                if (!((previous >> i) & 1U))
-                    continue;
-                const int64_t distance = llabs(static_cast<int64_t>(slotPoc[i]) - poc);
-                if (distance < best) {
-                    best = distance;
-                    fallback = static_cast<int>(i);
-                }
-            }
-            if (fallback < 0)
-                return false;
-            keep |= static_cast<uint16_t>(1U << fallback);
-            for (unsigned i = 0; i < nBefore; ++i)
-                if (before[i] < 0)
-                    before[i] = fallback;
-            for (unsigned i = 0; i < nAfter; ++i)
-                if (after[i] < 0)
-                    after[i] = fallback;
-            for (unsigned i = 0; i < nLt; ++i)
-                if (ltCurr[i] < 0)
-                    ltCurr[i] = fallback;
         }
     }
 
@@ -623,7 +784,7 @@ bool NVVAHEVC::build(const NVVAHevcInput &in, NVHEVCPicture &p, uint8_t *stream,
 
     p.slot = static_cast<uint8_t>(slot);
     p.refMask = keep;
-    p.longTermMask = longTerm & keep;
+    p.longTermMask = longTerm;
     for (unsigned i = 0; i < sc; ++i)
         if ((keep >> i) & 1U)
             p.refPoc[i] = slotPoc[i];
@@ -639,13 +800,12 @@ bool NVVAHEVC::build(const NVVAHevcInput &in, NVHEVCPicture &p, uint8_t *stream,
                                                                       : ltCurr[k - nBefore - nAfter]);
         }
     }
-    p.swHdrSkip = static_cast<uint16_t>(nvHEVCSwHeaderSkip(ctx, s0));
-    p.rpsBits = static_cast<uint16_t>(s0.rpsBits);
+    if ((needsRefs && !total) || (irap && total))
+        return false;
+    p.swHdrSkip = static_cast<uint16_t>(p.outputFlagPresent + (idr ? 0U : p.log2MaxPocLsb + s0.rpsBits));
     p.stRpsBits = static_cast<uint16_t>(s0.stRpsBits);
     p.numDeltaPocsRps = static_cast<uint8_t>(s0.numDeltaPocsRef);
-
-    NVHEVCSliceInfo slice;
-    if (!nvValidateHEVC(p, stream, static_cast<uint32_t>(used), slice))
+    if (!p.validBounds(static_cast<uint32_t>(used)))
         return false;
 
     started = true;
@@ -653,7 +813,8 @@ bool NVVAHEVC::build(const NVVAHevcInput &in, NVHEVCPicture &p, uint8_t *stream,
     height = p.height;
     bitDepth = p.bitDepth;
     slotCount = sc;
-    kept = static_cast<uint16_t>(keep | (1U << slot));
+    referenceSlots = keep | (1U << slot);
+    longTermSlots = longTerm;
     slotPoc[slot] = poc;
     if (s0.temporalId == 0 && !(type >= 6 && type <= 9) && !(type < 16 && !(type & 1U))) {
         prevLsb = lsb;

@@ -134,7 +134,6 @@ int Driver::deleteContexts(Driver *d, const List<void *> *contexts) {
     d->device.reset();
     d->parser = NVVAH264 {};
     d->hevc = NVVAHEVC {};
-    d->vp9 = vp9::State {};
     d->encoding = false;
     d->codec = 0;
     d->decodeWidth = d->decodeHeight = d->decodeDepth = 0;
@@ -144,7 +143,6 @@ int Driver::deleteContexts(Driver *d, const List<void *> *contexts) {
     d->qpMap.reset();
     d->lastHevc.reset();
     d->hevcPicture.reset();
-    d->vp9Picture.reset();
     d->hevcStream.reset();
     d->hevcSlices.reset();
     d->releaseMbData();

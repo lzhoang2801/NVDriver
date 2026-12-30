@@ -13,25 +13,21 @@
 #include "NVGeForce/NVVideoVP9Decode.hpp"
 #include "NVGeForce/NVDisplayAndMemory.hpp"
 
-template <typename Layout>
+template <typename Layout, typename Picture>
 static bool describeOutput(NVVideoPlanes &planes,
                            const Layout &layout,
                            uint32_t slot,
-                           uint32_t depth,
+                           const Picture &picture,
                            uint32_t frameWidth,
                            uint32_t frameHeight) {
     const size_t width = planes.surface->getWidth(), height = planes.surface->getHeight();
-    if (!planes.matchesDepth(depth) ||
-        width < 16 ||
-        height < 16 ||
-        width > kNVHEVCMaxDimension ||
-        height > kNVHEVCMaxDimension)
+    if (!planes.matchesDepth(picture.bitDepth) || width < 16 || height < 16 || !picture.matchesSurface(width, height))
         return false;
     NVVideoPlaneGeometry g {};
     g.surfaceWidth = static_cast<uint32_t>(width);
     g.surfaceHeight = static_cast<uint32_t>(height);
-    g.copyWidth = width < frameWidth ? g.surfaceWidth : frameWidth;
-    g.copyHeight = height < frameHeight ? g.surfaceHeight : frameHeight;
+    g.copyWidth = frameWidth;
+    g.copyHeight = frameHeight;
     g.bps = layout.bps;
     g.tiledPitch = layout.pitch;
     g.tiledOffset[0] = slot * layout.stride;
@@ -42,7 +38,7 @@ static bool describeOutput(NVVideoPlanes &planes,
 }
 
 template <typename Picture, typename Layout, typename Upload> class NVCodecState : public NVVideoDecodeState {
-    virtual bool parse(uint8_t *stream, uint32_t bytes, uint32_t padded, bool first, uint32_t cls) = 0;
+    virtual bool validate(uint32_t bytes, bool first, uint32_t cls) = 0;
 
 protected:
     Picture picture {};
@@ -62,7 +58,7 @@ protected:
         if (!input.snapshot(request, &picture, sizeof(picture), stream))
             return false;
         memset(stream + bytes, 0, padded - bytes);
-        return parse(stream, bytes, padded, first, cls);
+        return validate(bytes, first, cls);
     }
 
     bool validReport(const NVVideoBuffer &upload) const override {
@@ -72,16 +68,12 @@ protected:
 };
 
 class NVH264DecodeState final : public NVCodecState<NVH264Picture, NVH264Layout, NVVideoUpload> {
-    NVH264Reference refs[17];
-    uint32_t referenceSlots = 0;
     uint16_t widthMB, heightMB;
     uint8_t maxRefs;
-    uint8_t recovery = 0;
 
-    bool parse(uint8_t *, uint32_t, uint32_t, bool, uint32_t) override;
+    bool validate(uint32_t, bool, uint32_t) override;
     NVGpfifoWireEntry pack(NVVideoBuffer &, const NVVideoBuffer &, uint32_t, uint32_t) override;
     uint8_t slot() const override { return picture.slot; }
-    void commit() override;
     bool describe(NVVideoPlanes &planes) const override;
     bool validReport(const NVVideoBuffer &upload) const override {
         const auto *buffer = static_cast<const volatile NVVideoUpload *>(upload.bytes());
@@ -92,36 +84,35 @@ class NVH264DecodeState final : public NVCodecState<NVH264Picture, NVH264Layout,
 };
 
 class NVHevcDecodeState final : public NVCodecState<NVHEVCPicture, NVHEVCLayout, NVVideoHevcUpload> {
-    NVHEVCSliceInfo slice;
-    int32_t slotPoc[kNVHEVCMaxSlots];
-    uint32_t referenceSlots = 0;
     uint16_t width, height;
     uint8_t depth, slots;
 
-    bool parse(uint8_t *, uint32_t, uint32_t, bool, uint32_t) override;
+    bool validate(uint32_t, bool, uint32_t) override;
     NVGpfifoWireEntry pack(NVVideoBuffer &, const NVVideoBuffer &, uint32_t, uint32_t) override;
     uint8_t slot() const override { return picture.slot; }
-    void commit() override;
     bool describe(NVVideoPlanes &planes) const override {
-        return describeOutput(planes, layout, picture.slot, depth, width, height);
+        if (!describeOutput(planes, layout, picture.slot, picture, picture.visibleWidth(), picture.visibleHeight()))
+            return false;
+        for (unsigned i = 0; i < 2; ++i) {
+            planes.blits[i].tiledOriginXBytes = picture.cropLeft * layout.bps;
+            planes.blits[i].tiledOriginYEl = picture.cropTop >> i;
+        }
+        return true;
     }
 };
 
 class NVVp9DecodeState final : public NVCodecState<NVVP9Picture, NVVP9Layout, NVVideoVp9Upload> {
-    NVVP9Tracker tracker, next;
-    NVVP9Frame frame;
-    NVVP9Plan plan;
     uint32_t streamBytes;
     uint16_t width, height;
     uint8_t depth;
 
-    bool parse(uint8_t *, uint32_t, uint32_t, bool, uint32_t) override;
+    bool validate(uint32_t, bool, uint32_t) override;
     NVGpfifoWireEntry pack(NVVideoBuffer &, const NVVideoBuffer &, uint32_t, uint32_t) override;
-    uint8_t slot() const override { return plan.slot; }
-    void commit() override { tracker = next; }
-    void finish(const NVVideoBuffer &dpb, bool blackwell) override;
+    uint8_t slot() const override { return picture.plan.slot; }
+    bool needsCounts() const override { return picture.plan.needsCounts; }
+    void finish(const NVVideoBuffer &dpb, bool blackwell, uint8_t *counts) override;
     bool describe(NVVideoPlanes &planes) const override {
-        return describeOutput(planes, layout, plan.slot, depth, frame.width, frame.height);
+        return describeOutput(planes, layout, picture.plan.slot, picture, picture.frame.width, picture.frame.height);
     }
 };
 
@@ -152,11 +143,13 @@ NVVideoDecodeState *NVVideoDecodeState::create(uint32_t codec) {
 }
 
 bool NVH264DecodeState::describe(NVVideoPlanes &planes) const {
-    if (planes.surface->getWidth() != picture.width || planes.surface->getHeight() != picture.height)
+    if (!picture.matchesSurface(planes.surface->getWidth(), planes.surface->getHeight()))
         return false;
     NVVideoPlaneGeometry g {};
-    g.surfaceWidth = g.copyWidth = picture.width;
-    g.surfaceHeight = g.copyHeight = picture.height;
+    g.surfaceWidth = static_cast<uint32_t>(planes.surface->getWidth());
+    g.surfaceHeight = static_cast<uint32_t>(planes.surface->getHeight());
+    g.copyWidth = picture.width;
+    g.copyHeight = picture.height;
     g.bps = 1;
     g.tiledPitch = layout.pitch;
     for (unsigned i = 0; i < 2; ++i) {
@@ -180,107 +173,61 @@ NVGpfifoWireEntry NVHevcDecodeState::pack(NVVideoBuffer &upload, const NVVideoBu
     return {upload.address() + offsetof(NVVideoHevcUpload, commands), words, 1};
 }
 
-bool NVH264DecodeState::parse(uint8_t *stream, uint32_t bytes, uint32_t, bool first, uint32_t) {
-    if (!nvValidateH264(picture, stream, bytes, recovery))
+bool NVH264DecodeState::validate(uint32_t bytes, bool first, uint32_t) {
+    if (!picture.validBounds(bytes))
         return false;
     if (first) {
-        if (picture.refCount || !layout.derive(picture))
-            return false;
         widthMB = picture.widthMB;
         heightMB = picture.heightMB;
         maxRefs = picture.maxRefs;
-    } else if (picture.widthMB != widthMB || picture.heightMB != heightMB || picture.maxRefs != maxRefs)
-        return false;
-    for (unsigned i = 0; i < picture.refCount; i++) {
-        const auto &r = picture.refs[i];
-        const auto &prev = refs[r.slot];
-        if (!(referenceSlots & (1U << r.slot)) ||
-            prev.frameNum != r.frameNum ||
-            prev.top != r.top ||
-            prev.bottom != r.bottom)
-            return false;
     }
-    return true;
+    return picture.widthMB == widthMB &&
+           picture.heightMB == heightMB &&
+           picture.maxRefs == maxRefs &&
+           layout.derive(picture);
 }
 
-void NVH264DecodeState::commit() {
-    // A non-IDR I-slice can omit live references. A non-reference write still replaces its slot.
-    const uint32_t slot = 1U << picture.slot;
-    recovery = nvH264NextRecovery(picture, recovery);
-    if (picture.idr || !picture.refCount)
-        referenceSlots = 0;
-    if (picture.reference) {
-        referenceSlots |= slot;
-        refs[picture.slot] = NVH264Reference {picture.top, picture.bottom, picture.frameNum, picture.slot, 0};
-    } else {
-        referenceSlots &= ~slot;
-    }
-}
-
-bool NVHevcDecodeState::parse(uint8_t *stream, uint32_t bytes, uint32_t, bool first, uint32_t cls) {
-    if (!nvValidateHEVC(picture, stream, bytes, slice))
+bool NVHevcDecodeState::validate(uint32_t bytes, bool first, uint32_t cls) {
+    if (!picture.validBounds(bytes))
         return false;
     if (first) {
-        if (!nvHEVCIrap(picture.nalType) || !layout.derive(picture, nvVideoNeedsIntraTop(cls)))
-            return false;
         width = picture.width;
         height = picture.height;
         depth = picture.bitDepth;
         slots = picture.slotCount;
-    } else if (picture.width != width ||
-               picture.height != height ||
-               picture.bitDepth != depth ||
-               picture.slotCount != slots)
-        return false;
-    for (unsigned i = 0; i < kNVHEVCMaxSlots; i++) {
-        if (((picture.refMask >> i) & 1U) && (!(referenceSlots & (1U << i)) || slotPoc[i] != picture.refPoc[i]))
-            return false;
+        return layout.derive(picture, nvVideoNeedsIntraTop(cls));
     }
-    return true;
+    return picture.width == width &&
+           picture.height == height &&
+           picture.bitDepth == depth &&
+           picture.slotCount == slots;
 }
 
-void NVHevcDecodeState::commit() {
-    // A RASL picture may reference slots from before the CRA.
-    if (nvHEVCIdr(picture.nalType))
-        referenceSlots = 0;
-    referenceSlots |= 1U << picture.slot;
-    slotPoc[picture.slot] = picture.poc;
-}
-
-bool NVVp9DecodeState::parse(uint8_t *stream, uint32_t bytes, uint32_t padded, bool first, uint32_t cls) {
-    if (!nvValidateVP9Picture(picture, bytes))
+bool NVVp9DecodeState::validate(uint32_t bytes, bool first, uint32_t cls) {
+    if (!picture.validBounds(bytes, nvVp9MinDimension(cls)))
         return false;
+    streamBytes = bytes;
     if (first) {
-        if (!layout.derive(picture.sessionWidth, picture.sessionHeight, picture.bitDepth, nvVideoNeedsIntraTop(cls)))
-            return false;
         width = picture.sessionWidth;
         height = picture.sessionHeight;
         depth = picture.bitDepth;
-        tracker.reset();
-    } else if (picture.sessionWidth != width || picture.sessionHeight != height || picture.bitDepth != depth) {
-        return false;
+        return layout.derive(width, height, depth, nvVideoNeedsIntraTop(cls));
     }
-    const NVVP9Admit session {width, height, depth, nvVp9MinDimension(cls)};
-    uint32_t tile = 0;
-    if (!next.admit(picture, stream, bytes, tracker, session, frame, plan, tile))
-        return false;
-    streamBytes = bytes - tile;
-    memmove(stream, stream + tile, streamBytes);
-    memset(stream + streamBytes, 0, padded - streamBytes);
-    return true;
+    return picture.sessionWidth == width && picture.sessionHeight == height && picture.bitDepth == depth;
 }
 
 NVGpfifoWireEntry NVVp9DecodeState::pack(NVVideoBuffer &upload, const NVVideoBuffer &dpb, uint32_t cls, uint32_t) {
     auto *buffer = static_cast<NVVideoVp9Upload *>(upload.bytes());
     auto *area = static_cast<uint8_t *>(dpb.bytes());
     const auto &l = layout;
-    nvVP9PackProbs(*reinterpret_cast<nvdec_vp9EntropyProbs_t *>(area + l.probsOffset), next.state().fc, frame);
+    const auto &plan = picture.plan;
+    memcpy(area + l.probsOffset, &picture.probs, sizeof(picture.probs));
     memset(area + l.countsOffset, 0, sizeof(nvdec_vp9EntropyCounts_t));
     memset(area + l.tilesOffset, 0, 4096);
-    nvVP9TileSizes(frame, reinterpret_cast<uint16_t *>(area + l.tilesOffset));
+    nvVP9TileSizes(picture.frame, reinterpret_cast<uint16_t *>(area + l.tilesOffset));
     if (plan.clearSeg)
         memset(area + l.segOffset[plan.segRead], 0, l.segBytes);
-    buffer->pack(frame, next.state(), plan, l, streamBytes);
+    buffer->pack(picture, l, streamBytes);
     const auto words = buffer->encode(plan,
                                       l,
                                       upload.address(),
@@ -290,10 +237,11 @@ NVGpfifoWireEntry NVVp9DecodeState::pack(NVVideoBuffer &upload, const NVVideoBuf
     return {upload.address() + offsetof(NVVideoVp9Upload, commands), words, 1};
 }
 
-void NVVp9DecodeState::finish(const NVVideoBuffer &dpb, bool blackwell) {
+void NVVp9DecodeState::finish(const NVVideoBuffer &dpb, bool blackwell, uint8_t *counts) {
     auto *area = static_cast<uint8_t *>(dpb.bytes());
     const auto &l = layout;
-    const auto &f = frame;
+    const auto &f = picture.frame;
+    const auto &plan = picture.plan;
     if (plan.extend) {
         uint8_t *base = area + plan.slot * l.stride;
         const unsigned aw = (f.width + 63U) & ~63U, ah = (f.height + 63U) & ~63U;
@@ -307,6 +255,6 @@ void NVVp9DecodeState::finish(const NVVideoBuffer &dpb, bool blackwell) {
                          ah / 2,
                          2 * l.bps);
     }
-    if (nvVP9NeedsCounts(f))
-        tracker.finish(f, *reinterpret_cast<const nvdec_vp9EntropyCounts_t *>(area + l.countsOffset));
+    if (counts)
+        memcpy(counts, area + l.countsOffset, sizeof(nvdec_vp9EntropyCounts_t));
 }

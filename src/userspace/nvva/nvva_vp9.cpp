@@ -1,19 +1,102 @@
 //
-// NVVideoVP9Parser.cpp
-// NVGeForce
+// nvva_vp9.cpp
+// NVVADriver
 //
 // Copyright © 2026 lzhoang2801. All rights reserved.
 //
 
-#include "NVGeForce/NVVideoVP9Decode.hpp"
+#include "nvva_vp9.hpp"
+
+class NVVP9Bits {
+    const uint8_t *data;
+    size_t size, pos = 0;
+    bool valid = true;
+
+public:
+    NVVP9Bits(const uint8_t *p, size_t n) : data(p), size(n) {}
+    bool ok() const { return valid; }
+    size_t position() const { return pos; }
+    size_t remaining() const { return size * 8 - pos; }
+
+    unsigned bit() {
+        if (!valid || !data || pos / 8 >= size) {
+            valid = false;
+            return 0;
+        }
+        const unsigned v = (data[pos >> 3] >> (7 - (pos & 7))) & 1U;
+        ++pos;
+        return v;
+    }
+
+    uint32_t read(unsigned n) {
+        if (n > 32) {
+            valid = false;
+            return 0;
+        }
+        uint32_t v = 0;
+        for (unsigned i = 0; i < n; ++i)
+            v = (v << 1) | bit();
+        return v;
+    }
+
+    int32_t sread(unsigned n) {
+        const int32_t v = static_cast<int32_t>(read(n));
+        return bit() ? -v : v;
+    }
+};
+
+class NVVP9Bool {
+    NVVP9Bits bits;
+    uint32_t value, range = 255;
+
+public:
+    NVVP9Bool(const uint8_t *p, size_t n) : bits(p, n), value(bits.read(8)) {}
+    bool ok() const { return bits.ok(); }
+
+    unsigned read(unsigned prob) {
+        if (!bits.ok())
+            return 0;
+        const uint32_t split = 1 + (((range - 1) * prob) >> 8);
+        unsigned bit;
+        if (value < split) {
+            range = split;
+            bit = 0;
+        } else {
+            range -= split;
+            value -= split;
+            bit = 1;
+        }
+        while (range < 128) {
+            const unsigned next = bits.bit();
+            if (!bits.ok())
+                return 0;
+            range <<= 1;
+            value = (value << 1) + next;
+        }
+        return bit;
+    }
+
+    uint32_t literal(unsigned n) {
+        uint32_t x = 0;
+        for (unsigned i = 0; i < n; ++i)
+            x = 2 * x + read(128);
+        return x;
+    }
+
+    bool validPadding() {
+        while (bits.remaining())
+            if (bits.bit())
+                return false;
+        return bits.ok();
+    }
+};
 
 static bool nvVP9SyncCode(NVVP9Bits &r) {
     const uint32_t a = r.read(8), b = r.read(8), c = r.read(8);
     return r.ok() && a == 0x49 && b == 0x83 && c == 0x42;
 }
 
-void NVVP9Tracker::reset() {
-    memset(&st, 0, sizeof(st));
+NVVP9Tracker::NVVP9Tracker() {
     st.fc.setDefaults();
     for (auto &c : st.ctx)
         c = st.fc;
@@ -37,18 +120,10 @@ void NVVP9Tracker::setupPastIndependence() {
 
 bool NVVP9Tracker::readColorConfig(NVVP9Bits &r, NVVP9Frame &f) {
     f.bitDepth = f.profile >= 2 ? (r.bit() ? 12 : 10) : 8;
-    f.colorSpace = static_cast<uint8_t>(r.read(3));
-    if (f.colorSpace == 7)
+    if (r.read(3) == 7)
         return false;
-    f.colorRange = static_cast<uint8_t>(r.bit());
-    if (f.profile == 1 || f.profile == 3)
-        return false;
-    f.subsamplingX = f.subsamplingY = 1;
+    r.bit();
     st.bitDepth = f.bitDepth;
-    st.colorSpace = f.colorSpace;
-    st.colorRange = f.colorRange;
-    st.subsamplingX = f.subsamplingX;
-    st.subsamplingY = f.subsamplingY;
     return r.ok();
 }
 
@@ -63,32 +138,21 @@ bool NVVP9Tracker::parseUncompressed(const uint8_t *buf, size_t n, NVVP9Frame &f
         return false;
     f.profile = static_cast<uint8_t>(r.bit());
     f.profile |= static_cast<uint8_t>(r.bit() << 1);
-    if (f.profile == 3 && r.bit())
+    // AppleGVA handles show-existing frames without submitting a decode.
+    if ((f.profile != 0 && f.profile != 2) || r.bit())
         return false;
-    f.showExisting = static_cast<uint8_t>(r.bit());
-    if (f.showExisting) {
-        f.showMapIdx = static_cast<uint8_t>(r.read(3));
-        f.uncompressedBytes = static_cast<uint32_t>((r.position() + 7) >> 3);
-        return r.ok();
-    }
     f.lastFrameType = st.lastFrameType;
     f.frameType = static_cast<uint8_t>(r.bit());
     f.showFrame = static_cast<uint8_t>(r.bit());
     f.errorResilient = static_cast<uint8_t>(r.bit());
     f.bitDepth = st.bitDepth;
-    f.colorSpace = st.colorSpace;
-    f.colorRange = st.colorRange;
-    f.subsamplingX = st.subsamplingX;
-    f.subsamplingY = st.subsamplingY;
     if (f.frameType == kNVVP9Key) {
         if (!nvVP9SyncCode(r) || !readColorConfig(r, f))
             return false;
         f.width = r.read(16) + 1;
         f.height = r.read(16) + 1;
-        if (r.bit()) {
-            f.renderWidth = r.read(16) + 1;
-            f.renderHeight = r.read(16) + 1;
-        }
+        if (r.bit())
+            r.read(32);
         f.refreshFlags = 0xff;
         f.frameIsIntra = 1;
     } else {
@@ -104,20 +168,14 @@ bool NVVP9Tracker::parseUncompressed(const uint8_t *buf, size_t n, NVVP9Frame &f
                 if (!readColorConfig(r, f))
                     return false;
             } else {
-                f.colorSpace = 2;
-                f.subsamplingX = f.subsamplingY = 1;
                 f.bitDepth = 8;
-                st.colorSpace = 2;
-                st.subsamplingX = st.subsamplingY = 1;
                 st.bitDepth = 8;
             }
             f.refreshFlags = static_cast<uint8_t>(r.read(8));
             f.width = r.read(16) + 1;
             f.height = r.read(16) + 1;
-            if (r.bit()) {
-                f.renderWidth = r.read(16) + 1;
-                f.renderHeight = r.read(16) + 1;
-            }
+            if (r.bit())
+                r.read(32);
         } else {
             f.refreshFlags = static_cast<uint8_t>(r.read(8));
             for (unsigned i = 0; i < 3; ++i) {
@@ -136,11 +194,8 @@ bool NVVP9Tracker::parseUncompressed(const uint8_t *buf, size_t n, NVVP9Frame &f
                 f.width = r.read(16) + 1;
                 f.height = r.read(16) + 1;
             }
-            f.sizeFromRef = found;
-            if (r.bit()) {
-                f.renderWidth = r.read(16) + 1;
-                f.renderHeight = r.read(16) + 1;
-            }
+            if (r.bit())
+                r.read(32);
             f.allowHp = static_cast<uint8_t>(r.bit());
             if (r.bit()) {
                 f.interpFilter = kNVVP9Switchable;
@@ -150,7 +205,7 @@ bool NVVP9Tracker::parseUncompressed(const uint8_t *buf, size_t n, NVVP9Frame &f
             }
         }
     }
-    if (!r.ok() || !f.width || !f.height || f.width > 65536 || f.height > 65536)
+    if (!r.ok() || !f.width || !f.height || f.width > kNVVP9MaxDimension || f.height > kNVVP9MaxDimension)
         return false;
     if (!f.errorResilient) {
         f.refreshContext = static_cast<uint8_t>(r.bit());
@@ -198,8 +253,7 @@ bool NVVP9Tracker::parseUncompressed(const uint8_t *buf, size_t n, NVVP9Frame &f
             for (unsigned i = 0; i < 3; ++i)
                 f.segPredProbs[i] = f.segTemporal ? nvVP9ReadProb(r) : 255;
         }
-        f.segUpdateData = static_cast<uint8_t>(r.bit());
-        if (f.segUpdateData) {
+        if (r.bit()) {
             static constexpr uint8_t bitsFor[4] {8, 6, 2, 0};
             static constexpr uint8_t signedFor[4] {1, 1, 0, 0};
             st.segAbsDelta = static_cast<uint8_t>(r.bit());
@@ -272,7 +326,7 @@ static int nvVP9TermSubexp(NVVP9Bool &d) {
     return (v << 1) - 1 + static_cast<int>(d.literal(1));
 }
 
-uint8_t nvVP9InvRemap(int delta, int prob) {
+static uint8_t nvVP9InvRemap(int delta, int prob) {
     const int v = kNVVP9InvMap[delta < 255 ? delta : 254];
     const int m = prob - 1;
     if ((m << 1) <= 255)
@@ -293,7 +347,7 @@ static void nvVP9MvUpdate(NVVP9Bool &d, uint8_t &p) {
 bool NVVP9Tracker::parseCompressed(const uint8_t *buf, size_t n, NVVP9Frame &f) {
     NVVP9Probs &p = st.fc;
     NVVP9Bool d(buf, n);
-    if (!d.init(n) || d.read(128))
+    if (!d.ok() || d.read(128))
         return false;
     if (f.lossless) {
         f.txMode = kNVVP9Only4x4;
@@ -399,68 +453,7 @@ bool NVVP9Tracker::parseCompressed(const uint8_t *buf, size_t n, NVVP9Frame &f) 
                 nvVP9MvUpdate(d, p.mvHp[i]);
             }
     }
-    bool nonZero = false;
-    f.padBits = d.padding(nonZero);
-    f.padNonZero = nonZero;
-    return d.ok();
-}
-
-static bool nvVP9SupportedFormat(const NVVP9Frame &f) {
-    return (f.profile == 0 || f.profile == 2) &&
-           f.subsamplingX &&
-           f.subsamplingY &&
-           ((f.profile == 0 && f.bitDepth == 8) || (f.profile == 2 && f.bitDepth == 10));
-}
-
-static bool nvVP9HeaderMatches(const NVVP9Picture &p, const NVVP9Frame &f) {
-    if (f.showExisting ||
-        p.width != f.width ||
-        p.height != f.height ||
-        p.profile != f.profile ||
-        p.bitDepth != f.bitDepth ||
-        p.frameType != f.frameType ||
-        p.showFrame != f.showFrame ||
-        p.errorResilient != f.errorResilient ||
-        p.intraOnly != f.intraOnly ||
-        p.refreshFlags != f.refreshFlags ||
-        p.uncompressedBytes != f.uncompressedBytes ||
-        p.compressedBytes != f.compressedBytes)
-        return false;
-    for (unsigned i = 0; i < 3; ++i)
-        if (p.refIdx[i] != f.refIdx[i])
-            return false;
-    return true;
-}
-
-bool NVVP9Tracker::parseFrame(const uint8_t *buf, size_t n, NVVP9Frame &f) {
-    if (!parseUncompressed(buf, n, f) || f.showExisting || !nvVP9SupportedFormat(f))
-        return false;
-    st.profile = f.profile;
-    // Intra-only frames select context zero even when the reset left its saved probabilities intact.
-    st.fc = st.ctx[f.contextIdx];
-    return parseCompressed(buf + f.uncompressedBytes, f.compressedBytes, f);
-}
-
-static unsigned nvVP9TileOffset(unsigned n, unsigned mis, unsigned log2) {
-    const unsigned sbs = (mis + 7) >> 3;
-    const unsigned o = ((n * sbs) >> log2) << 3;
-    return o < mis ? o : mis;
-}
-
-unsigned nvVP9TileSizes(const NVVP9Frame &f, uint16_t *out) {
-    const unsigned miCols = (f.width + 7) >> 3, miRows = (f.height + 7) >> 3;
-    unsigned k = 0;
-    for (unsigned r = 0; r < (1U << f.tileRowsLog2); ++r) {
-        for (unsigned c = 0; c < (1U << f.tileColsLog2); ++c, ++k) {
-            const unsigned c0 = nvVP9TileOffset(c, miCols, f.tileColsLog2);
-            const unsigned c1 = nvVP9TileOffset(c + 1, miCols, f.tileColsLog2);
-            const unsigned r0 = nvVP9TileOffset(r, miRows, f.tileRowsLog2);
-            const unsigned r1 = nvVP9TileOffset(r + 1, miRows, f.tileRowsLog2);
-            out[2 * k] = static_cast<uint16_t>((c1 - c0 + 7) >> 3);
-            out[2 * k + 1] = static_cast<uint16_t>((r1 - r0 + 7) >> 3);
-        }
-    }
-    return k;
+    return d.ok() && d.validPadding();
 }
 
 static bool nvVP9ValidateTiles(const NVVP9Frame &f, const uint8_t *data, uint64_t length) {
@@ -488,10 +481,8 @@ static bool nvVP9ValidateTiles(const NVVP9Frame &f, const uint8_t *data, uint64_
     return true;
 }
 
-bool NVVP9Tracker::planFrame(const NVVP9Frame &f, uint32_t sessionW, uint32_t sessionH, NVVP9Plan &plan) const {
+bool NVVP9Tracker::planFrame(const NVVP9Frame &f, NVVP9Plan &plan) const {
     memset(&plan, 0, sizeof(plan));
-    if (f.width > sessionW || f.height > sessionH)
-        return false;
     uint32_t used = 0;
     for (unsigned i = 0; i < kNVVP9Refs; ++i)
         if (st.refSlot[i] >= 0)
@@ -510,30 +501,30 @@ bool NVVP9Tracker::planFrame(const NVVP9Frame &f, uint32_t sessionW, uint32_t se
     for (unsigned i = 0; i < 3; ++i) {
         if (f.frameIsIntra) {
             plan.refSlot[i] = plan.slot;
-            plan.refWidth[i] = f.width;
-            plan.refHeight[i] = f.height;
+            plan.refWidth[i] = static_cast<uint16_t>(f.width);
+            plan.refHeight[i] = static_cast<uint16_t>(f.height);
             continue;
         }
         const int8_t s = st.refSlot[f.refIdx[i]];
         if (s < 0 || static_cast<unsigned>(s) >= kNVVP9Slots)
             return false;
-        const uint32_t rw = st.slotWidth[s], rh = st.slotHeight[s];
+        const uint16_t rw = st.refWidth[f.refIdx[i]], rh = st.refHeight[f.refIdx[i]];
         if (2 * f.width < rw || 2 * f.height < rh || f.width > 16 * rw || f.height > 16 * rh)
             return false;
         plan.refSlot[i] = static_cast<uint8_t>(s);
         plan.refWidth[i] = rw;
         plan.refHeight[i] = rh;
     }
-    const bool sizeChanged = !st.haveLast || f.width != st.lastWidth || f.height != st.lastHeight;
+    const bool sizeChanged = !st.started || f.width != st.lastWidth || f.height != st.lastHeight;
     plan.resolutionChange = sizeChanged;
     plan.clearSeg = sizeChanged || f.frameIsIntra || f.errorResilient;
     plan.segRead = st.segPrev;
     plan.segWrite = st.segPrev ^ 1U;
     plan.mvRead = st.mvPrev;
     plan.mvWrite = st.mvPrev ^ 1U;
-    plan.prevShow = st.haveLast && st.lastShow;
+    plan.prevShow = st.started && st.lastShow;
     plan.prevKey = f.lastFrameType == kNVVP9Key;
-    plan.adapt = !f.errorResilient && !f.parallel;
+    plan.needsCounts = needsCounts();
     plan.extend = f.refreshFlags != 0;
     return true;
 }
@@ -543,84 +534,49 @@ void NVVP9Tracker::commit(const NVVP9Frame &f, const NVVP9Plan &plan) {
         for (unsigned i = 0; i < kNVVP9Refs; ++i) {
             if ((f.refreshFlags >> i) & 1U) {
                 st.refSlot[i] = static_cast<int8_t>(plan.slot);
-                st.refWidth[i] = f.width;
-                st.refHeight[i] = f.height;
+                st.refWidth[i] = static_cast<uint16_t>(f.width);
+                st.refHeight[i] = static_cast<uint16_t>(f.height);
             }
         }
     }
-    st.slotWidth[plan.slot] = f.width;
-    st.slotHeight[plan.slot] = f.height;
     if (f.segEnabled && f.segUpdateMap)
         st.segPrev ^= 1U;
     st.mvPrev ^= 1U;
-    st.haveLast = 1;
+    st.started = 1;
     st.lastWidth = f.width;
     st.lastHeight = f.height;
     st.lastShow = f.showFrame;
     st.lastFrameType = f.frameType;
     st.lastSlot = plan.slot;
-    if (f.frameIsIntra)
-        st.started = 1;
     if (f.refreshContext && (f.errorResilient || f.parallel))
         st.ctx[f.contextIdx] = st.fc;
 }
 
-bool NVVP9Tracker::admit(const NVVP9Picture &pic,
-                         uint8_t *stream,
-                         uint32_t bytes,
-                         const NVVP9Tracker &cur,
-                         const NVVP9Admit &session,
-                         NVVP9Frame &f,
-                         NVVP9Plan &plan,
-                         uint32_t &tileOffset) {
-    if (pic.sessionWidth != session.sessionWidth ||
-        pic.sessionHeight != session.sessionHeight ||
-        pic.bitDepth != session.bitDepth)
+bool NVVP9Tracker::parse(
+    const uint8_t *buf, size_t n, const NVVP9Session &session, NVVP9Picture &picture, size_t &tileOffset) {
+    if (!buf ||
+        !n ||
+        n > kNVVideoMaxStream ||
+        session.width > kNVVP9MaxDimension ||
+        session.height > kNVVP9MaxDimension ||
+        !parseUncompressed(buf, n, frame) ||
+        frame.bitDepth != session.bitDepth ||
+        (frame.profile == 0 ? frame.bitDepth != 8 : frame.bitDepth != 10))
         return false;
-    st = cur.st;
-    if (!parseFrame(stream, bytes, f) || !nvVP9HeaderMatches(pic, f) || f.bitDepth != session.bitDepth)
+    st.fc = st.ctx[frame.contextIdx];
+    if (!parseCompressed(buf + frame.uncompressedBytes, frame.compressedBytes, frame))
         return false;
-    if (f.width < session.minDimension || f.height < session.minDimension)
+    tileOffset = frame.uncompressedBytes + frame.compressedBytes;
+    if (!nvVP9ValidateTiles(frame, buf + tileOffset, n - tileOffset) || !planFrame(frame, picture.plan))
         return false;
-    tileOffset = f.uncompressedBytes + f.compressedBytes;
-    if (!nvVP9ValidateTiles(f, stream + tileOffset, bytes - tileOffset) ||
-        !planFrame(f, session.sessionWidth, session.sessionHeight, plan))
+    picture.frame = frame;
+    picture.filter = st;
+    picture.sessionWidth = static_cast<uint16_t>(session.width);
+    picture.sessionHeight = static_cast<uint16_t>(session.height);
+    picture.bitDepth = frame.bitDepth;
+    if (!picture.validBounds(static_cast<uint32_t>(n - tileOffset), session.minimum))
         return false;
-    commit(f, plan);
+    nvVP9PackProbs(picture.probs, st.fc, frame);
+    commit(frame, picture.plan);
     return true;
-}
-
-size_t nvVP9GobOffset(unsigned kind, size_t x, size_t y, size_t pitch) {
-    const size_t tile = (y / 16) * pitch * 16 + (x / 64) * 1024 + ((y / 8) % 2) * 512;
-    const size_t cx = x % 64, cy = y % 8;
-    if (kind == 1)
-        return tile + (cx / 8) * 64 + cy * 8 + cx % 8;
-    if (kind == 2)
-        return tile + (cx / 32) * 256 + ((cy / 4) % 2) * 64 + ((cx / 16) % 2) * 128 + (cy % 4) * 16 + cx % 16;
-    return tile + (cx / 32) * 256 + ((cy / 4) % 2) * 128 + ((cx / 16) % 2) * 64 + (cy % 4) * 16 + cx % 16;
-}
-
-unsigned nvVP9GobKind(bool blackwell, unsigned elementBytes) {
-    if (!blackwell)
-        return 0;
-    return elementBytes == 1 ? 1U : elementBytes == 2 ? 2U : 0U;
-}
-
-void nvVP9ExtendPlane(
-    uint8_t *p, unsigned kind, size_t pitch, unsigned w, unsigned h, unsigned aw, unsigned ah, unsigned g) {
-    if (!w || !h)
-        return;
-    if (aw > w) {
-        for (unsigned y = 0; y < h; ++y) {
-            uint8_t group[4] {};
-            for (unsigned k = 0; k < g; ++k)
-                group[k] = p[nvVP9GobOffset(kind, static_cast<size_t>(w - 1) * g + k, y, pitch)];
-            for (size_t x = static_cast<size_t>(w) * g; x < static_cast<size_t>(aw) * g; ++x)
-                p[nvVP9GobOffset(kind, x, y, pitch)] = group[x % g];
-        }
-    }
-    const size_t run = kind == 1 ? 8 : 16;
-    for (unsigned y = h; y < ah; ++y)
-        for (size_t x = 0; x < static_cast<size_t>(aw) * g; x += run)
-            memcpy(p + nvVP9GobOffset(kind, x, y, pitch), p + nvVP9GobOffset(kind, x, h - 1, pitch), run);
 }

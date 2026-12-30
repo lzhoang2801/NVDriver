@@ -158,7 +158,7 @@ static inline uint32_t nvEncodeTimer(bool hevc, uint32_t pixels) {
 static inline bool nvEncodeEnvelope(const NVVideoRequest &r, uint32_t mask, uint64_t frame, bool retire) {
     if (!r.inputResource ||
         r.inputOffset ||
-        r.reserved ||
+        r.decodeHeaderBytes ||
         !nvVideoSingleCodec(r.codec) ||
         !(mask & r.codec) ||
         r.fenceIndex != frame % kNVVideoDepth)

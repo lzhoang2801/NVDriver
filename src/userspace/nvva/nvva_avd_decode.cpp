@@ -6,7 +6,6 @@
 //
 
 #include "nvva_avd.hpp"
-#include "nvva_vp9.hpp"
 
 namespace nvva::avd {
 
@@ -110,16 +109,12 @@ int Driver::submitHevc(const HevcPicture &pic, uint64_t &token) {
         if (!hevcPicture)
             return NoMemory;
     }
-    NVVAHevcFormat format {};
-    if (!NVVAHEVC::readFormat(pic.sps, format) ||
-        format.bitDepth != decodeDepth ||
-        format.width < decodeWidth ||
-        format.height < decodeHeight)
-        return Invalid;
     auto next = hevc;
     size_t length = 0;
     const NVVAHevcInput input {pic.sps, pic.pps, hevcSlices.data(), pic.sliceCount};
-    if (!next.build(input, *hevcPicture, hevcStream.data(), hevcStream.size(), length))
+    if (!next.build(input, *hevcPicture, hevcStream.data(), hevcStream.size(), length) ||
+        hevcPicture->bitDepth != decodeDepth ||
+        !hevcPicture->matchesSurface(decodeWidth, decodeHeight))
         return Invalid;
     CFRetain(pic.surface);
     if (!device->decodeHevc(*hevcPicture, hevcStream.data(), length, pic.surface, entry->ticket)) {
@@ -139,22 +134,19 @@ int Driver::submitVp9(const Vp9Picture &pic, uint64_t &token) {
     auto *entry = availableCompletion();
     if (!entry)
         return Invalid;
-    if (!vp9Picture) {
-        vp9Picture.reset(new (std::nothrow) NVVP9Picture);
-        if (!vp9Picture)
-            return NoMemory;
-    }
-    auto next = vp9;
-    const uint8_t *frame = nullptr;
-    if (vp9::build(next, pic, stream, bytes, decodeWidth, decodeHeight, decodeDepth, *vp9Picture, frame) !=
-        vp9::Build::Ok)
+    const auto offset = reinterpret_cast<uintptr_t>(pic.frame) - reinterpret_cast<uintptr_t>(stream);
+    if (!pic.frame ||
+        !pic.frameSize ||
+        offset > bytes ||
+        pic.frameSize > bytes - offset ||
+        pic.frameSize > kNVVideoMaxStream)
         return Invalid;
+    const NVVP9Session session {decodeWidth, decodeHeight, decodeDepth, vp9Minimum};
     CFRetain(pic.surface);
-    if (!device->decodeVp9(*vp9Picture, frame, vp9Picture->frameBytes, pic.surface, entry->ticket)) {
+    if (!device->decodeVp9(session, pic.frame, pic.frameSize, pic.surface, entry->ticket)) {
         CFRelease(pic.surface);
         return Failed;
     }
-    vp9 = next;
     entry->surface = pic.surface;
     token = entry->token = ++serial;
     return Success;

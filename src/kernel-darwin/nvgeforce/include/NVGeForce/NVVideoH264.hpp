@@ -13,9 +13,9 @@
 struct NVH264Reference {
     int32_t top;
     int32_t bottom;
-    uint16_t frameNum;
+    uint16_t frameIdx; // FrameNum for short-term pictures, LongTermFrameIdx otherwise.
     uint8_t slot;
-    uint8_t entry;
+    uint8_t entry : 4, longTerm : 1, nonExisting : 1, reserved : 2;
 };
 
 // Input consists of this header followed by Annex B slices. The last offset is the unpadded length.
@@ -24,7 +24,7 @@ struct NVH264Picture {
     uint16_t width, height;
     uint16_t frameNum;
     uint8_t maxRefs, refCount;
-    uint8_t slot, idr, reference, sliceCount;
+    uint8_t slot, reference, sliceCount;
     uint8_t logFrame, logPoc, pocType, direct8x8;
     uint8_t entropy, bottomPoc, defaultL0, defaultL1;
     uint8_t deblocking, transform8x8, weightedPred, weightedBipred;
@@ -33,6 +33,28 @@ struct NVH264Picture {
     int32_t top, bottom;
     NVH264Reference refs[16];
     uint32_t offsets[256];
+
+    bool validBounds(uint32_t bytes) const {
+        if (!maxRefs ||
+            maxRefs > 16 ||
+            slot > maxRefs ||
+            refCount > maxRefs ||
+            !nvVideoSliceBounds(offsets, sliceCount, bytes))
+            return false;
+        uint32_t slots = 1U << slot, entries = 0;
+        for (unsigned i = 0; i < refCount; ++i) {
+            const auto &r = refs[i];
+            if (r.slot > maxRefs || (slots & (1U << r.slot)) || (entries & (1U << r.entry)))
+                return false;
+            slots |= 1U << r.slot;
+            entries |= 1U << r.entry;
+        }
+        return true;
+    }
+
+    bool matchesSurface(size_t w, size_t h) const {
+        return w >= width && w <= widthMB * 16U && h >= height && h <= heightMB * 16U;
+    }
 };
 static_assert(sizeof(NVH264Picture) == 1256);
 
@@ -71,43 +93,5 @@ struct NVH264Layout {
         return true;
     }
 };
-
-struct NVH264Slice {
-    uint32_t first;
-    uint32_t pps;
-    uint32_t kind;
-    uint32_t frame;
-    uint32_t id;
-    uint32_t poc;
-    int32_t delta;
-    uint32_t remove, missing;
-    bool adaptive;
-    bool idr;
-    bool reference;
-};
-
-static inline int nvH264RelativeFrame(const NVH264Picture &p, unsigned slot, unsigned frame) {
-    const int n = p.refs[slot].frameNum;
-    return n > static_cast<int>(frame) ? n - (1 << (p.logFrame + 4)) : n;
-}
-
-static inline uint8_t nvH264NextRecovery(const NVH264Picture &p, uint8_t recovery) {
-    if (p.idr || p.maxRefs == 1)
-        return 0;
-    if (!p.refCount && p.reference)
-        return 1;
-    if (!recovery || !p.reference)
-        return recovery;
-    return recovery + 1 < p.maxRefs ? recovery + 1 : 0;
-}
-
-bool nvH264SliceHeader(const uint8_t *data, size_t size, const NVH264Picture &p, NVH264Slice &s);
-
-bool nvValidateH264Picture(const NVH264Picture &p);
-
-bool nvReadH264Slices(
-    const NVH264Picture &p, const uint8_t *stream, uint32_t bytes, NVH264Slice &first, unsigned recovery = 0);
-
-bool nvValidateH264(const NVH264Picture &p, const uint8_t *stream, uint32_t bytes, unsigned recovery = 0);
 
 #endif
