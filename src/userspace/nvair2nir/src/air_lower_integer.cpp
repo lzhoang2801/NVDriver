@@ -21,7 +21,16 @@ bool AirToNirConverter::lower_integer_call(const AirInst &inst, const std::strin
     const bool swap = op == "llvm.bswap" || op == "air.bswap";
     const bool extract = op == "air.extract_bits", insert = op == "air.insert_bits";
     const bool half = op == "air.hadd", high = op == "air.mad_hi";
-    if (!swap && !extract && !insert && !half && !high && op != "air.min3" && op != "air.max3" && op != "air.median3")
+    const bool absDiff = op == "air.abs_diff";
+    if (!swap &&
+        !extract &&
+        !insert &&
+        !half &&
+        !high &&
+        !absDiff &&
+        op != "air.min3" &&
+        op != "air.max3" &&
+        op != "air.median3")
         return false;
     auto reject = [&] {
         fatal_status = NVAIR_ERR_UNSUPPORTED_IR;
@@ -45,7 +54,7 @@ bool AirToNirConverter::lower_integer_call(const AirInst &inst, const std::strin
     const bool sign = full.substr(dot) == ".s." + suffix;
     if (swap ? full.substr(dot) != "." + suffix : !sign && full.substr(dot) != ".u." + suffix)
         return reject();
-    const unsigned values = swap || extract ? 1 : insert || half ? 2 : 3;
+    const unsigned values = swap || extract ? 1 : insert || half || absDiff ? 2 : 3;
     const unsigned count = values + (extract || insert ? 2 : 0);
     if (inst.operands.size() != count + 1)
         return reject();
@@ -59,6 +68,8 @@ bool AirToNirConverter::lower_integer_call(const AirInst &inst, const std::strin
         if (i < values ? v->type_id != inst.type_id : type.kind != TypeKind::Integer || type.bit_width != 32)
             return reject();
         args[i] = get_val(id);
+        if (i < values && (args[i]->num_components != lanes || args[i]->bit_size != bits))
+            return reject();
     }
     auto *x = args[0], *y = args[1], *z = args[2];
     nir_def *result = nullptr;
@@ -91,6 +102,8 @@ bool AirToNirConverter::lower_integer_call(const AirInst &inst, const std::strin
                 nir_ior(&b, nir_iand(&b, x, nir_inot(&b, placed)), nir_iand(&b, nir_ishl(&b, y, offset), placed));
             result = nir_bcsel(&b, empty, x, merged);
         }
+    } else if (absDiff) {
+        result = sign ? nir_iabs_diff(&b, x, y) : nir_uabs_diff(&b, x, y);
     } else if (half) {
         auto *diff = nir_ixor(&b, x, y);
         result = nir_iadd(&b, nir_iand(&b, x, y), sign ? nir_ishr_imm(&b, diff, 1) : nir_ushr_imm(&b, diff, 1));

@@ -1596,43 +1596,6 @@ bool AirToNirConverter::lower_opencl_call(const AirInst &inst, const std::string
         }
         return true;
     };
-    if (name.find("air.abs_diff.") == 0) {
-        if (inst.operands.size() != 3u || inst.type_id >= mod.types.size()) {
-            return invalid();
-        }
-        const auto &type = mod.types[inst.type_id];
-        const bool vector = type.kind == TypeKind::Vector;
-        const uint32_t elem = vector ? type.elem_type : inst.type_id;
-        if (elem >= mod.types.size() || mod.types[elem].kind != TypeKind::Integer) {
-            return invalid();
-        }
-        const unsigned bits = mod.types[elem].bit_width;
-        const uint64_t lanes = vector ? type.num_elems : 1u;
-        if ((bits != 8 && bits != 16 && bits != 32 && bits != 64) ||
-            (vector && lanes != 2 && lanes != 3 && lanes != 4 && lanes != 8 && lanes != 16)) {
-            return invalid();
-        }
-        std::string suffix = "i" + std::to_string(bits);
-        if (vector) {
-            suffix = "v" + std::to_string(lanes) + suffix;
-        }
-        const bool is_signed = name == "air.abs_diff.s." + suffix;
-        if (!is_signed && name != "air.abs_diff.u." + suffix) {
-            return invalid();
-        }
-        const AirValue *lhs = get_value(mod, &fn, inst.operands[1]);
-        const AirValue *rhs = get_value(mod, &fn, inst.operands[2]);
-        if (!lhs || !rhs || lhs->type_id != inst.type_id || rhs->type_id != inst.type_id) {
-            return invalid();
-        }
-        nir_def *x = get_val(inst.operands[1]);
-        nir_def *y = get_val(inst.operands[2]);
-        if (x->num_components != lanes || y->num_components != lanes || x->bit_size != bits || y->bit_size != bits) {
-            return invalid();
-        }
-        bind_val(inst.result_val, is_signed ? nir_iabs_diff(&b, x, y) : nir_uabs_diff(&b, x, y));
-        return true;
-    }
     if (name == "air.wait_wg_events" ||
         name == "air.get_null_wg_event" ||
         name.starts_with("air.async_wg_copy.") ||
