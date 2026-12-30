@@ -9,29 +9,43 @@
 #include "NVGeForce/NVAccelerator.hpp"
 
 bool NVVideoSession::init(NVAccelerator *owner, uint32_t type, uint32_t codecID) {
+    InitStage stage;
+    return init(owner, type, codecID, stage) == kIOReturnSuccess;
+}
+
+IOReturn NVVideoSession::init(NVAccelerator *owner, uint32_t type, uint32_t codecID, InitStage &stage) {
     accel = owner;
     codec = codecID;
     auto *rm = accel->getRmAdapter();
+    stage = InitStage::Stamps;
     if (!accel->getStampRmMemory() ||
         !accel->getStampCpuPtr() ||
         accel->getStampMemSize() <
-            NVAccelerator::kNVStampResetGenOffset + NVAccelerator::kNVNumStamps * sizeof(uint32_t) ||
-        nvrm_kpi_vaspace_alloc(rm, 0, kNVVideoVaSize, &vas) != kIOReturnSuccess ||
-        nvrm_kpi_map_gpu_va(rm, vas, accel->getStampRmMemory(), 0, 0, accel->getStampMemSize(), 0, &stamps) !=
-            kIOReturnSuccess ||
-        !stamps)
-        return false;
+            NVAccelerator::kNVStampResetGenOffset + NVAccelerator::kNVNumStamps * sizeof(uint32_t))
+        return kIOReturnNotReady;
+    stage = InitStage::VaSpace;
+    auto rc = nvrm_kpi_vaspace_alloc(rm, 0, kNVVideoVaSize, &vas);
+    if (rc != kIOReturnSuccess)
+        return rc;
+    stage = InitStage::Stamps;
+    rc = nvrm_kpi_map_gpu_va(rm, vas, accel->getStampRmMemory(), 0, 0, accel->getStampMemSize(), 0, &stamps);
+    if (rc != kIOReturnSuccess)
+        return rc;
+    if (!stamps)
+        return kIOReturnVMError;
+    stage = InitStage::Engine;
     engine = NVChannel::withAccelerator(accel, type, 1024, vas, stamps);
     if (!engine)
-        return false;
+        return kIOReturnNoResources;
     engineGeneration = resetGeneration(engine);
     // NVENC also depends on COPY for the initial DPB clear.
+    stage = InitStage::Copy;
     copy = NVChannel::withAccelerator(accel, NVRM_ENGINE_COPY, 1024, vas, stamps);
     if (!copy)
-        return false;
+        return kIOReturnNoResources;
     copyGeneration = resetGeneration(copy);
     vramGeneration = accel->_vramLossGeneration;
-    return true;
+    return kIOReturnSuccess;
 }
 
 uint32_t NVVideoSession::resetGeneration(const NVChannel *channel) const {

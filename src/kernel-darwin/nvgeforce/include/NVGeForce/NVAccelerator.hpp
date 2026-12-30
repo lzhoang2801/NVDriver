@@ -127,6 +127,7 @@ private:
     void redirectBar1Mappings(bool redirect);
     friend class NVVidMemory;
     friend struct NVVramRetirement;
+    IOService *_appleAVD = nullptr;
     NVVideoSession *_deferredVideo = nullptr;
     void deferVideoSession(NVVideoSession *session);
     bool drainVideoSessions();

@@ -35,6 +35,8 @@ protected:
     NVVideoBuffer dpb {};
 
     void close();
+    enum class InitStage { Stamps, VaSpace, Engine, Copy };
+    IOReturn init(NVAccelerator *owner, uint32_t type, uint32_t codecID, InitStage &stage);
     bool init(NVAccelerator *owner, uint32_t type, uint32_t codecID);
     uint32_t resetGeneration(const NVChannel *channel) const;
     bool stateLost() const;

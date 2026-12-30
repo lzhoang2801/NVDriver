@@ -16,6 +16,7 @@
 
 #include "../../../NVGpuCapabilities.h"
 #include "NVGeForce/NVAccelerator.hpp"
+#include "NVGeForce/NVAppleAVD.hpp"
 #include "NVGeForce/NVVideoCapabilities.hpp"
 #include "NVGeForce/NVVideoRegistry.hpp"
 #include "NVGeForce/NVCommandQueue.hpp"
@@ -421,12 +422,17 @@ bool NVAccelerator::start(IOService *provider) {
         _rmAdapter, &NVAccelerator::pmPreSuspendCallback, &NVAccelerator::pmPostResumeCallback, this);
     // Enable the accelerator before publishing so headless GPUs never block in acceleratorWaitEnabled().
     enableAccelerator();
+    _appleAVD = NVAVD::publish(this);
     // IOGraphicsAccelerator2::start() leaves service registration to the concrete subclass.
     registerService();
     return true;
 }
 
 void NVAccelerator::stop(IOService *provider) {
+    if (_appleAVD) {
+        _appleAVD->terminate();
+        OSSafeReleaseNULL(_appleAVD);
+    }
     if (_rmAdapter) {
         nvrm_kpi_unregister_pm_hooks(_rmAdapter, this);
     }
