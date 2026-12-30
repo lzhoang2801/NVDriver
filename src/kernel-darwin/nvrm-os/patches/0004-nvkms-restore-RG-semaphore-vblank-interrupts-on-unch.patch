@@ -1,0 +1,39 @@
+From ec3551518eeab02b3ded716627f94d2fde06555d Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Anh=20T=C3=A0i?= <263092882+xnpty@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 01:03:23 +0700
+Subject: [PATCH 4/5] nvkms: restore RG semaphore vblank interrupts on
+ unchanged heads
+
+Modesets disable RG semaphore interrupts on every apiHead. Re-enable them
+for active unchanged heads with a valid primary hardware head so registered
+vblank callbacks continue firing.
+
+Base OGKM commit: e6a2e01579fbbd1ca2ed43fef2ee2589e9bd8bd9
+---
+ src/nvidia-modeset/src/nvkms-modeset.c | 11 +++++++++--
+ 1 file changed, 9 insertions(+), 2 deletions(-)
+
+diff --git a/src/nvidia-modeset/src/nvkms-modeset.c b/src/nvidia-modeset/src/nvkms-modeset.c
+index 443426a..2ca3d3d 100644
+--- a/src/nvidia-modeset/src/nvkms-modeset.c
++++ b/src/nvidia-modeset/src/nvkms-modeset.c
+@@ -3285,10 +3285,17 @@ ApplyProposedModeSetStateOneApiHeadPreUpdate(
+     NvU32 head;
+ 
+     /*
+-     * If nothing changed about this head's configuration, then there
+-     * is nothing to do.
++     * The modeset disabled RG semaphore interrupts on every apiHead. Even
++     * unchanged heads must have them restored or their registered callbacks
++     * stop receiving hardware vblanks. Keep their mode and mapping intact;
++     * inactive heads have no primary hardware head and stay disabled.
+      */
+     if (!pProposedApiHead->changed) {
++        if (proposedPrimaryHead != NV_INVALID_HEAD) {
++            EnableVBlankRgSemaphoreInterruptOneApiHead(pDispEvo, apiHead,
++                                                       proposedPrimaryHead,
++                                                       updateState);
++        }
+         return;
+     }
+ 

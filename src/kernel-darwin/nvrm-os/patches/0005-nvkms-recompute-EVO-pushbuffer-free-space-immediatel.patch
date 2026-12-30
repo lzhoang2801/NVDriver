@@ -1,0 +1,31 @@
+From 96bc114a78f17f54fa9418afbd4e470ccc6b1601 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Anh=20T=C3=A0i?= <263092882+xnpty@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 01:03:24 +0700
+Subject: [PATCH 5/5] nvkms: recompute EVO pushbuffer free space immediately
+ after wrap
+
+After writing the wrap jump and kicking off in `nvEvoMakeRoom`, `continue`
+to recompute available space from offset 0 before yielding so an already
+drained channel does not sleep unnecessarily.
+
+Base OGKM commit: e6a2e01579fbbd1ca2ed43fef2ee2589e9bd8bd9
+---
+ src/nvidia-modeset/src/nvkms-dma.c | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/src/nvidia-modeset/src/nvkms-dma.c b/src/nvidia-modeset/src/nvkms-dma.c
+index 75e2046..8cfd442 100644
+--- a/src/nvidia-modeset/src/nvkms-dma.c
++++ b/src/nvidia-modeset/src/nvkms-dma.c
+@@ -123,6 +123,11 @@ void nvEvoMakeRoom(NVEvoChannelPtr pChannel, NvU32 count)
+                     push_buffer->buffer = push_buffer->base;
+                     nvDmaKickoffEvo(pChannel);
+                     putOffset = 0;
++                    /*
++                     * Recompute free space from the wrapped offset before yielding
++                     * so an already-drained channel does not sleep on wraparound.
++                     */
++                    continue;
+                 }
+                 else if (putOffset != push_buffer->put_offset) {
+                     nvDmaKickoffEvo(pChannel);
