@@ -3961,10 +3961,7 @@ bool nvmtl_emit_fence_acquire(const NVMTLDeviceInfo *dev,
     const int subc = (engine == NVMTL_FENCE_ENGINE_GRAPHICS)  ? SUBC_NV9097
                      : (engine == NVMTL_FENCE_ENGINE_COMPUTE) ? SUBC_NV90C0
                                                               : SUBC_NV90B5;
-    const bool has_hopper_gpfifo =
-        (dev->cls_gpfifo >= HOPPER_CHANNEL_GPFIFO_A) || (dev->cls_gpfifo == 0u && dev->cls_eng3d >= HOPPER_A);
-
-    if (has_hopper_gpfifo) {
+    if (dev->cls_gpfifo >= HOPPER_CHANNEL_GPFIFO_A) {
         __push_mthd(&p, subc, NVC86F_SEM_ADDR_LO);
         P_NVC86F_SEM_ADDR_LO(&p, (uint32_t)((sem_va & UINT32_MAX) >> 2));
         P_NVC86F_SEM_ADDR_HI(&p, (uint32_t)(sem_va >> 32));
@@ -4190,8 +4187,11 @@ bool nvmtl_emit_indirect_push_barrier(const NVMTLDeviceInfo *dev, NVMTLPushBuf *
         return false;
     }
 
+    const bool has_hopper_gpfifo = dev->cls_gpfifo >= HOPPER_CHANNEL_GPFIFO_A;
+    // Two invalidates, the engine wait and two MEM_OP packets. P_IMMD can take two dwords.
+    const size_t max_dw = 4u + (has_hopper_gpfifo ? 1u : 3u) + 2u * 5u;
     struct nv_push p;
-    if (!push_begin(pb, 36u, &p)) {
+    if (!push_begin(pb, max_dw, &p)) {
         return false;
     }
 
@@ -4204,11 +4204,6 @@ bool nvmtl_emit_indirect_push_barrier(const NVMTLDeviceInfo *dev, NVMTLPushBuf *
                .flush_data = FLUSH_DATA_TRUE,
            });
     P_IMMD(&p, NVB1C0, INVALIDATE_SKED_CACHES, 0u);
-
-    const bool has_hopper_gpfifo =
-        (dev->cls_gpfifo >= HOPPER_CHANNEL_GPFIFO_A) || (dev->cls_gpfifo == 0u && dev->cls_eng3d >= HOPPER_A);
-    const bool has_blackwell_gpfifo =
-        (dev->cls_gpfifo >= BLACKWELL_CHANNEL_GPFIFO_A) || (dev->cls_gpfifo == 0u && dev->cls_eng3d >= BLACKWELL_A);
 
     if (has_hopper_gpfifo) {
         P_IMMD_WORD(&p, NVC86F, WFI, SCOPE_ALL);
@@ -4223,13 +4218,13 @@ bool nvmtl_emit_indirect_push_barrier(const NVMTLDeviceInfo *dev, NVMTLPushBuf *
     P_NVC86F_MEM_OP_B(&p, 0u);
     P_NVC86F_MEM_OP_C(&p, {.membar_type = 0u});
     P_NVC86F_MEM_OP_D(&p, {.operation = NVC86F_MEM_OP_D_OPERATION_L2_FLUSH_DIRTY});
-    if (!has_blackwell_gpfifo) {
-        P_MTHD(&p, NVC86F, MEM_OP_A);
-        P_NVC86F_MEM_OP_A(&p, {});
-        P_NVC86F_MEM_OP_B(&p, 0u);
-        P_NVC86F_MEM_OP_C(&p, {.membar_type = 0u});
-        P_NVC86F_MEM_OP_D(&p, {.operation = OPERATION_MEMBAR});
-    }
+
+    // The host fetch must observe writes to generated pushbuffers in system memory.
+    P_MTHD(&p, NVC86F, MEM_OP_A);
+    P_NVC86F_MEM_OP_A(&p, {});
+    P_NVC86F_MEM_OP_B(&p, 0u);
+    P_NVC86F_MEM_OP_C(&p, {.membar_type = 0u});
+    P_NVC86F_MEM_OP_D(&p, {.operation = OPERATION_MEMBAR});
 
     push_end(pb, &p);
     return true;
