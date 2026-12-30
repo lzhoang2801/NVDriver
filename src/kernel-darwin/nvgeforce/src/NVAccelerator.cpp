@@ -317,12 +317,25 @@ bool NVAccelerator::start(IOService *provider) {
     _propertyLock = IOLockAlloc();
     _mappingLock = IOLockAlloc();
     _vramSlabLock = IOLockAlloc();
+    _vasPoolLock = IOLockAlloc();
+    _vasRefillCall = nullptr;
+    _vasPoolCount = 0;
+    _vasRefillScheduled = false;
+    _vasRefillRunning = false;
+    _vasPoolStopping = false;
+    _vasPoolWaiters = 0;
     _vramSlabs = static_cast<NVVramSlab *>(IOMallocZero(sizeof(NVVramSlab) * kMaxVramSlabs));
     auto rollback = [this] {
+        if (_vasRefillCall != nullptr) {
+            thread_call_cancel(_vasRefillCall);
+            thread_call_free(_vasRefillCall);
+            _vasRefillCall = nullptr;
+        }
         if (_vramSlabs) {
             IOFree(_vramSlabs, sizeof(NVVramSlab) * kMaxVramSlabs);
             _vramSlabs = nullptr;
         }
+        freeLock(_vasPoolLock);
         freeLock(_vramSlabLock);
         freeLock(_statusLock);
         freeLock(_pmLock);
@@ -345,6 +358,7 @@ bool NVAccelerator::start(IOService *provider) {
         _propertyLock == nullptr ||
         _mappingLock == nullptr ||
         _vramSlabLock == nullptr ||
+        _vasPoolLock == nullptr ||
         _vramSlabs == nullptr) {
         rollback();
         return false;
@@ -363,6 +377,7 @@ bool NVAccelerator::start(IOService *provider) {
     _pagingRetireHead = 0;
     _pagingRetireTail = 0;
     _rcWorkLoop = IOWorkLoop::workLoop();
+    _vasRefillCall = thread_call_allocate(&NVAccelerator::vasPoolRefillTrampoline, this);
     if (_rcWorkLoop != nullptr) {
         _rcEventSource = IOInterruptEventSource::interruptEventSource(this, &NVAccelerator::rcRecoveryAction);
         if (_rcEventSource != nullptr) {
@@ -425,6 +440,7 @@ bool NVAccelerator::start(IOService *provider) {
     enableAccelerator();
     // IOGraphicsAccelerator2::start() leaves service registration to the concrete subclass.
     registerService();
+    scheduleVasPoolRefill();
     return true;
 }
 
@@ -434,6 +450,7 @@ void NVAccelerator::stop(IOService *provider) {
     }
     disableAccelerator();
     __atomic_store_n(&_pmQuiesced, true, __ATOMIC_RELEASE);
+    drainWarmVasPool(true);
     if (!drainAllPagingOps()) {
         NVGFX_LOG("NVAccelerator: paging stop unconfirmed, retaining outstanding DMA storage");
     }
@@ -488,6 +505,7 @@ void NVAccelerator::endGpuUse() {
 }
 
 void NVAccelerator::releaseStoppedResources() {
+    drainWarmVasPool(true);
     if (!drainVideoSessions() || !drainAllPagingOps()) {
         NVGFX_LOG("NVAccelerator: cannot dismantle live DMA mappings");
         return;
@@ -534,6 +552,7 @@ void NVAccelerator::free() {
     freeLock(_stampAllocLock);
     freeLock(_pagingLock);
     freeLock(_vramSlabLock);
+    freeLock(_vasPoolLock);
     freeLock(_propertyLock);
     freeLock(_mappingLock);
     super::free();
@@ -3252,6 +3271,7 @@ void NVAccelerator::handlePreSuspend() {
     }
 
     setPtimerActive(false);
+    drainWarmVasPool(false);
     redirectBar1Mappings(true);
     forEachActiveChannel([](NVChannel *ch) { ch->quiesceForSleep(); });
     drainVideoSessions();
@@ -3287,6 +3307,193 @@ void NVAccelerator::handlePostResume(bool vramPreserved) {
         _eventMachine->signalWaitingStamps();
     }
     signalStampsUpdated();
+    if (_vasPoolLock != nullptr) {
+        IOLockLock(_vasPoolLock);
+        if (_vasRefillCall != nullptr) {
+            _vasPoolStopping = false;
+            scheduleVasPoolRefillLocked();
+        }
+        IOLockUnlock(_vasPoolLock);
+    }
+}
+
+bool NVAccelerator::allocAndMapUserVaspace(NVWarmVaspaceEntry *out) {
+    if (out == nullptr || _rmAdapter == nullptr || __atomic_load_n(&_pmQuiesced, __ATOMIC_ACQUIRE)) {
+        return false;
+    }
+    memset(out, 0, sizeof(*out));
+    NVRMVASpaceHandle *vas = nullptr;
+    if (nvrm_kpi_vaspace_alloc(_rmAdapter, 0, 0, &vas) != kIOReturnSuccess || vas == nullptr) {
+        return false;
+    }
+    uint64_t stampVa = 0;
+    uint64_t tsPoolVa = 0;
+    if (getStampRmMemory() != nullptr && _stampMemSize > 0) {
+        uint64_t mappedVa = 0;
+        if (nvrm_kpi_map_gpu_va(_rmAdapter, vas, getStampRmMemory(), 0, 0, _stampMemSize, 0, &mappedVa) !=
+            kIOReturnSuccess) {
+            nvrm_kpi_vaspace_free(_rmAdapter, vas);
+            return false;
+        }
+        stampVa = mappedVa;
+        if (_tsPoolRmMem != nullptr && getTsPoolSize() > 0) {
+            uint64_t tsMappedVa = 0;
+            if (nvrm_kpi_map_gpu_va(_rmAdapter, vas, _tsPoolRmMem, 0, 0, getTsPoolSize(), 0, &tsMappedVa) ==
+                kIOReturnSuccess) {
+                tsPoolVa = tsMappedVa;
+            }
+        }
+    }
+    out->vaspace = vas;
+    out->stampGpuVa = stampVa;
+    out->tsPoolGpuVa = tsPoolVa;
+    return true;
+}
+
+void NVAccelerator::freeWarmVaspaceEntry(const NVWarmVaspaceEntry &entry) {
+    if (entry.vaspace == nullptr || _rmAdapter == nullptr) {
+        return;
+    }
+    if (entry.tsPoolGpuVa != 0 && _tsPoolRmMem != nullptr) {
+        nvrm_kpi_unmap_gpu_va(_rmAdapter, entry.vaspace, _tsPoolRmMem, entry.tsPoolGpuVa);
+    }
+    if (entry.stampGpuVa != 0 && getStampRmMemory() != nullptr) {
+        nvrm_kpi_unmap_gpu_va(_rmAdapter, entry.vaspace, getStampRmMemory(), entry.stampGpuVa);
+    }
+    nvrm_kpi_vaspace_free(_rmAdapter, entry.vaspace);
+}
+
+void NVAccelerator::scheduleVasPoolRefillLocked() {
+    if (_vasPoolStopping || _vasRefillScheduled || _vasRefillRunning || _vasRefillCall == nullptr ||
+        _vasPoolCount >= kMaxWarmVasPool || __atomic_load_n(&_pmQuiesced, __ATOMIC_ACQUIRE)) {
+        return;
+    }
+    _vasRefillScheduled = true;
+    thread_call_enter(_vasRefillCall);
+}
+
+void NVAccelerator::scheduleVasPoolRefill() {
+    if (_vasPoolLock == nullptr) {
+        return;
+    }
+    IOLockLock(_vasPoolLock);
+    scheduleVasPoolRefillLocked();
+    IOLockUnlock(_vasPoolLock);
+}
+
+void NVAccelerator::vasPoolRefillTrampoline(thread_call_param_t p0, thread_call_param_t p1) {
+    (void)p1;
+    auto *self = static_cast<NVAccelerator *>(p0);
+    if (self != nullptr) {
+        self->runVasPoolRefill();
+    }
+}
+
+void NVAccelerator::runVasPoolRefill() {
+    if (_vasPoolLock == nullptr) {
+        return;
+    }
+    IOLockLock(_vasPoolLock);
+    _vasRefillScheduled = false;
+    _vasRefillRunning = true;
+    while (!_vasPoolStopping && _vasPoolCount < kMaxWarmVasPool && !__atomic_load_n(&_pmQuiesced, __ATOMIC_ACQUIRE)) {
+        IOLockUnlock(_vasPoolLock);
+        NVWarmVaspaceEntry entry {};
+        const bool ok = allocAndMapUserVaspace(&entry);
+        IOLockLock(_vasPoolLock);
+        if (!ok) {
+            break;
+        }
+        if (_vasPoolStopping || _vasPoolCount >= kMaxWarmVasPool || __atomic_load_n(&_pmQuiesced, __ATOMIC_ACQUIRE)) {
+            IOLockUnlock(_vasPoolLock);
+            freeWarmVaspaceEntry(entry);
+            IOLockLock(_vasPoolLock);
+            break;
+        }
+        _vasPool[_vasPoolCount++] = entry;
+    }
+    _vasRefillRunning = false;
+    if (_vasPoolStopping || _vasPoolWaiters > 0) {
+        IOLockWakeup(_vasPoolLock, &_vasRefillRunning, false);
+    }
+    IOLockUnlock(_vasPoolLock);
+}
+
+void NVAccelerator::drainWarmVasPool(bool permanentStop) {
+    if (_vasPoolLock == nullptr) {
+        return;
+    }
+    thread_call_t freeCall = nullptr;
+    NVWarmVaspaceEntry drained[kMaxWarmVasPool] {};
+    uint32_t drainedCount = 0U;
+    IOLockLock(_vasPoolLock);
+    _vasPoolStopping = true;
+    if (_vasRefillCall != nullptr && thread_call_cancel(_vasRefillCall)) {
+        _vasRefillScheduled = false;
+    }
+    ++_vasPoolWaiters;
+    while (_vasRefillRunning || _vasRefillScheduled) {
+        IOLockSleep(_vasPoolLock, &_vasRefillRunning, THREAD_UNINT);
+    }
+    --_vasPoolWaiters;
+    if (permanentStop && _vasRefillCall != nullptr) {
+        thread_call_cancel(_vasRefillCall);
+        freeCall = _vasRefillCall;
+        _vasRefillCall = nullptr;
+        _vasRefillScheduled = false;
+    }
+    drainedCount = _vasPoolCount;
+    for (uint32_t i = 0; i < drainedCount; ++i) {
+        drained[i] = _vasPool[i];
+    }
+    memset(_vasPool, 0, sizeof(_vasPool));
+    _vasPoolCount = 0;
+    IOLockUnlock(_vasPoolLock);
+
+    for (uint32_t i = 0; i < drainedCount; ++i) {
+        freeWarmVaspaceEntry(drained[i]);
+    }
+    if (freeCall != nullptr) {
+        for (uint32_t i = 0U; i < 100U && !thread_call_free(freeCall); ++i) {
+            IOSleep(1);
+        }
+    }
+}
+
+IOReturn NVAccelerator::acquireUserVaspace(NVRMVASpaceHandle **outVaspace,
+                                           uint64_t *outStampGpuVa,
+                                           uint64_t *outTsPoolGpuVa) {
+    if (outVaspace == nullptr || outStampGpuVa == nullptr || outTsPoolGpuVa == nullptr || _rmAdapter == nullptr) {
+        return kIOReturnBadArgument;
+    }
+    *outVaspace = nullptr;
+    *outStampGpuVa = 0;
+    *outTsPoolGpuVa = 0;
+
+    if (_vasPoolLock != nullptr) {
+        IOLockLock(_vasPoolLock);
+        if (_vasPoolCount > 0U && !_vasPoolStopping && !__atomic_load_n(&_pmQuiesced, __ATOMIC_ACQUIRE)) {
+            const NVWarmVaspaceEntry entry = _vasPool[--_vasPoolCount];
+            memset(&_vasPool[_vasPoolCount], 0, sizeof(entry));
+            scheduleVasPoolRefillLocked();
+            IOLockUnlock(_vasPoolLock);
+            *outVaspace = entry.vaspace;
+            *outStampGpuVa = entry.stampGpuVa;
+            *outTsPoolGpuVa = entry.tsPoolGpuVa;
+            return kIOReturnSuccess;
+        }
+        IOLockUnlock(_vasPoolLock);
+    }
+
+    NVWarmVaspaceEntry fresh {};
+    if (!allocAndMapUserVaspace(&fresh)) {
+        return kIOReturnNoResources;
+    }
+    *outVaspace = fresh.vaspace;
+    *outStampGpuVa = fresh.stampGpuVa;
+    *outTsPoolGpuVa = fresh.tsPoolGpuVa;
+    scheduleVasPoolRefill();
+    return kIOReturnSuccess;
 }
 
 void NVAccelerator::systemWillSleep() {

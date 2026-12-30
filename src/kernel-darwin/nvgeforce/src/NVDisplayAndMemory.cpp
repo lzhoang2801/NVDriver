@@ -1559,41 +1559,11 @@ NVTask *NVTask::withAccelerator(NVAccelerator *accel, bool isKernel) {
     t->_fallbackChLock = IOLockAlloc();
 
     if (!isKernel) {
-        const IOReturn vasRc = nvrm_kpi_vaspace_alloc(accel->getRmAdapter(), 0, 0, &t->_rmVaspace);
+        const IOReturn vasRc = accel->acquireUserVaspace(&t->_rmVaspace, &t->_stampGpuVa, &t->_tsPoolGpuVa);
         if (vasRc != kIOReturnSuccess || !t->_rmVaspace) {
-            NVGFX_LOG("NVTask: vaspace_alloc failed (0x%x)", vasRc);
+            NVGFX_LOG("NVTask: acquireUserVaspace failed (0x%x)", vasRc);
             t->release();
             return nullptr;
-        }
-        if (accel->getStampRmMemory() != nullptr && accel->getStampMemSize() > 0) {
-            uint64_t mappedVa = 0;
-            const IOReturn mapRc = nvrm_kpi_map_gpu_va(accel->getRmAdapter(),
-                                                       t->_rmVaspace,
-                                                       accel->getStampRmMemory(),
-                                                       0,
-                                                       0,
-                                                       accel->getStampMemSize(),
-                                                       0,
-                                                       &mappedVa);
-            if (mapRc == kIOReturnSuccess) {
-                t->_stampGpuVa = mappedVa;
-            } else {
-                NVGFX_LOG("NVTask: map stamp page into user VASpace failed (0x%x)", mapRc);
-            }
-            if (accel->getTsPoolRmMemory() != nullptr && accel->getTsPoolSize() > 0) {
-                uint64_t tsMappedVa = 0;
-                const IOReturn tsMapRc = nvrm_kpi_map_gpu_va(accel->getRmAdapter(),
-                                                             t->_rmVaspace,
-                                                             accel->getTsPoolRmMemory(),
-                                                             0,
-                                                             0,
-                                                             accel->getTsPoolSize(),
-                                                             0,
-                                                             &tsMappedVa);
-                if (tsMapRc == kIOReturnSuccess) {
-                    t->_tsPoolGpuVa = tsMappedVa;
-                }
-            }
         }
     }
     return t;

@@ -29,6 +29,7 @@
 extern "C" {
 #include <os-interface.h>
 #include <pfmReqHndlr.h>
+extern NV_STATUS nvrm_pmgr_configure_tgp(nv_state_t *nv, NvU8 enable);
 }
 
 static constexpr uint32_t kBar1MiBShift = 20U;
@@ -274,6 +275,37 @@ bool queryPowerSource(bool *outAcPlugged, bool *outBatteryPresent) {
     if (outBatteryPresent)
         *outBatteryPresent = (bits & BatteryPresent) != 0;
     return (bits & SourceValid) != 0;
+}
+
+void syncNotebookTgp(NVRMOpenAdapter *adapter, bool acPlugged, bool batteryPresent, bool force) {
+    if (adapter == nullptr ||
+        !adapter->tgpBootEnabled ||
+        !batteryPresent ||
+        !adapter->rmAdapterInit ||
+        __atomic_load_n(&adapter->suspended, __ATOMIC_ACQUIRE)) {
+        return;
+    }
+    const int8_t want = acPlugged ? 1 : 0;
+    if (!force && adapter->tgpAppliedState == want) {
+        return;
+    }
+    if (!force && want == 1 && adapter->tgpFailCount >= 5U) {
+        return;
+    }
+    const NV_STATUS st = nvrm_pmgr_configure_tgp(&adapter->nv, static_cast<NvU8>(want));
+    if (st == NV_OK) {
+        adapter->tgpAppliedState = want;
+        adapter->tgpFailCount = 0;
+        if (adapter->pciDevice != nullptr) {
+            adapter->pciDevice->setProperty("NVTgpModeActive", want ? kOSBooleanTrue : kOSBooleanFalse);
+        }
+        NVRM_LOG("Notebook TGP mode %s (nvrmtgp=1)", want ? "enabled" : "reset");
+    } else {
+        if (want == 1 && adapter->tgpFailCount < 5U) {
+            adapter->tgpFailCount++;
+        }
+        NVRM_LOG("Notebook TGP mode %s failed (status=0x%x)", want ? "enable" : "reset", st);
+    }
 }
 
 bool initialize() {
@@ -1403,11 +1435,16 @@ bool NVRMOpen::start(IOService *provider) {
     _displayStartLock = IOLockAlloc();
     _adapter->clientReleases.lock = IORecursiveLockAlloc();
     _adapter->rmTelemetryLock = IOLockAlloc();
+    _adapter->perfBoostLock = IOLockAlloc();
     _adapter->eventLock = IOSimpleLockAlloc();
     _adapter->nvkmsDeviceLock = IOSimpleLockAlloc();
     _adapter->workLoop = IOWorkLoop::workLoop();
     _adapter->workQueue = NVRMOpenRegistry::allocWorkQueue();
     _adapter->safeToMmap = true;
+    int tgpArg = 0;
+    _adapter->tgpBootEnabled = PE_parse_boot_argn("nvrmtgp", &tgpArg, sizeof(tgpArg)) && (tgpArg == 1);
+    _adapter->tgpAppliedState = -1;
+    _adapter->tgpFailCount = 0;
     if (_adapter->pmHookLock == nullptr ||
         _adapter->mmapLock == nullptr ||
         _adapter->bar1MapLock == nullptr ||
@@ -1418,6 +1455,7 @@ bool NVRMOpen::start(IOService *provider) {
         _displayStartLock == nullptr ||
         _adapter->clientReleases.lock == nullptr ||
         _adapter->rmTelemetryLock == nullptr ||
+        _adapter->perfBoostLock == nullptr ||
         _adapter->eventLock == nullptr ||
         _adapter->nvkmsDeviceLock == nullptr ||
         _adapter->workLoop == nullptr ||
@@ -1657,6 +1695,10 @@ void NVRMOpen::teardown() {
             IOLockFree(_adapter->rmTelemetryLock);
             _adapter->rmTelemetryLock = nullptr;
         }
+        if (_adapter->perfBoostLock != nullptr) {
+            IOLockFree(_adapter->perfBoostLock);
+            _adapter->perfBoostLock = nullptr;
+        }
         if (_displayStartLock) {
             IOLockFree(_displayStartLock);
             _displayStartLock = nullptr;
@@ -1819,6 +1861,11 @@ static void platformPowerWorker(thread_call_param_t context, thread_call_param_t
                 } else if (rc != NV_ERR_NOT_SUPPORTED) {
                     NVRM_LOG("GPU %u power source reconciliation failed (0x%x)", adapter->info.gpuIndex, rc);
                 }
+                if (!(bits & SourceAC)) {
+                    rmClearPerfBoostFloor(adapter);
+                    __atomic_store_n(&adapter->lastPerfBoostNs, 0ULL, __ATOMIC_RELEASE);
+                }
+                syncNotebookTgp(adapter, (bits & SourceAC) != 0, (bits & BatteryPresent) != 0, false);
 #ifdef DEBUG
                 probe = true;
 #endif
@@ -3087,6 +3134,13 @@ bool NVRMOpen::bringupGspRm() {
     if (!NVRMOpenRegistry::rmClientInit(_adapter)) {
         NVRM_LOG("RMAPI kernel client initialization failed");
         return false;
+    }
+    if (_adapter->tgpBootEnabled) {
+        bool acPlugged = true;
+        bool batteryPresent = false;
+        if (NVRMOpenRegistry::queryPowerSource(&acPlugged, &batteryPresent)) {
+            NVRMOpenRegistry::syncNotebookTgp(_adapter, acPlugged, batteryPresent, true);
+        }
     }
     return true;
 }

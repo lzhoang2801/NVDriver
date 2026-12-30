@@ -101,6 +101,7 @@
 				include/NVRMOpen/NVRMOpenKPI.h,
 				include/NVRMOpen/NVRMOpenService.hpp,
 				Info.plist,
+				src/nvrm_tgp_bridge.c,
 			);
 			target = CCF435D730C6459900B7FB76 /* NVRMOpen */;
 		};

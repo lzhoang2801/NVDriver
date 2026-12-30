@@ -10,6 +10,7 @@
 
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
+#include <kern/thread_call.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODMACommand.h>
 #include <IOKit/IOWorkLoop.h>
@@ -271,6 +272,29 @@ private:
     IOLock *_vramSlabLock = nullptr;
     NVVramSlab *_vramSlabs = nullptr;
 
+    static constexpr uint32_t kMaxWarmVasPool = 4U;
+    struct NVWarmVaspaceEntry {
+        NVRMVASpaceHandle *vaspace;
+        uint64_t stampGpuVa;
+        uint64_t tsPoolGpuVa;
+    };
+    IOLock *_vasPoolLock = nullptr;
+    NVWarmVaspaceEntry _vasPool[kMaxWarmVasPool] {};
+    uint32_t _vasPoolCount = 0;
+    thread_call_t _vasRefillCall = nullptr;
+    bool _vasRefillScheduled = false;
+    bool _vasRefillRunning = false;
+    bool _vasPoolStopping = false;
+    uint32_t _vasPoolWaiters = 0;
+
+    bool allocAndMapUserVaspace(NVWarmVaspaceEntry *out);
+    void freeWarmVaspaceEntry(const NVWarmVaspaceEntry &entry);
+    void scheduleVasPoolRefillLocked();
+    void scheduleVasPoolRefill();
+    void runVasPoolRefill();
+    void drainWarmVasPool(bool permanentStop);
+    static void vasPoolRefillTrampoline(thread_call_param_t p0, thread_call_param_t p1);
+
     void applyAcceleratorProperties();
     void updateDisplayProperties();
     bool publishResetGenerationLocked();
@@ -384,6 +408,7 @@ public:
     uint64_t getStampBaseGpuVa() const { return _stampGpuVa; }
     NVRMMemoryHandle *getTsPoolRmMemory() const { return _tsPoolRmMem; }
     uint32_t getTsPoolSize() const { return (_tsPoolMem != nullptr) ? kNVTsPoolSize : 0U; }
+    IOReturn acquireUserVaspace(NVRMVASpaceHandle **outVaspace, uint64_t *outStampGpuVa, uint64_t *outTsPoolGpuVa);
     uint64_t getTsPoolBaseGpuVa() const { return _tsPoolGpuVa; }
     uint8_t *getTsPoolCpuPtr() const;
     IOMemoryDescriptor *getStatusPageMem() const { return _statusPageMem; }

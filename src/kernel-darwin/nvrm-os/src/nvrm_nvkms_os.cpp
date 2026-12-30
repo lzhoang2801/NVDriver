@@ -301,17 +301,86 @@ void nvkms_call_rm(void *ops) {
     }
 }
 
+struct NvkmsAllocCacheSlot {
+    void *ptr;
+    size_t size;
+};
+
+static constexpr uint32_t kNvkmsAllocCacheSlots = 2U;
+static constexpr size_t kNvkmsAllocCacheMinBytes = 4096U;
+static constexpr size_t kNvkmsAllocCacheMaxBytes = 32768U;
+static IOSimpleLock *gNvkmsAllocCacheLock = nullptr;
+static NvkmsAllocCacheSlot gNvkmsAllocCache[kNvkmsAllocCacheSlots] {};
+static bool gNvkmsAllocCacheClosing = false;
+static uint32_t gNvkmsAllocCacheVictim = 0U;
+
 void *nvkms_alloc(size_t size, NvBool zero) {
     if (size == 0) {
         return nullptr;
+    }
+    IOSimpleLock *cacheLock = __atomic_load_n(&gNvkmsAllocCacheLock, __ATOMIC_ACQUIRE);
+    if (size >= kNvkmsAllocCacheMinBytes && size <= kNvkmsAllocCacheMaxBytes && cacheLock != nullptr) {
+        void *cached = nullptr;
+        const IOInterruptState s = IOSimpleLockLockDisableInterrupt(cacheLock);
+        if (!gNvkmsAllocCacheClosing) {
+            for (uint32_t i = 0; i < kNvkmsAllocCacheSlots; ++i) {
+                if (gNvkmsAllocCache[i].ptr != nullptr && gNvkmsAllocCache[i].size == size) {
+                    cached = gNvkmsAllocCache[i].ptr;
+                    gNvkmsAllocCache[i].ptr = nullptr;
+                    gNvkmsAllocCache[i].size = 0;
+                    break;
+                }
+            }
+        }
+        IOSimpleLockUnlockEnableInterrupt(cacheLock, s);
+        if (cached != nullptr) {
+            if (zero) {
+                memset(cached, 0, size);
+            }
+            return cached;
+        }
     }
     return zero ? IOMallocZero(static_cast<vm_size_t>(size)) : IOMalloc(static_cast<vm_size_t>(size));
 }
 
 void nvkms_free(void *ptr, size_t size) {
-    if (ptr != nullptr && size > 0) {
-        IOFree(ptr, static_cast<vm_size_t>(size));
+    if (ptr == nullptr || size == 0) {
+        return;
     }
+    IOSimpleLock *cacheLock = __atomic_load_n(&gNvkmsAllocCacheLock, __ATOMIC_ACQUIRE);
+    if (size >= kNvkmsAllocCacheMinBytes && size <= kNvkmsAllocCacheMaxBytes && cacheLock != nullptr) {
+        bool stored = false;
+        void *evictPtr = nullptr;
+        size_t evictSize = 0;
+        const IOInterruptState s = IOSimpleLockLockDisableInterrupt(cacheLock);
+        if (!gNvkmsAllocCacheClosing) {
+            for (uint32_t i = 0; i < kNvkmsAllocCacheSlots; ++i) {
+                if (gNvkmsAllocCache[i].ptr == nullptr) {
+                    gNvkmsAllocCache[i].ptr = ptr;
+                    gNvkmsAllocCache[i].size = size;
+                    stored = true;
+                    break;
+                }
+            }
+            if (!stored) {
+                const uint32_t v = gNvkmsAllocCacheVictim % kNvkmsAllocCacheSlots;
+                evictPtr = gNvkmsAllocCache[v].ptr;
+                evictSize = gNvkmsAllocCache[v].size;
+                gNvkmsAllocCache[v].ptr = ptr;
+                gNvkmsAllocCache[v].size = size;
+                gNvkmsAllocCacheVictim = (v + 1U) % kNvkmsAllocCacheSlots;
+                stored = true;
+            }
+        }
+        IOSimpleLockUnlockEnableInterrupt(cacheLock, s);
+        if (evictPtr != nullptr && evictSize > 0) {
+            IOFree(evictPtr, static_cast<vm_size_t>(evictSize));
+        }
+        if (stored) {
+            return;
+        }
+    }
+    IOFree(ptr, static_cast<vm_size_t>(size));
 }
 
 void *nvkms_memset(void *ptr, NvU8 c, size_t size) { return memset(ptr, static_cast<int>(c), size); }
@@ -605,6 +674,20 @@ void detachSuspendedNvkmsDevice(NVRMOpenAdapter *adapter, NvKmsKapiDevice *dev) 
 }
 
 bool startNvkmsDispatch() {
+    IOSimpleLock *cacheLock = __atomic_load_n(&gNvkmsAllocCacheLock, __ATOMIC_ACQUIRE);
+    if (cacheLock == nullptr) {
+        cacheLock = IOSimpleLockAlloc();
+        memset(gNvkmsAllocCache, 0, sizeof(gNvkmsAllocCache));
+        gNvkmsAllocCacheClosing = false;
+        gNvkmsAllocCacheVictim = 0U;
+        __atomic_store_n(&gNvkmsAllocCacheLock, cacheLock, __ATOMIC_RELEASE);
+    } else {
+        const IOInterruptState s = IOSimpleLockLockDisableInterrupt(cacheLock);
+        gNvkmsAllocCacheClosing = false;
+        gNvkmsAllocCacheVictim = 0U;
+        IOSimpleLockUnlockEnableInterrupt(cacheLock, s);
+    }
+
     gCopyinLock = IOSimpleLockAlloc();
     gDeferredLock = IOSimpleLockAlloc();
     gDeferredLoop = IOWorkLoop::workLoop();
@@ -653,6 +736,21 @@ void stopNvkmsDispatch() {
     if (gDeferredLock) {
         IOSimpleLockFree(gDeferredLock);
         gDeferredLock = nullptr;
+    }
+
+    if (IOSimpleLock *cacheLock = __atomic_load_n(&gNvkmsAllocCacheLock, __ATOMIC_ACQUIRE)) {
+        NvkmsAllocCacheSlot drained[kNvkmsAllocCacheSlots] {};
+        const IOInterruptState s = IOSimpleLockLockDisableInterrupt(cacheLock);
+        gNvkmsAllocCacheClosing = true;
+        memcpy(drained, gNvkmsAllocCache, sizeof(drained));
+        memset(gNvkmsAllocCache, 0, sizeof(gNvkmsAllocCache));
+        IOSimpleLockUnlockEnableInterrupt(cacheLock, s);
+        // Keep gNvkmsAllocCacheLock alive because nvkms_alloc/nvkms_free load it lock-free before locking.
+        for (uint32_t i = 0; i < kNvkmsAllocCacheSlots; ++i) {
+            if (drained[i].ptr != nullptr && drained[i].size > 0) {
+                IOFree(drained[i].ptr, static_cast<vm_size_t>(drained[i].size));
+            }
+        }
     }
 
     if (gCopyinLock != nullptr) {

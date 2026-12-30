@@ -970,6 +970,28 @@ struct NVRMOpenAdapter {
     uint32_t bar1Failures;
 #endif
     char vbiosVersion[32];
+
+    // RM P0 Perf Boost + Rated TDP floor state.
+    IOLock *perfBoostLock;
+    thread_call_t perfBoostCall;
+    thread_call_t perfBoostIdleCall;
+    volatile uint64_t lastPerfBoostNs;
+    volatile uint32_t perfBoostInFlight;
+    volatile uint32_t perfBoostEnterState;
+    volatile bool perfBoostCallPending;
+    volatile bool perfBoostIdlePending;
+    volatile bool perfBoostEnabled;
+    bool perfBoostAppsOnly;
+    volatile bool perfBoostUnsupported;
+    volatile bool ratedTdpFloorActive;
+    volatile bool ratedTdpUnsupported;
+    volatile bool ratedTdpWakeImmediate;
+    volatile uint32_t ratedTdpVpstate;
+
+    // Opt-in notebook TGP bridge state (nvrmtgp=1).
+    bool tgpBootEnabled;
+    int8_t tgpAppliedState;
+    uint8_t tgpFailCount;
 };
 
 namespace NVRMOpenRegistry {
@@ -1052,6 +1074,9 @@ void notifyAdapterEvents(NVRMOpenAdapter *adapter, uint32_t engineMask);
 bool queryPowerSource(bool *outAcPlugged, bool *outBatteryPresent);
 bool isNotebookChassis();
 NV_STATUS rmSyncPowerSource(NVRMOpenAdapter *adapter, bool ac);
+void rmClearPerfBoostFloor(NVRMOpenAdapter *adapter);
+void rmQuiescePerfBoost(NVRMOpenAdapter *adapter, bool freeCalls);
+void syncNotebookTgp(NVRMOpenAdapter *adapter, bool acPlugged, bool batteryPresent, bool force);
 #ifdef DEBUG
 void rmProbeNvpcf(NVRMOpenAdapter *adapter);
 #endif
