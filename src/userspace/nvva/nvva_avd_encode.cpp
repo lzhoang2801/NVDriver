@@ -39,8 +39,14 @@ int Driver::submitEncode(const Command &c, uint64_t &token) {
     auto &p = frame.pic;
     p.width = static_cast<uint32_t>(w);
     p.height = static_cast<uint32_t>(h);
-    if (codec == kNVVideoCodecHEVC)
+    if (codec == kNVVideoCodecHEVC) {
         p.level = 0;
+        // The payload has no verified cadence. Allow 60 fps when Level 5.0 would understate the luma rate.
+        constexpr uint64_t level5MaxLumaRate = 267386880;
+        const uint32_t codedW = (p.width + 31) & ~31U, codedH = (p.height + 31) & ~31U;
+        if (uint64_t(codedW) * codedH * 60 > level5MaxLumaRate && nvEncodeLevelForPicture(p) == 150)
+            p.level = 153;
+    }
     p.level = nvEncodeLevelForPicture(p);
     if (!p.level || (policy->tu10x() && !nvTu10xSupported(p)))
         return UnsupportedContext;

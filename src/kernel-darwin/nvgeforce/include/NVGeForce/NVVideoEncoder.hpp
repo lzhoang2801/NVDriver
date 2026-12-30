@@ -14,7 +14,26 @@
 #include <nvidia/video/nvenc_drv.h>
 #undef NV_NVENC_8_2
 
-static_assert(sizeof(nvenc_h264_drv_pic_setup_s) <= 1024 && sizeof(nvenc_h265_drv_pic_setup_s) == 1024);
+struct NVEncodeAvcCf {
+    uint8_t prefix[offsetof(nvenc_h264_drv_pic_setup_s, half_scaled_outputpic_cfg)];
+    uint32_t partitionControl;
+    nvenc_h264_surface_cfg_s halfScaledOutput;
+    uint32_t timer, extension;
+    uint8_t referenceKinds, inputKinds;
+    uint8_t reserved[0x300 - 0x20a];
+};
+
+static_assert(offsetof(NVEncodeAvcCf, partitionControl) == 0x1dc &&
+              offsetof(NVEncodeAvcCf, halfScaledOutput) == 0x1e0 &&
+              offsetof(NVEncodeAvcCf, timer) == 0x200 &&
+              offsetof(NVEncodeAvcCf, extension) == 0x204 &&
+              offsetof(NVEncodeAvcCf, referenceKinds) == 0x208 &&
+              offsetof(NVEncodeAvcCf, inputKinds) == 0x209);
+static_assert(sizeof(nvenc_h264_drv_pic_setup_s) == 0x200 &&
+              sizeof(NVEncodeAvcCf) == 0x300 &&
+              sizeof(nvenc_h265_drv_pic_setup_s) == 0x400);
+static_assert(offsetof(nvenc_h265_drv_pic_setup_s, sps_data) == 0x64 &&
+              offsetof(nvenc_h265_drv_pic_setup_s, reserved) == 0x310);
 static_assert(sizeof(nvenc_h264_me_control_s) <= 256 &&
               sizeof(nvenc_h264_md_control_s) <= 256 &&
               sizeof(nvenc_h265_md_control_s) <= 256 &&
@@ -50,7 +69,7 @@ private:
     static void setupAvcMotion(nvenc_h264_me_control_s *me, bool p);
     static void setupAvcModes(nvenc_h264_md_control_s *md, bool p, bool high);
     static void setupHevcMotion(nvenc_h264_me_control_s *me);
-    static void setupHevcModes(nvenc_h265_md_control_s *md);
+    static void setupHevcModes(nvenc_h265_md_control_s *md, const NVVideoEncodeClass &policy);
     static void setupHevcQuantization(nvenc_h265_quant_control_s *q);
     void avc(const NVEncodePicture &p,
              const NVEncodeLayout &l,

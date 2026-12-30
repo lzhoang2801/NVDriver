@@ -11,7 +11,6 @@ template <typename T>
 void NVEncodeSetup::common(T &s, const NVEncodePicture &p, const NVEncodeLayout &l, const NVVideoEncodeClass &policy) {
     const bool hevc = p.codec == kNVVideoCodecHEVC;
     s.magic = policy.magic;
-    s.gpTimer_timeout_val = l.timer;
     auto &in = s.input_cfg;
     auto &ref = s.refpic_cfg;
     auto &pc = s.pic_control;
@@ -57,7 +56,7 @@ void NVEncodeSetup::common(T &s, const NVEncodePicture &p, const NVEncodeLayout 
             pc.l0[0] = static_cast<char>(p.reference * 2);
             pc.temp_dist_l0[0] = 1;
         }
-        pc.me_control_offset = 0x400;
+        pc.me_control_offset = sizeof(nvenc_h265_drv_pic_setup_s);
         pc.slice_control_offset = 0x700;
         pc.md_control_offset = 0x500;
         pc.q_control_offset = 0x600;
@@ -74,6 +73,15 @@ void NVEncodeSetup::avc(const NVEncodePicture &p,
     auto &s = at<nvenc_h264_drv_pic_setup_s>(0);
     common(s, p, l, policy);
     const bool tu = policy.tu10x();
+    if (policy.blackwellCf()) {
+        auto &cf = at<NVEncodeAvcCf>(0);
+        cf.timer = l.timer;
+        cf.extension = policy.blackwellD1() ? 15 : 0;
+        cf.inputKinds = nvVideoPlaneKinds(1);
+        cf.referenceKinds = cf.inputKinds * 0x11;
+    } else {
+        s.gpTimer_timeout_val = l.timer;
+    }
     auto &sp = s.sps_data;
     sp.profile_idc = p.profile;
     sp.level_idc = p.level;
@@ -132,6 +140,7 @@ void NVEncodeSetup::hevc(const NVEncodePicture &p,
                          const NVVideoEncodeClass &policy,
                          uint32_t number) {
     auto &s = at<nvenc_h265_drv_pic_setup_s>(0);
+    s.gpTimer_timeout_val = l.timer;
     common(s, p, l, policy);
     const bool tu = policy.tu10x();
     if (!tu) {
@@ -155,12 +164,16 @@ void NVEncodeSetup::hevc(const NVEncodePicture &p,
     auto &pp = s.pps_data;
     pp.transform_skip_enabled_flag = p.depth == 8;
     pp.pps_loop_filter_across_slices_enabled_flag = pp.cu_qp_delta_enabled_flag = pp.cabac_init_present_flag = 1;
-    if (p.depth == 10) {
+    if (p.depth == 10)
         reinterpret_cast<uint8_t *>(&pp)[7] |= 8;
-        if (!tu) {
-            data[0x314] = 0x22;
-            data[0x315] = 2;
-        }
+    if (policy.blackwellCf()) {
+        data[0x184] |= 1U << 6;
+        s.reserved[0] = policy.blackwellD1() ? 15 : 0;
+    }
+    if (policy.blackwellCf() || (!tu && p.depth == 10)) {
+        const auto kinds = nvVideoPlaneKinds(p.depth == 10 ? 2 : 1);
+        data[0x314] = kinds * 0x11;
+        data[0x315] = kinds;
     }
     if (p.rate)
         s.rate_control.i_size_ratio_x = s.rate_control.i_size_ratio_y = 1;
@@ -220,6 +233,6 @@ void NVEncodeSetup::hevc(const NVEncodePicture &p,
         me.reserved5 = 4;
         me.reserved[0] = 0x0c;
     }
-    setupHevcModes(&at<nvenc_h265_md_control_s>(pc.md_control_offset));
+    setupHevcModes(&at<nvenc_h265_md_control_s>(pc.md_control_offset), policy);
     setupHevcQuantization(&at<nvenc_h265_quant_control_s>(pc.q_control_offset));
 }

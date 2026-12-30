@@ -184,7 +184,7 @@ void NVEncodeSetup::setupHevcMotion(nvenc_h264_me_control_s *me) {
     me->hint_type4 = 4;
 }
 
-void NVEncodeSetup::setupHevcModes(nvenc_h265_md_control_s *md) {
+void NVEncodeSetup::setupHevcModes(nvenc_h265_md_control_s *md, const NVVideoEncodeClass &policy) {
     md->h265_intra_luma4x4_mode_enable = md->h265_intra_luma8x8_mode_enable = 0x55555557;
     md->h265_intra_luma16x16_mode_enable = md->h265_intra_luma32x32_mode_enable = 0x55555557;
     md->h265_intra_luma_mode_enable_leftbits = 0xb6d;
@@ -217,6 +217,11 @@ void NVEncodeSetup::setupHevcModes(nvenc_h265_md_control_s *md) {
     md->intra_ssd_cnt_8x8 = 1;
     md->intra_ssd_cnt_16x16 = 1;
     md->intra_ssd_cnt_32x32 = 1;
+    if (policy.blackwellCf()) {
+        auto *bytes = reinterpret_cast<uint8_t *>(md);
+        bytes[0x1b] |= 0xc0;
+        bytes[0x6c] &= 0xfe;
+    }
 }
 void NVEncodeSetup::setupHevcQuantization(nvenc_h265_quant_control_s *q) {
     q->qpp_run_vector_4x4 = 0x56b;

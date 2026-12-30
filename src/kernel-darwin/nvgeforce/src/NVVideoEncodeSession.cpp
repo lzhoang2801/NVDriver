@@ -69,17 +69,19 @@ IOReturn NVVideoEncodeSession::tileOnCpu(NVVideoPlanes &source) {
     const auto *src = input.bytes();
     if (!src)
         return kIOReturnBadArgument;
+    const uint32_t bps = picture.depth == 10 ? 2 : 1;
     for (unsigned i = 0; i < 2; ++i) {
         const auto &b = source.blits[i];
         nvEncodeTile(base + l.input + (i ? l.luma : 0),
-                     l.pitch * (picture.depth == 10 ? 2U : 1U),
+                     l.pitch * bps,
                      src + b.linearOffsetBytes,
                      b.linearRowPitch,
                      b.lineBytes,
                      b.heightEl,
+                     b.blackwellGobKind,
                      l.codedHeight >> i,
-                     i ? (picture.depth == 10 ? 2 : 1) : 0,
-                     l.codedWidth * (picture.depth == 10 ? 2U : 1U));
+                     i ? bps : 0,
+                     l.codedWidth * bps);
     }
     return kIOReturnSuccess;
 }
@@ -136,12 +138,29 @@ IOReturn NVVideoEncodeSession::padInput(const NVVideoPlanes &source) {
 }
 
 IOReturn NVVideoEncodeSession::copyInput(NVVideoPlanes &source, vendevtBarrierRec &barrier) {
-    if (!linear.pin(accel, vas, source, NVRM_MEM_FLAG_READ_ONLY))
-        return tileOnCpu(source);
+    const bool needsKind = source.blits[0].blackwellGobKind || source.blits[1].blackwellGobKind;
+    const bool canCopy = !needsKind || accel->getGpuInfo().classes.clsCopy >= kClsCopyBlackwellB;
     const bool first = !tiled.address();
-    if (first && !tiled.allocate(accel, vas, layout.output - layout.input + 65536, true)) {
+    const bool pinned = canCopy && linear.pin(accel, vas, source, NVRM_MEM_FLAG_READ_ONLY);
+    if (pinned && first && !tiled.allocate(accel, vas, layout.output - layout.input + 65536, true))
         linear.reset();
-        return tileOnCpu(source);
+
+    const uint64_t dpbBytes = uint64_t(layout.bytes) - layout.recon + 65536;
+    if (!frame && linear.address()) {
+        const auto rc = clearVram(dpbBytes, barrier);
+        if (rc != kIOReturnSuccess) {
+            // Only a failed DPB allocation precedes all COPY work. Give up optional input VRAM and retry on CPU.
+            if (rc != kIOReturnNoMemory || dpb.address())
+                return rc;
+            linear.reset();
+            tiled.reset();
+        }
+    }
+    if (!linear.address()) {
+        const auto rc = tileOnCpu(source);
+        if (rc != kIOReturnSuccess || frame)
+            return rc;
+        return clearVram(dpbBytes, barrier);
     }
     for (unsigned i = 0; i < 2; ++i) {
         auto &b = source.blits[i];
@@ -155,6 +174,8 @@ IOReturn NVVideoEncodeSession::copyInput(NVVideoPlanes &source, vendevtBarrierRe
         if (rc != kIOReturnSuccess)
             return rc;
     }
+    if (stateLost())
+        return kIOReturnAborted;
     accel->getEventMachine()->initEvent(&producers);
     for (unsigned i = 0; i < 2; ++i)
         readers[i] = source.resources[i].bind(copy, &producers, false);
@@ -185,17 +206,17 @@ IOReturn NVVideoEncodeSession::launch(NVVideoPlanes &source) {
             if (!l.initTu10x(picture))
                 return kIOReturnUnsupported;
         } else
-            l.init(picture);
+            l.init(picture, *entryClass);
         if (!upload.allocate(accel, vas, uint64_t(l.recon) + 65536, false))
             return kIOReturnNoMemory;
         baseOffset = static_cast<uint32_t>((65536 - (upload.address() & 65535)) & 65535);
         if (!tu)
             memset(static_cast<uint8_t *>(upload.bytes()) + baseOffset + l.state, 0, l.recon - l.state);
-        const IOReturn rc = clearVram(uint64_t(l.bytes) - l.recon + 65536, barrier);
-        if (rc != kIOReturnSuccess)
-            return rc;
     }
     auto *base = static_cast<uint8_t *>(upload.bytes()) + baseOffset;
+    const uint32_t bps = picture.depth == 10 ? 2 : 1;
+    for (unsigned i = 0; i < 2; ++i)
+        source.blits[i].blackwellGobKind = entryClass->blackwellCf() ? nvVideoGobKind(bps << i) : 0;
     const auto inputRc = copyInput(source, barrier);
     if (inputRc != kIOReturnSuccess)
         return inputRc;

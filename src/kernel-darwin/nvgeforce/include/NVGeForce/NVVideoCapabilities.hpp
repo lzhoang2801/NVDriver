@@ -80,6 +80,9 @@ struct NVVideoEncodeClass {
 };
 
 static constexpr NVVideoEncodeClass kNVVideoEncodeClasses[] {
+    {NVRM_ARCH_BLACKWELL, 0xd1b7, 0xd1b70006, kNVVideoCodecH264 | kNVVideoCodecHEVC, NVEncodeLayoutID::BlackwellD1},
+    {NVRM_ARCH_BLACKWELL, 0xcfb7, 0xcfb70006, kNVVideoCodecH264 | kNVVideoCodecHEVC, NVEncodeLayoutID::BlackwellCf},
+    {NVRM_ARCH_BLACKWELL, 0xceb7, 0xceb70006, kNVVideoCodecH264 | kNVVideoCodecHEVC, NVEncodeLayoutID::Ada82},
     {NVRM_ARCH_ADA, 0xc9b7, 0xc9b70006, kNVVideoCodecH264 | kNVVideoCodecHEVC, NVEncodeLayoutID::Ada82},
     {NVRM_ARCH_AMPERE, 0xc7b7, 0xc7b70006, kNVVideoCodecH264 | kNVVideoCodecHEVC, NVEncodeLayoutID::Tu10x},
     {NVRM_ARCH_TURING, 0xc4b7, 0xc4b70006, kNVVideoCodecH264 | kNVVideoCodecHEVC, NVEncodeLayoutID::Tu10x},

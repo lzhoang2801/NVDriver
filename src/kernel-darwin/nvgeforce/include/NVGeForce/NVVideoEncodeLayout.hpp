@@ -74,13 +74,14 @@ struct NVEncodeLayout {
         return expected.initTu10x(p) && !memcmp(this, &expected, sizeof(expected));
     }
 
-    void init(const NVEncodePicture &p) {
-        layout = NVEncodeLayoutID::Ada82;
+    void init(const NVEncodePicture &p, const NVVideoEncodeClass &policy) {
+        layout = policy.layout;
         statusSize = 65536;
         slots = 2;
         const bool hevc = p.codec == kNVVideoCodecHEVC;
         const uint32_t w = p.width, h = p.height, bps = p.depth == 10 ? 2 : 1;
-        const uint32_t rows = align(h, hevc ? 32 : 16), mb = ((w + 15) / 16) * ((h + 15) / 16);
+        const uint32_t w16 = (w + 15) / 16, h16 = (h + 15) / 16;
+        const uint32_t rows = align(h, hevc ? 32 : 16), mb = w16 * h16;
         timer = nvEncodeTimer(hevc, w * h);
         codedHeight = rows;
         blocks = hevc ? ((w + 31) / 32) * ((h + 31) / 32) : mb;
@@ -114,15 +115,16 @@ static inline void nvEncodeTile(uint8_t *dst,
                                 uint32_t stride,
                                 uint32_t width,
                                 uint32_t rows,
-                                uint32_t padded = 0,
-                                uint32_t neutralChromaBytes = 0,
-                                uint32_t paddedWidth = 0) {
+                                uint8_t gobKind,
+                                uint32_t padded,
+                                uint32_t neutralChromaBytes,
+                                uint32_t paddedWidth) {
+    const uint32_t run = gobKind == 1 ? 8 : 16;
     const auto columns = width < paddedWidth ? paddedWidth : width;
     for (uint32_t y = 0; y < rows || y < padded; ++y) {
-        const auto band = (y / 16) * pitch * 16 + (y & 3) * 16 + (y & 4) * 32 + (y & 8) * 64;
-        for (uint32_t x = 0; x < columns; x += 16) {
-            const auto off = band + (x / 64) * 1024 + (x & 16) * 4 + (x & 32) * 8;
-            const uint32_t count = columns - x < 16 ? columns - x : 16;
+        for (uint32_t x = 0; x < columns; x += run) {
+            const auto off = nvVideoGobOffset(gobKind, x, y, pitch);
+            const uint32_t count = columns - x < run ? columns - x : run;
             const uint32_t copy = y < rows && x < width ? (width - x < count ? width - x : count) : 0;
             if (copy)
                 memcpy(dst + off, src + size_t(y) * stride + x, copy);
