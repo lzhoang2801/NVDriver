@@ -450,7 +450,13 @@ NVChannel *NVChannel::withAccelerator(NVAccelerator *accel,
     return ch;
 }
 
-static constexpr uint32_t kMetalInternal = 1U;
+// IOAccel passes these values to Metal for translation into MTLCommandBufferError.
+enum NVCommandBufferCallbackError : uint32_t {
+    kIOAccelCallbackInternal = 1,
+    kIOAccelCallbackTimeout = 2,
+    kIOAccelCallbackInnocentVictim = 5,
+    kIOAccelCallbackPageFault = 11,
+};
 
 bool NVChannel::shutdown() {
     uint32_t state = Shutdown::Active;
@@ -477,7 +483,7 @@ bool NVChannel::shutdown() {
             _sleeping = true;
             if (notify || _unfenced || _stopUnconfirmed) {
                 notify = true;
-                if (!resetLocked(kMetalInternal)) {
+                if (!resetLocked(kIOAccelCallbackInternal)) {
                     // The registry retains this channel and its stamp until a confirmed stop.
                     __atomic_store_n(&_shutdownState, Shutdown::Active, __ATOMIC_RELEASE);
                     IOLockUnlock(_ringLock);
@@ -2373,9 +2379,6 @@ void NVChannel::trackSubmissionLocked(NVBlockFence *fence, const vendevtCommandR
     _submissions = &entry;
 }
 
-static constexpr uint32_t kMetalTimeout = 2U;
-static constexpr uint32_t kMetalPageFault = 3U;
-
 void NVChannel::failSubmissionsLocked(uint32_t error) {
     const uint32_t completed = getCompletedStamp();
     auto *fm = _accel->getFenceMachine();
@@ -2388,40 +2391,56 @@ void NVChannel::failSubmissionsLocked(uint32_t error) {
         owner->release();
         IOLockLock(_ringLock);
     }
+    // The list is newest first. Only a dedicated queue has a single submission order.
+    NVBlockFence::Submission *oldest = nullptr;
+    for (auto *entry = _submissions; entry;) {
+        auto *next = entry->next;
+        if (entry->stamped && static_cast<int32_t>(entry->stamp - completed) <= 0)
+            entry->unlink();
+        else
+            oldest = entry;
+        entry = next;
+    }
+
     // Latch every loss before dropping the ring lock. Notification can retire another fence in the meantime.
-    for (auto *entry = _submissions; entry; entry = entry->next) {
+    const bool queueFault = _ownerQueue && (error == kIOAccelCallbackPageFault || error == kIOAccelCallbackTimeout);
+    for (auto *entry = _submissions; entry;) {
+        auto *next = entry->next;
+        const uint32_t status = queueFault && entry != oldest ? kIOAccelCallbackInnocentVictim : error;
         uint32_t expected = 0;
-        if ((entry->stamped && static_cast<int32_t>(entry->stamp - completed) <= 0) ||
-            !__atomic_compare_exchange_n(
-                &entry->fence->_resetError, &expected, error, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED) ||
+        if (!__atomic_compare_exchange_n(
+                &entry->fence->_resetError, &expected, status, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED) ||
             !fm) {
             entry->unlink();
         }
+        entry = next;
     }
     while (_submissions) {
         auto *fence = _submissions->fence;
         _submissions->unlink();
         const auto id = reinterpret_cast<uintptr_t>(fence);
+        const uint32_t status = fence->resetError();
         auto *submitter = fence->_submitter;
         submitter->retain();
         IOLockUnlock(_ringLock);
-        fm->setErrorOnEventFenceWithID(submitter, id, error);
+        fm->setErrorOnEventFenceWithID(submitter, id, status);
         submitter->release();
         IOLockLock(_ringLock);
     }
     _recovering = false;
 }
 
-static uint32_t mapRcErrorToMetalError(uint32_t rcErrorCode) {
-    // Map NVIDIA RC error codes to MTLCommandBufferError values (1=Internal, 2=Timeout, 3=PageFault).
+static uint32_t mapRcErrorToCallbackError(uint32_t rcErrorCode, bool timedOut) {
     switch (rcErrorCode) {
     case 31U:
-        return kMetalPageFault;
+        return kIOAccelCallbackPageFault;
     case 8U:
-    case 43U:
-        return kMetalTimeout;
+        return kIOAccelCallbackTimeout;
+    case 0U:
+    case 43U: // Reset verification alone does not establish a timeout.
+        return timedOut ? kIOAccelCallbackTimeout : kIOAccelCallbackInternal;
     default:
-        return kMetalInternal;
+        return kIOAccelCallbackInternal;
     }
 }
 
@@ -2441,7 +2460,7 @@ void NVChannel::recoverIfFaulted(bool timedOut) {
     if (errCode) {
         NVGFX_LOG("NVChannel: RC fault %u on stamp %d", errCode, _stampIndex);
     }
-    restartLocked(guard, errCode ? mapRcErrorToMetalError(errCode) : kMetalTimeout);
+    restartLocked(guard, mapRcErrorToCallbackError(errCode, timedOut));
 }
 
 void NVChannel::quiesceForSleep() {
@@ -2455,7 +2474,7 @@ void NVChannel::quiesceForSleep() {
     const auto rc = waitForLastStampLocked(true);
     if (_resetGeneration == generation && (rc != kIOReturnSuccess || _unfenced || _stopUnconfirmed)) {
         submit.unlock();
-        restartLocked(ring, rc == kIOReturnTimeout ? kMetalTimeout : kMetalInternal);
+        restartLocked(ring, rc == kIOReturnTimeout ? kIOAccelCallbackTimeout : kIOAccelCallbackInternal);
     }
 }
 
@@ -2527,7 +2546,7 @@ void NVChannel::restart() {
     }
     NVScopedLock guard(_ringLock);
     if (!_recovering && __atomic_load_n(&_shutdownState, __ATOMIC_ACQUIRE) == Shutdown::Active) {
-        restartLocked(guard, kMetalInternal);
+        restartLocked(guard, kIOAccelCallbackInternal);
     }
 }
 
@@ -2692,7 +2711,7 @@ void NVCommandQueue::affectedByHardwareReset(bool causedReset, unsigned int reas
     if (!causedReset) {
         return;
     }
-    const uint32_t errCode = (reason != 0) ? reason : 1U;
+    const uint32_t errCode = reason ? reason : kIOAccelCallbackInternal;
     if (_accel != nullptr) {
         if (IOAccelFenceMachine *fm = _accel->getFenceMachine()) {
             fm->guiltyForHardwareReset(this, errCode);
