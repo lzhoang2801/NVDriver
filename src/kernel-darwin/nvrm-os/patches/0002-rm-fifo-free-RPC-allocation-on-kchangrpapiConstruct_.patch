@@ -1,0 +1,50 @@
+From 7ae7cfcc666101ef553d8c2557e6ecbb699e52c2 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Anh=20T=C3=A0i?= <263092882+xnpty@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 01:03:21 +0700
+Subject: [PATCH 2/5] rm: fifo: free RPC allocation on
+ kchangrpapiConstruct_IMPL failure
+
+Track whether the channel group alloc RPC succeeded and send
+`NV_RM_RPC_FREE` on the error path to avoid leaking host/GSP state.
+
+Base OGKM commit: e6a2e01579fbbd1ca2ed43fef2ee2589e9bd8bd9
+---
+ .../src/kernel/gpu/fifo/kernel_channel_group_api.c    | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/src/nvidia/src/kernel/gpu/fifo/kernel_channel_group_api.c b/src/nvidia/src/kernel/gpu/fifo/kernel_channel_group_api.c
+index 7bd616a..4262a4a 100644
+--- a/src/nvidia/src/kernel/gpu/fifo/kernel_channel_group_api.c
++++ b/src/nvidia/src/kernel/gpu/fifo/kernel_channel_group_api.c
+@@ -55,6 +55,7 @@ kchangrpapiConstruct_IMPL
+ )
+ {
+     NvBool                                  bTsgAllocated       = NV_FALSE;
++    NvBool                                  bRpcAllocated       = NV_FALSE;
+     RsResourceRef                          *pResourceRef        = pCallContext->pResourceRef;
+     NV_STATUS                               rmStatus;
+     OBJVASPACE                             *pVAS                = NULL;
+@@ -477,6 +478,7 @@ kchangrpapiConstruct_IMPL
+                       "KernelChannelGroupApi alloc RPC to vGpu Host failed\n");
+             goto failed;
+         }
++        bRpcAllocated = NV_TRUE;
+ 
+         if (IS_VIRTUAL_WITH_FULL_SRIOV(pGpu) || IS_GSP_CLIENT(pGpu))
+         {
+@@ -560,6 +562,15 @@ failed:
+                          pKernelChannelGroupApi->hKernelGraphicsContext);
+         }
+ 
++        if (bRpcAllocated)
++        {
++            NV_STATUS tmpStatus = NV_OK;
++
++            NV_RM_RPC_FREE(pGpu, pParams->hClient, pParams->hParent,
++                           pParams->hResource, tmpStatus);
++            NV_ASSERT(tmpStatus == NV_OK);
++        }
++
+         if (pKernelChannelGroup != NULL)
+         {
+             if (bTsgAllocated)
