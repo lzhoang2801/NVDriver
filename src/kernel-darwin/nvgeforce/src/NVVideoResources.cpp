@@ -6,6 +6,7 @@
 //
 
 #include "NVGeForce/NVVideoResources.hpp"
+#include "NVGeForce/NVVideoCapabilities.hpp"
 #include "ioaccel_abi/ioaccel_video.hpp"
 #include "NVGeForce/NVAccelerator.hpp"
 #include "NVGeForce/NVEventMachine.hpp"
@@ -131,7 +132,7 @@ bool NVVideoResource::plane(const IOSurface *surface,
     d.lineBytes = ((g.copyWidth + index) >> index) * elementBytes;
     d.heightEl = (g.copyHeight + index) >> index;
     d.yLog2 = 1;
-    d.blackwellGobKind = static_cast<uint8_t>(elementBytes == 1 ? 1 : elementBytes == 2 ? 2 : 0);
+    d.blackwellGobKind = nvVideoGobKind(elementBytes);
     return true;
 }
 

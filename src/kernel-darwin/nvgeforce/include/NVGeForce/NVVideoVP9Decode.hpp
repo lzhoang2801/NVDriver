@@ -14,6 +14,7 @@
 #include <nvidia/classes/clc7b0.h>
 #include <nvidia/video/nvdec_drv.h>
 #include "NVVideoVP9.hpp"
+#include "NVVideoCapabilities.hpp"
 
 static_assert(GIP_ASIC_VP9_CTB_SEG_SIZE == 32 &&
               GIP_ASIC_VERT_FILTER_RAM_SIZE == 16 &&
@@ -29,7 +30,7 @@ struct NVVP9Layout {
     uint64_t probsOffset, countsOffset, segOffset[2], tilesOffset, mvOffset[2];
     uint64_t filterOffset, fltAbove, fltBsd, filterBytes, intraOffset, intraBytes, segBytes, mvBytes, bytes;
 
-    bool derive(uint32_t w, uint32_t h, uint32_t depth, bool intraTop) {
+    bool derive(uint32_t w, uint32_t h, uint32_t depth, uint32_t cls) {
         if (!w || !h || w > kNVVP9MaxDimension || h > kNVVP9MaxDimension || (depth != 8 && depth != 10))
             return false;
         alignedW = static_cast<uint32_t>(nvVP9Align(w, 64));
@@ -50,6 +51,19 @@ struct NVVP9Layout {
         tilesOffset = segOffset[1] + segBytes;
         mvOffset[0] = tilesOffset + 4096;
         mvOffset[1] = mvOffset[0] + mvBytes;
+        if (nvVideoNeedsCfScratch(cls)) {
+            // Reserve for the decoder limits. Each picture selects its active tile boundaries.
+            constexpr uint32_t max = kNVVP9MaxDimension;
+            constexpr uint32_t edges = max / 256 - 1;
+            intraOffset = mvOffset[1] + mvBytes;
+            intraBytes = 65536;
+            filterOffset = intraOffset + intraBytes;
+            filterBytes =
+                nvVP9Align(48 * edges * max + 16 * edges * (max / 4), 256) + nvVP9Align(5776 * (max / 64), 256);
+            const uint32_t units = alignedW / 64 + 2;
+            bytes = nvVP9Align(filterOffset + filterBytes + nvVP9Align(128 * units, 256) + 512 * units, 65536);
+            return bytes <= kNVVP9MaxSessionBytes;
+        }
         filterOffset = mvOffset[1] + mvBytes;
         const uint64_t top = static_cast<uint64_t>(VP9_DBLK_TOP_BUF_SIZE(static_cast<int>(alignedW)));
         const uint64_t left = static_cast<uint64_t>(VP9_DBLK_LEFT_BUF_SIZE(static_cast<int>(alignedH)));
@@ -58,27 +72,29 @@ struct NVVP9Layout {
         filterBytes = nvVP9Align(
             fltBsd + nvVP9Align(static_cast<uint64_t>(alignedH) * GIP_ASIC_BSD_CTRL_RAM_SIZE * 64, 256), 4096);
         intraOffset = filterOffset + filterBytes;
-        intraBytes = intraTop ? nvVP9Align(static_cast<uint64_t>(alignedW) * 8 * bps, 4096) : 0;
+        intraBytes = nvVideoNeedsIntraTop(cls) ? nvVP9Align(static_cast<uint64_t>(alignedW) * 8 * bps, 4096) : 0;
         bytes = nvVP9Align(intraOffset + intraBytes, 65536);
         return bytes <= kNVVP9MaxSessionBytes;
     }
 };
 
 void nvVP9TileSizes(const NVVP9FrameParams &f, uint16_t *out);
-size_t nvVP9GobOffset(unsigned kind, size_t x, size_t y, size_t pitch);
-unsigned nvVP9GobKind(bool blackwell, unsigned elementBytes);
 void nvVP9ExtendPlane(
     uint8_t *p, unsigned kind, size_t pitch, unsigned w, unsigned h, unsigned aw, unsigned ah, unsigned g);
 struct NVVideoVp9Upload {
     alignas(256) nvdec_vp9_pic_s pic;
+    uint64_t extension;
+    uint32_t scratchSplit;
     alignas(256) uint32_t commands[96];
     alignas(256) uint32_t completed;
     alignas(4096) nvdec_status_s status;
 
-    void pack(const NVVP9Picture &picture, const NVVP9Layout &l, uint32_t streamLen);
+    void pack(const NVVP9Picture &picture, const NVVP9Layout &l, uint32_t streamLen, uint32_t cls);
     uint32_t encode(
-        const NVVP9Plan &plan, const NVVP9Layout &l, uint64_t upload, uint64_t stream, uint64_t area, bool intraTop);
+        const NVVP9Plan &plan, const NVVP9Layout &l, uint64_t upload, uint64_t stream, uint64_t area, uint32_t cls);
 };
+static_assert(offsetof(NVVideoVp9Upload, extension) == 0x100 && offsetof(NVVideoVp9Upload, scratchSplit) == 0x108);
+static_assert(offsetof(NVVideoVp9Upload, commands) >= 0x200);
 static_assert(sizeof(NVVideoVp9Upload) % 4096 == 0 && sizeof(NVVideoVp9Upload) <= 16384);
 
 #endif

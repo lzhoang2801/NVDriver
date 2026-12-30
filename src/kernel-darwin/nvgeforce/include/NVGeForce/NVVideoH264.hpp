@@ -8,7 +8,7 @@
 #ifndef nvgeforce_nvvideoh264_hpp
 #define nvgeforce_nvvideoh264_hpp
 
-#include "NVVideoABI.hpp"
+#include "NVVideoCapabilities.hpp"
 
 struct NVH264Reference {
     int32_t top;
@@ -29,14 +29,36 @@ struct NVH264Picture {
     uint8_t entropy, bottomPoc, defaultL0, defaultL1;
     uint8_t deblocking, transform8x8, weightedPred, weightedBipred;
     int8_t initQP, chromaQP, secondChromaQP;
-    uint8_t constrained;
+    uint8_t constrained, intra;
     int32_t top, bottom;
     NVH264Reference refs[16];
     uint32_t offsets[256];
 
+    bool validDimensions() const {
+        return widthMB >= 3 &&
+               widthMB <= 256 &&
+               heightMB &&
+               heightMB <= 256 &&
+               maxRefs &&
+               maxRefs <= 16 &&
+               width &&
+               height &&
+               !((width | height) & 1U) &&
+               width <= 16U * widthMB &&
+               height <= 16U * heightMB;
+    }
+
     bool validBounds(uint32_t bytes) const {
         if (!maxRefs ||
             maxRefs > 16 ||
+            logFrame > 12 ||
+            logPoc > 12 ||
+            pocType > 2 ||
+            defaultL0 > 31 ||
+            defaultL1 > 31 ||
+            weightedBipred > 2 ||
+            (reference | intra) > 1 ||
+            (direct8x8 | bottomPoc | deblocking | transform8x8 | constrained | entropy | weightedPred) > 1 ||
             slot > maxRefs ||
             refCount > maxRefs ||
             !nvVideoSliceBounds(offsets, sliceCount, bytes))
@@ -56,7 +78,9 @@ struct NVH264Picture {
         return w >= width && w <= widthMB * 16U && h >= height && h <= heightMB * 16U;
     }
 };
-static_assert(sizeof(NVH264Picture) == 1256);
+static_assert(sizeof(NVH264Picture) == 1256 &&
+              offsetof(NVH264Picture, intra) == 31 &&
+              offsetof(NVH264Picture, top) == 32);
 
 struct NVH264Layout {
     uint32_t pitch;
@@ -65,31 +89,34 @@ struct NVH264Layout {
     uint32_t coloc;
     uint32_t mbhist;
     uint32_t history;
+    uint32_t intraOffset, scratchOffset;
     uint32_t bytes;
 
     static constexpr uint32_t align(uint32_t n, uint32_t a) { return (n + a - 1U) & ~(a - 1U); }
 
-    bool derive(const NVH264Picture &p) {
-        if (p.widthMB < 3 ||
-            p.widthMB > 256 ||
-            !p.heightMB ||
-            p.heightMB > 256 ||
-            !p.maxRefs ||
-            p.maxRefs > 16 ||
-            !p.width ||
-            !p.height ||
-            ((p.width | p.height) & 1U) ||
-            p.width > 16U * p.widthMB ||
-            p.height > 16U * p.heightMB) {
+    bool derive(const NVH264Picture &p, uint32_t cls) {
+        if (!p.validDimensions())
             return false;
-        }
+        const uint32_t w = p.widthMB, h = align(p.heightMB, 2);
         pitch = align(16U * p.widthMB, 64);
         luma = align(pitch * 16U * p.heightMB, 4096);
         stride = luma + align(pitch * align(8U * p.heightMB, 16), 4096);
-        coloc = align(align(p.heightMB, 2) * p.widthMB * 64U - 63U, 256) * (p.maxRefs + 1U);
-        mbhist = align(p.widthMB * 104U, 256);
-        history = align(p.widthMB * 768U, 512);
-        bytes = align(stride * (p.maxRefs + 1U) + coloc + mbhist + history, 65536);
+        mbhist = align(w * 104, 256);
+        const bool modern = nvVideoUsesNewH264(cls);
+        const uint32_t slotBytes = modern ? align(128 * w, 256) * h : align(64 * w * h, 256);
+        history = modern ? w * 768 : align(w * 768, 512);
+        uint32_t shared = mbhist + history;
+        if (modern) {
+            intraOffset = 256 * (w + 1);
+            scratchOffset = intraOffset + align(64 * w, 256);
+            uint32_t end = scratchOffset;
+            if (nvVideoNeedsCfScratch(cls))
+                end += align(32 * (pitch / 16 + 2), 256) + align(48 * (align(16 * w, 128) / 16 + 2), 256);
+            if (shared < end)
+                shared = end;
+        }
+        coloc = slotBytes * (p.maxRefs + 1U);
+        bytes = align(stride * (p.maxRefs + 1U) + coloc + shared, 65536);
         return true;
     }
 };

@@ -429,6 +429,7 @@ bool NVVAH264::parse(
         (profile == 66 && first.kind == 1))
         return false;
     p.reference = first.reference;
+    p.intra = first.kind == 2;
     p.frameNum = first.frame;
     const unsigned frameWrap = 1U << (p.logFrame + 4);
     int64_t top = 0;
@@ -566,8 +567,7 @@ bool NVVAH264::configureAVD(const uint32_t *sps, const uint32_t *pps) {
     a.width = a.widthMB * 16 - (g[7] ? 2 * g[9] : 0);
     a.height = a.heightMB * 16 - (g[7] ? 2 * g[11] : 0);
     a.direct8x8 = g[6];
-    NVH264Layout layout {};
-    if (!layout.derive(a))
+    if (!a.validDimensions())
         return false;
 
     if (configured && (sequenceID != s[9] ||
