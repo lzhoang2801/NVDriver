@@ -204,7 +204,6 @@ namespace NVRMOpenRegistry {
 
 static constexpr uint32_t kChannelPushbufBytes = 256U * 1024U;
 static constexpr uint32_t kErrorNotifierBytes = 4096U;
-static constexpr uint64_t kExtendedBaseAlign = 1ULL << 29;
 static constexpr uint64_t kSmallPageSizeBytes = 4ULL << 10;
 static constexpr uint64_t kBigPageSizeBytes = NV_VASPACE_BIG_PAGE_SIZE_64K;
 static_assert(kOfflineRangeBytes == kBigPageSizeBytes);
@@ -1525,6 +1524,57 @@ static __attribute__((noinline)) void rmClientInitAuxObjects(NVRMOpenAdapter *ad
     }
 }
 
+static void rmClientInitUsermode(NVRMOpenAdapter *adapter) {
+    const NvHandle client = adapter->rmClient;
+    const NvHandle subdevice = adapter->rmSubDevice;
+    NvU32 cls = adapter->info.classes.clsUsermode;
+    NV_HOPPER_USERMODE_A_PARAMS params {};
+    params.bBar1Mapping = NV_TRUE;
+    const NvHandle doorbell = rmAllocHandle(adapter);
+    NV_STATUS status = cls >= HOPPER_USERMODE_A ? rmAllocObj(client, subdevice, doorbell, cls, &params, sizeof(params))
+                                                : rmAllocObj(client, subdevice, doorbell, cls, nullptr, 0);
+    if ((status == NV_ERR_INVALID_CLASS || status == NV_ERR_NOT_SUPPORTED) && cls != VOLTA_USERMODE_A) {
+        cls = VOLTA_USERMODE_A;
+        status = rmAllocObj(client, subdevice, doorbell, cls, nullptr, 0);
+    }
+    if (status != NV_OK) {
+        NVRM_LOG("USERMODE allocation failed (0x%x)", status);
+        return;
+    }
+
+    auto map = [&](NvHandle object, NvU32 access, void **cpu) -> NvHandle {
+        const NV_STATUS result = rmMapMem(client, subdevice, object, 0, NVC361_NV_USERMODE__SIZE, cpu, access);
+        if (result == NV_OK && *cpu) {
+            return object;
+        }
+        rmFreeObj(client, subdevice, object);
+        NVRM_LOG("USERMODE mapping failed (access=%u, status=0x%x)", access, result);
+        return 0;
+    };
+
+    // BAR1 accepts doorbell writes only. PTIMER must be read through the BAR0 VF page.
+    const bool split = cls >= HOPPER_USERMODE_A;
+    const NvU32 access =
+        split ? DRF_DEF(OS33, _FLAGS, _ACCESS, _WRITE_ONLY) : DRF_DEF(OS33, _FLAGS, _ACCESS, _READ_WRITE);
+    adapter->rmUsermode = map(doorbell, access, &adapter->rmUsermodeMap);
+    if (!adapter->rmUsermode) {
+        return;
+    }
+    if (!split) {
+        adapter->rmPtimerMap = adapter->rmUsermodeMap;
+        return;
+    }
+
+    const NvHandle timer = rmAllocHandle(adapter);
+    params.bBar1Mapping = NV_FALSE;
+    status = rmAllocObj(client, subdevice, timer, cls, &params, sizeof(params));
+    if (status != NV_OK) {
+        NVRM_LOG("PTIMER allocation failed (0x%x)", status);
+        return;
+    }
+    adapter->rmPtimer = map(timer, DRF_DEF(OS33, _FLAGS, _ACCESS, _READ_ONLY), &adapter->rmPtimerMap);
+}
+
 bool rmClientInit(NVRMOpenAdapter *adapter) {
     if (adapter == nullptr || !adapter->rmAdapterInit) {
         return false;
@@ -1590,30 +1640,7 @@ bool rmClientInit(NVRMOpenAdapter *adapter) {
     }
     adapter->rmDefaultVirtMem = hVirt;
 
-    const NvHandle hUsermode = rmAllocHandle(adapter);
-    const NvU32 umClass = adapter->info.classes.clsUsermode;
-    NV_HOPPER_USERMODE_A_PARAMS hopperUm {};
-    hopperUm.bBar1Mapping = NV_TRUE;
-    const bool usesHopperParams = (umClass >= HOPPER_USERMODE_A);
-    void *umParamsPtr = usesHopperParams ? &hopperUm : nullptr;
-    NvU32 umParamsSize = usesHopperParams ? sizeof(hopperUm) : 0;
-
-    st = rmAllocObj(hClient, hSubDevice, hUsermode, umClass, umParamsPtr, umParamsSize);
-    if (st != NV_OK && umClass != VOLTA_USERMODE_A) {
-        st = rmAllocObj(hClient, hSubDevice, hUsermode, VOLTA_USERMODE_A, nullptr, 0);
-    }
-    if (st == NV_OK) {
-        adapter->rmUsermode = hUsermode;
-        void *umCpu = nullptr;
-        if (rmMapMem(hClient, hSubDevice, hUsermode, 0, NVC361_NV_USERMODE__SIZE, &umCpu, 0) == NV_OK) {
-            adapter->rmUsermodeMap = umCpu;
-        } else {
-            NVRM_LOG("rmClientInit: USERMODE BAR mapping failed");
-        }
-    } else {
-        NVRM_LOG("rmClientInit: USERMODE alloc failed (0x%x)", st);
-    }
-
+    rmClientInitUsermode(adapter);
     rmClientInitAuxObjects(adapter);
 
     adapter->rmLiveTelemetryNs = 0;
@@ -1695,12 +1722,16 @@ void rmClientShutdown(NVRMOpenAdapter *adapter) {
         rmFreeObj(hClient, adapter->rmDevice, adapter->rmDisplayCommon);
         adapter->rmDisplayCommon = 0;
     }
-    if (adapter->rmUsermodeMap != nullptr) {
-        rmUnmapMem(hClient, adapter->rmSubDevice, adapter->rmUsermode, adapter->rmUsermodeMap, 0);
-        adapter->rmUsermodeMap = nullptr;
+    if (adapter->rmPtimer) {
+        rmUnmapMem(hClient, adapter->rmSubDevice, adapter->rmPtimer, adapter->rmPtimerMap, 0);
+        rmFreeObj(hClient, adapter->rmSubDevice, adapter->rmPtimer);
+        adapter->rmPtimer = 0;
     }
-    if (adapter->rmUsermode != 0) {
+    adapter->rmPtimerMap = nullptr;
+    if (adapter->rmUsermode) {
+        rmUnmapMem(hClient, adapter->rmSubDevice, adapter->rmUsermode, adapter->rmUsermodeMap, 0);
         rmFreeObj(hClient, adapter->rmSubDevice, adapter->rmUsermode);
+        adapter->rmUsermodeMap = nullptr;
         adapter->rmUsermode = 0;
     }
     // RM orders the remaining children, including any mapper with an unconfirmed detach.
@@ -2857,10 +2888,8 @@ static IOReturn bindChannelHwObjects(NVRMOpenAdapter *adapter, NVRMChannelHandle
     }
     ch->doorbellToken = tokenParams.workSubmitToken;
 
-    if (adapter->rmUsermodeMap != nullptr) {
-        ch->doorbellCpuAddr = reinterpret_cast<volatile uint32_t *>(static_cast<uint8_t *>(adapter->rmUsermodeMap) +
-                                                                    NVC361_NOTIFY_CHANNEL_PENDING);
-    }
+    ch->doorbellCpuAddr = reinterpret_cast<volatile uint32_t *>(static_cast<uint8_t *>(adapter->rmUsermodeMap) +
+                                                                NVC361_NOTIFY_CHANNEL_PENDING);
 
     uint32_t engClasses[3] {};
     uint32_t engCount = 0;
@@ -2958,7 +2987,7 @@ IOReturn rmChannelAlloc(NVRMOpenAdapter *adapter,
     const uint64_t gpfifoBytes = ((static_cast<uint64_t>(entries) * 8ULL) + 4095ULL) & ~4095ULL;
     // The kernel paging channel must hold a full 4096-blit texture transfer and its fence.
     const uint32_t pushbufBytes = params->vaspace ? kChannelPushbufBytes : 512U * 1024U;
-    const uint64_t totalPbBytes = gpfifoBytes + pushbufBytes;
+    NvU64 totalPbBytes = gpfifoBytes + pushbufBytes;
 
     auto *ch = static_cast<NVRMChannelHandle *>(IOMallocZero(sizeof(NVRMChannelHandle)));
     if (ch == nullptr) {
@@ -3026,12 +3055,36 @@ IOReturn rmChannelAlloc(NVRMOpenAdapter *adapter,
         return kIOReturnIOError;
     }
 
-    ch->hPushbufMem = rmAllocHandle(adapter);
+    if (adapter->info.extendedBaseSupported) {
+        const NvHandle reservation = rmAllocHandle(adapter);
+        NV_MEMORY_ALLOCATION_PARAMS virtAlloc {};
+        virtAlloc.owner = 0x4E564348U;
+        virtAlloc.type = NVOS32_TYPE_DMA;
+        virtAlloc.size = totalPbBytes;
+        // Natural alignment keeps the whole ring within one extended-base segment.
+        virtAlloc.alignment = totalPbBytes;
+        ROUNDUP_POW2_U64(virtAlloc.alignment);
+        virtAlloc.hVASpace = hVaspace;
+        virtAlloc.flags =
+            NVOS32_ALLOC_FLAGS_MEMORY_HANDLE_PROVIDED | NVOS32_ALLOC_FLAGS_VIRTUAL | NVOS32_ALLOC_FLAGS_ALIGNMENT_FORCE;
+        if (rmAllocObj(hClient, hDevice, reservation, NV50_MEMORY_VIRTUAL, &virtAlloc, sizeof(virtAlloc)) != NV_OK) {
+            rmChannelFree(adapter, ch);
+            return kIOReturnNoResources;
+        }
+        ch->hPushbufVirt = reservation;
+        if (virtAlloc.size < totalPbBytes) {
+            rmChannelFree(adapter, ch);
+            return kIOReturnNoResources;
+        }
+        totalPbBytes = virtAlloc.size;
+    }
+
+    const NvHandle pbMem = rmAllocHandle(adapter);
     NvU64 pbLimit = totalPbBytes - 1ULL;
     void *pbCpu = nullptr;
     st = rmAllocMem64(hClient,
                       hDevice,
-                      ch->hPushbufMem,
+                      pbMem,
                       NV01_MEMORY_SYSTEM,
                       DRF_DEF(OS02, _FLAGS, _PHYSICALITY, _NONCONTIGUOUS) |
                           DRF_DEF(OS02, _FLAGS, _LOCATION, _PCI) |
@@ -3039,38 +3092,21 @@ IOReturn rmChannelAlloc(NVRMOpenAdapter *adapter,
                           DRF_DEF(OS02, _FLAGS, _KERNEL_MAPPING, _MAP),
                       &pbCpu,
                       &pbLimit);
-    if (st != NV_OK || !pbCpu) {
+    if (st == NV_OK) {
+        ch->hPushbufMem = pbMem;
+        ch->pushbufMapCpu = pbCpu;
+    }
+    if (st != NV_OK || !pbCpu || pbLimit < totalPbBytes - 1ULL) {
         rmChannelFree(adapter, ch);
         return kIOReturnNoMemory;
     }
     memset(pbCpu, 0, static_cast<size_t>(totalPbBytes));
-    ch->pushbufMapCpu = pbCpu;
 
-    // Reserve aligned GPU VA via NV50_MEMORY_VIRTUAL so GPFIFO+pushbuffer never straddle
-    // a 512 MiB extended-base boundary on Blackwell.
+    // Map from relative offset zero. RM returns the absolute VA for submission and teardown.
     NvU64 pbGpuVa = 0;
-    if (adapter->info.extendedBaseSupported != 0) {
-        ch->hPushbufVirt = rmAllocHandle(adapter);
-        NV_MEMORY_ALLOCATION_PARAMS virtAlloc {};
-        virtAlloc.owner = 0x4E564348U;
-        virtAlloc.type = NVOS32_TYPE_IMAGE;
-        virtAlloc.size = totalPbBytes;
-        virtAlloc.alignment = kExtendedBaseAlign;
-        virtAlloc.hVASpace = hVaspace;
-        virtAlloc.flags = NVOS32_ALLOC_FLAGS_VIRTUAL | NVOS32_ALLOC_FLAGS_ALIGNMENT_FORCE;
-        if (rmAllocObj(hClient, hDevice, ch->hPushbufVirt, NV50_MEMORY_VIRTUAL, &virtAlloc, sizeof(virtAlloc)) ==
-            NV_OK) {
-            pbGpuVa = virtAlloc.offset;
-        } else {
-            ch->hPushbufVirt = 0;
-        }
-    }
-
-    NvU32 pbMapFlags = DRF_DEF(OS46, _FLAGS, _ACCESS, _READ_WRITE) | DRF_DEF(OS46, _FLAGS, _CACHE_SNOOP, _ENABLE);
-    if (pbGpuVa != 0) {
-        pbMapFlags |= DRF_DEF(OS46, _FLAGS, _DMA_OFFSET_FIXED, _TRUE);
-    }
-    st = rmMapMemDma(hClient, hDevice, hVirtCtx, ch->hPushbufMem, 0, totalPbBytes, pbMapFlags, &pbGpuVa);
+    const NvU32 pbMapFlags = DRF_DEF(OS46, _FLAGS, _ACCESS, _READ_WRITE) | DRF_DEF(OS46, _FLAGS, _CACHE_SNOOP, _ENABLE);
+    const NvHandle hPbVirt = ch->hPushbufVirt ? ch->hPushbufVirt : hVirtCtx;
+    st = rmMapMemDma(hClient, hDevice, hPbVirt, ch->hPushbufMem, 0, totalPbBytes, pbMapFlags, &pbGpuVa);
     if (st != NV_OK) {
         rmChannelFree(adapter, ch);
         return kIOReturnIOError;
@@ -3172,14 +3208,15 @@ void rmChannelFree(NVRMOpenAdapter *adapter, NVRMChannelHandle *ch) {
     }
     const NvHandle hClient = adapter->rmClient;
     const NvHandle hDevice = adapter->rmDevice;
-    auto detach = [&](NvHandle memory, NvU64 va) {
-        return !va || rmUnmapMemDma(hClient, hDevice, ch->hVirtCtx, memory, 0, va) == NV_OK;
+    const NvHandle hPbVirt = ch->hPushbufVirt ? ch->hPushbufVirt : ch->hVirtCtx;
+    auto detach = [&](NvHandle mapper, NvHandle memory, NvU64 va) {
+        return !va || rmUnmapMemDma(hClient, hDevice, mapper, memory, 0, va) == NV_OK;
     };
     if (hClient &&
         (!live ||
          !releaseChannelHwObjects(adapter, ch) ||
-         !detach(ch->hPushbufMem, ch->pushbufBaseGpuVa) ||
-         !detach(ch->hErrorMem, ch->errorGpuVa) ||
+         !detach(hPbVirt, ch->hPushbufMem, ch->pushbufBaseGpuVa) ||
+         !detach(ch->hVirtCtx, ch->hErrorMem, ch->errorGpuVa) ||
          (ch->interlockMemory &&
           rmMemoryUnmapGpuVa(adapter, ch->vaspace, ch->interlockMemory, ch->interlockVa) != kIOReturnSuccess))) {
         // Partial teardown keeps the backing and VAS until confirmed client destruction.
@@ -3414,25 +3451,13 @@ IOReturn rmReadPtimer(NVRMOpenAdapter *adapter, uint64_t *outGpuNs) {
         return kIOReturnBadArgument;
     }
     *outGpuNs = 0;
-    if (!adapter->rmClientReady || adapter->suspended) {
+    if (!adapter->rmClientReady || adapter->suspended || !adapter->rmPtimerMap) {
         return kIOReturnNotReady;
     }
 
-    const volatile uint32_t *time0 = nullptr;
-    const volatile uint32_t *time1 = nullptr;
-    if (adapter->rmUsermodeMap != nullptr) {
-        // NVC361_TIME_0 (0x80) and NVC361_TIME_1 (0x84) mirror hardware PTIMER across Turing through Blackwell.
-        auto *um = static_cast<const uint8_t *>(adapter->rmUsermodeMap);
-        time0 = reinterpret_cast<const volatile uint32_t *>(um + NVC361_TIME_0);
-        time1 = reinterpret_cast<const volatile uint32_t *>(um + NVC361_TIME_1);
-    } else if (adapter->nv.regs != nullptr && adapter->nv.regs->map != nullptr) {
-        auto *regs = reinterpret_cast<const uint8_t *>(adapter->nv.regs->map);
-        time0 = reinterpret_cast<const volatile uint32_t *>(regs + 0x00009400U);
-        time1 = reinterpret_cast<const volatile uint32_t *>(regs + 0x00009410U);
-    } else {
-        return kIOReturnNotReady;
-    }
-
+    auto *page = static_cast<const uint8_t *>(adapter->rmPtimerMap);
+    auto *time0 = reinterpret_cast<const volatile uint32_t *>(page + NVC361_TIME_0);
+    auto *time1 = reinterpret_cast<const volatile uint32_t *>(page + NVC361_TIME_1);
     uint32_t hi1 = 0;
     uint32_t lo = 0;
     uint32_t hi2 = 0;

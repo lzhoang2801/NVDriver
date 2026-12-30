@@ -20,12 +20,22 @@ extern "C" {
 }
 
 bool NVDisplayModeCatalog::init(const NVRMOpenAdapter &adapter) {
-    _accelerated = !adapter.displayOnly;
+    _accelerated = !__atomic_load_n(&adapter.displayOnly, __ATOMIC_ACQUIRE);
     const uint64_t window = adapter.info.bar1Length;
     const uint64_t rm = adapter.bar1StaticBytes ? adapter.bar1StaticBytes : adapter.bar1DynamicBytes;
     _cpuFrameLimit = rm && rm < window ? rm : window;
     _standard = static_cast<NVDisplayModeEntry *>(IOMallocZero(sizeof(*_standard) * kMaxDisplayModes));
     return _standard != nullptr;
+}
+
+bool NVDisplayModeCatalog::disableAcceleration() {
+    if (!_accelerated)
+        return false;
+    _accelerated = false;
+    filterCpuModes();
+    // Detailed timings may have been validated for compositor scaling or rotation.
+    clearDetailed();
+    return true;
 }
 
 void NVDisplayModeCatalog::destroy() {
@@ -84,22 +94,30 @@ static uint64_t cpuFrameBytes(const NVDisplayModeEntry &mode) {
 }
 
 void NVDisplayModeCatalog::replaceStandard(const NVDisplayModeEntry *modes, uint32_t count) {
-    _count = 0;
+    _count = count < kMaxDisplayModes ? count : kMaxDisplayModes;
+    for (uint32_t i = 0; i < _count; ++i) {
+        _standard[i] = modes[i];
+        _standard[i].modeId = static_cast<IODisplayModeID>(i + 1);
+    }
+    if (!_accelerated)
+        filterCpuModes();
+}
+
+void NVDisplayModeCatalog::filterCpuModes() {
+    uint32_t accepted = 0;
     const NVDisplayModeEntry *smallest = nullptr;
-    for (uint32_t i = 0; i < count && i < kMaxDisplayModes; ++i) {
-        const auto &mode = modes[i];
-        if (!_accelerated && mode.hasKapiMode && cpuFrameBytes(mode) > _cpuFrameLimit) {
-            if (!smallest || cpuFrameBytes(mode) < cpuFrameBytes(*smallest))
+    for (uint32_t i = 0; i < _count; ++i) {
+        const auto &mode = _standard[i];
+        if (mode.hasKapiMode && cpuFrameBytes(mode) > _cpuFrameLimit) {
+            if (!accepted && (!smallest || cpuFrameBytes(mode) < cpuFrameBytes(*smallest)))
                 smallest = &mode;
             continue;
         }
-        _standard[_count] = mode;
-        _standard[_count].modeId = static_cast<IODisplayModeID>(_count + 1);
-        ++_count;
+        _standard[accepted++] = mode;
     }
+    _count = accepted;
     if (!_count && smallest) {
         _standard[0] = *smallest;
-        _standard[0].modeId = 1;
         _count = 1;
     }
 }
@@ -113,9 +131,11 @@ const NVDisplayModeEntry *NVDisplayModeCatalog::preferredMode() const {
     return _count ? _standard : nullptr;
 }
 
-const NVDisplayModeEntry *NVDisplayModeCatalog::smallestMode() const {
+const NVDisplayModeEntry *NVDisplayModeCatalog::smallestMode(IODisplayModeID failedMode) const {
     const NVDisplayModeEntry *smallest = nullptr;
     for (uint32_t i = 0; i < _count; ++i) {
+        if (!_standard[i].hasKapiMode || _standard[i].modeId == failedMode)
+            continue;
         if (!smallest || cpuFrameBytes(_standard[i]) < cpuFrameBytes(*smallest))
             smallest = &_standard[i];
     }
@@ -173,8 +193,13 @@ const NVDisplayModeEntry *NVDisplayModeCatalog::startupMode(const IOTimingInform
 }
 
 NVDisplayModeRef NVDisplayModeCatalog::find(IODisplayModeID id) const {
-    if (id > 0 && static_cast<uint32_t>(id) <= _count) {
+    if (id > 0 && static_cast<uint32_t>(id) <= _count && _standard[id - 1].modeId == id) {
         return {&_standard[id - 1], nullptr};
+    }
+    if (!_accelerated) {
+        for (uint32_t i = 0; i < _count; ++i)
+            if (_standard[i].modeId == id)
+                return {&_standard[i], nullptr};
     }
     for (uint32_t i = 0; i < _detailedCount; ++i) {
         const auto &entry = _detailed[i];
@@ -664,20 +689,23 @@ void NVDisplayModeCatalog::publishLimits(IOService *provider,
                                       kIORangeColorimetryBT2020 |
                                       (hdr ? kIORangeColorimetryBT2100 : 0U);
     range.supportedDynamicRangeModes = kIORangeDynamicRangeSDR | (hdr ? kIORangeDynamicRangeHDR10 : 0U);
-    if (OSData *data = OSData::withBytes(&range, sizeof(range))) {
-        provider->setProperty(kIOFBTimingRangeKey, data);
-        data->release();
+    if (!provider->setProperty(kIOFBTimingRangeKey, &range, sizeof(range))) {
+        provider->removeProperty(kIOFBTimingRangeKey);
     }
 
     IODisplayScalerInformation scaler {};
     scaler.scalerFeatures = kIOScaleCanUpSamplePixels | kIOScaleCanDownSamplePixels | kIOScaleCanSupportInset;
-    if (_accelerated && resources && resources->numHeads) {
+    constexpr uint32_t kSetTransform = 0x400U;
+    const bool rotate = _accelerated && resources && resources->numHeads;
+    if (!provider->setProperty(kIOFBProbeOptionsKey, rotate ? kSetTransform : 0U, 32)) {
+        provider->removeProperty(kIOFBProbeOptionsKey);
+    }
+    if (rotate) {
         scaler.scalerFeatures |= kIOScaleCanRotate;
     }
     scaler.maxHorizontalPixels = maxW;
     scaler.maxVerticalPixels = maxH;
-    if (OSData *scalerData = OSData::withBytes(&scaler, sizeof(scaler))) {
-        provider->setProperty(kIOFBScalerInfoKey, scalerData);
-        scalerData->release();
+    if (!provider->setProperty(kIOFBScalerInfoKey, &scaler, sizeof(scaler))) {
+        provider->removeProperty(kIOFBScalerInfoKey);
     }
 }

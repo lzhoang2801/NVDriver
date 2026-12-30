@@ -280,7 +280,7 @@ void NVDADisplayFramebuffer::applyDisplay(Refresh &update) {
         _catalog.clearDetailed();
         _head.onSinkReset();
     }
-    if (_adapter->displayOnly) {
+    if (__atomic_load_n(&_adapter->displayOnly, __ATOMIC_ACQUIRE)) {
         snap.vrrSupported = false;
         snap.output.vrr = NVRMVrrRange {};
         snap.output.hdrDepths = 0;
@@ -681,10 +681,6 @@ IOReturn NVDADisplayFramebuffer::enableController() {
     setProperty("IOFBGammaHeaderSize", 0ULL, 32);
     setProperty(kIOFBGammaWidthKey, 12ULL, 32);
     setProperty(kIOFBGammaCountKey, 256ULL, 32);
-    constexpr uint32_t kSetTransform = 0x400U;
-    const bool rotate = !_adapter->displayOnly && _adapter->info.displayCapability == NVRM_DISPLAY_CAPABLE;
-    setProperty(kIOFBProbeOptionsKey, rotate ? kSetTransform : 0U, 32);
-
     const auto replay = [&](NVHeadTeardownHandles &td) { return _head.replay(sink(), td); };
     {
         auto refresh = _topology.serializeRefresh();
@@ -719,15 +715,17 @@ IOReturn NVDADisplayFramebuffer::enableController() {
         auto retry = _topology.serializeRefresh();
         rc = transition(retry, start);
     }
+    return retryAperture(failedMode, rc);
+}
+
+IOReturn NVDADisplayFramebuffer::retryAperture(IODisplayModeID failedMode, IOReturn rc) {
     if (!failedMode)
         return rc;
     // Fragmentation can still reject a full frame. Retire that attempt before requesting the smallest mode.
     auto retry = _topology.serializeRefresh();
     return transition(retry, [&](NVHeadTeardownHandles &td) {
-        const auto *mode = _catalog.smallestMode();
-        return mode && mode->hasKapiMode && mode->modeId != failedMode
-                   ? _head.selectMode(sink(), _catalog, mode->modeId, 0, td)
-                   : rc;
+        const auto *mode = _catalog.smallestMode(failedMode);
+        return mode ? _head.selectMode(sink(), _catalog, mode->modeId, 0, td) : rc;
     });
 }
 
@@ -785,6 +783,71 @@ bool NVDADisplayFramebuffer::hasAcceleratorBacking() {
     return _head.hasAcceleratorBacking(_topology.displayHandle());
 }
 
+void NVDADisplayFramebuffer::disableAcceleration() {
+    auto *system = getGraphicsSystemWorkLoop();
+    if (!system)
+        return;
+    const auto rc = system->runAction(
+        [](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
+            auto *fb = static_cast<NVDADisplayFramebuffer *>(owner);
+            auto apply = [](OSObject *target, void *, void *, void *, void *) -> IOReturn {
+                return static_cast<NVDADisplayFramebuffer *>(target)->disableAccelerationGated();
+            };
+            // The controller is created no later than open, under the system gate.
+            auto *controller = fb->getWorkLoop();
+            return controller ? controller->runAction(apply, fb) : apply(fb, nullptr, nullptr, nullptr, nullptr);
+        },
+        this);
+    // IOGraphics clears the mode alias and cached capabilities on a connect change, even when SDR survives.
+    if (rc == kIOReturnSuccess)
+        _topology.notifyConnectInterrupt(_fbLock);
+}
+
+IOReturn NVDADisplayFramebuffer::disableAccelerationGated() {
+    auto refresh = _topology.serializeRefresh();
+    NVScopedLock guard(_fbLock);
+    if (_stopping || !_catalog.disableAcceleration())
+        return kIOReturnNotReady;
+    const auto *mode = _catalog.find(_head.modeId()).mode;
+    const auto *current = _head.current();
+    const bool changeMode = current && (!mode || _head.depth() || _head.hdrEnabled(*current));
+    const bool handback = _head.disableAcceleration();
+    const bool reselect = current && current->hasKapiMode && _topology.displayHandle() && (changeMode || handback);
+    _pendingHandback = kIOWSAA_DriverOpen;
+    guard.unlock();
+    removeProperty(kIOFBDetailedTimingsKey);
+    _catalog.publishLimits(this, _adapter->nvkmsResInfo, false, false);
+    refresh.unlock();
+    if (!reselect)
+        return kIOReturnSuccess;
+
+    const bool resume = opened && !suspendFramebuffer(this, true);
+    auto select = _topology.serializeRefresh();
+    IODisplayModeID failedMode = 0;
+    auto rc = transition(select, [&](NVHeadTeardownHandles &td) {
+        const auto *next = _catalog.find(_head.modeId()).mode;
+        if (!next)
+            next = _catalog.preferredMode();
+        const auto id = next ? next->modeId : NVDisplayModeCatalog::kOfflineModeId;
+        const auto result = _head.selectMode(sink(), _catalog, id, 0, td);
+        if (td.apertureFailed)
+            failedMode = id;
+        return result;
+    });
+    rc = retryAperture(failedMode, rc);
+    if (rc != kIOReturnSuccess) {
+        NVRM_LOG("Failed to select a display-only mode for head %u (0x%x)", _headIndex, rc);
+        if (setDisplayMode(NVDisplayModeCatalog::kOfflineModeId, 0) != kIOReturnSuccess)
+            NVRM_LOG("Failed to take head %u offline after accelerator startup failed", _headIndex);
+    }
+    // doSetup replaces the old range only when the new mode has an aperture.
+    if (userAccessRanges)
+        userAccessRanges->removeObject(kIOFBSystemAperture);
+    if (resume)
+        suspendFramebuffer(this, false);
+    return kIOReturnSuccess;
+}
+
 IODeviceMemory *NVDADisplayFramebuffer::getVRAMRange() {
     auto refresh = _topology.serializeRefresh();
     NVScopedLock guard(_fbLock);
@@ -792,7 +855,7 @@ IODeviceMemory *NVDADisplayFramebuffer::getVRAMRange() {
 }
 
 const char *NVDADisplayFramebuffer::getPixelFormats() {
-    return _adapter->displayOnly ? IO32BitDirectPixels "\0" : kNVPixelFormats;
+    return __atomic_load_n(&_adapter->displayOnly, __ATOMIC_ACQUIRE) ? IO32BitDirectPixels "\0" : kNVPixelFormats;
 }
 
 IOItemCount NVDADisplayFramebuffer::getDisplayModeCount() {
@@ -861,6 +924,7 @@ IOReturn NVDADisplayFramebuffer::getTimingInfoForDisplayMode(IODisplayModeID id,
 }
 
 IOReturn NVDADisplayFramebuffer::validateDetailedTiming(void *description, IOByteCount size) {
+    auto refresh = _topology.serializeRefresh();
     NVScopedLock guard(_fbLock);
     const auto display = _stopping ? 0 : _topology.displayHandle();
     NVNvkmsDeviceRef dev(_adapter);
@@ -880,6 +944,11 @@ IOReturn NVDADisplayFramebuffer::setDetailedTimings(OSArray *array) {
         return result;
     }
     guard.unlock();
+    if (array) {
+        setProperty(kIOFBDetailedTimingsKey, array);
+    } else {
+        removeProperty(kIOFBDetailedTimingsKey);
+    }
     refresh.unlock();
 #ifdef DEBUG
     NVNvkmsDeviceRef dev(_adapter);
@@ -887,11 +956,6 @@ IOReturn NVDADisplayFramebuffer::setDetailedTimings(OSArray *array) {
         NVRMOpenRegistry::flushNvkmsPreflightStats(dev.get());
     }
 #endif
-    if (array) {
-        setProperty(kIOFBDetailedTimingsKey, array);
-    } else {
-        removeProperty(kIOFBDetailedTimingsKey);
-    }
     return kIOReturnSuccess;
 }
 

@@ -23,6 +23,8 @@ extern "C" {
 
 #define NVRM_OPEN_KPI_VERSION 19U
 
+#define NVRM_MSG_ACCELERATOR_START_FAILED iokit_vendor_specific_msg(0x1601U)
+
 #define NVRM_EVENT_MASK_FIFO_COMPLETE (1U << 0)
 #define NVRM_EVENT_MASK_RC_ERROR (1U << 31)
 

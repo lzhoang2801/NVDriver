@@ -1508,7 +1508,7 @@ IOReturn NVDisplayHeadController::setWsaaState(NvKmsKapiDisplay display, uint32_
     }
     case kIOWSAA_Accelerated:
     case kIOWSAA_To_Accelerated:
-        if (_adapter->displayOnly)
+        if (__atomic_load_n(&_adapter->displayOnly, __ATOMIC_ACQUIRE))
             return kIOReturnUnsupported;
         break;
     case kIOWSAA_Sleep:
@@ -1560,6 +1560,22 @@ void NVDisplayHeadController::applyScanoutPitch(NvKmsKapiDisplay display,
 bool NVDisplayHeadController::isVrrSupported() const {
     NVScopedLock guard(_adapter->displayFlipLock);
     return _adapter->heads[_headIndex].vrrSupported();
+}
+
+bool NVDisplayHeadController::disableAcceleration() {
+    auto caps = _output.caps();
+    caps.vrr = NVRMVrrRange {};
+    caps.hdrDepths = 0;
+    _output.update(caps);
+    _hdr = HdrState {};
+    NVScopedLock guard(_adapter->displayFlipLock);
+    auto &head = _adapter->heads[_headIndex];
+    head.setVrrSupported(false, false);
+    const bool reconcile = head.cpuApertureOptional || head.vrrPending();
+    // Require a CPU aperture on the replacement scanout, not on the outgoing accelerated mode.
+    head.cpuApertureOptional = false;
+    _wsaaState = kIOWSAA_Unaccelerated;
+    return reconcile;
 }
 
 void NVDisplayHeadController::setVrrSupported(bool supported, bool newSink) {

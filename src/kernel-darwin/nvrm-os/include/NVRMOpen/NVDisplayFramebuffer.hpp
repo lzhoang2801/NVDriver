@@ -89,6 +89,7 @@ public:
                                     NvKmsKapiDisplay display,
                                     StandardModes &modes);
     bool init(const NVRMOpenAdapter &adapter);
+    bool disableAcceleration();
     void destroy();
     void replaceStandard(const NVDisplayModeEntry *modes, uint32_t count);
     IOReturn replaceDetailed(OSArray *array, const NvKmsKapiDeviceResourcesInfo *resources, const NVRMOutputCaps &caps);
@@ -96,7 +97,7 @@ public:
     uint32_t count() const { return _count; }
     IOReturn copyModeIds(IODisplayModeID *ids) const;
     const NVDisplayModeEntry *preferredMode() const;
-    const NVDisplayModeEntry *smallestMode() const;
+    const NVDisplayModeEntry *smallestMode(IODisplayModeID failedMode) const;
     const NVDisplayModeEntry *startupMode(const IOTimingInformation &timing, const NVDisplayModeEntry *initial) const;
     static bool sameSignalTimings(const NvKmsKapiDisplayModeTimings &a, const NvKmsKapiDisplayModeTimings &b);
     NVDisplayModeRef find(IODisplayModeID id) const;
@@ -125,6 +126,7 @@ private:
     static constexpr uint32_t kMaxDetailedModes = 1024;
     static constexpr IOIndex kFloat16Depth = 2;
     void describeDisplayMode(const NVDisplayModeEntry &mode, IODisplayModeInformation *info) const;
+    void filterCpuModes();
     bool _accelerated = false;
     uint64_t _cpuFrameLimit = 0;
     NVDisplayModeEntry *_standard = nullptr;
@@ -346,6 +348,7 @@ public:
     IOIndex depth() const { return _depth; }
     bool dpmsOff() const { return _dpmsOff; }
     bool hdrEnabled(const NVDisplayModeEntry &mode) const { return _hdr.enabled || mode.hdr10; }
+    bool disableAcceleration();
     const NvKmsHDRStaticMetadata &hdrMetadata() const {
         return _hdr.enabled ? _hdr.metadata : _output.caps().hdrMetadata;
     }
@@ -488,6 +491,8 @@ private:
     bool connectionEnabled();
     static bool hasExternalDisplay(NVRMOpenAdapter *adapter);
     void stopControllers();
+    IOReturn disableAccelerationGated();
+    IOReturn retryAperture(IODisplayModeID failedMode, IOReturn rc);
     IOReturn replayHead();
     bool syncAudioHoldLocked(NvKmsKapiDisplay *heldDisplay = nullptr);
     bool finishTransition(const NVHeadTeardownHandles &td);
@@ -540,6 +545,7 @@ public:
     static NVDADisplayFramebuffer *withAdapter(NVRMOpenAdapter *adapter, uint32_t headIndex);
 
     bool hasAcceleratorBacking();
+    void disableAcceleration();
     static void prepareDisplays(NVRMOpenAdapter *adapter, NVDADisplayFramebuffer *(&heads)[NVKMS_KAPI_MAX_HEADS]);
     static void retainFramebuffers(NVRMOpenAdapter *adapter, NVDADisplayFramebuffer *(&heads)[NVKMS_KAPI_MAX_HEADS]);
     static void refreshDisplays(NVRMOpenAdapter *adapter,

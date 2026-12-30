@@ -930,6 +930,7 @@ struct NVRMOpenAdapter {
     NvHandle rmI2c;
     NvHandle rmDefaultVirtMem;
     NvHandle rmUsermode;
+    NvHandle rmPtimer;
     NvHandle rmNonStallEvent;
     void *rmNonStallCb;
     NvHandle rmRcErrorEvent;
@@ -944,6 +945,7 @@ struct NVRMOpenAdapter {
     NVRMBacklightState backlight;
     uint64_t rmLiveTelemetryNs;
     void *rmUsermodeMap;
+    void *rmPtimerMap;
     uint32_t rmNextHandle;
     uint32_t rmDeviceInstance;
     uint32_t rmSubDeviceInstance;

@@ -10,6 +10,7 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODMACommand.h>
 #include <IOKit/IOMapper.h>
+#include <IOKit/IOMessage.h>
 #include <kern/clock.h>
 #include <kern/sched_prim.h>
 
@@ -255,11 +256,15 @@ bool NVAccelerator::start(IOService *provider) {
         NVGFX_LOG("Provider is not IOPCIDevice");
         return false;
     }
+    const auto failStart = [provider] {
+        provider->messageClients(NVRM_MSG_ACCELERATOR_START_FAILED);
+        return false;
+    };
 
     const uint32_t kpiVer = nvrm_kpi_get_version();
     if (kpiVer != NVRM_OPEN_KPI_VERSION) {
         NVGFX_LOG("NVRMOpen KPI version mismatch (got %u, expected %u)", kpiVer, NVRM_OPEN_KPI_VERSION);
-        return false;
+        return failStart();
     }
 
     const uint8_t bus = _pciDevice->getBusNumber();
@@ -269,17 +274,17 @@ bool NVAccelerator::start(IOService *provider) {
     _rmAdapter = nvrm_kpi_lookup_adapter_by_bdf(0, bus, dev, fn);
     if (_rmAdapter == nullptr) {
         NVGFX_LOG("NVRMOpen adapter not found for PCI %02x:%02x.%x", bus, dev, fn);
-        return false;
+        return failStart();
     }
 
     if (nvrm_kpi_get_gpu_info(_rmAdapter, &_gpuInfo) != kIOReturnSuccess) {
         NVGFX_LOG("Failed to query NVRMGpuInfo from NVRMOpen");
-        return false;
+        return failStart();
     }
 
     if (_gpuInfo.arch == NVRM_ARCH_UNSUPPORTED) {
         NVGFX_LOG("Rejecting unsupported architecture");
-        return false;
+        return failStart();
     }
 
     _stampMem = IOBufferMemoryDescriptor::inTaskWithOptions(
@@ -290,10 +295,20 @@ bool NVAccelerator::start(IOService *provider) {
     if (_stampMem == nullptr || _stampMem->prepare(kIODirectionInOut) != kIOReturnSuccess) {
         OSSafeReleaseNULL(_stampMem);
         NVGFX_LOG("Failed to allocate lock-free stamp memory");
-        return false;
+        return failStart();
     }
     memset(_stampMem->getBytesNoCopy(), 0, kNVStampMemorySize);
     _stampMemSize = kNVStampMemorySize;
+    _stampRmMem = importDmaMemory(_stampMem, NVRM_MEM_FLAG_CACHED);
+    if (!_stampRmMem ||
+        nvrm_kpi_map_gpu_va(_rmAdapter, nullptr, _stampRmMem, 0, 0, _stampMemSize, 0, &_stampGpuVa) !=
+            kIOReturnSuccess ||
+        !_stampGpuVa) {
+        _stampGpuVa = 0;
+        destroyStampMemory();
+        NVGFX_LOG("Failed to map stamp memory into GMMU");
+        return failStart();
+    }
 
     _statusPageMem = IOBufferMemoryDescriptor::inTaskWithOptions(
         kernel_task, kIODirectionInOut | kIOMemoryKernelUserShared, 4096U, 4096U);
@@ -347,7 +362,7 @@ bool NVAccelerator::start(IOService *provider) {
         _vramSlabLock == nullptr ||
         _vramSlabs == nullptr) {
         rollback();
-        return false;
+        return failStart();
     }
     _sysPagingCacheHead = nullptr;
     _sysPagingCacheTail = nullptr;
@@ -374,21 +389,8 @@ bool NVAccelerator::start(IOService *provider) {
         }
     }
 
-    _stampRmMem = importDmaMemory(_stampMem, NVRM_MEM_FLAG_CACHED);
-    if (!_stampRmMem ||
-        nvrm_kpi_map_gpu_va(_rmAdapter, nullptr, _stampRmMem, 0, 0, _stampMemSize, 0, &_stampGpuVa) !=
-            kIOReturnSuccess ||
-        !_stampGpuVa) {
-        _stampGpuVa = 0;
-        NVGFX_LOG("Warning: failed to map stamp page into GMMU (continuing without GPU stamp VA)");
-    }
     _tsPoolMem = allocateDmaBuffer(kNVTsPoolSize, NVRM_MEM_FLAG_CACHED, _tsPoolRmMem, _tsPoolGpuVa);
 
-    if (nvrm_kpi_register_event_cb(_rmAdapter, &NVAccelerator::rmCompletionCallback, this) != kIOReturnSuccess) {
-        NVGFX_LOG("Failed to register RM completion callback");
-        _gpuInfo.nvdecEngineCount = 0;
-        _gpuInfo.nvencEngineCount = 0;
-    }
     const bool started = super::start(provider);
     if (started) {
         _pagingChannel =
@@ -398,7 +400,6 @@ bool NVAccelerator::start(IOService *provider) {
                 NVChannel::withAccelerator(this, NVRM_ENGINE_GR, 1024U, nullptr, _stampGpuVa, true, _tsPoolGpuVa);
     }
     if (!started || !_pagingChannel) {
-        nvrm_kpi_unregister_event_cb(_rmAdapter, &NVAccelerator::rmCompletionCallback, this);
         NVGFX_LOG("Failed to start %s", started ? "paging channel" : "IOGraphicsAccelerator2");
         if (_rcEventSource != nullptr) {
             _rcEventSource->disable();
@@ -412,9 +413,14 @@ bool NVAccelerator::start(IOService *provider) {
         if (started)
             super::stop(provider);
         rollback();
-        return false;
+        return failStart();
     }
 
+    if (nvrm_kpi_register_event_cb(_rmAdapter, &NVAccelerator::rmCompletionCallback, this) != kIOReturnSuccess) {
+        NVGFX_LOG("Failed to register RM completion callback");
+        _gpuInfo.nvdecEngineCount = 0;
+        _gpuInfo.nvencEngineCount = 0;
+    }
     initPagingStageRing();
     setPtimerActive(true);
 

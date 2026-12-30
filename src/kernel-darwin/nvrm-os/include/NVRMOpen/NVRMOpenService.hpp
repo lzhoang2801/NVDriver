@@ -35,6 +35,9 @@ private:
     bool _pmInitialized = false;
     bool _bar1Resized = false;
 
+    bool startAdapter(IOService *provider);
+    void matchAccelerator();
+    IOReturn disableAcceleration(IOService *provider);
     void teardown();
     void setupPowerSourceMonitoring();
     void teardownPowerSourceMonitoring();
@@ -61,6 +64,7 @@ public:
     virtual IOService *probe(IOService *provider, SInt32 *score) APPLE_KEXT_OVERRIDE;
     virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
     virtual void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
+    virtual IOReturn message(UInt32 type, IOService *provider, void *argument) APPLE_KEXT_OVERRIDE;
     virtual void free() APPLE_KEXT_OVERRIDE;
     virtual IOReturn setPowerState(unsigned long powerStateOrdinal, IOService *whatDevice) APPLE_KEXT_OVERRIDE;
     virtual void systemWillShutdown(IOOptionBits specifier) APPLE_KEXT_OVERRIDE;
