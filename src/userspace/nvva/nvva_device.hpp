@@ -60,7 +60,6 @@ class NVVADevice {
                        uint64_t &ticket);
     std::mutex fenceLock;
     bool retire(uint64_t ticket, bool *busy = nullptr);
-    bool drain();
     bool pending(uint64_t ticket) const { return ticket > retired && ticket <= submitted; }
     bool wait(uint64_t ticket) const;
     bool ensureRoom();
@@ -80,6 +79,7 @@ public:
     static bool supportsDecode(io_service_t service);
     static uint32_t encodeMask(io_service_t service, uint32_t *encodeClass = nullptr);
     bool open(io_service_t selected);
+    bool drain();
     bool encode(
         NVEncodePicture &picture, IOSurfaceRef surface, const uint8_t *&data, NVEncodeResult &result, uint64_t &ticket);
     bool decodeSurface(NVVAH264 &parser,

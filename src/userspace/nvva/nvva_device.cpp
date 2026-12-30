@@ -431,18 +431,15 @@ bool NVVADevice::retire(uint64_t ticket, bool *busy) {
             return false;
     }
     memcpy(reinterpret_cast<void *>(side + 16), &stream, sizeof(stream));
-    // Only the kernel can clear this read-only slot after checking the decode reports.
-    if (!submit())
-        return false;
-    if (*event(stream.request.fenceIndex) != UINT32_MAX) {
-        if (busy)
-            *busy = true;
-        return false;
-    }
-    if (counts)
+    const bool ok = submit();
+    // The kernel clears each validated slot in order, even if a later report fails.
+    while (retired < ticket && *event(retired % kNVVideoDepth) == UINT32_MAX)
+        ++retired;
+    if (busy)
+        *busy = ok && retired < ticket;
+    if (counts && retired == ticket)
         vp9->finish(*counts);
-    retired = ticket;
-    return true;
+    return retired == ticket;
 }
 
 uint32_t NVVADevice::encodeMask(io_service_t svc, uint32_t *encodeClass) {

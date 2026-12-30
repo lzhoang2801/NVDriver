@@ -199,6 +199,13 @@ struct Output {
     IOSurfaceRef surface;
 };
 
+struct Transfer {
+    IOSurfaceRef source, destination;
+    uint32_t seed[3], enabled[3];
+    const int8_t *noise[3];
+    uint32_t scaled, scale, shift;
+};
+
 struct AvcEncodePayload {
     uint32_t pool, index, capacity, read, write, reserved;
     const void *picture;
@@ -306,6 +313,11 @@ static_assert(sizeof(FunctionCaps) == 0x438 &&
               offsetof(FunctionCaps, next) == 0x430);
 static_assert(offsetof(StreamInfo, alignment) == 0x1c && offsetof(StreamPool, buffers) == 0x18);
 static_assert(offsetof(PixelInfo, geometry) == 0x28 && sizeof(Pixel) == 0x38 && offsetof(PixelPool, records) == 0x18);
+static_assert(offsetof(Transfer, enabled) == 0x1c &&
+              offsetof(Transfer, noise) == 0x28 &&
+              offsetof(Transfer, shift) == 0x48 &&
+              sizeof(Transfer) == 0x50);
+static_assert(sizeof(Query) == 0x18 && offsetof(Query, status) == 0x10);
 static_assert(offsetof(Command, payload) == 0x20 && offsetof(Command, next) == 0x30);
 static_assert(offsetof(Picture, sps) == 0x420 && offsetof(Picture, slices) == 0x450);
 static_assert(offsetof(Vp9Picture, hdr) == 0x10 &&

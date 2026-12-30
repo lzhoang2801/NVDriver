@@ -88,7 +88,7 @@ int Driver::createContexts(Driver *d, ContextInit *init) {
         }
     } else if (c.functions.count == 2) {
         const auto *transfer = c.functions.items[1];
-        if (!transfer || transfer->kind != 2 || transfer->selector != 0x10 || transfer->engine != engineID)
+        if (!transfer || !isTransfer(*transfer))
             return UnsupportedContext;
     }
     std::lock_guard guard(d->lock);
@@ -140,6 +140,7 @@ int Driver::deleteContexts(Driver *d, const List<void *> *contexts) {
     d->encodeDepth = 0;
     for (auto &entry : d->pending)
         entry.release();
+    d->expired = d->serial;
     d->qpMap.reset();
     d->lastHevc.reset();
     d->hevcPicture.reset();
@@ -150,44 +151,70 @@ int Driver::deleteContexts(Driver *d, const List<void *> *contexts) {
     return Success;
 }
 
-int Driver::query(Driver *d, List<Query> *queries) {
-    if (!d || !queries || queries->count != 1 || !queries->items)
-        return Invalid;
-    auto &q = queries->items[0];
-    q.status = 3;
-    q.detail = 4;
-    if (!q.token || q.engine != engineID || q.wait > 1)
-        return Invalid;
-    std::unique_lock session(d->queryLock, std::defer_lock);
-    std::unique_lock guard(d->lock, std::defer_lock);
-    if (q.wait) {
-        session.lock();
-        guard.lock();
-    } else if (!session.try_lock() || !guard.try_lock()) {
-        q.status = 2;
-        q.detail = 0;
-        return Success;
-    }
-    for (auto &entry : d->pending) {
-        if (entry.token == q.token) {
-            if (!d->device)
-                return Invalid;
-            bool pending = false;
-            const bool done = d->device->finish(entry.ticket, guard, q.wait ? nullptr : &pending);
-            if (pending) {
-                q.status = 2;
-                q.detail = 0;
-                return Success;
-            }
-            entry.release();
-            if (!done)
-                return Failed;
-            q.status = 1;
-            q.detail = 0;
+int Driver::queryOne(Query &q, std::unique_lock<std::mutex> &guard) {
+    for (auto &entry : pending) {
+        if (entry.token != q.token)
+            continue;
+        bool busy = false;
+        const bool done = device->finish(entry.ticket, guard, q.wait ? nullptr : &busy);
+        if (busy) {
+            q.status = 2;
             return Success;
         }
+        entry.release();
+        if (done)
+            return Success;
+        auto &old = failures[failureCursor++ % listLimit];
+        if (old > expired)
+            expired = old;
+        old = q.token;
+        return Failed;
     }
-    return Invalid;
+    // Successful submissions issue consecutive tokens. Only pending work and failures need storage.
+    if (q.token <= expired || q.token > serial)
+        return Invalid;
+    for (const auto failed : failures)
+        if (failed == q.token)
+            return Failed;
+    return Success;
+}
+
+int Driver::query(Driver *d, List<Query> *queries) {
+    if (!d || !queries || !queries->items || !queries->count || queries->count > listLimit)
+        return Invalid;
+    bool wait = false;
+    for (unsigned i = 0; i < queries->count; ++i) {
+        const auto &q = queries->items[i];
+        wait |= q.wait == 1;
+    }
+    std::unique_lock session(d->queryLock, std::defer_lock);
+    std::unique_lock guard(d->lock, std::defer_lock);
+    if (wait) {
+        session.lock();
+        guard.lock();
+    } else if (session.try_lock()) {
+        guard.try_lock();
+    }
+    int status = Success;
+    for (unsigned i = 0; i < queries->count; ++i) {
+        auto &q = queries->items[i];
+        q.status = 1;
+        q.detail = 0;
+        int rc = Success;
+        if (!q.token || q.engine != engineID || q.wait > 1)
+            rc = Invalid;
+        else if (!guard.owns_lock())
+            q.status = 2;
+        else
+            rc = d->device ? d->queryOne(q, guard) : Invalid;
+        if (rc != Success) {
+            q.status = 3;
+            q.detail = 4;
+            if (status == Success)
+                status = rc;
+        }
+    }
+    return status;
 }
 
 int Driver::setContext(Driver *d, void *arg) {

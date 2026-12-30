@@ -41,7 +41,7 @@ int Driver::allocateStream(Driver *d, StreamPool *pool) {
         d->gvaHevc || d->encoding || (pool->pool == avcStreamPool && (d->encodeMask & kNVVideoCodecH264));
     if (encode) {
         if (!pool->count ||
-            pool->count > 32 ||
+            pool->count > poolLimit ||
             pool->size < 256 ||
             pool->size > (128U << 20) / pool->count ||
             (pool->pool != 0 && pool->pool != avcStreamPool) ||
@@ -128,7 +128,7 @@ int Driver::allocateHevcPixels(Driver *d, PixelPool *pool) {
 }
 
 int Driver::allocatePixels(Driver *d, PixelPool *pool) {
-    if (!d || !pool || !pool->records || !pool->count || pool->count > 32)
+    if (!d || !pool || !pool->records || !pool->count || pool->count > poolLimit)
         return Invalid;
     std::lock_guard guard(d->lock);
     if (d->gvaHevc) {

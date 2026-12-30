@@ -36,6 +36,8 @@ inline uint32_t streamStride(uint32_t bytes) { return (bytes + 4095U) & ~4095U; 
 
 inline bool matches(Format a, Format b) { return a.code == b.code && a.layout == b.layout; }
 
+inline bool isTransfer(const Function &f) { return f.kind == 2 && f.selector == 0x10 && f.engine == engineID; }
+
 inline uint32_t decodeCodec(const Function &function) {
     if (function.kind != 1 || function.engine != engineID)
         return 0;
@@ -221,9 +223,13 @@ class Driver {
     uint8_t *stream = nullptr;
     uint32_t bytes = 0;
     uint32_t width = 0, height = 0, count = 0;
-    void *mbData[32] {};
-    Completion pending[32];
-    uint64_t serial = 0;
+    static constexpr unsigned poolLimit = 32;
+    static constexpr unsigned listLimit = 2 * poolLimit;
+    void *mbData[poolLimit] {};
+    Completion pending[poolLimit];
+    uint64_t serial = 0, expired = 0;
+    uint64_t failures[listLimit] {};
+    unsigned failureCursor = 0;
 
     uint32_t encodeMask, encodeClass, encodeDepth = 0, streamPool = 0, streamCount = 0;
     bool encoding = false;
@@ -256,6 +262,9 @@ public:
     static int getDriver(Driver *d, List<Parameter> *params);
 
 private:
+    int queryOne(Query &q, std::unique_lock<std::mutex> &guard);
+    int submitCommand(const Command &c, uint64_t &token);
+    int transfer(Transfer t, uint64_t &token);
     int submitEncode(const Command &c, uint64_t &token);
     static int allocateHevcPixels(Driver *d, PixelPool *pool);
     Completion *availableCompletion();
