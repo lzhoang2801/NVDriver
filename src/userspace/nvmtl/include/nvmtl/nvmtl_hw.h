@@ -12,6 +12,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "../../../../NVIOAccelABI.h"
 #include "nvair2nir/nvair2nir.h"
 
 #ifdef __cplusplus
@@ -44,26 +45,26 @@ enum {
 #define NVMTL_TIC_SIZE 32u
 #define NVMTL_TSC_SIZE 32u
 
-#define NVMTL_KERNEL_CMD_GPFIFO_SUBMIT 0x00010000u
+#define NVMTL_KERNEL_CMD_GPFIFO_SUBMIT kNVKernelCmdGpfifoSubmit
 #define NVMTL_KERNEL_CMD_STAMP_RELEASE 0x00010001u
 #define NVMTL_KERNEL_CMD_SYNC_RESOURCE 0x00010002u
 #define NVMTL_KERNEL_CMD_REQUIRE_PTE_KINDS 0x00010003u
 #define NVMTL_PTE_REQUIREMENTS_VERSION 1u
-#define NVMTL_GPFIFO_FLAG_SYNC (1u << 0)
+#define NVMTL_GPFIFO_FLAG_SYNC kNVGpfifoSync
 
 #define NVMTL_SYNC_OP_VID_TO_SYS 0u
 #define NVMTL_SYNC_OP_SYS_TO_VID 1u
 #define NVMTL_SYNC_FLAG_SLICE_LEVEL (1u << 0)
 
-#define NVMTL_SUBMIT_FLAG_EXPLICIT_COH (1u << 0)
-#define NVMTL_SUBMIT_FLAG_SYSMEM_READ (1u << 1)
-#define NVMTL_SUBMIT_FLAG_SYSMEM_WRITE (1u << 2)
-#define NVMTL_SUBMIT_FLAG_ASYNC_COPY (1u << 3)
-#define NVMTL_SUBMIT_FLAG_COMPUTE_ONLY (1u << 4)
-#define NVMTL_SUBMIT_FLAG_REUSE_CHANNEL (1u << 5)
-#define NVMTL_SUBMIT_FLAG_INIT_CHANNEL (1u << 6)
-#define NVMTL_SUBMIT_FLAG_NO_COMPUTE (1u << 7)
-#define NVMTL_SUBMIT_FLAG_FRAGMENT_INTERLOCK (1u << 8)
+#define NVMTL_SUBMIT_FLAG_EXPLICIT_COH kNVSubmitFlagExplicitCoherency
+#define NVMTL_SUBMIT_FLAG_SYSMEM_READ kNVSubmitFlagNeedSysmemRead
+#define NVMTL_SUBMIT_FLAG_SYSMEM_WRITE kNVSubmitFlagNeedSysmemWrite
+#define NVMTL_SUBMIT_FLAG_ASYNC_COPY kNVSubmitFlagAsyncCopy
+#define NVMTL_SUBMIT_FLAG_COMPUTE_ONLY kNVSubmitFlagComputeOnly
+#define NVMTL_SUBMIT_FLAG_REUSE_CHANNEL kNVSubmitFlagReuseChannel
+#define NVMTL_SUBMIT_FLAG_INIT_CHANNEL kNVSubmitFlagInitChannel
+#define NVMTL_SUBMIT_FLAG_NO_COMPUTE kNVSubmitFlagNoCompute
+#define NVMTL_SUBMIT_FLAG_FRAGMENT_INTERLOCK kNVSubmitFlagFragmentInterlock
 
 #define NVMTL_STAGE_BIT_VERTEX (1u << 0)
 #define NVMTL_STAGE_BIT_FRAGMENT (1u << 1)
@@ -669,11 +670,7 @@ typedef struct NVMTLPushBuf {
     bool overflowed;
 } NVMTLPushBuf;
 
-typedef struct NVMTLGpfifoWireEntry {
-    uint64_t gpu_va;
-    uint32_t dword_count;
-    uint32_t flags;
-} NVMTLGpfifoWireEntry;
+typedef NVGpfifoWireEntry NVMTLGpfifoWireEntry;
 
 typedef struct NVMTLKernelCmdHeader {
     uint32_t type;

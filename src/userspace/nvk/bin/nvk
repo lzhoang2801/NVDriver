@@ -1,0 +1,26 @@
+#!/bin/bash
+set -euo pipefail
+
+usage="Usage: nvk [--zink] command [args...]"
+zink=0
+case "${1:-}" in
+    -h|--help) echo "$usage"; exit 0 ;;
+    --zink) zink=1; shift ;;
+esac
+if [[ -z "${1:-}" || "$1" == -* ]]; then
+    echo "$usage" >&2
+    exit 2
+fi
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+export VK_DRIVER_FILES="${VK_DRIVER_FILES:-$SCRIPT_DIR/nvk_nvdriver_icd.json}"
+export VK_ICD_FILENAMES="${VK_ICD_FILENAMES:-$SCRIPT_DIR/nvk_nvdriver_icd.json}"
+if [ -z "${MESA_SHADER_CACHE_DIR:-}" ] && [ -n "${HOME:-}" ]; then
+    mkdir -p "$HOME/Library/Caches/NVDriver-MesaShaderCache"
+    export MESA_SHADER_CACHE_DIR="$HOME/Library/Caches/NVDriver-MesaShaderCache"
+    export MESA_SHADER_CACHE_MAX_SIZE="${MESA_SHADER_CACHE_MAX_SIZE:-2G}"
+fi
+if (( zink )); then
+    export DYLD_INSERT_LIBRARIES="$SCRIPT_DIR/../MacOS/libnvk_zink_interpose.dylib${DYLD_INSERT_LIBRARIES:+:$DYLD_INSERT_LIBRARIES}"
+fi
+exec "$@"

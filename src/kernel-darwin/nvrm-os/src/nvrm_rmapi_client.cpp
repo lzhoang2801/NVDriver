@@ -145,6 +145,8 @@ struct NVRMDisplaySurfaceHandle {
 struct NVRMMemoryHandle {
     NVRMMemoryHandle *nextDeferred;
     IODMACommand *dma;
+    void *wire;
+    void (*releaseWire)(void *);
     NvHandle hMemory;
     void *kernelCpuAddr;
     uint64_t sizeBytes;
@@ -158,6 +160,25 @@ struct NVRMMemoryHandle {
     volatile SInt32 mappings;
     bool imported;
     bool smallPages;
+};
+
+struct NVRMVaSpan {
+    uint64_t gpuVa;
+    uint64_t length;
+    NVRMMemoryHandle *memory;
+};
+
+struct NVRMVaRangeHandle {
+    NVRMVaRangeHandle *nextDeferred;
+    NVRMVASpaceHandle *vaspace;
+    NvHandle hVirtual;
+    uint64_t base;
+    uint64_t size;
+    uint32_t flags;
+    IOLock *lock;
+    NVRMVaSpan *spans;
+    uint32_t spanCount;
+    uint32_t spanCap;
 };
 
 struct NVRMChannelHandle {
@@ -176,7 +197,7 @@ struct NVRMChannelHandle {
     NVRMMemoryHandle *interlockMemory;
     uint64_t interlockVa;
     bool zcullReady;
-    NvHandle hEngineObjs[4];
+    NvHandle hEngineObjs[6];
     uint32_t engineObjCount;
     NvHandle hVirtCtx;
     NvHandle hVaspace;
@@ -423,14 +444,15 @@ static NV_STATUS rmUnmapMem(NvHandle hClient, NvHandle hDevice, NvHandle hMemory
     return ops.params.unmapMemory.status;
 }
 
-static NV_STATUS rmMapMemDma(NvHandle hClient,
-                             NvHandle hDevice,
-                             NvHandle hDma,
-                             NvHandle hMemory,
-                             NvU64 offset,
-                             NvU64 length,
-                             NvU32 flags,
-                             NvU64 *inOutDmaOffset) {
+static NV_STATUS rmMapMemDmaEx(NvHandle hClient,
+                               NvHandle hDevice,
+                               NvHandle hDma,
+                               NvHandle hMemory,
+                               NvU64 offset,
+                               NvU64 length,
+                               NvU32 flags,
+                               NvV32 kindOverride,
+                               NvU64 *inOutDmaOffset) {
     nvidia_kernel_rmapi_ops_t ops {};
     ops.op = NV04_MAP_MEMORY_DMA;
     ops.params.mapMemoryDma.status = NV_ERR_GENERIC;
@@ -441,6 +463,7 @@ static NV_STATUS rmMapMemDma(NvHandle hClient,
     ops.params.mapMemoryDma.offset = offset;
     ops.params.mapMemoryDma.length = length;
     ops.params.mapMemoryDma.flags = flags;
+    ops.params.mapMemoryDma.kindOverride = kindOverride;
     ops.params.mapMemoryDma.dmaOffset = (inOutDmaOffset != nullptr) ? *inOutDmaOffset : 0;
     rm_kernel_rmapi_op(nullptr, &ops);
     if (ops.params.mapMemoryDma.status == NV_OK && inOutDmaOffset != nullptr) {
@@ -449,8 +472,19 @@ static NV_STATUS rmMapMemDma(NvHandle hClient,
     return ops.params.mapMemoryDma.status;
 }
 
-static NV_STATUS rmUnmapMemDma(
-    NvHandle hClient, NvHandle hDevice, NvHandle hDma, NvHandle hMemory, NvU32 flags, NvU64 dmaOffset) {
+static NV_STATUS rmMapMemDma(NvHandle hClient,
+                             NvHandle hDevice,
+                             NvHandle hDma,
+                             NvHandle hMemory,
+                             NvU64 offset,
+                             NvU64 length,
+                             NvU32 flags,
+                             NvU64 *inOutDmaOffset) {
+    return rmMapMemDmaEx(hClient, hDevice, hDma, hMemory, offset, length, flags, 0, inOutDmaOffset);
+}
+
+static NV_STATUS rmUnmapMemDmaEx(
+    NvHandle hClient, NvHandle hDevice, NvHandle hDma, NvHandle hMemory, NvU32 flags, NvU64 dmaOffset, NvU64 size) {
     if (hClient == 0 || hDma == 0 || hMemory == 0 || dmaOffset == 0) {
         return NV_ERR_INVALID_ARGUMENT;
     }
@@ -462,9 +496,15 @@ static NV_STATUS rmUnmapMemDma(
     ops.params.unmapMemoryDma.hMemory = hMemory;
     ops.params.unmapMemoryDma.flags = flags;
     ops.params.unmapMemoryDma.dmaOffset = dmaOffset;
+    ops.params.unmapMemoryDma.size = size;
     ops.params.unmapMemoryDma.status = NV_ERR_GENERIC;
     rm_kernel_rmapi_op(nullptr, &ops);
     return ops.params.unmapMemoryDma.status;
+}
+
+static NV_STATUS rmUnmapMemDma(
+    NvHandle hClient, NvHandle hDevice, NvHandle hDma, NvHandle hMemory, NvU32 flags, NvU64 dmaOffset) {
+    return rmUnmapMemDmaEx(hClient, hDevice, hDma, hMemory, flags, dmaOffset, 0);
 }
 
 static constexpr uint64_t kLiveTelemetryCoalesceNs = 100ULL * 1000ULL * 1000ULL;
@@ -1194,10 +1234,21 @@ static __attribute__((noinline)) void rmClientProbeDeviceCaps(NVRMOpenAdapter *a
                 if (copyCls != 0) {
                     adapter->info.classes.clsCopy = copyCls;
                 }
+                static const NvU32 kEng2DCandidates[] {
+                    0x902DU,
+                };
+                static const NvU32 kM2mfCandidates[] {
+                    0xA140U,
+                    0xA040U,
+                };
                 adapter->info.classes.clsNvdec = selectFirstSupported(
                     clsBuf, clsQuery.numClasses, kNvdecCandidates, sizeof(kNvdecCandidates) / sizeof(NvU32));
                 adapter->info.classes.clsNvenc = selectFirstSupported(
                     clsBuf, clsQuery.numClasses, kNvencCandidates, sizeof(kNvencCandidates) / sizeof(NvU32));
+                adapter->info.classes.clsEng2D = selectFirstSupported(
+                    clsBuf, clsQuery.numClasses, kEng2DCandidates, sizeof(kEng2DCandidates) / sizeof(NvU32));
+                adapter->info.classes.clsM2mf = selectFirstSupported(
+                    clsBuf, clsQuery.numClasses, kM2mfCandidates, sizeof(kM2mfCandidates) / sizeof(NvU32));
             }
             IOFree(clsBuf, sizeof(NvU32) * clsQuery.numClasses);
         }
@@ -1407,10 +1458,13 @@ static __attribute__((noinline)) void rmClientProbeDeviceCaps(NVRMOpenAdapter *a
 
     // A partial TPC count would undersize shader local memory.
     adapter->tpcCount = 0;
+    adapter->info.gpcCount = 0;
+    adapter->info.tpcCount = 0;
     NV2080_CTRL_GR_GET_GPC_MASK_PARAMS gpcMaskParams {};
     if (rmControl(hClient, hSubDevice, NV2080_CTRL_CMD_GR_GET_GPC_MASK, &gpcMaskParams, sizeof(gpcMaskParams)) ==
             NV_OK &&
         gpcMaskParams.gpcMask != 0) {
+        const uint32_t gpcCount = static_cast<uint32_t>(__builtin_popcount(gpcMaskParams.gpcMask));
         uint32_t totalTpcs = 0;
         for (uint32_t gpcId = 0; gpcId < 32U; ++gpcId) {
             if ((gpcMaskParams.gpcMask & (1U << gpcId)) == 0) {
@@ -1426,6 +1480,8 @@ static __attribute__((noinline)) void rmClientProbeDeviceCaps(NVRMOpenAdapter *a
             totalTpcs += static_cast<uint32_t>(__builtin_popcount(tpcMaskParams.tpcMask));
         }
         adapter->tpcCount = totalTpcs;
+        adapter->info.gpcCount = gpcCount;
+        adapter->info.tpcCount = totalTpcs;
     }
 }
 
@@ -2361,6 +2417,21 @@ void rmMemoryRetain(NVRMMemoryHandle *handle) {
     }
 }
 
+RmReleaseGuard::~RmReleaseGuard() {
+    // IOAccel completion can re-enter the accelerator. Drop even the outer VA teardown lock first.
+    NVRMMemoryHandle *pending = nullptr;
+    if (--releases.depth == 0) {
+        pending = releases.completedImports.head;
+        releases.completedImports.head = nullptr;
+    }
+    IORecursiveLockUnlock(releases.lock);
+    while (auto *memory = pending) {
+        pending = memory->nextDeferred;
+        memory->releaseWire(memory->wire);
+        IOFree(memory, sizeof(*memory));
+    }
+}
+
 void rmMemoryRelease(NVRMOpenAdapter *adapter, NVRMMemoryHandle *handle) {
     if (adapter == nullptr || handle == nullptr) {
         return;
@@ -2383,6 +2454,10 @@ void rmMemoryRelease(NVRMOpenAdapter *adapter, NVRMMemoryHandle *handle) {
     }
     if (adapter->rmClientReady && handle->hMemory)
         rmFreeObj(adapter->rmClient, adapter->rmDevice, handle->hMemory);
+    if (handle->releaseWire) {
+        adapter->clientReleases.completedImports.push(handle);
+        return;
+    }
     if (handle->dma) {
         auto *descriptor = const_cast<IOMemoryDescriptor *>(handle->dma->getMemoryDescriptor());
         handle->dma->clearMemoryDescriptor(true);
@@ -2462,6 +2537,377 @@ static bool rmPrepareFixedVa(NVRMOpenAdapter *adapter,
         }
     }
     return true;
+}
+
+static bool vaRangeEnsureSpanCapLocked(NVRMVaRangeHandle *range, uint32_t needed) {
+    if (needed <= range->spanCap)
+        return true;
+    uint32_t newCap = range->spanCap ? range->spanCap * 2U : 8U;
+    while (newCap < needed) {
+        if (newCap > (1U << 20))
+            return false;
+        newCap *= 2U;
+    }
+    auto *next = static_cast<NVRMVaSpan *>(IOMallocZero(sizeof(NVRMVaSpan) * newCap));
+    if (!next)
+        return false;
+    if (range->spans) {
+        memcpy(next, range->spans, sizeof(NVRMVaSpan) * range->spanCount);
+        IOFree(range->spans, sizeof(NVRMVaSpan) * range->spanCap);
+    }
+    range->spans = next;
+    range->spanCap = newCap;
+    return true;
+}
+
+static IOReturn vaRangeUnmapOverlapLocked(NVRMOpenAdapter *adapter,
+                                          NVRMVaRangeHandle *range,
+                                          uint64_t unmapStart,
+                                          uint64_t unmapEnd) {
+    NVRMVASpaceHandle *vaspace = range->vaspace;
+    // Spans are sorted and disjoint. Removing the tail first keeps full teardown linear.
+    for (uint32_t i = range->spanCount; i-- > 0;) {
+        const uint64_t start = range->spans[i].gpuVa;
+        const uint64_t end = start + range->spans[i].length;
+        if (end <= unmapStart)
+            break;
+        if (start >= unmapEnd)
+            continue;
+
+        const uint64_t first = start > unmapStart ? start : unmapStart;
+        const uint64_t last = end < unmapEnd ? end : unmapEnd;
+        const bool whole = first == start && last == end;
+        if (first > start && last < end && !vaRangeEnsureSpanCapLocked(range, range->spanCount + 1U))
+            return kIOReturnNoMemory;
+
+        NVRMVaSpan &span = range->spans[i];
+        NVRMMemoryHandle *mem = span.memory;
+        // RM takes zero length for a whole mapping, including a previous split.
+        if (rmUnmapMemDmaEx(adapter->rmClient,
+                            adapter->rmDevice,
+                            range->hVirtual,
+                            mem->hMemory,
+                            0,
+                            first,
+                            whole ? 0 : last - first) != NV_OK)
+            return kIOReturnIOError;
+
+        const uint32_t tail = range->spanCount - i - 1U;
+        if (whole) {
+            OSDecrementAtomic(&mem->mappings);
+            OSDecrementAtomic(&vaspace->mappings);
+            rmMemoryRelease(adapter, mem);
+            if (tail)
+                memmove(&span, &range->spans[i + 1U], sizeof(NVRMVaSpan) * tail);
+            --range->spanCount;
+        } else if (first == start) {
+            span.gpuVa = last;
+            span.length = end - last;
+        } else {
+            span.length = first - start;
+            if (last < end) {
+                rmMemoryRetain(mem);
+                OSIncrementAtomic(&mem->mappings);
+                OSIncrementAtomic(&vaspace->mappings);
+                if (tail)
+                    memmove(&range->spans[i + 2U], &range->spans[i + 1U], sizeof(NVRMVaSpan) * tail);
+                range->spans[i + 1U] = NVRMVaSpan {last, end - last, mem};
+                ++range->spanCount;
+            }
+        }
+    }
+    return kIOReturnSuccess;
+}
+
+IOReturn rmVaspaceReserveVa(NVRMOpenAdapter *adapter,
+                            NVRMVASpaceHandle *vaspace,
+                            uint64_t fixedGpuVa,
+                            uint64_t sizeBytes,
+                            uint64_t alignBytes,
+                            uint32_t flags,
+                            uint64_t *outGpuVa,
+                            NVRMVaRangeHandle **outVaRange) {
+    if (!adapter || !vaspace || !outGpuVa || !outVaRange || sizeBytes == 0 || (sizeBytes & 4095ULL) != 0) {
+        return kIOReturnBadArgument;
+    }
+    *outGpuVa = 0;
+    *outVaRange = nullptr;
+    if (!adapter->rmClientReady || !vaspace->hVASpace) {
+        return kIOReturnNotReady;
+    }
+    if ((flags & NVRM_VA_FLAG_FIXED) &&
+        (fixedGpuVa == 0 || (fixedGpuVa & 4095ULL) != 0 || fixedGpuVa > UINT64_MAX - sizeBytes)) {
+        return kIOReturnBadArgument;
+    }
+    uint64_t align = alignBytes ? alignBytes : kSmallPageSizeBytes;
+    if (align < kSmallPageSizeBytes || (align & (align - 1ULL)) != 0) {
+        return kIOReturnBadArgument;
+    }
+
+    auto *range = static_cast<NVRMVaRangeHandle *>(IOMallocZero(sizeof(NVRMVaRangeHandle)));
+    if (!range) {
+        return kIOReturnNoMemory;
+    }
+    range->lock = IOLockAlloc();
+    if (!range->lock) {
+        IOFree(range, sizeof(NVRMVaRangeHandle));
+        return kIOReturnNoMemory;
+    }
+
+    NV_MEMORY_ALLOCATION_PARAMS params {};
+    params.owner = NVOS32_TYPE_OWNER_RM;
+    params.type = NVOS32_TYPE_IMAGE;
+    params.hVASpace = vaspace->hVASpace;
+    params.size = sizeBytes;
+    params.alignment = align;
+    params.flags = NVOS32_ALLOC_FLAGS_VIRTUAL | NVOS32_ALLOC_FLAGS_ALIGNMENT_FORCE;
+    if (flags & NVRM_VA_FLAG_SPARSE) {
+        params.flags |= NVOS32_ALLOC_FLAGS_SPARSE;
+    }
+    if (flags & NVRM_VA_FLAG_FIXED) {
+        params.flags |= NVOS32_ALLOC_FLAGS_FIXED_ADDRESS_ALLOCATE;
+        params.offset = fixedGpuVa;
+    }
+    if (flags & NVRM_VA_FLAG_PAGE_4KB) {
+        params.attr = DRF_DEF(OS32, _ATTR, _PAGE_SIZE, _4KB);
+    } else if (flags & NVRM_VA_FLAG_PAGE_HUGE) {
+        params.attr = DRF_DEF(OS32, _ATTR, _PAGE_SIZE, _HUGE);
+    } else if (flags & NVRM_VA_FLAG_PAGE_BIG) {
+        params.attr = DRF_DEF(OS32, _ATTR, _PAGE_SIZE, _BIG);
+    } else {
+        params.attr = DRF_DEF(OS32, _ATTR, _PAGE_SIZE, _DEFAULT);
+    }
+
+    const NvHandle hVirtual = rmAllocHandle(adapter);
+    NV_STATUS st =
+        rmAllocObj(adapter->rmClient, adapter->rmDevice, hVirtual, NV50_MEMORY_VIRTUAL, &params, sizeof(params));
+    if (st != NV_OK && (flags & (NVRM_VA_FLAG_PAGE_HUGE | NVRM_VA_FLAG_PAGE_BIG))) {
+        params.attr = DRF_DEF(OS32, _ATTR, _PAGE_SIZE, _DEFAULT);
+        params.offset = (flags & NVRM_VA_FLAG_FIXED) ? fixedGpuVa : 0;
+        params.size = sizeBytes;
+        st = rmAllocObj(adapter->rmClient, adapter->rmDevice, hVirtual, NV50_MEMORY_VIRTUAL, &params, sizeof(params));
+    }
+    if (st != NV_OK || params.offset == 0 || params.size < sizeBytes) {
+        if (st == NV_OK) {
+            rmFreeObj(adapter->rmClient, adapter->rmDevice, hVirtual);
+        }
+        IOLockFree(range->lock);
+        IOFree(range, sizeof(NVRMVaRangeHandle));
+        return kIOReturnNoResources;
+    }
+
+    rmVaspaceRetain(vaspace);
+    range->vaspace = vaspace;
+    range->hVirtual = hVirtual;
+    range->base = params.offset;
+    range->size = sizeBytes;
+    range->flags = flags;
+    *outGpuVa = range->base;
+    *outVaRange = range;
+    return kIOReturnSuccess;
+}
+
+IOReturn rmVaspaceFreeVa(NVRMOpenAdapter *adapter, NVRMVASpaceHandle *vaspace, NVRMVaRangeHandle *vaRange) {
+    if (!adapter || !vaRange || vaRange->vaspace != vaspace)
+        return kIOReturnBadArgument;
+
+    RmReleaseGuard releases(adapter);
+    auto &queues = adapter->clientReleases;
+    if (adapter->rmClient && (adapter->suspended || !adapter->rmClientReady)) {
+        auto &batch = adapter->rmClientReady ? queues.sleeping : queues.quarantined;
+        batch.ranges.push(vaRange);
+        return kIOReturnNotReady;
+    }
+    if (adapter->rmClient) {
+        IOReturn rc = vaRangeUnmapOverlapLocked(adapter, vaRange, vaRange->base, vaRange->base + vaRange->size);
+        if (rc == kIOReturnSuccess &&
+            vaRange->hVirtual &&
+            rmFreeObj(adapter->rmClient, adapter->rmDevice, vaRange->hVirtual) != NV_OK)
+            rc = kIOReturnIOError;
+        if (rc != kIOReturnSuccess) {
+            // Keep the mapping references and the VA reserved until RM destroys the client.
+            NVRM_LOG("GPU VA detach failed (0x%x), retaining the range", rc);
+            queues.quarantined.ranges.push(vaRange);
+            return rc;
+        }
+    } else {
+        for (uint32_t i = 0; i < vaRange->spanCount; ++i) {
+            auto *mem = vaRange->spans[i].memory;
+            OSDecrementAtomic(&mem->mappings);
+            OSDecrementAtomic(&vaspace->mappings);
+            rmMemoryRelease(adapter, mem);
+        }
+    }
+    if (vaRange->spans) {
+        IOFree(vaRange->spans, sizeof(NVRMVaSpan) * vaRange->spanCap);
+        vaRange->spans = nullptr;
+        vaRange->spanCap = 0;
+    }
+    IOLockFree(vaRange->lock);
+    if (vaRange->vaspace) {
+        rmVaspaceFree(adapter, vaRange->vaspace);
+    }
+    IOFree(vaRange, sizeof(NVRMVaRangeHandle));
+    return kIOReturnSuccess;
+}
+
+IOReturn rmMemoryMapGpuVaEx(NVRMOpenAdapter *adapter,
+                            NVRMVASpaceHandle *vaspace,
+                            NVRMVaRangeHandle *vaRange,
+                            NVRMMemoryHandle *memory,
+                            uint64_t fixedGpuVa,
+                            uint64_t offsetBytes,
+                            uint64_t sizeBytes,
+                            uint32_t flags,
+                            uint32_t pteKind,
+                            uint64_t *outGpuVa) {
+    if (!adapter || !vaspace || !vaRange || !memory || !outGpuVa) {
+        return kIOReturnBadArgument;
+    }
+    *outGpuVa = 0;
+    if (!adapter->rmClientReady || !memory->hMemory || !vaRange->hVirtual || vaRange->vaspace != vaspace) {
+        return kIOReturnNotReady;
+    }
+    if (offsetBytes >= memory->sizeBytes) {
+        return kIOReturnBadArgument;
+    }
+    const uint64_t remaining = memory->sizeBytes - offsetBytes;
+    const uint64_t mapLen = sizeBytes ? sizeBytes : remaining;
+    if (mapLen == 0 || mapLen > remaining || (mapLen & 4095ULL) != 0 || (offsetBytes & 4095ULL) != 0) {
+        return kIOReturnBadArgument;
+    }
+    const uint64_t targetVa = fixedGpuVa ? fixedGpuVa : vaRange->base;
+    if (targetVa < vaRange->base ||
+        targetVa > UINT64_MAX - mapLen ||
+        (targetVa + mapLen) > (vaRange->base + vaRange->size) ||
+        (targetVa & 4095ULL) != 0) {
+        return kIOReturnBadArgument;
+    }
+
+    NVScopedLock guard(vaRange->lock);
+    // Unmap any existing overlapping spans inside this VA range (matching Vulkan sparse rebind semantics).
+    const IOReturn unmapRc = vaRangeUnmapOverlapLocked(adapter, vaRange, targetVa, targetVa + mapLen);
+    if (unmapRc != kIOReturnSuccess) {
+        return unmapRc;
+    }
+    if (!vaRangeEnsureSpanCapLocked(vaRange, vaRange->spanCount + 1U)) {
+        return kIOReturnNoMemory;
+    }
+
+    NvU32 dmaFlags = DRF_DEF(OS46, _FLAGS, _CACHE_SNOOP, _ENABLE) | DRF_DEF(OS46, _FLAGS, _DMA_OFFSET_FIXED, _TRUE);
+    if (memory->imported) {
+        dmaFlags |= (memory->flags & NVRM_MEM_FLAG_GPU_CACHED) ? DRF_DEF(OS46, _FLAGS, _GPU_CACHEABLE, _YES)
+                                                               : DRF_DEF(OS46, _FLAGS, _GPU_CACHEABLE, _NO);
+    }
+    if (flags & NVRM_MAP_EX_FLAG_READ_ONLY) {
+        dmaFlags |= DRF_DEF(OS46, _FLAGS, _ACCESS, _READ_ONLY);
+    } else {
+        dmaFlags |= DRF_DEF(OS46, _FLAGS, _ACCESS, _READ_WRITE);
+    }
+    NvV32 kindOverride = 0;
+    if (flags & NVRM_MAP_EX_FLAG_PTE_KIND_OVERRIDE) {
+        dmaFlags |= DRF_DEF(OS46, _FLAGS, _PAGE_KIND_OVERRIDE, _YES);
+        kindOverride = static_cast<NvV32>(pteKind);
+    }
+
+    const uint64_t geometry = offsetBytes | targetVa | mapLen;
+    const bool force4k = (flags & NVRM_MAP_EX_FLAG_PAGE_4KB) != 0;
+    const bool allowBig = !force4k &&
+                          (memory->flags & NVRM_MEM_FLAG_VIDMEM) &&
+                          !memory->smallPages &&
+                          !(geometry & (kBigPageSizeBytes - 1ULL));
+    const bool tryHuge = allowBig &&
+                         ((flags & NVRM_MAP_EX_FLAG_PAGE_HUGE) || (memory->flags & NVRM_MEM_FLAG_HUGE_PAGE)) &&
+                         !(geometry & kHugePageMask);
+
+    if (tryHuge) {
+        dmaFlags |= DRF_DEF(OS46, _FLAGS, _PAGE_SIZE, _HUGE);
+    } else if (allowBig) {
+        dmaFlags |= DRF_DEF(OS46, _FLAGS, _PAGE_SIZE, _BIG);
+    } else {
+        dmaFlags |= DRF_DEF(OS46, _FLAGS, _PAGE_SIZE, _4KB);
+    }
+
+    NvU64 gpuVa = targetVa;
+    NV_STATUS st = rmMapMemDmaEx(adapter->rmClient,
+                                 adapter->rmDevice,
+                                 vaRange->hVirtual,
+                                 memory->hMemory,
+                                 offsetBytes,
+                                 mapLen,
+                                 dmaFlags,
+                                 kindOverride,
+                                 &gpuVa);
+    if (st != NV_OK && tryHuge) {
+        NvU32 bigFlags = (dmaFlags & ~DRF_SHIFTMASK(NVOS46_FLAGS_PAGE_SIZE)) | DRF_DEF(OS46, _FLAGS, _PAGE_SIZE, _BIG);
+        gpuVa = targetVa;
+        st = rmMapMemDmaEx(adapter->rmClient,
+                           adapter->rmDevice,
+                           vaRange->hVirtual,
+                           memory->hMemory,
+                           offsetBytes,
+                           mapLen,
+                           bigFlags,
+                           kindOverride,
+                           &gpuVa);
+    }
+    if (st != NV_OK && allowBig) {
+        NvU32 smallFlags =
+            (dmaFlags & ~DRF_SHIFTMASK(NVOS46_FLAGS_PAGE_SIZE)) | DRF_DEF(OS46, _FLAGS, _PAGE_SIZE, _4KB);
+        gpuVa = targetVa;
+        st = rmMapMemDmaEx(adapter->rmClient,
+                           adapter->rmDevice,
+                           vaRange->hVirtual,
+                           memory->hMemory,
+                           offsetBytes,
+                           mapLen,
+                           smallFlags,
+                           kindOverride,
+                           &gpuVa);
+    }
+    if (st != NV_OK) {
+        return kIOReturnIOError;
+    }
+
+    rmMemoryRetain(memory);
+    OSIncrementAtomic(&memory->mappings);
+    OSIncrementAtomic(&vaspace->mappings);
+
+    // Insert span sorted by gpuVa.
+    uint32_t ins = 0;
+    while (ins < vaRange->spanCount && vaRange->spans[ins].gpuVa < gpuVa) {
+        ++ins;
+    }
+    if (ins < vaRange->spanCount) {
+        memmove(&vaRange->spans[ins + 1U], &vaRange->spans[ins], sizeof(NVRMVaSpan) * (vaRange->spanCount - ins));
+    }
+    vaRange->spans[ins] = NVRMVaSpan {gpuVa, mapLen, memory};
+    ++vaRange->spanCount;
+    *outGpuVa = gpuVa;
+    return kIOReturnSuccess;
+}
+
+IOReturn rmMemoryUnmapGpuVaRange(NVRMOpenAdapter *adapter,
+                                 NVRMVASpaceHandle *vaspace,
+                                 NVRMVaRangeHandle *vaRange,
+                                 uint64_t gpuVa,
+                                 uint64_t sizeBytes) {
+    if (!adapter ||
+        !vaRange ||
+        sizeBytes == 0 ||
+        gpuVa < vaRange->base ||
+        gpuVa > UINT64_MAX - sizeBytes ||
+        (gpuVa + sizeBytes) > (vaRange->base + vaRange->size)) {
+        return kIOReturnBadArgument;
+    }
+    if (vaspace && vaRange->vaspace != vaspace) {
+        return kIOReturnBadArgument;
+    }
+    if (!adapter->rmClientReady || adapter->suspended) {
+        return kIOReturnNotReady;
+    }
+    NVScopedLock guard(vaRange->lock);
+    return vaRangeUnmapOverlapLocked(adapter, vaRange, gpuVa, gpuVa + sizeBytes);
 }
 
 IOReturn rmMemoryMapGpuVa(NVRMOpenAdapter *adapter,
@@ -2891,7 +3337,8 @@ static IOReturn bindChannelHwObjects(NVRMOpenAdapter *adapter, NVRMChannelHandle
     ch->doorbellCpuAddr = reinterpret_cast<volatile uint32_t *>(static_cast<uint8_t *>(adapter->rmUsermodeMap) +
                                                                 NVC361_NOTIFY_CHANNEL_PENDING);
 
-    uint32_t engClasses[3] {};
+    uint32_t engClasses[6] {};
+    bool engOptional[6] {};
     uint32_t engCount = 0;
     if (ch->engineType == NVRM_ENGINE_GR) {
         if (adapter->info.classes.clsEng3D != 0)
@@ -2900,6 +3347,14 @@ static IOReturn bindChannelHwObjects(NVRMOpenAdapter *adapter, NVRMChannelHandle
             engClasses[engCount++] = adapter->info.classes.clsCompute;
         if (adapter->info.classes.clsCopy != 0)
             engClasses[engCount++] = adapter->info.classes.clsCopy;
+        if (adapter->info.classes.clsM2mf != 0) {
+            engOptional[engCount] = true;
+            engClasses[engCount++] = adapter->info.classes.clsM2mf;
+        }
+        if (adapter->info.classes.clsEng2D != 0) {
+            engOptional[engCount] = true;
+            engClasses[engCount++] = adapter->info.classes.clsEng2D;
+        }
     } else if (ch->engineType == NVRM_ENGINE_ASYNC_COMPUTE) {
         if (adapter->info.classes.clsCompute != 0)
             engClasses[engCount++] = adapter->info.classes.clsCompute;
@@ -2914,7 +3369,7 @@ static IOReturn bindChannelHwObjects(NVRMOpenAdapter *adapter, NVRMChannelHandle
     }
 
     ch->engineObjCount = 0;
-    for (uint32_t i = 0; i < engCount && ch->engineObjCount < 4U; ++i) {
+    for (uint32_t i = 0; i < engCount && ch->engineObjCount < 6U; ++i) {
         const NvHandle hEng = rmAllocHandle(adapter);
         NV_STATUS engSt = NV_ERR_GENERIC;
         if (engClasses[i] == adapter->info.classes.clsCopy) {
@@ -2942,6 +3397,8 @@ static IOReturn bindChannelHwObjects(NVRMOpenAdapter *adapter, NVRMChannelHandle
         }
         if (engSt == NV_OK) {
             ch->hEngineObjs[ch->engineObjCount++] = hEng;
+        } else if (engOptional[i]) {
+            NVRM_LOG("bindChannelHwObjects: optional engine class 0x%x unavailable (0x%x)", engClasses[i], engSt);
         } else {
             NVRM_LOG("bindChannelHwObjects: failed to allocate engine class 0x%x (0x%x)", engClasses[i], engSt);
             return kIOReturnIOError;
@@ -3276,6 +3733,8 @@ bool drainClientUnmaps(NVRMOpenAdapter *adapter) {
 void drainClientReleases(NVRMOpenAdapter *adapter) {
     auto drain = [adapter](NVRMClientReleases::Batch &batch) {
         batch.channels.drain(adapter, rmChannelFree);
+        batch.ranges.drain(
+            adapter, [](NVRMOpenAdapter *a, NVRMVaRangeHandle *range) { rmVaspaceFreeVa(a, range->vaspace, range); });
         batch.memory.drain(adapter, rmMemoryRelease);
         batch.vaspaces.drain(adapter, rmVaspaceFree);
     };
@@ -5033,6 +5492,26 @@ extern "C" NVRM_EXPORT IOReturn nvrm_kpi_import_phys_memory_owned(NVRMOpenAdapte
                                                                   uint32_t flags,
                                                                   NVRMMemoryHandle **outHandle) {
     return NVRMOpenRegistry::rmMemoryImportPhysInternal(adapter, pagePhysAddrs, pageCount, true, flags, outHandle);
+}
+
+extern "C" NVRM_EXPORT IOReturn nvrm_kpi_import_wired_memory(NVRMOpenAdapter *adapter,
+                                                             uint64_t *pages,
+                                                             uint32_t pageCount,
+                                                             uint32_t flags,
+                                                             void *wire,
+                                                             void (*releaseWire)(void *),
+                                                             NVRMMemoryHandle **outHandle) {
+    if (!wire || !releaseWire) {
+        if (pages && pageCount)
+            IOFree(pages, sizeof(*pages) * pageCount);
+        return kIOReturnBadArgument;
+    }
+    const auto result = nvrm_kpi_import_phys_memory_owned(adapter, pages, pageCount, flags, outHandle);
+    if (result == kIOReturnSuccess) {
+        (*outHandle)->wire = wire;
+        (*outHandle)->releaseWire = releaseWire;
+    }
+    return result;
 }
 
 extern "C" NVRM_EXPORT IOReturn nvrm_kpi_import_dma_memory(NVRMOpenAdapter *adapter,

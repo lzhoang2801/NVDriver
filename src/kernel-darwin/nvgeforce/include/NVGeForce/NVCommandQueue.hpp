@@ -11,11 +11,13 @@
 #include <stdint.h>
 #include <IOKit/IOLocks.h>
 
+#include "../../../../NVIOAccelABI.h"
 #include "ioaccel_abi/ioaccel_family2.hpp"
 #include "NVRMOpen/NVRMOpenKPI.h"
 
 class NVAccelerator;
 class NVChannel;
+class NVTask;
 class NVCommandQueue;
 class NVScopedLock;
 
@@ -23,7 +25,6 @@ IOAccelResource2 *nvMergeResourceEventsIntoBarrier(
     NVChannel *channel, IOAccelResource2 *res, IOAccelEvent *merged, bool isWrite, bool *foreign = nullptr);
 
 // Vendor-private IOAccelKernelCommand types start at 0x10000.
-static constexpr uint32_t kNVKernelCmdGpfifoSubmit = 0x00010000U;
 static constexpr uint32_t kNVKernelCmdStampRelease = 0x00010001U;
 static constexpr uint32_t kNVKernelCmdSyncResource = 0x00010002U;
 static constexpr uint32_t kNVKernelCmdRequirePteKinds = 0x00010003U;
@@ -44,17 +45,6 @@ static_assert(sizeof(NVKernelCmdRequirePteKinds) == 16 && sizeof(NVPteRequiremen
 static constexpr uint32_t kNVSyncOpVidToSys = 0U;
 static constexpr uint32_t kNVSyncOpSysToVid = 1U;
 static constexpr uint32_t kNVSyncFlagSliceLevel = (1U << 0);
-
-// Flags carried in NVKernelCmdGpfifoSubmit::reserved.
-static constexpr uint32_t kNVSubmitFlagExplicitCoherency = (1U << 0);
-static constexpr uint32_t kNVSubmitFlagNeedSysmemRead = (1U << 1);
-static constexpr uint32_t kNVSubmitFlagNeedSysmemWrite = (1U << 2);
-static constexpr uint32_t kNVSubmitFlagAsyncCopy = (1U << 3);
-static constexpr uint32_t kNVSubmitFlagComputeOnly = (1U << 4);
-static constexpr uint32_t kNVSubmitFlagReuseChannel = (1U << 5);
-static constexpr uint32_t kNVSubmitFlagInitChannel = (1U << 6);
-static constexpr uint32_t kNVSubmitFlagNoCompute = (1U << 7);
-static constexpr uint32_t kNVSubmitFlagFragmentInterlock = (1U << 8);
 
 class NVBlockFence : public IOAccelBlockFence {
     OSDeclareDefaultStructors(NVBlockFence);
@@ -125,19 +115,8 @@ public:
                                             IOAccelDeviceShmem *shmem) APPLE_KEXT_OVERRIDE;
 };
 
-static constexpr uint32_t kNVGpfifoSync = 1U << 0;
-static constexpr uint32_t kNVGpfifoOptionalZcull = 1U << 1;
-
-struct NVGpfifoWireEntry {
-    uint64_t gpuVa; // 4-byte aligned GPU VA (up to 49-bit with Blackwell extended base)
-    uint32_t dwordCount;
-    uint32_t flags;
-};
-
 struct NVKernelCmdGpfifoSubmit {
-    IOAccelKernelCommand header;
-    uint32_t entryCount;
-    uint32_t reserved;
+    NVKernelCmdGpfifoSubmitHeader header;
     NVGpfifoWireEntry entries[1];
 };
 
@@ -207,6 +186,7 @@ private:
     static constexpr uint32_t kTsSlotBytes = 32U;
 
     NVAccelerator *_accel = nullptr;
+    NVTask *_nvkTask = nullptr;
     NVRMChannelHandle *_rmChannel = nullptr;
     NVRMChannelInfo _chanInfo {};
     IOLock *_submitLock = nullptr;
@@ -286,6 +266,7 @@ private:
                                     const SubmitContext &submit);
     IOReturn drainGpfifoLocked(const SubmitContext &submit);
     IOReturn writeGpfifoLocked(uint64_t gpuVa, uint32_t dwordCount, bool sync, const SubmitContext &submit);
+    void writeGpfifoNoWaitLocked(uint64_t gpuVa, uint32_t dwordCount, bool sync);
     IOReturn waitForStampValueLocked(uint32_t targetStamp, bool allowWhileSleeping, const SubmitContext &submit);
     IOReturn waitForLastStampLocked(bool allowWhileSleeping = false);
     IOReturn reservePushbufSpaceLocked(uint32_t dwords,
@@ -394,6 +375,7 @@ public:
                                    NVBlockFence *fence = nullptr);
     void abortUnsentStamp(uint32_t stampValue);
     void recoverIfFaulted(bool timedOut = false);
+    bool bindNvkTask(NVTask *task);
     void quiesceForSleep();
     void resumeFromSleep();
     void setPriority(uint32_t priorityLevel);
@@ -449,9 +431,9 @@ private:
     int32_t _lastQueueStampIdx = -1;
     uint32_t _lastQueueStampVal = 0;
 
-    NVChannel *ensureGrChannel();
-    NVChannel *ensureComputeChannel();
-    NVChannel *ensureCopyChannel();
+    NVChannel *ensureGrChannel(bool isNvk = false);
+    NVChannel *ensureComputeChannel(bool isNvk = false);
+    NVChannel *ensureCopyChannel(bool isNvk = false);
     void teardownChannel(NVChannel *&ch, bool isShared);
     void flushCoalescedBatch();
     uint32_t &submissionStatus();

@@ -15,6 +15,7 @@
 #import <objc/message.h>
 #import <objc/runtime.h>
 
+#include "../../../NVIOAccelABI.h"
 #include <dirent.h>
 #include <dlfcn.h>
 #include <limits.h>
@@ -37,71 +38,6 @@ typedef struct __IOAccelShared *IOAccelSharedRef;
 typedef struct __IOAccelCommandQueue *IOAccelCommandQueueRef;
 typedef struct __IOAccelResource *IOAccelResourceRef;
 typedef struct MTLIOAccelCommandBufferStorage MTLIOAccelCommandBufferStorage;
-
-// Matches IOAccelSharedUserClient2::new_resource (minimum 0x68 bytes).
-typedef struct IOAccelNewResourceData {
-    uint32_t type;          // +0x00 (0x40 = buffer/sysmem, 0x82 = IOSurface)
-    uint32_t cache_mode;    // +0x04
-    uint16_t plane_width;   // +0x08
-    uint16_t plane_height;  // +0x0A
-    uint32_t plane_pitch;   // +0x0C
-    uint32_t pad10[4];      // +0x10..+0x1F
-    uint8_t version_tag;    // +0x20 (must be 1 or 6)
-    uint8_t pad21[3];       // +0x21..+0x23
-    uint32_t flags;         // +0x24
-    uint64_t alignment;     // +0x28
-    uint64_t map_address;   // +0x30
-    uint64_t map_length;    // +0x38
-    uint32_t surface_id;    // +0x40
-    uint32_t surface_plane; // +0x44
-    uint64_t surface_flags; // +0x48
-    uint64_t virtual_size;  // +0x50
-    uint64_t resident_size; // +0x58
-    uint64_t extra;         // +0x60
-} IOAccelNewResourceData;
-
-typedef struct IOAccelNewResourceArgs {
-    IOAccelNewResourceData data;
-} IOAccelNewResourceArgs;
-
-static_assert(sizeof(IOAccelNewResourceArgs) == 0x68, "IOAccelNewResourceArgs must be 0x68 bytes");
-
-static constexpr uint32_t kNVGpfifoOptionalZcull = 1u << 1;
-static constexpr uint32_t kNVResArgsMagic = 0x4E565231u;
-static constexpr uint32_t kNVResFlagBar1CpuVisible = (1u << 0);
-static constexpr uint32_t kNVResFlagCompressed = (1u << 1);
-static constexpr uint32_t kNVResFlagLinearShadow = (1u << 2);
-static constexpr uint32_t kNVResFlagDepthZ16 = (1u << 3);
-static constexpr uint32_t kNVResFlagDepthZ24S8 = (1u << 4);
-static constexpr uint32_t kNVResFlagDepthZ32F = (1u << 5);
-static constexpr uint32_t kNVResFlagDepthZ32FS8 = (1u << 6);
-static constexpr uint32_t kNVResFlagStencilS8 = (1u << 7);
-static constexpr uint32_t kNVResFlagStatusPage = (1u << 8);
-static constexpr uint32_t kNVResFlagBlockLinear = (1u << 10);
-static constexpr uint32_t kNVResFlagManagedConstants = (1u << 13);
-
-static constexpr uint32_t kNVStatusPageMagic = 0x4E565350u;
-static constexpr uint32_t kNVStatusPageVersion = 1u;
-
-typedef struct NVSharedStatusPage {
-    uint32_t magic;
-    uint32_t version;
-    uint32_t channelResetGen;
-    uint32_t reservedDisplayMask;
-    uint32_t ptimerSeq;
-    uint32_t pmResumeGen;
-    uint64_t ptimerCalibHostNs;
-    uint64_t ptimerCalibGpuNs;
-} NVSharedStatusPage;
-static_assert(sizeof(NVSharedStatusPage) == 40u, "NVSharedStatusPage must be 40 bytes");
-
-typedef struct NVAccelNewResourceArgs {
-    IOAccelNewResourceArgs base;
-    uint32_t nvMagic;
-    uint32_t nvFlags;
-    uint64_t nvReserved;
-} NVAccelNewResourceArgs;
-static_assert(sizeof(NVAccelNewResourceArgs) == 0x78, "NVAccelNewResourceArgs must be 0x78 bytes");
 
 typedef struct NVTexLinearLevelInfo {
     uint64_t tiledOffsetBytes;
@@ -140,26 +76,6 @@ typedef struct NVAccelNewTextureResourceArgs {
 } NVAccelNewTextureResourceArgs;
 static_assert(sizeof(NVAccelNewTextureResourceArgs) == 792u, "NVAccelNewTextureResourceArgs must be 792 bytes");
 
-static constexpr uint32_t kNVResInfoMagic = 0x4E564931u;
-static constexpr uint32_t kNVResInfoFlagBar1Mapped = (1u << 0);
-static constexpr uint32_t kNVResInfoFlagCompressed = (1u << 1);
-static constexpr uint32_t kNVResInfoFlagVram = (1u << 2);
-static constexpr uint32_t kNVResInfoFlagBlockLinear = (1u << 3);
-static constexpr uint32_t kNVResInfoFlagStatusMapped = (1u << 4);
-static constexpr uint32_t kNVResInfoFlagPteVerified = (1u << 5);
-static constexpr uint32_t kNVResInfoFlagPitchLinear = (1u << 6);
-
-static constexpr uint32_t kNVDirtyVendorTexRectBase = 0x10000000u;
-
-enum NVSurfaceInfoWord : unsigned {
-    kNVSurfaceTilePitch,
-    kNVSurfaceGeometry,
-    kNVSurfaceWidth,
-    kNVSurfaceHeight,
-    kNVSurfaceLinearPitch,
-    kNVSurfaceInfoWords
-};
-
 struct NVSurfaceGeometry {
     uint8_t yLog2;
     uint8_t zLog2;
@@ -167,16 +83,6 @@ struct NVSurfaceGeometry {
     uint8_t bytesPerPixel;
 };
 static_assert(sizeof(NVSurfaceGeometry) == sizeof(uint32_t));
-
-typedef struct NVResourceInfoReturn {
-    uint32_t magic;
-    uint32_t flags;
-    uint64_t bar1UserVa;
-    uint64_t sizeBytes;
-    uint32_t pteKind;
-    uint32_t reserved[kNVSurfaceInfoWords];
-} NVResourceInfoReturn;
-static_assert(sizeof(NVResourceInfoReturn) == 0x30, "NVResourceInfoReturn must be 0x30 bytes");
 
 // Matches IOAccelerator.framework IOAccelResourceInfo passed by value to IOAccelResourceListAddResource*.
 typedef struct NVIOAccelResourceInfo {

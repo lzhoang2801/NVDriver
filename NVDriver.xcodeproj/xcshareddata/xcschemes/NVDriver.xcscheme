@@ -70,6 +70,20 @@
             buildForAnalyzing = "YES">
             <BuildableReference
                BuildableIdentifier = "primary"
+               BlueprintIdentifier = "9BFF70AB30E50EB3002E12BF"
+               BuildableName = "NVK"
+               BlueprintName = "NVK"
+               ReferencedContainer = "container:NVDriver.xcodeproj">
+            </BuildableReference>
+         </BuildActionEntry>
+         <BuildActionEntry
+            buildForTesting = "YES"
+            buildForRunning = "YES"
+            buildForProfiling = "YES"
+            buildForArchiving = "YES"
+            buildForAnalyzing = "YES">
+            <BuildableReference
+               BuildableIdentifier = "primary"
                BlueprintIdentifier = "CC6641DE30C67DF00031E87D"
                BuildableName = "libnvair2nak.dylib"
                BlueprintName = "NVAir2Nak"

@@ -18,10 +18,13 @@ coretypes=/System/Library/CoreServices/CoreTypes.bundle/Contents/Library
 bridge=AMDRadeonVADriver2
 encoder="$coretypes/NVVADriver.bundle/Contents/MacOS/NVVADriver"
 angle_agent=/Library/LaunchAgents/com.lzhoang2801.nvdriver.angle.plist
+nvk="/Library/Application Support/NVK.bundle"
+nvk_library="$nvk/Contents/MacOS/libvulkan.1.dylib"
+nvk_icd=/private/etc/vulkan/icd.d/nvk_nvdriver_icd.json
 components=(/Library/Extensions/NVRMOpen.kext /Library/Extensions/NVGeForce.kext
-            "$coretypes/NVMTLDriver.bundle" "$coretypes/NVVADriver.bundle")
+            "$coretypes/NVMTLDriver.bundle" "$coretypes/NVVADriver.bundle" "$nvk")
 paths=("${components[@]}" /Library/GPUBundles/NVMTLDriver.bundle /Library/GPUBundles/NVVADriver.bundle
-       "/Library/GPUBundles/$bridge.bundle" "$angle_agent")
+       "/Library/GPUBundles/$bridge.bundle" "$angle_agent" "$nvk_icd")
 changed=()
 mounted=()
 uninstall=0
@@ -62,11 +65,17 @@ cleanup() {
 }
 
 has_driver() {
-    local item name bundle
+    local item name bundle executable
     for item in "${components[@]}"; do
         name=${item##*/}
         bundle="$1/$name"
-        [[ ! -L "$bundle" && -f "$bundle/Contents/Info.plist" && -f "$bundle/Contents/MacOS/${name%.*}" ]] || return 1
+        executable=${name%.*}
+        if [[ "$item" = "$nvk" ]]; then
+            # Releases before NVK shipped only the Metal and video bundles.
+            [[ -e "$bundle" || -L "$bundle" ]] || continue
+            executable=${nvk_library##*/}
+        fi
+        [[ ! -L "$bundle" && -f "$bundle/Contents/Info.plist" && -f "$bundle/Contents/MacOS/$executable" ]] || return 1
     done
     [[ -f "$1/NVMTLDriver.bundle/Contents/Frameworks/libnvair2nak.dylib" ]]
 }
@@ -333,6 +342,8 @@ is_driver_path() {
         [[ "$1" = /Library/GPUBundles/NV*.bundle && "$(stat -f %Y "$dest")" = "$coretypes/$name" ]]
     elif [[ "$1" = "$angle_agent" ]]; then
         [[ -f "$dest" && "$(plist "$dest" Label 2>/dev/null || true)" = com.lzhoang2801.nvdriver.angle ]]
+    elif [[ "$1" = "$nvk_icd" ]]; then
+        [[ -f "$dest" && "$(plist "$dest" ICD.library_path 2>/dev/null || true)" = "$nvk_library" ]]
     elif [[ "$name" = "$bridge.bundle" ]]; then
         [[ ! -L "$dest/Contents" && ! -L "$dest/Contents/MacOS" ]] || return 1
         if [[ ! -L "$dest/$binary" ]]; then
@@ -354,15 +365,16 @@ prepare_target() {
     [[ -d "$library" && ! -L "$library" ]] || fail "Missing target Library."
     dest="$target_root$coretypes"
     [[ "$(cd -P "$dest" && pwd -P)" = "$dest" ]] || fail "Invalid target: $dest"
-    for dir in Extensions GPUBundles KernelCollections LaunchAgents; do
-        dest="$library/$dir"
+    for dir in /Library/Extensions /Library/GPUBundles /Library/KernelCollections /Library/LaunchAgents \
+               "${nvk%/*}" /private /private/etc /private/etc/vulkan "${nvk_icd%/*}"; do
+        dest="$target_root$dir"
         [[ ! -L "$dest" && ( ! -e "$dest" || -d "$dest" ) ]] || fail "Invalid target: $dest"
-        if (( ! uninstall )) && [[ ! -d "$dest" ]]; then mkdir -m 755 "$dest"; fi
+        if (( ! uninstall )) && [[ "$dir" = /Library/* && ! -d "$dest" ]]; then mkdir -m 755 "$dest"; fi
     done
     for item in "${paths[@]}"; do
         dest="$target_root$item"
         [[ -L "$dest" || -e "$dest" ]] || continue
-        is_driver_path "$item" || fail "Refusing to modify an unrecognized bundle at $dest."
+        is_driver_path "$item" || fail "Refusing to modify an unrecognized item at $dest."
         found=1
     done
     if (( uninstall && ! found )); then
@@ -412,28 +424,41 @@ build_auxkc() {
 }
 
 stage_driver() {
-    local item name bundle
+    local item name bundle source=$offline_dir
     local payload="$stage_dir/payload" new="$stage_dir/new" links="$stage_dir/new/Library/GPUBundles"
-    mkdir -p "$payload" "$new/Library/Extensions" "$new$coretypes"
+    mkdir -p "$payload" "$new/Library/Extensions" "$new$coretypes" "$new${nvk%/*}"
     if [[ -n "$download_dir" ]]; then
         unzip -q "$download_dir/$archive" '*.kext/*' '*.bundle/*' -d "$payload" || fail "Cannot extract $archive."
-    else
-        for item in "${components[@]}"; do
-            name=${item##*/}
-            ditto --norsrc --noextattr --noacl "$offline_dir/$name" "$payload/$name"
-        done
+        source=$payload
     fi
 
-    has_driver "$payload" || fail "Incomplete NVDriver files."
+    has_driver "$source" || fail "Incomplete NVDriver files."
     for item in "${components[@]}"; do
         name=${item##*/}
         bundle="$payload/$name"
+        if [[ "$item" = "$nvk" && ! -e "$source/$name" ]]; then
+            [[ ! -e "$target_root$nvk" && ! -e "$target_root$nvk_icd" ]] || fail "This release is missing NVK.bundle."
+            continue
+        fi
+        if [[ -z "$download_dir" ]]; then
+            ditto --norsrc --noextattr --noacl "$source/$name" "$bundle"
+        fi
         [[ -z "$(find "$bundle" ! -type d ! -type f -print)" ]] || fail "Unexpected link in $name."
         verify_signature "$bundle" "${name%.*}" || fail "Signature verification failed for $name."
         chown -R root:wheel "$bundle"
         chmod -R 755 "$bundle"
         mv "$bundle" "$new$item"
     done
+
+    if [[ -d "$new$nvk" ]]; then
+        # The loader resolves relative library paths against the manifest directory.
+        mkdir -p "$new${nvk_icd%/*}"
+        plutil -replace ICD.library_path -string "$nvk_library" -o "$new$nvk_icd" \
+            "$new$nvk/Contents/Resources/${nvk_icd##*/}"
+        chown root:wheel "$new$nvk_icd"
+        chmod 644 "$new$nvk_icd"
+        (umask 022; mkdir -p "$target_root${nvk_icd%/*}")
+    fi
 
     # Links must resolve on the next boot, without the Recovery mount point.
     (
@@ -472,6 +497,9 @@ apply_driver() {
     if (( ! uninstall )); then echo "Installing NVDriver on macOS $version ($system_volume)..."; fi
     for item in "${paths[@]}"; do
         dest="$target_root$item"
+        if (( ! uninstall )) && [[ "$item" = "$nvk" || "$item" = "$nvk_icd" ]]; then
+            [[ -e "$stage_dir/new$item" ]] || continue
+        fi
         i=${#changed[@]}
         changed+=("$item")
         if [[ -L "$dest" || -e "$dest" ]]; then mv "$dest" "$stage_dir/old.$i"; fi

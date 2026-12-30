@@ -76,6 +76,46 @@ NVRM_EXPORT void nvrm_kpi_free_memory(NVRMOpenAdapter *adapter, NVRMMemoryHandle
     NVRMOpenRegistry::rmMemoryRelease(adapter, handle);
 }
 
+NVRM_EXPORT IOReturn nvrm_kpi_vaspace_reserve_va(NVRMOpenAdapter *adapter,
+                                                 NVRMVASpaceHandle *vaspace,
+                                                 uint64_t fixedGpuVa,
+                                                 uint64_t sizeBytes,
+                                                 uint64_t alignBytes,
+                                                 uint32_t flags,
+                                                 uint64_t *outGpuVa,
+                                                 NVRMVaRangeHandle **outVaRange) {
+    return NVRMOpenRegistry::rmVaspaceReserveVa(
+        adapter, vaspace, fixedGpuVa, sizeBytes, alignBytes, flags, outGpuVa, outVaRange);
+}
+
+NVRM_EXPORT IOReturn nvrm_kpi_vaspace_free_va(NVRMOpenAdapter *adapter,
+                                              NVRMVASpaceHandle *vaspace,
+                                              NVRMVaRangeHandle *vaRange) {
+    return NVRMOpenRegistry::rmVaspaceFreeVa(adapter, vaspace, vaRange);
+}
+
+NVRM_EXPORT IOReturn nvrm_kpi_map_gpu_va_ex(NVRMOpenAdapter *adapter,
+                                            NVRMVASpaceHandle *vaspace,
+                                            NVRMVaRangeHandle *vaRange,
+                                            NVRMMemoryHandle *memory,
+                                            uint64_t fixedGpuVa,
+                                            uint64_t offsetBytes,
+                                            uint64_t sizeBytes,
+                                            uint32_t flags,
+                                            uint32_t pteKind,
+                                            uint64_t *outGpuVa) {
+    return NVRMOpenRegistry::rmMemoryMapGpuVaEx(
+        adapter, vaspace, vaRange, memory, fixedGpuVa, offsetBytes, sizeBytes, flags, pteKind, outGpuVa);
+}
+
+NVRM_EXPORT IOReturn nvrm_kpi_unmap_gpu_va_range(NVRMOpenAdapter *adapter,
+                                                 NVRMVASpaceHandle *vaspace,
+                                                 NVRMVaRangeHandle *vaRange,
+                                                 uint64_t gpuVa,
+                                                 uint64_t sizeBytes) {
+    return NVRMOpenRegistry::rmMemoryUnmapGpuVaRange(adapter, vaspace, vaRange, gpuVa, sizeBytes);
+}
+
 NVRM_EXPORT IOReturn nvrm_kpi_map_gpu_va(NVRMOpenAdapter *adapter,
                                          NVRMVASpaceHandle *vaspace,
                                          NVRMMemoryHandle *memory,

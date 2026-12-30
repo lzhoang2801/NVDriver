@@ -34,10 +34,10 @@ jobs:
         with:
           path: mesa-crates
           key: nv-mesa-crates-${{ hashFiles('mesa/subprojects/*.wrap') }}
-      - name: Bootstrap Mesa NAK Tools
+      - name: Bootstrap Mesa Tools
         run: |
           export PATH="${HOME}/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:${PATH}"
-          if [ ! -x ".mesa-venv/bin/python3" ] || ! .mesa-venv/bin/python3 -c "import mako, yaml" 2>/dev/null; then
+          if [ ! -x ".mesa-venv/bin/python3" ] || ! .mesa-venv/bin/python3 -c "import mako, yaml, sys; sys.exit(sys.version_info < (3, 10))" 2>/dev/null; then
             python3 -m venv .mesa-venv
             .mesa-venv/bin/pip install --quiet --upgrade pip mako pyyaml
           fi
@@ -71,7 +71,7 @@ jobs:
             cp "$1" "$archive"
             zip -qgj "$archive" NVDriver.command
 
-            for bundle in NVGeForce.kext NVMTLDriver.bundle NVVADriver.bundle; do
+            for bundle in NVGeForce.kext NVMTLDriver.bundle NVVADriver.bundle NVK.bundle; do
               (cd "$products/${bundle%.*}" && zip -qgry "$archive" "$bundle")
             done
             for symbols in "$products"/{NVGeForce,NVMTLDriver,NVVADriver,NVAir2Nak}/*.dSYM; do

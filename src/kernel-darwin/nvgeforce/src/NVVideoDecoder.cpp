@@ -123,7 +123,7 @@ IOReturn NVVideoDecoder::launch(NVVideoBuffer &upload) {
         }
     }
     const auto entry = state->pack(upload, dpb, accel->getGpuInfo().classes.clsNvdec, static_cast<uint32_t>(frame));
-    return entry.dwordCount ? submit(entry, barrier) : kIOReturnNoSpace;
+    return entry.dword_count ? submit(entry, barrier) : kIOReturnNoSpace;
 }
 
 IOReturn NVVideoDecoder::transfer(NVVideoPlanes &planes, NVVideoFlight &job) {

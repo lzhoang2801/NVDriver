@@ -58,19 +58,11 @@ static constexpr size_t kAccelSysMemOptionsOff = 0xD8;
 static constexpr size_t kAccelSysMemDmaOff = 0x148;
 static constexpr size_t kAccelVidMemOwnerResOff = 0x38;
 static constexpr size_t kAccelDevCacheSurfaceOff = 0x10;
-static constexpr size_t kAccelNewResVendorOff = 0x68;
-static constexpr size_t kAccelNewResLinShadowOff = 0x78;
+static constexpr size_t kAccelNewResVendorOff = offsetof(NVAccelNewResourceArgs, nvMagic);
+static constexpr size_t kAccelNewResLinShadowOff = sizeof(NVAccelNewResourceArgs);
 static constexpr uint64_t kBigPageSizeBytes = 64ULL << 10;
 static constexpr uint64_t kHugePageSizeBytes = 2ULL << 20;
 static constexpr uint64_t kHugePageMask = kHugePageSizeBytes - 1ULL;
-
-template <typename T> static inline T &accelField(void *obj, size_t off) {
-    return *reinterpret_cast<T *>(static_cast<uint8_t *>(obj) + off);
-}
-
-template <typename T> static inline const T &accelField(const void *obj, size_t off) {
-    return *reinterpret_cast<const T *>(static_cast<const uint8_t *>(obj) + off);
-}
 
 static inline uint8_t &accelResFlags0(IOAccelResource2 *res) { return accelField<uint8_t>(res, kAccelResFlags0Off); }
 static inline uint8_t accelResFlags0(const IOAccelResource2 *res) {
@@ -92,6 +84,10 @@ static inline uint8_t *accelResSharedRw(const IOAccelResource2 *res) {
 }
 static inline uint8_t *accelResSharedRo(const IOAccelResource2 *res) {
     return accelField<uint8_t *>(res, kAccelResSharedRoOff);
+}
+static inline uint32_t accelResClientId(const IOAccelResource2 *res) {
+    const uint8_t *ro = accelResSharedRo(res);
+    return ro ? *reinterpret_cast<const uint32_t *>(ro + 0x100U) : 0U;
 }
 static inline IOAccelMemoryMap *accelResPrimaryMap(const IOAccelResource2 *res) {
     return accelField<IOAccelMemoryMap *>(res, kAccelResPrimaryMapOff);
@@ -1513,11 +1509,99 @@ NVShared *NVShared::withAccelerator(NVAccelerator *accel) {
     if (s == nullptr) {
         return nullptr;
     }
+    s->_nvkResLock = IOLockAlloc();
+    if (s->_nvkResLock == nullptr) {
+        s->release();
+        return nullptr;
+    }
     s->_accel = accel;
     return s;
 }
 
+NVShared::NvkPinnedResource **NVShared::nvkResourceSlotLocked(uint32_t resourceId) {
+    auto **slot = &_nvkResBuckets[resourceId & (kNvkResBuckets - 1U)];
+    while (*slot && (*slot)->resourceId != resourceId)
+        slot = &(*slot)->next;
+    return slot;
+}
+
+void NVShared::releaseNvkResource(NvkPinnedResource *resource) {
+    if (!resource)
+        return;
+    if (_accel && _accel->getRmAdapter())
+        nvrm_kpi_release_memory(_accel->getRmAdapter(), resource->rmMem);
+    IOFree(resource, sizeof(*resource));
+}
+
+bool NVShared::registerNvkResource(
+    uint32_t resourceId, NVRMMemoryHandle *rmMem, uint64_t subOffset, uint64_t logicalSize, bool isVidMem) {
+    if (!resourceId || !rmMem)
+        return false;
+    auto *fresh = static_cast<NvkPinnedResource *>(IOMalloc(sizeof(NvkPinnedResource)));
+    if (!fresh)
+        return false;
+    fresh->resourceId = resourceId;
+    fresh->rmMem = rmMem;
+    fresh->subOffset = subOffset;
+    fresh->logicalSize = logicalSize;
+    fresh->isVidMem = isVidMem;
+    nvrm_kpi_retain_memory(rmMem);
+
+    NvkPinnedResource *old;
+    {
+        NVScopedLock guard(_nvkResLock);
+        auto **slot = nvkResourceSlotLocked(resourceId);
+        old = *slot;
+        fresh->next = old ? old->next : nullptr;
+        *slot = fresh;
+    }
+    releaseNvkResource(old);
+    return true;
+}
+
+void NVShared::unregisterNvkResource(uint32_t resourceId) {
+    NvkPinnedResource *removed;
+    {
+        NVScopedLock guard(_nvkResLock);
+        auto **slot = nvkResourceSlotLocked(resourceId);
+        removed = *slot;
+        if (removed)
+            *slot = removed->next;
+    }
+    releaseNvkResource(removed);
+}
+
+bool NVShared::lookupNvkResource(uint32_t resourceId,
+                                 NVRMMemoryHandle *&outRmMem,
+                                 uint64_t &outSubOffset,
+                                 uint64_t &outLogicalSize,
+                                 bool &outIsVidMem) {
+    NVScopedLock guard(_nvkResLock);
+    const auto *resource = *nvkResourceSlotLocked(resourceId);
+    if (!resource)
+        return false;
+    nvrm_kpi_retain_memory(resource->rmMem);
+    outRmMem = resource->rmMem;
+    outSubOffset = resource->subOffset;
+    outLogicalSize = resource->logicalSize;
+    outIsVidMem = resource->isVidMem;
+    return true;
+}
+
 void NVShared::free() {
+    for (uint32_t b = 0; b < kNvkResBuckets; ++b) {
+        NvkPinnedResource *cur = _nvkResBuckets[b];
+        _nvkResBuckets[b] = nullptr;
+        while (cur) {
+            NvkPinnedResource *next = cur->next;
+            releaseNvkResource(cur);
+            cur = next;
+        }
+    }
+    if (_nvkResLock) {
+        IOLockFree(_nvkResLock);
+        _nvkResLock = nullptr;
+    }
     _accel = nullptr;
     super::free();
 }
@@ -1530,7 +1614,7 @@ NVTask *NVTask::withAccelerator(NVAccelerator *accel, bool isKernel) {
     }
 
     IORangeAllocator *vaAlloc =
-        IORangeAllocator::withRange(kGpuVaLimit - 1ULL, 65536ULL, 512U, IORangeAllocator::kLocking);
+        IORangeAllocator::withRange(kAutoGpuVaLimit - 1ULL, 65536ULL, 512U, IORangeAllocator::kLocking);
     if (vaAlloc == nullptr) {
         return nullptr;
     }
@@ -1557,6 +1641,7 @@ NVTask *NVTask::withAccelerator(NVAccelerator *accel, bool isKernel) {
     t->_accel = accel;
     t->_isKernelTask = isKernel;
     t->_fallbackChLock = IOLockAlloc();
+    t->_nvkVaLock = IOLockAlloc();
 
     if (!isKernel) {
         const IOReturn vasRc = nvrm_kpi_vaspace_alloc(accel->getRmAdapter(), 0, 0, &t->_rmVaspace);
@@ -1631,9 +1716,21 @@ void NVTask::free() {
         _fallbackChannel->shutdown();
         OSSafeReleaseNULL(_fallbackChannel);
     }
+    // NVK channels hold the task until the hardware has stopped using its address space.
+    while (auto *node = _retiredNvkRanges) {
+        _retiredNvkRanges = node->next;
+        nvrm_kpi_vaspace_free_va(_accel->getRmAdapter(), _rmVaspace, node->rmRange);
+        IOFree(node, sizeof(*node));
+    }
     if (_fallbackChLock != nullptr) {
         IOLockFree(_fallbackChLock);
         _fallbackChLock = nullptr;
+    }
+    OSSafeReleaseNULL(_nvkVaAlloc);
+    OSSafeReleaseNULL(_nvkReplayVaAlloc);
+    if (_nvkVaLock != nullptr) {
+        IOLockFree(_nvkVaLock);
+        _nvkVaLock = nullptr;
     }
     if (_taskInitialized) {
         // Release GPU page-table mappings while _rmVaspace is still valid.
@@ -1675,6 +1772,84 @@ NVChannel *NVTask::acquireFallbackChannel() {
     }
     IOLockUnlock(_fallbackChLock);
     return ch;
+}
+
+void NVTask::retireNvkRanges(NvkVaNode *head) {
+    NVScopedLock guard(_nvkVaLock);
+    while (head) {
+        auto *next = head->next;
+        head->next = _retiredNvkRanges;
+        _retiredNvkRanges = head;
+        head = next;
+    }
+}
+
+bool NVTask::ensureNvkVaAllocatorsLocked() {
+    if (!_nvkVaAlloc) {
+        _nvkVaAlloc = IORangeAllocator::withRange(kNvkVaEnd - kNvkVaStart, 4096ULL, 256U, IORangeAllocator::kLocking);
+        if (!_nvkVaAlloc) {
+            return false;
+        }
+    }
+    if (!_nvkReplayVaAlloc) {
+        _nvkReplayVaAlloc =
+            IORangeAllocator::withRange(kNvkReplayVaEnd - kNvkReplayVaStart, 4096ULL, 64U, IORangeAllocator::kLocking);
+        if (!_nvkReplayVaAlloc) {
+            return false;
+        }
+    }
+    return true;
+}
+
+IOReturn NVTask::allocNvkVaRange(
+    uint64_t fixedGpuVa, uint64_t sizeBytes, uint64_t alignBytes, bool replay, bool fixed, uint64_t *outGpuVa) {
+    if (!_nvkVaLock || !outGpuVa || sizeBytes == 0 || (sizeBytes & 4095ULL) != 0) {
+        return kIOReturnBadArgument;
+    }
+    *outGpuVa = 0;
+    NVScopedLock guard(_nvkVaLock);
+    if (!ensureNvkVaAllocatorsLocked()) {
+        return kIOReturnNoMemory;
+    }
+    const uint64_t heapBase = replay ? kNvkReplayVaStart : kNvkVaStart;
+    const uint64_t heapEnd = replay ? kNvkReplayVaEnd : kNvkVaEnd;
+    IORangeAllocator *alloc = replay ? _nvkReplayVaAlloc : _nvkVaAlloc;
+
+    if (fixed) {
+        if (fixedGpuVa < heapBase ||
+            fixedGpuVa >= heapEnd ||
+            sizeBytes > heapEnd - fixedGpuVa ||
+            (alignBytes > 1ULL && (fixedGpuVa & (alignBytes - 1ULL)) != 0)) {
+            return kIOReturnBadArgument;
+        }
+        const IORangeScalar relStart = static_cast<IORangeScalar>(fixedGpuVa - heapBase);
+        if (!alloc->allocateRange(relStart, static_cast<IORangeScalar>(sizeBytes))) {
+            return kIOReturnExclusiveAccess;
+        }
+        *outGpuVa = fixedGpuVa;
+        return kIOReturnSuccess;
+    }
+
+    IORangeScalar relOut = 0;
+    if (!alloc->allocate(static_cast<IORangeScalar>(sizeBytes), &relOut, static_cast<IORangeScalar>(alignBytes))) {
+        return kIOReturnNoSpace;
+    }
+    *outGpuVa = heapBase + static_cast<uint64_t>(relOut);
+    return kIOReturnSuccess;
+}
+
+void NVTask::freeNvkVaRange(uint64_t gpuVa, uint64_t sizeBytes, bool replay) {
+    if (!_nvkVaLock || gpuVa == 0 || sizeBytes == 0) {
+        return;
+    }
+    NVScopedLock guard(_nvkVaLock);
+    const uint64_t heapBase = replay ? kNvkReplayVaStart : kNvkVaStart;
+    const uint64_t heapEnd = replay ? kNvkReplayVaEnd : kNvkVaEnd;
+    IORangeAllocator *alloc = replay ? _nvkReplayVaAlloc : _nvkVaAlloc;
+    if (!alloc || gpuVa < heapBase || gpuVa >= heapEnd || sizeBytes > heapEnd - gpuVa) {
+        return;
+    }
+    alloc->deallocate(static_cast<IORangeScalar>(gpuVa - heapBase), static_cast<IORangeScalar>(sizeBytes));
 }
 
 uint64_t NVTask::allocate(IOAccelMemoryMap const *map) {
@@ -1778,12 +1953,117 @@ void NVResource::releaseStatusUserMapping() {
     OSSafeReleaseNULL(_statusUserMap);
 }
 
+static void releaseNvkWire(void *context) {
+    auto *mem = static_cast<IOAccelMemory *>(context);
+    mem->complete();
+    mem->release();
+}
+
+bool NVResource::pinForNvk(IOAccelShared2 *shared) {
+    if (!shared || !_accel || !_accel->getRmAdapter()) {
+        return false;
+    }
+    auto *nvShared = OSDynamicCast(NVShared, shared);
+    const uint32_t resId = accelResClientId(this);
+    if (!nvShared || resId == 0) {
+        return false;
+    }
+
+    releaseNvkPin(shared);
+
+    IOAccelResource2 *storage = resolveStorageResource(this);
+    auto *targetRes = OSDynamicCast(NVResource, storage ? storage : this);
+    IOAccelMemory *mem = targetRes ? targetRes->preparedMemory() : preparedMemory();
+    if (!mem) {
+        return false;
+    }
+
+    // Runs strictly under IOAcceleratorFamily2's acceleratorLock inside allocMemory().
+    bool prepared = mem->prepare();
+    if (!prepared) {
+        prepared = _accel->freeToPrepareMemory(mem);
+    }
+    if (!prepared) {
+        return false;
+    }
+
+    NVRMMemoryHandle *rmMem = nullptr;
+    uint64_t subOffset = 0;
+    uint64_t logicalSize = 0;
+    auto *vidMem = OSDynamicCast(NVVidMemory, mem);
+    if (vidMem) {
+        if (!vidMem->getRmMemory() && !vidMem->isBar1CpuVisible()) {
+            (void)vidMem->wire();
+            if (!vidMem->getRmMemory() && _accel->freeToPrepareMemory(vidMem)) {
+                vidMem->complete();
+            }
+        }
+        rmMem = vidMem->retainRmMemory();
+        if (!rmMem) {
+            mem->complete();
+            return false;
+        }
+        subOffset = vidMem->getRmSubOffset();
+        logicalSize = vidMem->getLogicalSizeBytes() ? vidMem->getLogicalSizeBytes() : vidMem->getLength();
+    } else {
+        const uint64_t len = mem->getLength();
+        if (len == 0) {
+            mem->complete();
+            return false;
+        }
+        uint64_t *physPages = nullptr;
+        uint32_t pageCount = 0;
+        if (!nvExtractPagesFromAccelMemory(mem, len, &physPages, &pageCount)) {
+            mem->complete();
+            return false;
+        }
+        const uint32_t importFlags = nvSysMemoryImportFlags(mem);
+        // Lookup and each live VA span retain the import independently of the resource ID.
+        const IOReturn rc = nvrm_kpi_import_wired_memory(
+            _accel->getRmAdapter(), physPages, pageCount, importFlags, mem, releaseNvkWire, &rmMem);
+        if (rc != kIOReturnSuccess || !rmMem) {
+            mem->complete();
+            return false;
+        }
+        logicalSize = len;
+    }
+
+    mem->retain();
+    const bool regOk = nvShared->registerNvkResource(resId, rmMem, subOffset, logicalSize, vidMem != nullptr);
+    nvrm_kpi_release_memory(_accel->getRmAdapter(), rmMem);
+    if (!regOk) {
+        if (vidMem)
+            releaseNvkWire(mem);
+        return false;
+    }
+
+    _nvkPinnedVidMem = vidMem;
+    _nvkRegisteredId = resId;
+    return true;
+}
+
+void NVResource::releaseNvkPin(IOAccelShared2 *shared) {
+    if (_nvkRegisteredId != 0) {
+        if (shared) {
+            if (auto *owner = OSDynamicCast(NVShared, shared)) {
+                owner->unregisterNvkResource(_nvkRegisteredId);
+            }
+        }
+        _nvkRegisteredId = 0;
+    }
+    if (_nvkPinnedVidMem) {
+        _nvkPinnedVidMem->complete();
+        OSSafeReleaseNULL(_nvkPinnedVidMem);
+    }
+}
+
 bool NVResource::isGpuBackedBySysmem() const {
     // CPU cache mode cannot establish the volatility of all GPU aliases.
     return _fallenBackToSysMem || !OSDynamicCast(NVVidMemory, accelResMemory(this));
 }
 
 void NVResource::free() {
+    releaseNvkPin(nullptr);
     releaseSysPagingMappings();
     releaseBar1UserMapping();
     releaseStatusUserMapping();
@@ -1932,10 +2212,12 @@ bool NVResource::initialize(IOAccelNewResourceArgs *args, unsigned long long arg
                                            kNVResFlagDepthZ32FS8 |
                                            kNVResFlagStencilS8 |
                                            kNVResFlagManagedConstants |
-                                           kNVResFlagStatusPage;
+                                           kNVResFlagStatusPage |
+                                           kNVResFlagPinResident;
             _nvResFlags = vendor[1] & userFlags;
             if ((vendor[1] & kNVResFlagAppBar1) ||
-                ((_nvResFlags & kNVResFlagBar1CpuVisible) && _nvResFlags != kNVResFlagBar1CpuVisible)) {
+                ((_nvResFlags & kNVResFlagBar1CpuVisible) &&
+                 (_nvResFlags & ~kNVResFlagPinResident) != kNVResFlagBar1CpuVisible)) {
                 return false;
             }
             if ((_nvResFlags & kNVResFlagLinearShadow) != 0 &&
@@ -1999,7 +2281,13 @@ bool NVResource::allocMemory(IOAccelShared2 *shared) {
     }
     auto *vidMem = OSDynamicCast(NVVidMemory, accelResMemory(this));
     if (!vidMem) {
-        return (_nvResFlags & kNVResFlagBar1CpuVisible) == 0;
+        if ((_nvResFlags & kNVResFlagBar1CpuVisible) != 0) {
+            return false;
+        }
+        if ((_nvResFlags & kNVResFlagPinResident) != 0) {
+            return pinForNvk(shared);
+        }
+        return true;
     }
     if (!vidMem->isBar1CpuVisible()) {
         accelResFlags1(this) |= 0x08U;
@@ -2017,9 +2305,13 @@ bool NVResource::allocMemory(IOAccelShared2 *shared) {
         }
     }
     if (!vidMem->getRmMemory()) {
-        return !vidMem->isBar1CpuVisible();
+        return !vidMem->isBar1CpuVisible() && (_nvResFlags & kNVResFlagPinResident) == 0;
     }
     if ((_nvResFlags & kNVResFlagBar1CpuVisible) == 0) {
+        if ((_nvResFlags & kNVResFlagPinResident) != 0) {
+            accelResFlags1(this) &= static_cast<uint8_t>(~0x08U);
+            return pinForNvk(shared);
+        }
         return true;
     }
     if (!shared) {
@@ -2049,6 +2341,10 @@ bool NVResource::allocMemory(IOAccelShared2 *shared) {
     setBar1Range(_bar1UserDesc, desc);
     _bar1UserMap = map;
     _bar1UserVa = static_cast<uint64_t>(map->getVirtualAddress());
+    if ((_nvResFlags & kNVResFlagPinResident) != 0 && !pinForNvk(shared)) {
+        releaseBar1UserMapping();
+        return false;
+    }
     return true;
 }
 
@@ -2850,8 +3146,8 @@ void NVResource::pageoffIfNeeded(unsigned int faces, unsigned int levels) {
 }
 
 bool NVResource::prepareForEviction() {
-    // A live BAR1 CPU mapping pins the same VRAM until releaseBar1UserMapping().
-    if ((_nvResFlags & kNVResFlagBar1CpuVisible) || _pageonFailed || _zeroFailed) {
+    // A live BAR1 CPU mapping or NVK resident pin keeps the backing memory non-evictable until release.
+    if ((_nvResFlags & kNVResFlagBar1CpuVisible) || _nvkRegisteredId || _pageonFailed || _zeroFailed) {
         return false;
     }
     {
@@ -3010,7 +3306,7 @@ private:
 };
 
 bool NVResource::fallback() {
-    if (_nvResFlags & kNVResFlagBar1CpuVisible) {
+    if ((_nvResFlags & kNVResFlagBar1CpuVisible) || _nvkRegisteredId) {
         return false;
     }
     NVMappingSnapshot snapshot;
@@ -3441,7 +3737,7 @@ NVResource::SyncResult NVResource::syncResourceAsync(uint32_t op,
 }
 
 void NVResource::sharedRelease(IOAccelShared2 *shared) {
-    // Unmap user BAR1/status VA and unpin any LRU paging cache refs immediately on client teardown.
+    releaseNvkPin(shared);
     releaseSysPagingMappings();
     releaseBar1UserMapping();
     releaseStatusUserMapping();
@@ -3521,14 +3817,14 @@ bool NVResource::getResourceInfo(IOAccelGetResourceInfoReturnData *out, unsigned
     if (_linearShadowInfo != nullptr) {
         info.flags |= hasPitchLinearCache() ? kNVResInfoFlagPitchLinear : kNVResInfoFlagBlockLinear;
         const NVTexLinearLevelInfo &lv0 = _linearShadowInfo->levels[0];
-        info.reserved[0] = lv0.tiledRowStrideBytes;
-        info.reserved[1] = static_cast<uint32_t>(lv0.yLog2) |
-                           (static_cast<uint32_t>(lv0.zLog2) << 8) |
-                           (static_cast<uint32_t>(lv0.blackwellGobKind) << 16) |
-                           ((_linearShadowInfo->bpp & 0xFFU) << 24);
-        info.reserved[2] = lv0.widthEl;
-        info.reserved[3] = lv0.heightEl;
-        info.reserved[4] = lv0.linearRowPitch;
+        info.reserved[kNVSurfaceTilePitch] = lv0.tiledRowStrideBytes;
+        info.reserved[kNVSurfaceGeometry] = static_cast<uint32_t>(lv0.yLog2) |
+                                            (static_cast<uint32_t>(lv0.zLog2) << 8) |
+                                            (static_cast<uint32_t>(lv0.blackwellGobKind) << 16) |
+                                            ((_linearShadowInfo->bpp & 0xFFU) << 24);
+        info.reserved[kNVSurfaceWidth] = lv0.widthEl;
+        info.reserved[kNVSurfaceHeight] = lv0.heightEl;
+        info.reserved[kNVSurfaceLinearPitch] = lv0.linearRowPitch;
     }
 
     memcpy(out, &info, sizeof(info));
@@ -4031,7 +4327,8 @@ bool NVVidMemory::unbindTask(NVMemoryMap *map) {
 }
 
 bool NVVidMemory::matchForReuse(void *priv, unsigned long long size) {
-    if (isBar1CpuVisible() || !super::matchForReuse(priv, size)) {
+    // NVK VA spans can outlive the IOAccel resource and retain only the RM allocation.
+    if (isBar1CpuVisible() || (_nvResFlags & kNVResFlagPinResident) || !super::matchForReuse(priv, size)) {
         return false;
     }
     const uint32_t wantFlags = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(priv));

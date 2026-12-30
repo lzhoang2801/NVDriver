@@ -4523,20 +4523,14 @@ size_t nvmtl_encode_gpfifo_kernel_cmd_flags(
     if (!entries || entry_count == 0u) {
         return 0u;
     }
-    size_t total = 16u + (size_t)entry_count * sizeof(NVMTLGpfifoWireEntry);
-    if (!dst || dst_cap < total) {
+    const size_t total = sizeof(NVKernelCmdGpfifoSubmitHeader) + (size_t)entry_count * sizeof(*entries);
+    if (!dst || dst_cap < total || total > UINT32_MAX) {
         return 0u;
     }
 
-    uint8_t *out = (uint8_t *)dst;
-    NVMTLKernelCmdHeader hdr = {
-        NVMTL_KERNEL_CMD_GPFIFO_SUBMIT,
-        (uint32_t)total,
-    };
-    uint32_t counts[2] = {entry_count, submit_flags};
-    memcpy(out, &hdr, sizeof(hdr));
-    memcpy(out + 8u, counts, sizeof(counts));
-    memcpy(out + 16u, entries, (size_t)entry_count * sizeof(NVMTLGpfifoWireEntry));
+    const NVKernelCmdGpfifoSubmitHeader hdr = {kNVKernelCmdGpfifoSubmit, (uint32_t)total, entry_count, submit_flags};
+    memcpy(dst, &hdr, sizeof(hdr));
+    memcpy((uint8_t *)dst + sizeof(hdr), entries, (size_t)entry_count * sizeof(*entries));
     return total;
 }
 

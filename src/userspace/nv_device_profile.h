@@ -8,10 +8,8 @@
 #ifndef NV_DEVICE_PROFILE_H
 #define NV_DEVICE_PROFILE_H
 
-#include "../NVGpuCapabilities.h"
+#include "nv_device_topology.h"
 #include "nvair2nir/nvair2nir.h"
-#include "nouveau/headers/nv_device_info.h"
-#include <string.h>
 
 static inline uint32_t nv_max_slm_per_lane(uint16_t compute_class) {
     return compute_class >= 0xcdc0u ? 0xffff0u : 0xfffff0u;
@@ -38,11 +36,8 @@ static inline bool nv_build_device_info(const NVAirDeviceDesc *desc, struct nv_d
     memset(dev, 0, sizeof(*dev));
     dev->type = NV_DEVICE_TYPE_DIS;
     dev->chipset = chip;
-    dev->sm = profile->sm;
-    dev->mp_per_tpc = 2;
+    nv_set_sm_topology(dev, profile);
     dev->tpc_count = desc->tpc_count ? desc->tpc_count : profile->limits.default_tpcs;
-    dev->max_warps_per_mp = profile->limits.warps;
-    dev->max_blocks_per_mp = profile->limits.blocks;
     dev->vram_size_B = desc->vram_bytes;
     dev->cls_eng2d = 0x902du;
     dev->cls_m2mf = 0x9039u;
@@ -55,11 +50,6 @@ static inline bool nv_build_device_info(const NVAirDeviceDesc *desc, struct nv_d
         !nv_compatible_compute_class(dev->cls_compute, profile->classes.compute))
         return false;
 
-    static const uint16_t turing[] = {32, 64};
-    static const uint16_t ampere[] = {0, 8, 16, 32, 64, 100, 132, 164, 196, 228};
-    dev->sm_smem_size_count = profile->limits.shared_configs;
-    dev->max_smem_per_wg_kB = profile->limits.shared_kib;
-    memcpy(dev->sm_smem_sizes_kB, dev->sm == 75u ? turing : ampere, dev->sm_smem_size_count * sizeof(uint16_t));
     *matrix_k = desc->disable_tensor_cores ? 0 : nv_gpu_matrix_k(profile, chip);
     return true;
 }

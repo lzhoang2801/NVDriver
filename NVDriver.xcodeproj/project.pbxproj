@@ -18,6 +18,18 @@
 			name = NVMesaNAK;
 			productName = NVMesaNAK;
 		};
+		9BFF70AB30E50EB3002E12BF /* NVK */ = {
+			isa = PBXAggregateTarget;
+			buildConfigurationList = 9BFF70AC30E50EB3002E12BF /* Build configuration list for PBXAggregateTarget "NVK" */;
+			buildPhases = (
+				9BFF70AF30E50EB3002E12BF /* Build NVK and Zink */,
+			);
+			dependencies = (
+				9BFF70B130E50EB3002E12BF /* PBXTargetDependency */,
+			);
+			name = NVK;
+			productName = NVK;
+		};
 		CCF435D230C6459900B7FB76 /* NVOGKMCore */ = {
 			isa = PBXAggregateTarget;
 			buildConfigurationList = CCF435D330C6459900B7FB76 /* Build configuration list for PBXAggregateTarget "NVOGKMCore" */;
@@ -38,6 +50,13 @@
 
 /* Begin PBXContainerItemProxy section */
 		CC6641E630C67DF00031E87D /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = CCF435CE30C6459900B7FB76 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = CC6641D930C67DF00031E87D;
+			remoteInfo = NVMesaNAK;
+		};
+		9BFF70B030E50EB3002E12BF /* PBXContainerItemProxy */ = {
 			isa = PBXContainerItemProxy;
 			containerPortal = CCF435CE30C6459900B7FB76 /* Project object */;
 			proxyType = 1;
@@ -113,6 +132,8 @@
 				include/NVGeForce/NVCommandQueue.hpp,
 				include/NVGeForce/NVDisplayAndMemory.hpp,
 				include/NVGeForce/NVEventMachine.hpp,
+				include/NVGeForce/NVKernelDarwinABI.h,
+				include/NVGeForce/NVSharedUserClient.hpp,
 				Info.plist,
 			);
 			target = CCF435E130C6459900B7FB76 /* NVGeForce */;
@@ -403,6 +424,9 @@
 					CC6641D930C67DF00031E87D = {
 						CreatedOnToolsVersion = 15.0;
 					};
+					9BFF70AB30E50EB3002E12BF = {
+						CreatedOnToolsVersion = 26.6;
+					};
 					CC6641DE30C67DF00031E87D = {
 						CreatedOnToolsVersion = 15.0;
 					};
@@ -437,6 +461,7 @@
 				CCF435D730C6459900B7FB76 /* NVRMOpen */,
 				CCF435E130C6459900B7FB76 /* NVGeForce */,
 				CC6641D930C67DF00031E87D /* NVMesaNAK */,
+				9BFF70AB30E50EB3002E12BF /* NVK */,
 				CC6641DE30C67DF00031E87D /* NVAir2Nak */,
 				CC83080930C690A3002A95C0 /* NVMTLDriver */,
 				9B89C74130CE07CB00249415 /* NVVADriver */,
@@ -518,7 +543,21 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/bash;
-			shellScript = "set -euo pipefail\nexport PATH=\"${HOME}/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:${PATH}\"\nPYTHON_BIN=\"${MESA_PYTHON:-}\"\nif [ -z \"${PYTHON_BIN}\" ]; then\n  for cand in \"${PROJECT_DIR}/.mesa-venv/bin/python3\" /opt/homebrew/bin/python3 /usr/local/bin/python3 /usr/bin/python3; do\n    if [ -x \"${cand}\" ] && \"${cand}\" -c \"import mako, yaml\" 2>/dev/null; then\n      PYTHON_BIN=\"${cand}\"\n      break\n    fi\n  done\nfi\nPYTHON_BIN=\"${PYTHON_BIN:-$(command -v python3 || echo /usr/bin/python3)}\"\n\"${PYTHON_BIN}\" \"${PROJECT_DIR}/tools/build_mesa_nak.py\" \\\n  --mesa \"${MESA_ROOT}\" \\\n  --out-dir \"${MESA_NAK_LIB_DIR}\" \\\n  --min-macos \"${MACOSX_DEPLOYMENT_TARGET}\" \\\n  --config \"${CONFIGURATION}\"\n";
+			shellScript = "set -euo pipefail\nexport PATH=\"${HOME}/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:${PATH}\"\nPYTHON_BIN=\"${MESA_PYTHON:-}\"\nif [ -z \"${PYTHON_BIN}\" ]; then\n  for cand in \"${PROJECT_DIR}/.venv/bin/python3\" \"${PROJECT_DIR}/.mesa-venv/bin/python3\" /opt/homebrew/bin/python3 /usr/local/bin/python3 /usr/bin/python3; do\n    if [ -x \"${cand}\" ] && \"${cand}\" -c \"import mako, yaml\" 2>/dev/null; then\n      PYTHON_BIN=\"${cand}\"\n      break\n    fi\n  done\nfi\nPYTHON_BIN=\"${PYTHON_BIN:-$(command -v python3 || echo /usr/bin/python3)}\"\n\"${PYTHON_BIN}\" \"${PROJECT_DIR}/tools/build_mesa_nak.py\" \\\n  --mesa \"${MESA_ROOT}\" \\\n  --out-dir \"${MESA_NAK_LIB_DIR}\" \\\n  --min-macos \"${MACOSX_DEPLOYMENT_TARGET}\" \\\n  --config \"${CONFIGURATION}\"\n";
+		};
+		9BFF70AF30E50EB3002E12BF /* Build NVK and Zink */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			name = "Build NVK and Zink";
+			outputPaths = (
+				"$(CONFIGURATION_BUILD_DIR)/NVK.bundle",
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/bash;
+			shellScript = "set -euo pipefail\nif [ -n \"${MESA_PYTHON:-}\" ]; then\n  candidates=(\"${MESA_PYTHON}\")\nelse\n  candidates=(\"${PROJECT_DIR}/.venv/bin/python3\" \"${PROJECT_DIR}/.mesa-venv/bin/python3\" /opt/homebrew/bin/python3 /usr/local/bin/python3 /usr/bin/python3 \"$(command -v python3 || true)\")\nfi\nexport PATH=\"${PROJECT_DIR}/.venv/bin:${PROJECT_DIR}/.mesa-venv/bin:/opt/homebrew/bin:/usr/local/bin:${PATH}\"\nfor cand in \"${candidates[@]}\"; do\n  if \"${cand}\" -c \"import mako, yaml, sys; sys.exit(sys.version_info < (3, 10))\" 2>/dev/null; then\n    exec \"${cand}\" \"${PROJECT_DIR}/tools/build_nvk_stack.py\" \\\n      --mesa \"${MESA_ROOT}\" \\\n      --nak-dir \"${MESA_NAK_LIB_DIR}\" \\\n      --out-dir \"${CONFIGURATION_BUILD_DIR}\" \\\n      --build-dir \"${TARGET_TEMP_DIR}\"\n  fi\ndone\necho \"error: Set MESA_PYTHON to Python 3.10 or newer with Mako and PyYAML.\" >&2\nexit 1\n";
 		};
 		CC6641E530C67DF00031E87D /* Archive */ = {
 			isa = PBXShellScriptBuildPhase;
@@ -685,6 +724,11 @@
 			target = CC6641D930C67DF00031E87D /* NVMesaNAK */;
 			targetProxy = CC6641E630C67DF00031E87D /* PBXContainerItemProxy */;
 		};
+		9BFF70B130E50EB3002E12BF /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = CC6641D930C67DF00031E87D /* NVMesaNAK */;
+			targetProxy = 9BFF70B030E50EB3002E12BF /* PBXContainerItemProxy */;
+		};
 		CC83081430C690A3002A95C0 /* PBXTargetDependency */ = {
 			isa = PBXTargetDependency;
 			target = CC6641D930C67DF00031E87D /* NVMesaNAK */;
@@ -841,9 +885,27 @@
 			};
 			name = Debug;
 		};
+		9BFF70AD30E50EB3002E12BF /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CONFIGURATION_BUILD_DIR = "$(BUILD_DIR)/$(CONFIGURATION)/$(TARGET_NAME)";
+				MODULE_VERSION = 1.0.0;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+			};
+			name = Debug;
+		};
 		CC6641DC30C67DF00031E87D /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				PRODUCT_NAME = "$(TARGET_NAME)";
+			};
+			name = Release;
+		};
+		9BFF70AE30E50EB3002E12BF /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CONFIGURATION_BUILD_DIR = "$(BUILD_DIR)/$(CONFIGURATION)/$(TARGET_NAME)";
+				MODULE_VERSION = 1.0.0;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 			};
 			name = Release;
@@ -1739,6 +1801,15 @@
 			buildConfigurations = (
 				CC6641DB30C67DF00031E87D /* Debug */,
 				CC6641DC30C67DF00031E87D /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		9BFF70AC30E50EB3002E12BF /* Build configuration list for PBXAggregateTarget "NVK" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				9BFF70AD30E50EB3002E12BF /* Debug */,
+				9BFF70AE30E50EB3002E12BF /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;
