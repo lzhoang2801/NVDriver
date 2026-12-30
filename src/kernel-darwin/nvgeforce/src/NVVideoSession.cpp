@@ -14,27 +14,45 @@ bool NVVideoSession::init(NVAccelerator *owner, uint32_t type, uint32_t codecID)
     auto *rm = accel->getRmAdapter();
     if (!accel->getStampRmMemory() ||
         !accel->getStampCpuPtr() ||
-        accel->getStampMemSize() < NVAccelerator::kNVGlobalResetGenOff + 4 ||
+        accel->getStampMemSize() <
+            NVAccelerator::kNVStampResetGenOffset + NVAccelerator::kNVNumStamps * sizeof(uint32_t) ||
         nvrm_kpi_vaspace_alloc(rm, 0, kNVVideoVaSize, &vas) != kIOReturnSuccess ||
         nvrm_kpi_map_gpu_va(rm, vas, accel->getStampRmMemory(), 0, 0, accel->getStampMemSize(), 0, &stamps) !=
             kIOReturnSuccess ||
         !stamps)
         return false;
-    generation = resetGeneration();
     engine = NVChannel::withAccelerator(accel, type, 1024, vas, stamps);
     if (!engine)
         return false;
-    if (type == NVRM_ENGINE_NVENC)
-        return true;
+    engineGeneration = resetGeneration(engine);
+    // NVENC also depends on COPY for the initial DPB clear.
     copy = NVChannel::withAccelerator(accel, NVRM_ENGINE_COPY, 1024, vas, stamps);
-    return copy != nullptr;
+    if (!copy)
+        return false;
+    copyGeneration = resetGeneration(copy);
+    vramGeneration = accel->_vramLossGeneration;
+    return true;
 }
 
-uint64_t NVVideoSession::resetGeneration() const {
-    auto *base = static_cast<uint8_t *>(accel->getStampCpuPtr());
-    const auto reset = __atomic_load_n(
-        reinterpret_cast<volatile uint32_t *>(base + NVAccelerator::kNVGlobalResetGenOff), __ATOMIC_ACQUIRE);
-    return (static_cast<uint64_t>(accel->_vramLossGeneration) << 32) | reset;
+uint32_t NVVideoSession::resetGeneration(const NVChannel *channel) const {
+    auto *base = static_cast<const uint8_t *>(accel->getStampCpuPtr());
+    auto *generations = reinterpret_cast<const uint32_t *>(base + NVAccelerator::kNVStampResetGenOffset);
+    return __atomic_load_n(&generations[channel->getStampIndex()], __ATOMIC_ACQUIRE);
+}
+
+bool NVVideoSession::stateLost() const {
+    const bool engineReset = engineGeneration != resetGeneration(engine);
+    const bool copyReset = copyGeneration != resetGeneration(copy);
+    const bool vramLost = vramGeneration != accel->_vramLossGeneration;
+    if (!engineReset && !copyReset && !vramLost)
+        return false;
+    NVGFX_LOG("%s codec %u lost state: engine reset %u, COPY reset %u, VRAM lost %u",
+              engine->getEngineType() == NVRM_ENGINE_NVDEC ? "NVDEC" : "NVENC",
+              codec,
+              engineReset,
+              copyReset,
+              vramLost);
+    return true;
 }
 
 bool NVVideoSession::shutdown() {
@@ -103,10 +121,6 @@ NVVideoSession::~NVVideoSession() {
 }
 
 IOReturn NVVideoSession::clearVram(uint64_t bytes, vendevtBarrierRec &barrier) {
-    if (!copy)
-        copy = NVChannel::withAccelerator(accel, NVRM_ENGINE_COPY, 1024, vas, stamps);
-    if (!copy)
-        return kIOReturnNoResources;
     if (!dpb.allocate(accel, vas, bytes, true))
         return kIOReturnNoMemory;
     copy->incrementStamp();

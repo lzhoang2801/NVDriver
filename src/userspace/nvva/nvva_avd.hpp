@@ -159,20 +159,18 @@ class LastHevc {
     IOSurfaceID input = 0, recon = 0;
     int32_t poc = 0;
     uint32_t read = 0, write = 0, cost = 0;
-    uint64_t ticket = 0;
 
 public:
     void reset() { *this = LastHevc {}; }
-    void remember(const HevcEncodePayload &p, uint32_t start, uint32_t frameCost, uint64_t id) {
+    void remember(const HevcEncodePayload &p, uint32_t start, uint32_t frameCost) {
         input = IOSurfaceGetID(p.surface);
         recon = p.recon ? IOSurfaceGetID(p.recon) : 0;
         poc = p.poc;
         read = start;
         write = static_cast<uint32_t>(p.write);
         cost = frameCost;
-        ticket = id;
     }
-    bool retry(HevcEncodePayload &p, uint64_t &id) const {
+    bool retry(HevcEncodePayload &p) const {
         if (!input ||
             !recon ||
             !p.recon ||
@@ -184,7 +182,6 @@ public:
         p.read = read;
         p.stats[0] = 0;
         p.stats[15] = cost;
-        id = ticket;
         return true;
     }
 };

@@ -49,7 +49,7 @@ int Driver::submitEncode(const Command &c, uint64_t &token) {
         return Invalid;
     auto &entry = pending[frame.index];
     // A rate-control retry must not advance NVENC's reference chain.
-    if (payload && !p.idr && lastHevc.retry(*payload, entry.ticket)) {
+    if (payload && !p.idr && lastHevc.retry(*payload)) {
         token = entry.token = ++serial;
         return Success;
     }
@@ -62,19 +62,19 @@ int Driver::submitEncode(const Command &c, uint64_t &token) {
     }
     NVEncodeResult result {};
     const uint8_t *data = nullptr;
-    uint64_t ticket = 0;
     auto *buffer = stream + static_cast<size_t>(frame.index) * streamStride(bytes);
     auto request = p;
     request.capacity -= prefix + 1;
-    if (!request.capacity ||
-        !device->encode(request, frame.surface, data, result, ticket) ||
-        !frame.publish(buffer, headers, prefix, data, result))
+    // A lost reference chain can only restart on a new caller-supplied IDR.
+    if (!request.capacity || (!device->isOpen() && (!frame.callerIdr || !device->open(service))))
+        return Failed;
+    lastHevc.reset();
+    if (!device->encode(request, frame.surface, data, result) || !frame.publish(buffer, headers, prefix, data, result))
         return Failed;
     if (payload) {
         encodeDepth = depth;
-        lastHevc.remember(*payload, frame.read, result.cost, ticket);
+        lastHevc.remember(*payload, frame.read, result.cost);
     }
-    entry.ticket = ticket;
     token = entry.token = ++serial;
     return Success;
 }

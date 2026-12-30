@@ -156,7 +156,8 @@ int Driver::queryOne(Query &q, std::unique_lock<std::mutex> &guard) {
         if (entry.token != q.token)
             continue;
         bool busy = false;
-        const bool done = device->finish(entry.ticket, guard, q.wait ? nullptr : &busy);
+        // Encode tokens are issued only after the bitstream is retired and published.
+        const bool done = encoding || device->finish(entry.ticket, guard, q.wait ? nullptr : &busy);
         if (busy) {
             q.status = 2;
             return Success;

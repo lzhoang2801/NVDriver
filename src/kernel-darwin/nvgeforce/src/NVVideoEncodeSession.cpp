@@ -60,10 +60,10 @@ void NVVideoEncodeSession::retireJobs() {
 IOReturn NVVideoEncodeSession::tileOnCpu(NVVideoPlanes &source) {
     auto *base = static_cast<uint8_t *>(upload.bytes()) + baseOffset;
     const auto &l = layout;
-    if (!source.waitForRead(engine, accel->getEventMachine()) || generation != resetGeneration())
+    if (!source.waitForRead(engine, accel->getEventMachine()) || stateLost())
         return kIOReturnAborted;
     auto *shadow = source.storage->videoReadback();
-    if (!shadow || generation != resetGeneration())
+    if (!shadow || stateLost())
         return kIOReturnAborted;
     NVVideoMapping input(shadow, 0, source.length(), false);
     const auto *src = input.bytes();
@@ -199,7 +199,7 @@ IOReturn NVVideoEncodeSession::launch(NVVideoPlanes &source) {
     const auto inputRc = copyInput(source, barrier);
     if (inputRc != kIOReturnSuccess)
         return inputRc;
-    if (generation != resetGeneration())
+    if (stateLost())
         return kIOReturnAborted;
     if (!frame && picture.rate && !tu)
         NVEncodeSetup::initializeRate(*reinterpret_cast<nvenc_persistent_state_s *>(base + l.state), picture);
@@ -245,7 +245,7 @@ IOReturn NVVideoEncodeSession::finish(NVVideoResource &output, uint32_t bytes) {
     const auto &l = layout;
     const auto cls = accel->getGpuInfo().classes.clsNvenc;
     const auto *policy = nvVideoEncodeClass(cls);
-    if (!policy || generation != resetGeneration() || !engine->stampCompletedByHardware(encodeStamp))
+    if (!policy || stateLost() || !engine->stampCompletedByHardware(encodeStamp))
         return kIOReturnAborted;
     const auto *setup = reinterpret_cast<const NVEncodeSetup *>(base);
     const uint32_t completed = __atomic_load_n(&setup->completed, __ATOMIC_ACQUIRE);
@@ -293,7 +293,7 @@ IOReturn NVVideoContext::encode(const NVVideoRequest &request, bool retire) {
                           _encoder ? (retire ? _encoder->retired : _encoder->frame) : 0,
                           retire))
         return kIOReturnBadArgument;
-    if (_encoder && _encoder->generation != _encoder->resetGeneration()) {
+    if (_encoder && _encoder->stateLost()) {
         _encoder->abortEncode();
         return kIOReturnAborted;
     }

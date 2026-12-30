@@ -45,7 +45,6 @@ class NVVADevice {
     };
     Surface surfaces[kNVVideoOutputCount];
     uint64_t side = 0, events = 0;
-    uint32_t resetGeneration = 0;
     uint64_t submitted = 0, retired = 0;
 
     const volatile uint64_t *event(unsigned index) const;
@@ -79,9 +78,9 @@ public:
     static bool supportsDecode(io_service_t service);
     static uint32_t encodeMask(io_service_t service, uint32_t *encodeClass = nullptr);
     bool open(io_service_t selected);
+    bool isOpen() const { return context != nullptr; }
     bool drain();
-    bool encode(
-        NVEncodePicture &picture, IOSurfaceRef surface, const uint8_t *&data, NVEncodeResult &result, uint64_t &ticket);
+    bool encode(NVEncodePicture &picture, IOSurfaceRef surface, const uint8_t *&data, NVEncodeResult &result);
     bool decodeSurface(NVVAH264 &parser,
                        const uint8_t *data,
                        size_t length,

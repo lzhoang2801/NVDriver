@@ -24,6 +24,7 @@ static inline uint32_t encodeCodec(const Function &f) {
 
 struct EncodeFrame {
     NVEncodePicture pic {};
+    bool callerIdr = false;
     IOSurfaceRef surface = nullptr;
     uint32_t index = 0, read = 0;
     uint32_t *stats = nullptr;

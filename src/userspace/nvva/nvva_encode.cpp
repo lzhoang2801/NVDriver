@@ -6,6 +6,7 @@
 //
 
 #include "nvva_encode.hpp"
+#include <NVGeForce/NVVideoHEVC.hpp>
 
 namespace nvva::avd {
 
@@ -286,7 +287,8 @@ bool EncodeFrame::parse(const Command &c, uint32_t width, uint32_t height, uint3
         pic.profile = a.sps[1];
         pic.level = a.sps[9];
         pic.cabac = a.pps[3];
-        pic.idr = a.nal[3] == 5;
+        callerIdr = a.nal[3] == 5;
+        pic.idr = callerIdr;
         pic.qp = a.controls[4];
         index = a.index;
         read = a.read;
@@ -309,9 +311,9 @@ bool EncodeFrame::parse(const Command &c, uint32_t width, uint32_t height, uint3
         surface = a.surface;
         stats = a.stats;
         pic.profile = depth == 10 ? 2 : 1;
-        pic.level = width * height > 8912896 ? 183 : 153;
         pic.cabac = 1;
         pic.idr = a.slice[5] == 2;
+        callerIdr = pic.idr && nvHEVCIdr(a.nal);
         pic.nonReference = !pic.idr && a.nal < 10 && !(a.nal & 1U);
         pic.qp = a.controls[4];
         read = static_cast<uint32_t>(a.read);

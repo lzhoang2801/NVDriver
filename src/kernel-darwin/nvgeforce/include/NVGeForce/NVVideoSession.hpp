@@ -28,7 +28,7 @@ protected:
     NVChannel *engine = nullptr;
     NVChannel *copy = nullptr;
     uint64_t stamps = 0;
-    uint64_t generation = 0;
+    uint32_t engineGeneration = 0, copyGeneration = 0, vramGeneration = 0;
     uint32_t codec = 0;
     uint64_t frame = 0, retired = 0;
     bool failed = false;
@@ -36,7 +36,8 @@ protected:
 
     void close();
     bool init(NVAccelerator *owner, uint32_t type, uint32_t codecID);
-    uint64_t resetGeneration() const;
+    uint32_t resetGeneration(const NVChannel *channel) const;
+    bool stateLost() const;
     bool shutdown();
     IOReturn clearVram(uint64_t bytes, vendevtBarrierRec &barrier);
     IOReturn submit(const NVGpfifoWireEntry &entry, const vendevtBarrierRec &barrier, uint32_t *stampValue = nullptr);

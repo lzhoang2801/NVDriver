@@ -129,7 +129,6 @@ void NVVADevice::close() {
     service = 0;
     device = shared = context = input = nullptr;
     side = events = 0;
-    resetGeneration = 0;
     submitted = retired = 0;
 }
 
@@ -174,8 +173,7 @@ bool NVVADevice::openContext(io_service_t selected) {
     if (IOObjectRetain(selected) != KERN_SUCCESS)
         return false;
     service = selected;
-    if ((!supportsDecode(service) && !encodeMask(service)) ||
-        !number(service, CFSTR("NVChannelResetGen"), resetGeneration))
+    if (!supportsDecode(service) && !encodeMask(service))
         return false;
     device = api.deviceCreate(service);
     shared = device ? api.sharedCreate(device) : nullptr;
@@ -409,11 +407,7 @@ bool NVVADevice::wait(uint64_t ticket) const {
 }
 
 bool NVVADevice::retire(uint64_t ticket, bool *busy) {
-    uint32_t current = 0;
-    if (!ticket ||
-        ticket > submitted ||
-        !number(service, CFSTR("NVChannelResetGen"), current) ||
-        current != resetGeneration)
+    if (!ticket || ticket > submitted)
         return false;
     if (ticket <= retired)
         return true;
@@ -458,8 +452,7 @@ uint32_t NVVADevice::encodeMask(io_service_t svc, uint32_t *encodeClass) {
     return mask & nvVideoImplementedEncodeMask(arch, cls);
 }
 
-bool NVVADevice::encode(
-    NVEncodePicture &picture, IOSurfaceRef surface, const uint8_t *&data, NVEncodeResult &result, uint64_t &ticket) {
+bool NVVADevice::encode(NVEncodePicture &picture, IOSurfaceRef surface, const uint8_t *&data, NVEncodeResult &result) {
     if (!surface ||
         !context ||
         submitted != retired ||
@@ -480,11 +473,11 @@ bool NVVADevice::encode(
         return false;
     picture.reference = picture.idr ? kNVEncodeNoRef : static_cast<uint32_t>((submitted - 1) & 1);
     memcpy(storage, &picture, sizeof(picture));
-    if (!launch(kNVVideoEncode, picture.codec, sizeof(picture), surface, ticket))
+    uint64_t ticket = 0;
+    if (!launch(kNVVideoEncode, picture.codec, sizeof(picture), surface, ticket) || !wait(ticket)) {
+        close();
         return false;
-    uint32_t generation = 0;
-    if (!wait(ticket) || !number(service, CFSTR("NVChannelResetGen"), generation) || generation != resetGeneration)
-        return false;
+    }
     NVVAStream stream {{0x100, 2, 0}, {kNVVideoEncodeRetire, kNVVideoRequestDwords, 0}, {}, {0x200, 0, 0}};
     auto &r = stream.request;
     r.codec = picture.codec;
@@ -492,10 +485,16 @@ bool NVVADevice::encode(
     r.inputBytes = static_cast<uint32_t>(bytes);
     api.addResource(context, input, 0x100, &r.inputResource);
     memcpy(reinterpret_cast<void *>(side + 16), &stream, sizeof(stream));
-    if (!r.inputResource || !submit() || *event(r.fenceIndex) != UINT32_MAX)
+    if (!r.inputResource || !submit() || *event(r.fenceIndex) != UINT32_MAX) {
+        close();
         return false;
-    retired = ticket;
+    }
     memcpy(&result, storage, sizeof(result));
+    if (!result.bytes || result.bytes > picture.capacity) {
+        close();
+        return false;
+    }
+    retired = ticket;
     data = storage + sizeof(result);
-    return result.bytes && result.bytes <= picture.capacity;
+    return true;
 }

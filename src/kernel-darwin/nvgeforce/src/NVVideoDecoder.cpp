@@ -190,13 +190,13 @@ IOReturn NVVideoDecoder::retire(uint32_t index, IOAccelEvent *slots, uint8_t *co
     const uint64_t end = retired + (index + kNVVideoDepth - retired % kNVVideoDepth) % kNVVideoDepth;
     if (end >= frame)
         return kIOReturnBadArgument;
-    if (generation != resetGeneration()) {
+    const uint32_t completed = copy->getCompletedStamp();
+    if (static_cast<int32_t>(completed - queue[index].stamp) < 0) {
+        if (!stateLost())
+            return kIOReturnNotReady;
         abortDecode();
         return kIOReturnAborted;
     }
-    const uint32_t completed = copy->getCompletedStamp();
-    if (static_cast<int32_t>(completed - queue[index].stamp) < 0)
-        return kIOReturnNotReady;
     for (; retired <= end; ++retired) {
         const unsigned current = retired % kNVVideoDepth;
         auto &job = queue[current];
@@ -206,11 +206,11 @@ IOReturn NVVideoDecoder::retire(uint32_t index, IOAccelEvent *slots, uint8_t *co
             abortDecode();
             return kIOReturnAborted;
         }
-        if (generation != resetGeneration()) {
+        if (stateLost()) {
             abortDecode();
             return kIOReturnAborted;
         }
-        if (!state->validReport(job.upload)) {
+        if (!state->validReport(job.upload, codec)) {
             abortDecode();
             return kIOReturnIOError;
         }
@@ -287,7 +287,7 @@ IOReturn NVVideoContext::decode(const NVVideoRequest &request) {
         }
     }
     auto &s = *_decoder;
-    if (s.generation != s.resetGeneration()) {
+    if (s.stateLost()) {
         s.abortDecode();
         return kIOReturnAborted;
     }

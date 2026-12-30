@@ -7,6 +7,7 @@
 
 #include "NVGeForce/NVVideoDecodeState.hpp"
 #include "NVGeForce/NVVideoCapabilities.hpp"
+#include "NVGeForce/NVAccelerator.hpp"
 
 #include "NVGeForce/NVVideoDecode.hpp"
 #include "NVGeForce/NVVideoHEVCDecode.hpp"
@@ -61,9 +62,17 @@ protected:
         return validate(bytes, first, cls);
     }
 
-    bool validReport(const NVVideoBuffer &upload) const override {
+    bool validReport(const NVVideoBuffer &upload, uint32_t codec) const override {
         const auto *buffer = static_cast<const volatile Upload *>(upload.bytes());
-        return buffer->completed == 1 && !buffer->status.error_status && !buffer->status.slice_header_error_code;
+        const auto &status = buffer->status;
+        if (buffer->completed == 1 && !status.error_status && !status.slice_header_error_code)
+            return true;
+        NVGFX_LOG("NVDEC codec %u report: completed %u, error 0x%x, slice header 0x%x",
+                  codec,
+                  buffer->completed,
+                  status.error_status,
+                  status.slice_header_error_code);
+        return false;
     }
 };
 
@@ -75,11 +84,19 @@ class NVH264DecodeState final : public NVCodecState<NVH264Picture, NVH264Layout,
     NVGpfifoWireEntry pack(NVVideoBuffer &, const NVVideoBuffer &, uint32_t, uint32_t) override;
     uint8_t slot() const override { return picture.slot; }
     bool describe(NVVideoPlanes &planes) const override;
-    bool validReport(const NVVideoBuffer &upload) const override {
+    bool validReport(const NVVideoBuffer &upload, uint32_t codec) const override {
         const auto *buffer = static_cast<const volatile NVVideoUpload *>(upload.bytes());
-        return NVCodecState::validReport(upload) &&
-               !buffer->status.mbs_in_error &&
-               buffer->status.mbs_correctly_decoded == uint32_t(widthMB) * heightMB;
+        if (!NVCodecState::validReport(upload, codec))
+            return false;
+        const auto &status = buffer->status;
+        const uint32_t expected = uint32_t(widthMB) * heightMB;
+        if (!status.mbs_in_error && status.mbs_correctly_decoded == expected)
+            return true;
+        NVGFX_LOG("NVDEC H.264 macroblocks: decoded %u of %u, errors %u",
+                  status.mbs_correctly_decoded,
+                  expected,
+                  status.mbs_in_error);
+        return false;
     }
 };
 
