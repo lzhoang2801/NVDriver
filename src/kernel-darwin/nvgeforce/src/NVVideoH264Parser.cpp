@@ -7,25 +7,39 @@
 
 #include "NVGeForce/NVVideoH264.hpp"
 #include "NVGeForce/NVRbspReader.hpp"
+#include <string.h>
 
 static int nvH264FindShort(const NVH264Picture &p, unsigned frame, int picNum) {
     for (unsigned i = 0; i < p.refCount; i++)
-        if (nvH264RelativeFrame(p, i, frame) == picNum)
+        if (!nvH264IsLongTerm(p.refs[i]) && nvH264RelativeFrame(p, i, frame) == picNum)
+            return static_cast<int>(i);
+    return -1;
+}
+
+static int nvH264FindLong(const NVH264Picture &p, unsigned ltPicNum) {
+    for (unsigned i = 0; i < p.refCount; i++)
+        if (nvH264IsLongTerm(p.refs[i]) && p.refs[i].frameNum == ltPicNum)
             return static_cast<int>(i);
     return -1;
 }
 
 static bool nvH264ParseList(NVRbspReader &b, const NVH264Picture &p, uint32_t frame, unsigned active) {
     if (!b.read(1))
-        return active <= p.refCount;
+        return p.refCount > 0;
     const unsigned wrap = 1U << (p.logFrame + 4);
     unsigned pred = frame;
     for (unsigned i = 0; i <= active; i++) {
         const auto op = b.ue(3);
         if (op == 3)
-            return b.ok() && (i == active || active <= p.refCount);
-        if (op > 1 || i == active)
+            return b.ok() && p.refCount > 0;
+        if (i == active)
             return false;
+        if (op == 2) {
+            const unsigned ltPicNum = b.ue(15);
+            if (!b.ok() || nvH264FindLong(p, ltPicNum) < 0)
+                return false;
+            continue;
+        }
         const unsigned step = b.ue(wrap - 1) + 1;
         pred = (pred + (op ? step : wrap - step)) % wrap;
         if (nvH264FindShort(p, frame, static_cast<int>(pred) - (pred > frame ? static_cast<int>(wrap) : 0)) < 0)
@@ -99,31 +113,73 @@ static bool nvH264ParseSlice(
     }
     if (s.reference) {
         if (s.idr) {
-            b.read(1);
-            if (b.read(1))
-                return false;
+            b.read(1); // no_output_of_prior_pics_flag
+            s.idrLongTerm = b.read(1) != 0; // long_term_reference_flag
         } else if ((s.adaptive = b.read(1))) {
             const bool restart = s.kind == 2 && !p.refCount;
-            for (unsigned i = 0; i <= p.maxRefs; i++) {
+            bool hasOp5 = false;
+            bool hasOp6 = false;
+            for (unsigned i = 0; i <= kNVH264MaxMmco; i++) {
                 const unsigned op = b.ue(6);
+                if (!b.ok())
+                    return false;
                 if (!op)
                     break;
-                if (op != 1 || i == p.maxRefs)
+                if (i == kNVH264MaxMmco)
                     return false;
-                const unsigned distance = 1 + b.ue((1U << (p.logFrame + 4)) - 1);
-                const int target = static_cast<int>(s.frame) - static_cast<int>(distance);
-                const int index = nvH264FindShort(p, s.frame, target);
-                if (index < 0) {
-                    if ((!restart && (!recovery || distance <= recovery)) ||
-                        distance > p.maxRefs ||
-                        (s.missing & (1U << distance)))
+                NVH264Mmco cmd {static_cast<uint8_t>(op), 0xFFU, 0U};
+                if (op == 1) {
+                    const unsigned distance = 1 + b.ue((1U << (p.logFrame + 4)) - 1);
+                    const int target = static_cast<int>(s.frame) - static_cast<int>(distance);
+                    const int index = nvH264FindShort(p, s.frame, target);
+                    if (index < 0) {
+                        if (distance < 32U)
+                            s.missing |= 1U << distance;
+                    } else {
+                        if (s.remove & (1U << index))
+                            return false;
+                        s.remove |= 1U << index;
+                        cmd.arg0 = static_cast<uint8_t>(index);
+                    }
+                } else if (op == 2) {
+                    const unsigned ltNum = b.ue(15);
+                    const int index = nvH264FindLong(p, ltNum);
+                    if (index >= 0) {
+                        if (s.remove & (1U << index))
+                            return false;
+                        s.remove |= 1U << index;
+                        cmd.arg0 = static_cast<uint8_t>(index);
+                    }
+                } else if (op == 3) {
+                    const unsigned distance = 1 + b.ue((1U << (p.logFrame + 4)) - 1);
+                    const unsigned ltIdx = b.ue(15);
+                    const int target = static_cast<int>(s.frame) - static_cast<int>(distance);
+                    const int index = nvH264FindShort(p, s.frame, target);
+                    if (index < 0) {
+                        if (!restart && !recovery)
+                            return false;
+                    } else {
+                        if (s.remove & (1U << index))
+                            return false;
+                        cmd.arg0 = static_cast<uint8_t>(index);
+                        cmd.arg1 = static_cast<uint8_t>(ltIdx);
+                    }
+                } else if (op == 4) {
+                    const unsigned maxLtPlus1 = b.ue(16);
+                    cmd.arg0 = static_cast<uint8_t>(maxLtPlus1);
+                } else if (op == 5) {
+                    if (hasOp5)
                         return false;
-                    s.missing |= 1U << distance;
-                    continue;
+                    hasOp5 = true;
+                    s.resetAllRefs = true;
+                } else if (op == 6) {
+                    if (hasOp6)
+                        return false;
+                    hasOp6 = true;
+                    const unsigned ltIdx = b.ue(15);
+                    cmd.arg0 = static_cast<uint8_t>(ltIdx);
                 }
-                if (s.remove & (1U << index))
-                    return false;
-                s.remove |= 1U << index;
+                s.mmco[s.mmcoCount++] = cmd;
             }
         }
     }
@@ -165,19 +221,142 @@ bool nvValidateH264Picture(const NVH264Picture &p) {
     uint32_t slots = 1U << p.slot, entries = 0;
     for (unsigned i = 0; i < p.refCount; ++i) {
         const auto &r = p.refs[i];
+        const bool lt = nvH264IsLongTerm(r);
+        const uint8_t entry = nvH264RefEntry(r);
         if (r.slot > p.maxRefs ||
-            r.entry >= 16 ||
+            (r.entry & ~(kNVH264RefLongTerm | kNVH264RefEntryMask)) != 0 ||
+            entry >= 16 ||
             (slots & (1U << r.slot)) ||
-            (entries & (1U << r.entry)) ||
-            (p.reference && r.frameNum == p.frameNum) ||
-            r.frameNum >= (1U << (4 + p.logFrame)))
+            (entries & (1U << entry)) ||
+            (lt ? (r.frameNum >= 16U)
+                : ((p.reference && r.frameNum == p.frameNum) || r.frameNum >= (1U << (4 + p.logFrame)))))
             return false;
         for (unsigned j = 0; j < i; ++j)
-            if (p.refs[j].frameNum == r.frameNum)
+            if (nvH264IsLongTerm(p.refs[j]) == lt && p.refs[j].frameNum == r.frameNum)
                 return false;
         slots |= 1U << r.slot;
-        entries |= 1U << r.entry;
+        entries |= 1U << entry;
     }
+    return true;
+}
+
+bool nvH264ApplyDpbMarking(
+    const NVH264Picture &p, const NVH264Slice &first, NVH264Reference outRefs[16], uint8_t &outCount) {
+    outCount = 0;
+    if (!p.reference) {
+        if (p.refCount)
+            memcpy(outRefs, p.refs, p.refCount * sizeof(outRefs[0]));
+        outCount = p.refCount;
+        return true;
+    }
+    NVH264Reference work[16] {};
+    bool alive[16] {};
+    if (p.refCount)
+        memcpy(work, p.refs, p.refCount * sizeof(work[0]));
+    for (unsigned i = 0; i < p.refCount; ++i)
+        alive[i] = true;
+
+    bool currentLongTerm = false;
+    uint8_t currentLtIdx = 0;
+
+    if (p.idr) {
+        for (unsigned i = 0; i < p.refCount; ++i)
+            alive[i] = false;
+        if (first.idrLongTerm) {
+            currentLongTerm = true;
+            currentLtIdx = 0;
+        }
+    } else if (first.adaptive) {
+        for (unsigned k = 0; k < first.mmcoCount; ++k) {
+            const auto &m = first.mmco[k];
+            if (m.op == 1 || m.op == 2) {
+                if (m.arg0 < p.refCount)
+                    alive[m.arg0] = false;
+            } else if (m.op == 3) {
+                const uint8_t ltIdx = m.arg1;
+                for (unsigned i = 0; i < p.refCount; ++i)
+                    if (alive[i] && nvH264IsLongTerm(work[i]) && work[i].frameNum == ltIdx)
+                        alive[i] = false;
+                if (m.arg0 < p.refCount && alive[m.arg0]) {
+                    work[m.arg0].entry = nvH264RefEntry(work[m.arg0]) | kNVH264RefLongTerm;
+                    work[m.arg0].frameNum = ltIdx;
+                }
+            } else if (m.op == 4) {
+                const uint8_t maxLtPlus1 = m.arg0;
+                for (unsigned i = 0; i < p.refCount; ++i)
+                    if (alive[i] && nvH264IsLongTerm(work[i]) && work[i].frameNum >= maxLtPlus1)
+                        alive[i] = false;
+            } else if (m.op == 5) {
+                for (unsigned i = 0; i < p.refCount; ++i)
+                    alive[i] = false;
+            } else if (m.op == 6) {
+                const uint8_t ltIdx = m.arg0;
+                for (unsigned i = 0; i < p.refCount; ++i)
+                    if (alive[i] && nvH264IsLongTerm(work[i]) && work[i].frameNum == ltIdx)
+                        alive[i] = false;
+                currentLongTerm = true;
+                currentLtIdx = ltIdx;
+            }
+        }
+    }
+
+    unsigned aliveCount = 0;
+    for (unsigned i = 0; i < p.refCount; ++i)
+        if (alive[i])
+            ++aliveCount;
+
+    if (!p.idr && aliveCount >= p.maxRefs) {
+        while (aliveCount >= p.maxRefs) {
+            int oldest = -1;
+            int oldestFrame = 0;
+            for (unsigned i = 0; i < p.refCount; ++i) {
+                if (!alive[i] || nvH264IsLongTerm(work[i]))
+                    continue;
+                const int rel = nvH264RelativeFrame(p, i, p.frameNum);
+                if (oldest < 0 || rel < oldestFrame) {
+                    oldest = static_cast<int>(i);
+                    oldestFrame = rel;
+                }
+            }
+            if (oldest < 0)
+                return false;
+            alive[oldest] = false;
+            --aliveCount;
+        }
+    }
+
+    unsigned count = 0;
+    uint32_t entries = 0;
+    for (unsigned i = 0; i < p.refCount; ++i) {
+        if (alive[i]) {
+            outRefs[count++] = work[i];
+            entries |= 1U << nvH264RefEntry(work[i]);
+        }
+    }
+    if (count >= p.maxRefs)
+        return false;
+    uint8_t entry = 0;
+    while (entries & (1U << entry))
+        ++entry;
+    if (entry >= 16)
+        return false;
+
+    int32_t curTop = p.top;
+    int32_t curBottom = p.bottom;
+    uint16_t curFrameNum = p.frameNum;
+    if (first.resetAllRefs) {
+        const int32_t tempPoc = curTop < curBottom ? curTop : curBottom;
+        curTop -= tempPoc;
+        curBottom -= tempPoc;
+        curFrameNum = 0;
+    }
+    if (currentLongTerm) {
+        outRefs[count++] = NVH264Reference {
+            curTop, curBottom, currentLtIdx, p.slot, static_cast<uint8_t>(entry | kNVH264RefLongTerm)};
+    } else {
+        outRefs[count++] = NVH264Reference {curTop, curBottom, curFrameNum, p.slot, entry};
+    }
+    outCount = static_cast<uint8_t>(count);
     return true;
 }
 
@@ -206,25 +385,33 @@ bool nvReadH264Slices(
                    s.delta != first.delta ||
                    s.reference != first.reference ||
                    s.idr != first.idr ||
+                   s.idrLongTerm != first.idrLongTerm ||
+                   s.resetAllRefs != first.resetAllRefs ||
                    s.id != first.id ||
                    s.remove != first.remove ||
                    s.missing != first.missing ||
-                   s.adaptive != first.adaptive)
+                   s.adaptive != first.adaptive ||
+                   s.mmcoCount != first.mmcoCount ||
+                   (s.mmcoCount && memcmp(s.mmco, first.mmco, s.mmcoCount * sizeof(s.mmco[0])) != 0))
             return false;
         lastMB = s.first;
     }
     return true;
 }
 
-bool nvValidateH264(const NVH264Picture &p, const uint8_t *stream, uint32_t bytes, unsigned recovery) {
+bool nvValidateH264(
+    const NVH264Picture &p, const uint8_t *stream, uint32_t bytes, unsigned recovery, NVH264Slice *outFirst) {
     NVH264Slice first {};
     if (!nvValidateH264Picture(p) || !nvReadH264Slices(p, stream, bytes, first, recovery))
         return false;
     const uint32_t pocMask = (1U << (p.logPoc + 4)) - 1;
-    return (p.refCount || (first.kind == 2 && first.reference)) &&
-           p.frameNum == first.frame &&
-           p.idr == first.idr &&
-           p.reference == first.reference &&
-           (p.pocType == 2 || (static_cast<uint32_t>(p.top) & pocMask) == first.poc) &&
-           static_cast<int64_t>(p.top) + first.delta == p.bottom;
+    const bool ok = (p.refCount || (first.kind == 2 && first.reference)) &&
+                    p.frameNum == first.frame &&
+                    p.idr == first.idr &&
+                    p.reference == first.reference &&
+                    (p.pocType == 2 || (static_cast<uint32_t>(p.top) & pocMask) == first.poc) &&
+                    static_cast<int64_t>(p.top) + first.delta == p.bottom;
+    if (ok && outFirst)
+        *outFirst = first;
+    return ok;
 }

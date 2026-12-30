@@ -255,12 +255,16 @@ bool NVVADevice::decodeSurface(NVVAH264 &parser,
                                uint64_t &ticket) {
     if (!context || !data || !length || length > kNVVideoMaxStream)
         return false;
-    const auto &format = parser.format();
+    const size_t width = surface ? IOSurfaceGetWidth(surface) : 0;
+    const size_t height = surface ? IOSurfaceGetHeight(surface) : 0;
     if (!surface ||
         (IOSurfaceGetPixelFormat(surface) != '420v' && IOSurfaceGetPixelFormat(surface) != '420f') ||
         IOSurfaceGetPlaneCount(surface) != 2 ||
-        IOSurfaceGetWidth(surface) != format.width ||
-        IOSurfaceGetHeight(surface) != format.height)
+        width < 16 ||
+        height < 16 ||
+        width > 4096 ||
+        height > 4096 ||
+        ((width | height) & 1U))
         return false;
     const size_t size = (sizeof(NVH264Picture) + length + 4095U) & ~size_t(4095);
     if (!stage(size))

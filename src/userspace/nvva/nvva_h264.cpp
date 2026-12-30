@@ -77,22 +77,73 @@ bool NVVAH264::parse(
             base += frameWrap;
         top = 2LL * (base + p.frameNum) - (p.reference ? 0 : 1);
     }
-    const bool discontinuity = !started || p.frameNum != (prevFrame + 1U) % frameWrap || top != expectedTop;
-    if (p.idr || discontinuity) {
-        if (!p.idr) {
-            if (first.kind != 2 || !p.reference)
-                return false;
-            base = 0;
-            if (p.pocType) {
-                if (expectedTop < 0 || (expectedTop & 1) || (expectedTop / 2) % frameWrap != p.frameNum)
-                    return false;
-                base = static_cast<uint32_t>(expectedTop / 2) - p.frameNum;
-            } else if ((static_cast<uint32_t>(expectedTop) & ((1U << (4 + p.logPoc)) - 1)) != first.poc)
-                return false;
-            top = expectedTop;
-        }
+    const unsigned expectedFrame = (prevFrame + 1U) % frameWrap;
+    const unsigned frameGap = started ? (p.frameNum + frameWrap - expectedFrame) % frameWrap : 0U;
+    const bool pocMatchesExpected =
+        !p.pocType
+            ? (static_cast<uint32_t>(expectedTop) & ((1U << (4 + p.logPoc)) - 1U)) == first.poc
+            : (expectedTop >= 0 &&
+               (expectedTop & 1) == (p.reference ? 0 : 1) &&
+               (static_cast<uint32_t>(expectedTop + (p.reference ? 0 : 1)) / 2U) % frameWrap == p.frameNum);
+    const bool canKeepDpbAcrossGap =
+        started && !p.idr && p.refCount > 0 && pocMatchesExpected && (gapsAllowed || frameGap == 0U);
+    const bool discontinuity = !started || frameGap != 0U || top != expectedTop;
+    if (p.idr) {
         p.refCount = 0;
         memset(p.refs, 0, sizeof(p.refs));
+    } else if (discontinuity) {
+        if (first.kind == 2 && p.reference && (!canKeepDpbAcrossGap || (!gapsAllowed && frameGap != 0U))) {
+            if (!pocMatchesExpected)
+                return false;
+            base = p.pocType ? static_cast<uint32_t>(expectedTop / 2) - p.frameNum : 0;
+            top = expectedTop;
+            p.refCount = 0;
+            memset(p.refs, 0, sizeof(p.refs));
+        } else if (canKeepDpbAcrossGap) {
+            top = expectedTop;
+            if (p.pocType)
+                base = static_cast<uint32_t>((expectedTop + (p.reference ? 0 : 1)) / 2) - p.frameNum;
+            if (frameGap > 0U) {
+                bool alive[16] {};
+                unsigned stCount = 0, ltCount = 0;
+                for (unsigned i = 0; i < p.refCount; ++i) {
+                    const bool lt = nvH264IsLongTerm(p.refs[i]);
+                    if (!lt && p.reference && p.refs[i].frameNum == p.frameNum)
+                        continue;
+                    alive[i] = true;
+                    if (lt)
+                        ++ltCount;
+                    else
+                        ++stCount;
+                }
+                while (stCount > 0 && stCount + ltCount + frameGap > p.maxRefs) {
+                    int oldest = -1;
+                    int oldestFrame = 0;
+                    for (unsigned i = 0; i < p.refCount; ++i) {
+                        if (!alive[i] || nvH264IsLongTerm(p.refs[i]))
+                            continue;
+                        const int rel = nvH264RelativeFrame(p, i, p.frameNum);
+                        if (oldest < 0 || rel < oldestFrame) {
+                            oldest = static_cast<int>(i);
+                            oldestFrame = rel;
+                        }
+                    }
+                    if (oldest < 0)
+                        break;
+                    alive[oldest] = false;
+                    --stCount;
+                }
+                unsigned kept = 0;
+                for (unsigned i = 0; i < p.refCount; ++i)
+                    if (alive[i])
+                        p.refs[kept++] = p.refs[i];
+                if (kept < p.refCount)
+                    memset(p.refs + kept, 0, (p.refCount - kept) * sizeof(p.refs[0]));
+                p.refCount = static_cast<uint8_t>(kept);
+            }
+        } else {
+            return false;
+        }
     } else if (p.pocType == 2 && !p.reference && !prevWasRef)
         return false;
     if (!nvReadH264Slices(p, stream, used, first, recovery))
@@ -111,33 +162,24 @@ bool NVVAH264::parse(
         return false;
 
     if (p.reference) {
-        uint32_t remove = first.remove;
-        if (!first.adaptive && p.refCount == p.maxRefs) {
-            unsigned oldest = 0;
-            for (unsigned i = 1; i < p.refCount; ++i)
-                if (nvH264RelativeFrame(p, i, p.frameNum) < nvH264RelativeFrame(p, oldest, p.frameNum))
-                    oldest = i;
-            remove = 1U << oldest;
-        }
-        if (!remove && p.refCount == p.maxRefs)
+        NVH264Reference nextRefs[16] {};
+        uint8_t nextCount = 0;
+        if (!nvH264ApplyDpbMarking(p, first, nextRefs, nextCount))
             return false;
-        unsigned count = 0;
-        uint32_t entries = 0;
-        for (unsigned i = 0; i < p.refCount; ++i)
-            if (!(remove & (1U << i))) {
-                defaults.refs[count++] = p.refs[i];
-                entries |= 1U << p.refs[i].entry;
-            }
-        uint8_t entry = 0;
-        while (entries & (1U << entry))
-            ++entry;
-        defaults.refs[count++] = NVH264Reference {p.top, p.bottom, p.frameNum, p.slot, entry};
-        if (count < defaults.refCount)
-            memset(defaults.refs + count, 0, (defaults.refCount - count) * sizeof(defaults.refs[0]));
-        defaults.refCount = static_cast<uint8_t>(count);
-        prevPoc = p.top;
-        prevFrame = p.frameNum;
-        sequenceFrame = base;
+        if (nextCount)
+            memcpy(defaults.refs, nextRefs, nextCount * sizeof(defaults.refs[0]));
+        if (nextCount < defaults.refCount)
+            memset(defaults.refs + nextCount, 0, (defaults.refCount - nextCount) * sizeof(defaults.refs[0]));
+        defaults.refCount = nextCount;
+        if (first.resetAllRefs) {
+            prevPoc = 0;
+            prevFrame = 0;
+            sequenceFrame = 0;
+        } else {
+            prevPoc = p.top;
+            prevFrame = p.frameNum;
+            sequenceFrame = base;
+        }
     }
     prevWasRef = p.reference;
     recovery = nvH264NextRecovery(p, recovery);
@@ -156,7 +198,7 @@ bool NVVAH264::configureAVD(const uint32_t *sps, const uint32_t *pps) {
     const auto *p = pps + 0x90 / 4;
     const auto second = pps[0x480 / 4];
     if ((s[0] != 66 && s[0] != 77 && s[0] != 100) ||
-        s[8] > 52 ||
+        s[8] > 62 ||
         s[9] > 31 ||
         s[10] != 1 ||
         s[11] ||
@@ -170,7 +212,7 @@ bool NVVAH264::configureAVD(const uint32_t *sps, const uint32_t *pps) {
         g[0] > 16 ||
         !g[0] ||
         g[0] >= (1U << (4 + order[1])) ||
-        g[1] ||
+        g[1] > 1 ||
         g[2] > 255 ||
         g[3] > 255 ||
         g[4] != 1 ||
@@ -227,15 +269,29 @@ bool NVVAH264::configureAVD(const uint32_t *sps, const uint32_t *pps) {
     d.transform8x8 = p[10];
     d.secondChromaQP = second;
     if (configured) {
+        if (sequenceID != s[9] ||
+            profile != s[0] ||
+            gapsAllowed != (g[1] != 0) ||
+            d.widthMB != defaults.widthMB ||
+            d.heightMB != defaults.heightMB ||
+            d.width != defaults.width ||
+            d.height != defaults.height ||
+            d.maxRefs != defaults.maxRefs ||
+            d.logFrame != defaults.logFrame ||
+            d.logPoc != defaults.logPoc ||
+            d.pocType != defaults.pocType ||
+            d.direct8x8 != defaults.direct8x8)
+            return false;
+        ppsID = ids[0];
         d.refCount = defaults.refCount;
-        return sequenceID == s[9] &&
-               profile == s[0] &&
-               ppsID == ids[0] &&
-               !memcmp(&d, &defaults, offsetof(NVH264Picture, refs));
+        memcpy(d.refs, defaults.refs, sizeof(d.refs));
+        defaults = d;
+        return true;
     }
     sequenceID = s[9];
     profile = s[0];
     ppsID = ids[0];
+    gapsAllowed = g[1] != 0;
     defaults = d;
     configured = true;
     return true;

@@ -56,12 +56,14 @@ void NVVideoUpload::pack(const NVH264Picture &p, const NVH264Layout &layout) {
     memset(pic.WeightScale8x8, 16, sizeof(pic.WeightScale8x8));
     for (unsigned i = 0; i < p.refCount; i++) {
         const auto &r = p.refs[i];
-        auto &d = pic.dpb[r.entry];
+        const bool lt = nvH264IsLongTerm(r);
+        auto &d = pic.dpb[nvH264RefEntry(r)];
         d.index = r.slot;
         d.col_idx = r.slot;
         d.state = 3;
-        d.top_field_marking = 1;
-        d.bottom_field_marking = 1;
+        d.is_long_term = lt ? 1U : 0U;
+        d.top_field_marking = lt ? 2U : 1U;
+        d.bottom_field_marking = lt ? 2U : 1U;
         d.FieldOrderCnt[0] = static_cast<uint32_t>(r.top);
         d.FieldOrderCnt[1] = static_cast<uint32_t>(r.bottom);
         d.FrameIdx = r.frameNum;

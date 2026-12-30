@@ -20,6 +20,7 @@ class NVVAH264 {
     uint16_t prevFrame = 0;
     bool configured = false;
     bool started = false;
+    bool gapsAllowed = false;
     uint8_t recovery = 0;
     bool prevWasRef = false;
 

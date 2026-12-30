@@ -77,6 +77,7 @@ class NVH264DecodeState final : public NVCodecState<NVH264Picture, NVH264Layout,
     uint16_t widthMB, heightMB;
     uint8_t maxRefs;
     uint8_t recovery = 0;
+    NVH264Slice lastSlice {};
 
     bool parse(uint8_t *, uint32_t, uint32_t, bool, uint32_t) override;
     NVGpfifoWireEntry pack(NVVideoBuffer &, const NVVideoBuffer &, uint32_t, uint32_t) override;
@@ -152,11 +153,19 @@ NVVideoDecodeState *NVVideoDecodeState::create(uint32_t codec) {
 }
 
 bool NVH264DecodeState::describe(NVVideoPlanes &planes) const {
-    if (planes.surface->getWidth() != picture.width || planes.surface->getHeight() != picture.height)
+    const size_t width = planes.surface->getWidth(), height = planes.surface->getHeight();
+    if (!planes.matchesDepth(8) ||
+        width < 16 ||
+        height < 16 ||
+        width > 4096 ||
+        height > 4096 ||
+        ((width | height) & 1U))
         return false;
     NVVideoPlaneGeometry g {};
-    g.surfaceWidth = g.copyWidth = picture.width;
-    g.surfaceHeight = g.copyHeight = picture.height;
+    g.surfaceWidth = static_cast<uint32_t>(width);
+    g.surfaceHeight = static_cast<uint32_t>(height);
+    g.copyWidth = width < picture.width ? g.surfaceWidth : picture.width;
+    g.copyHeight = height < picture.height ? g.surfaceHeight : picture.height;
     g.bps = 1;
     g.tiledPitch = layout.pitch;
     for (unsigned i = 0; i < 2; ++i) {
@@ -181,7 +190,8 @@ NVGpfifoWireEntry NVHevcDecodeState::pack(NVVideoBuffer &upload, const NVVideoBu
 }
 
 bool NVH264DecodeState::parse(uint8_t *stream, uint32_t bytes, uint32_t, bool first, uint32_t) {
-    if (!nvValidateH264(picture, stream, bytes, recovery))
+    lastSlice = NVH264Slice {};
+    if (!nvValidateH264(picture, stream, bytes, recovery, &lastSlice))
         return false;
     if (first) {
         if (picture.refCount || !layout.derive(picture))
@@ -197,7 +207,8 @@ bool NVH264DecodeState::parse(uint8_t *stream, uint32_t bytes, uint32_t, bool fi
         if (!(referenceSlots & (1U << r.slot)) ||
             prev.frameNum != r.frameNum ||
             prev.top != r.top ||
-            prev.bottom != r.bottom)
+            prev.bottom != r.bottom ||
+            nvH264IsLongTerm(prev) != nvH264IsLongTerm(r))
             return false;
     }
     return true;
@@ -207,12 +218,25 @@ void NVH264DecodeState::commit() {
     // A non-IDR I-slice can omit live references. A non-reference write still replaces its slot.
     const uint32_t slot = 1U << picture.slot;
     recovery = nvH264NextRecovery(picture, recovery);
-    if (picture.idr || !picture.refCount)
-        referenceSlots = 0;
     if (picture.reference) {
-        referenceSlots |= slot;
-        refs[picture.slot] = NVH264Reference {picture.top, picture.bottom, picture.frameNum, picture.slot, 0};
+        NVH264Reference nextRefs[16] {};
+        uint8_t nextCount = 0;
+        if (nvH264ApplyDpbMarking(picture, lastSlice, nextRefs, nextCount)) {
+            referenceSlots = 0;
+            for (unsigned i = 0; i < nextCount; ++i) {
+                const auto &r = nextRefs[i];
+                referenceSlots |= 1U << r.slot;
+                refs[r.slot] = r;
+            }
+        } else {
+            if (picture.idr || !picture.refCount)
+                referenceSlots = 0;
+            referenceSlots |= slot;
+            refs[picture.slot] = NVH264Reference {picture.top, picture.bottom, picture.frameNum, picture.slot, 0};
+        }
     } else {
+        if (picture.idr || !picture.refCount)
+            referenceSlots = 0;
         referenceSlots &= ~slot;
     }
 }

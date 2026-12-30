@@ -10,6 +10,10 @@
 
 #include "NVVideoABI.hpp"
 
+static constexpr uint8_t kNVH264RefEntryMask = 0x0FU;
+static constexpr uint8_t kNVH264RefLongTerm = 0x80U;
+static constexpr uint8_t kNVH264MaxMmco = 32U;
+
 struct NVH264Reference {
     int32_t top;
     int32_t bottom;
@@ -17,6 +21,14 @@ struct NVH264Reference {
     uint8_t slot;
     uint8_t entry;
 };
+
+static inline bool nvH264IsLongTerm(const NVH264Reference &r) {
+    return (r.entry & kNVH264RefLongTerm) != 0;
+}
+
+static inline uint8_t nvH264RefEntry(const NVH264Reference &r) {
+    return r.entry & kNVH264RefEntryMask;
+}
 
 // Input consists of this header followed by Annex B slices. The last offset is the unpadded length.
 struct NVH264Picture {
@@ -72,6 +84,12 @@ struct NVH264Layout {
     }
 };
 
+struct NVH264Mmco {
+    uint8_t op;
+    uint8_t arg0;
+    uint8_t arg1;
+};
+
 struct NVH264Slice {
     uint32_t first;
     uint32_t pps;
@@ -81,8 +99,12 @@ struct NVH264Slice {
     uint32_t poc;
     int32_t delta;
     uint32_t remove, missing;
+    NVH264Mmco mmco[kNVH264MaxMmco];
+    uint8_t mmcoCount;
     bool adaptive;
     bool idr;
+    bool idrLongTerm;
+    bool resetAllRefs;
     bool reference;
 };
 
@@ -108,6 +130,14 @@ bool nvValidateH264Picture(const NVH264Picture &p);
 bool nvReadH264Slices(
     const NVH264Picture &p, const uint8_t *stream, uint32_t bytes, NVH264Slice &first, unsigned recovery = 0);
 
-bool nvValidateH264(const NVH264Picture &p, const uint8_t *stream, uint32_t bytes, unsigned recovery = 0);
+bool nvH264ApplyDpbMarking(
+    const NVH264Picture &p, const NVH264Slice &first, NVH264Reference outRefs[16], uint8_t &outCount);
+
+bool nvValidateH264(
+    const NVH264Picture &p,
+    const uint8_t *stream,
+    uint32_t bytes,
+    unsigned recovery = 0,
+    NVH264Slice *outFirst = nullptr);
 
 #endif
