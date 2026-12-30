@@ -11,6 +11,9 @@
 #include <stdint.h>
 #include <nvidia/classes/clc5b0.h>
 
+static constexpr uint32_t kNVDecSetScratchOffset = 0x4dc;
+static constexpr uint64_t kNVDecD1Extension = 0x03fc0000ffffffffULL;
+
 class NVDecPush {
     uint32_t *words;
     uint32_t count = 0;

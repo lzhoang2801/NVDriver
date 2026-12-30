@@ -8,7 +8,7 @@
 #include "NVGeForce/NVVideoHEVCDecode.hpp"
 #include "NVGeForce/NVDecPush.hpp"
 
-void NVVideoHevcUpload::pack(const NVHEVCPicture &p, const NVHEVCLayout &l) {
+void NVVideoHevcUpload::pack(const NVHEVCPicture &p, const NVHEVCLayout &l, uint32_t cls) {
     memset(this, 0, sizeof(*this));
     memcpy(scaling, p.scaling, sizeof(scaling));
     for (unsigned y = 0, k = 0; y < p.numTileRows; ++y) {
@@ -25,6 +25,7 @@ void NVVideoHevcUpload::pack(const NVHEVCPicture &p, const NVHEVCLayout &l) {
     s.sw_start_code_e = 1;
     s.framestride[0] = l.pitch / l.bps;
     s.framestride[1] = s.framestride[0];
+    s.reserved1 = l.tallFilter;
     s.colMvBuffersize = static_cast<unsigned>(l.colocSlot >> 8);
     s.HevcSaoBufferOffset = static_cast<unsigned>(l.fltSao >> 8);
     s.HevcBsdCtrlOffset = static_cast<unsigned>(l.fltBsd >> 8);
@@ -113,10 +114,19 @@ void NVVideoHevcUpload::pack(const NVHEVCPicture &p, const NVHEVCLayout &l) {
     s.v1.hevc_main10_444_ext.HevcFltAboveOffset = static_cast<unsigned>(l.fltAbove >> 8);
     s.v1.hevc_main10_444_ext.HevcSaoAboveOffset = static_cast<unsigned>(l.fltSaoAbove >> 8);
     s.v3.HevcSliceEdgeOffset = static_cast<unsigned>(l.fltEdge >> 8);
+    if (nvVideoNeedsCfScratch(cls)) {
+        auto *bytes = reinterpret_cast<uint8_t *>(&pic);
+        bytes[0x71] = (bytes[0x71] & 0xf0) | nvVideoPlaneKinds(l.bps);
+        bytes[0xba] = nvVideoFormat(l.bps);
+        scratchSplit = (((2U * p.width + 126) & 0x3ff80) + 319) >> 8;
+        reservedStride = 0xffff;
+        if (nvVideoNeedsD1Extension(cls))
+            memcpy(extension, &kNVDecD1Extension, sizeof(extension));
+    }
 }
 
 uint32_t NVVideoHevcUpload::encode(
-    const NVHEVCPicture &p, const NVHEVCLayout &l, uint64_t upload, uint64_t dpb, bool intraTop) {
+    const NVHEVCPicture &p, const NVHEVCLayout &l, uint64_t upload, uint64_t dpb, uint32_t cls) {
     const uint64_t stream = upload + sizeof(*this);
     const uint64_t filter = dpb + l.filterOffset;
     const uint64_t done = upload + offsetof(NVVideoHevcUpload, completed);
@@ -128,7 +138,9 @@ uint32_t NVVideoHevcUpload::encode(
     push.write(NVC5B0_SET_PICTURE_INDEX, p.slot);
     push.write(NVC5B0_SET_COLOC_DATA_OFFSET, NVDecPush::address(dpb + l.colocOffset));
     push.write(NVC5B0_SET_NVDEC_STATUS_OFFSET, NVDecPush::address(upload + offsetof(NVVideoHevcUpload, status)));
-    if (intraTop)
+    if (nvVideoNeedsCfScratch(cls))
+        push.write(kNVDecSetScratchOffset, NVDecPush::address(dpb + l.intraOffset + l.intraBytes));
+    if (nvVideoNeedsIntraTop(cls))
         push.write(NVC7B0_SET_INTRA_TOP_BUF_OFFSET, NVDecPush::address(dpb + l.intraOffset));
     push.write(NVC5B0_HEVC_SET_SCALING_LIST_OFFSET, NVDecPush::address(upload + offsetof(NVVideoHevcUpload, scaling)));
     push.write(NVC5B0_HEVC_SET_TILE_SIZES_OFFSET, NVDecPush::address(upload + offsetof(NVVideoHevcUpload, tiles)));

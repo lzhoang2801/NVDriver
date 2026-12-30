@@ -185,8 +185,8 @@ NVGpfifoWireEntry NVH264DecodeState::pack(NVVideoBuffer &upload, const NVVideoBu
 
 NVGpfifoWireEntry NVHevcDecodeState::pack(NVVideoBuffer &upload, const NVVideoBuffer &dpb, uint32_t cls, uint32_t) {
     auto *buffer = static_cast<NVVideoHevcUpload *>(upload.bytes());
-    buffer->pack(picture, layout);
-    const auto words = buffer->encode(picture, layout, upload.address(), dpb.address(), nvVideoNeedsIntraTop(cls));
+    buffer->pack(picture, layout, cls);
+    const auto words = buffer->encode(picture, layout, upload.address(), dpb.address(), cls);
     return {upload.address() + offsetof(NVVideoHevcUpload, commands), words, 1};
 }
 
@@ -212,7 +212,7 @@ bool NVHevcDecodeState::validate(uint32_t bytes, bool first, uint32_t cls) {
         height = picture.height;
         depth = picture.bitDepth;
         slots = picture.slotCount;
-        return layout.derive(picture, nvVideoNeedsIntraTop(cls));
+        return layout.derive(picture, cls);
     }
     return picture.width == width &&
            picture.height == height &&

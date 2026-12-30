@@ -10,7 +10,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
-#include "NVVideoABI.hpp"
+#include "NVVideoCapabilities.hpp"
 
 static constexpr uint32_t kNVHEVCMaxSlices = 600;
 static constexpr uint32_t kNVHEVCMaxSlots = 16;
@@ -108,8 +108,9 @@ struct NVHEVCLayout {
     uint64_t colocOffset, colocSlot, filterOffset, filterBytes;
     uint64_t fltSao, fltBsd, fltAbove, fltSaoAbove, fltEdge;
     uint64_t intraOffset, intraBytes, sliceInfoOffset, bytes;
+    bool tallFilter;
 
-    bool derive(const NVHEVCPicture &p, bool intraTop) {
+    bool derive(const NVHEVCPicture &p, uint32_t cls) {
         if (p.width < 48 ||
             p.width > kNVHEVCMaxDimension ||
             p.height < 16 ||
@@ -129,24 +130,31 @@ struct NVHEVCLayout {
         colocSlot = nvHEVCAlign(static_cast<uint64_t>(alignedW / 16) * (alignedH / 16) * 128, 256);
         colocOffset = dpbBytes;
         const uint64_t colocBytes = nvHEVCAlign(colocSlot * p.slotCount, 4096);
-        const uint64_t top = nvHEVCAlign((static_cast<uint64_t>(alignedW / 16) + 2) * 640, 256);
-        const uint64_t left = nvHEVCAlign((static_cast<uint64_t>(alignedH / 16) + 2) * 512, 256);
-        const uint64_t saoLeft = nvHEVCAlign((static_cast<uint64_t>(alignedH / 16) + 2) * 768, 256);
-        fltSao = nvHEVCAlign(top + left, 256);
-        fltBsd = fltSao + nvHEVCAlign(saoLeft * 8, 256);
-        fltAbove = fltBsd + nvHEVCAlign(static_cast<uint64_t>(alignedH) * 4 * 24, 256);
-        const uint64_t dim = alignedW > alignedH ? alignedW : alignedH;
-        fltSaoAbove = fltAbove + nvHEVCAlign(dim * 16 * 24, 256);
-        fltEdge = fltSaoAbove + nvHEVCAlign(dim * 16 * 24, 256);
-        uint64_t flt = fltEdge + nvHEVCAlign(static_cast<uint64_t>(alignedW) * 64, 256);
-        const uint64_t extra = static_cast<uint64_t>(alignedW) * alignedH * bps / 2;
-        if (flt < fltAbove + extra)
-            flt = fltAbove + nvHEVCAlign(extra, 256);
         filterOffset = colocOffset + colocBytes;
-        filterBytes = nvHEVCAlign(flt, 4096);
+        const uint64_t h = nvHEVCAlign(p.height, 32);
+        const uint64_t x = nvHEVCAlign(uint64_t(p.width) * bps, 64) / 16;
+        tallFilter = (cls == 0xc4b0U || cls == 0xc6b0U) && h >= 4161 && h <= 4608;
+        if (tallFilter) {
+            const uint64_t n = h / 32;
+            const uint64_t t = n + 18 * (n - 128);
+            fltSao = 512 * (n - 2) * t;
+            fltBsd = 3 * fltSao;
+            fltAbove = fltBsd + nvHEVCAlign(192 * (n - 3) * t, 256);
+        } else {
+            fltSao = 2 * nvHEVCAlign(304 * h, 256);
+            fltBsd = fltSao + 2 * nvHEVCAlign(2432 * h, 256);
+            fltAbove = fltBsd + nvHEVCAlign(152 * h, 256);
+        }
+        fltSaoAbove = fltAbove + nvHEVCAlign(16 * (x + 1) * h, 256);
+        fltEdge = fltSaoAbove;
+        filterBytes = fltEdge + nvHEVCAlign(8 * x * h, 256);
+        intraBytes = nvVideoNeedsIntraTop(cls) ? 65536ULL : 0ULL;
         intraOffset = filterOffset + filterBytes;
-        intraBytes = intraTop ? nvHEVCAlign(static_cast<uint64_t>(alignedW) * 8 * bps, 4096) : 0;
         sliceInfoOffset = intraOffset + intraBytes;
+        if (nvVideoNeedsCfScratch(cls)) {
+            const uint64_t units = alignedW / 16 + 2;
+            sliceInfoOffset += nvHEVCAlign(32 * units, 256) + nvHEVCAlign(64 * units, 256);
+        }
         bytes = nvHEVCAlign(sliceInfoOffset + 65536, 65536);
         return bytes <= kNVHEVCMaxSessionBytes;
     }

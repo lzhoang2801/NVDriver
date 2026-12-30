@@ -113,3 +113,20 @@ void nvVideoPublishEncodeProperties(IORegistryEntry *node, uint32_t arch, uint32
     }
     OSSafeReleaseNULL(originalCodec);
 }
+
+bool nvVideoPublishAV1Properties(IORegistryEntry *node) {
+    constexpr uint16_t kAV1Level6_0 = 16;
+    constexpr NVVideoRegistryCodec av1 {
+        kNVVideoCodecAV1, nullptr, nullptr, "IOAVDAV1DecodeCapabilities", {0}, 1, kAV1Level6_0};
+    auto *caps = capabilities(av1);
+    auto *rating = OSNumber::withNumber(400ULL, 32);
+    const bool ok = caps &&
+                    rating &&
+                    caps->setObject("VTRating", rating) &&
+                    node->setProperty("IOUserClientClass", "AppleAVDUserClient") &&
+                    node->setProperty("AVCSupported", 1ULL << 40, 64) &&
+                    node->setProperty(av1.capsKey, caps);
+    OSSafeReleaseNULL(rating);
+    OSSafeReleaseNULL(caps);
+    return ok;
+}
