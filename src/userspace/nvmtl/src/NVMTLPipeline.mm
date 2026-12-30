@@ -711,16 +711,23 @@ static bool prepareAirInput(NVMTLAirInput &input,
             if (!mtlb || mtlb.length < 4u) {
                 continue;
             }
+            constexpr uint32_t kInitialEntryCap = 256u;
+            std::vector<NVAirMetallibEntry> slices(kInitialEntryCap);
             uint32_t total = 0u;
-            if (nvair_metallib_list(mtlb.bytes, mtlb.length, nullptr, 0u, &total) != NVAIR_OK || total == 0u) {
+            if (nvair_metallib_list(mtlb.bytes, mtlb.length, slices.data(), kInitialEntryCap, &total) != NVAIR_OK ||
+                total == 0u) {
                 continue;
             }
-            std::vector<NVAirMetallibEntry> slices(total);
-            uint32_t readCount = 0u;
-            if (nvair_metallib_list(mtlb.bytes, mtlb.length, slices.data(), total, &readCount) != NVAIR_OK) {
-                continue;
+            if (total > kInitialEntryCap) {
+                slices.resize(total);
+                uint32_t readCount = 0u;
+                if (nvair_metallib_list(mtlb.bytes, mtlb.length, slices.data(), total, &readCount) != NVAIR_OK) {
+                    continue;
+                }
+                slices.resize(readCount);
+            } else {
+                slices.resize(total);
             }
-            slices.resize(readCount);
             [linkedPayloads addObject:mtlb];
             for (const NVAirMetallibEntry &sl : slices) {
                 if (sl.name[0] == '\0') {
@@ -1295,8 +1302,10 @@ static void copyReflectionHwCbufs(const NVAirReflection &refl,
         return nil;
     }
 
+    constexpr uint32_t kInitialEntryCap = 256u;
+    std::vector<NVAirMetallibEntry> entries(kInitialEntryCap);
     uint32_t total = 0u;
-    NVAirStatus st = nvair_metallib_list(data.bytes, data.length, nullptr, 0u, &total);
+    NVAirStatus st = nvair_metallib_list(data.bytes, data.length, entries.data(), kInitialEntryCap, &total);
     if (st != NVAIR_OK) {
         if (error) {
             *error = [NSError errorWithDomain:@"NVMTLDriver"
@@ -1313,10 +1322,10 @@ static void copyReflectionHwCbufs(const NVAirReflection &refl,
 
     _nvDevice = device;
     _metallibData = [data copy];
-    if (total > 0u) {
-        _entries.resize(total);
+    if (total > kInitialEntryCap) {
+        entries.resize(total);
         uint32_t readCount = 0u;
-        st = nvair_metallib_list(_metallibData.bytes, _metallibData.length, _entries.data(), total, &readCount);
+        st = nvair_metallib_list(_metallibData.bytes, _metallibData.length, entries.data(), total, &readCount);
         if (st != NVAIR_OK) {
             if (error) {
                 *error =
@@ -1326,8 +1335,11 @@ static void copyReflectionHwCbufs(const NVAirReflection &refl,
             }
             return nil;
         }
-        _entries.resize(readCount);
+        entries.resize(readCount);
+    } else {
+        entries.resize(total);
     }
+    _entries = std::move(entries);
 
     NSMutableArray<NSString *> *names = [NSMutableArray arrayWithCapacity:_entries.size()];
     for (const NVAirMetallibEntry &e : _entries) {
@@ -3341,7 +3353,9 @@ struct NVMTLComputeVariant {
     }
 
     MTLComputePipelineDescriptor *desc = [[MTLComputePipelineDescriptor alloc] init];
-    desc.label = label;
+    if (label) {
+        desc.label = label;
+    }
     self = [super initWithDevice:device pipelineStateDescriptor:desc];
     if (!self) {
         nvair_result_destroy(result);

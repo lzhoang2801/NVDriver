@@ -30,6 +30,7 @@ static constexpr size_t kTicPoolOffset = 0x00002000u;
 static constexpr size_t kTscPoolOffset = 0x001E2000u;
 static constexpr size_t kDescPoolBytes = 0x00200000u;
 static constexpr size_t kShaderSlabSize = 0x01000000u;
+static constexpr uint64_t kRebarWcRingMinBytes = 512ull * 1024ull * 1024ull;
 static constexpr size_t kTransientSlabBytes = 0x00100000u;
 static constexpr size_t kTransientBar1SlabBytes = 0x00040000u;
 static constexpr size_t kIdleBar1Bytes = 2u * kTransientBar1SlabBytes;
@@ -205,6 +206,56 @@ static std::string shaderCacheDirectory() {
         [identifier isEqualToString:@".."])
         return {};
     return prepare([root stringByAppendingPathComponent:identifier]);
+}
+
+// Work around a macOS 26+ QuartzCore partial-backdrop capture bug when a
+// CABackdropLayer uses a fractional scale (e.g. Dock scale=0.5 on 1x displays or
+// scale=0.25 on 2x displays). CA::OGL::capture_backdrop rounds odd dirty-rect edges
+// outward to floor(x*scale)/scale and ceil(x*scale)/scale when updating the persistent
+// backdrop cache without expanding the preceding framebuffer redraw, so the bilinear
+// copy blends 1 px of stale foreground outside the update rect into the blur pyramid
+// and leaves persistent streaks across glass surfaces. Setting CA_BACKDROP_SCALE
+// (debug value index 3, reciprocal integer divisor) to 1 keeps backdrop captures 1:1
+// while preserving partial backdrop caching and the half-resolution blur pyramid.
+static bool nvmtl_try_set_ca_backdrop_scale_unity() {
+    void *qc = dlopen("/System/Library/Frameworks/QuartzCore.framework/QuartzCore",
+                      RTLD_LAZY | RTLD_LOCAL | RTLD_NOLOAD);
+    if (!qc) {
+        return false;
+    }
+    constexpr uint32_t kCADebugValueBackdropScale = 3u;
+    auto getVal = reinterpret_cast<float (*)(uint32_t)>(dlsym(qc, "CAGetDebugValueFloat"));
+    auto setVal = reinterpret_cast<void (*)(uint32_t, float)>(dlsym(qc, "CASetDebugValueFloat"));
+    if (!getVal || !setVal) {
+        return true;
+    }
+    if (getVal(kCADebugValueBackdropScale) == 0.0f) {
+        setVal(kCADebugValueBackdropScale, 1.0f);
+    }
+    return true;
+}
+
+static void nvmtl_windowserver_configure_backdrop_scale() {
+    const char *prog = getprogname();
+    if (!prog || strcmp(prog, "WindowServer") != 0) {
+        return;
+    }
+    const char *env = getenv("NVMTL_BACKDROP_SCALE_WORKAROUND");
+    if (env && strcmp(env, "0") == 0) {
+        return;
+    }
+    const NSOperatingSystemVersion os = NSProcessInfo.processInfo.operatingSystemVersion;
+    if (os.majorVersion < 26) {
+        return;
+    }
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        if (!nvmtl_try_set_ca_backdrop_scale_unity()) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                (void)nvmtl_try_set_ca_backdrop_scale_unity();
+            });
+        }
+    });
 }
 
 static std::string readIORegString(io_service_t port, CFStringRef key, const char *fallback) {
@@ -641,6 +692,7 @@ static NSError *shaderCopyError(NSString *reason, NSError *cause = nil) {
         _statusPageBuffer = statusBuf;
         _statusPage = statusBuf.statusPagePtr;
     }
+    nvmtl_windowserver_configure_backdrop_scale();
     return self;
 }
 
@@ -1526,15 +1578,40 @@ static bool copySurfaceRows(IOSurfaceRef surface,
         targetPrivate = reuse ? available->isPrivate : _activeShaderIsPrivate;
         const bool grow = !reuse && (!targetSlab || targetOff + reserved > _activeShaderCap);
         if (grow) {
-            const size_t slabBytes = alignUp(std::max(reserved, kShaderSlabSize), 2u * 1024u * 1024u);
+            // Tiered slab growth (1 MiB -> 4 MiB -> 16 MiB) trims per-app idle VRAM across
+            // multitasking desktops while keeping full 16 MiB slabs for shader-heavy apps/games.
+            const NSUInteger existingSlabs = _shaderSlabs.count;
+            const size_t minSlab = (existingSlabs == 0u) ? (1u * 1024u * 1024u)
+                                 : (existingSlabs == 1u) ? (4u * 1024u * 1024u)
+                                                         : kShaderSlabSize;
+            const size_t alignGran = (minSlab < (2u * 1024u * 1024u)) ? (256u * 1024u) : (2u * 1024u * 1024u);
+            const size_t slabBytes = alignUp(std::max(reserved, minSlab), alignGran);
             targetOff = 0;
+            targetSlab = nil;
             targetPrivate = YES;
-            targetSlab = [[NVMTLBuffer alloc] initWithDevice:self
-                                                      length:slabBytes
-                                                     options:MTLResourceStorageModePrivate
-                                                       bytes:nullptr
-                                                      noCopy:NO
-                                                 deallocator:nil];
+            // On ReBAR GPUs, BAR1-mapped VRAM keeps shaders in full-speed local VRAM while
+            // letting CPU uploads complete via memcpy+sfence without allocating a CE copy
+            // channel or stalling app startup on synchronous waitUntilCompleted round-trips.
+            if (_staticBar1 && _bar1WcRingCap >= kRebarWcRingMinBytes) {
+                targetSlab = [[NVMTLBuffer alloc] initBar1VramWithDevice:self
+                                                                  length:slabBytes
+                                                                 options:MTLResourceStorageModePrivate
+                                                                   bytes:nullptr];
+                if (targetSlab.contents && targetSlab.gpuAddress) {
+                    targetPrivate = NO;
+                } else {
+                    targetSlab = nil;
+                }
+            }
+            if (!targetSlab) {
+                targetPrivate = YES;
+                targetSlab = [[NVMTLBuffer alloc] initWithDevice:self
+                                                          length:slabBytes
+                                                         options:MTLResourceStorageModePrivate
+                                                           bytes:nullptr
+                                                          noCopy:NO
+                                                     deallocator:nil];
+            }
             if (!targetSlab.gpuAddress) {
                 targetPrivate = NO;
                 targetSlab = [[NVMTLBuffer alloc] initWithDevice:self
