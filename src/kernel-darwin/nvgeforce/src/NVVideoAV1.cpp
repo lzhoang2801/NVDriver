@@ -133,6 +133,10 @@ void NVVideoAv1Upload::pack(const NVAV1Frame &f,
                     // NVDEC reads segment_feature_data[i][0] as 8-bit unsigned magnitude + segment_quant_sign bit i.
                     s.segment_feature_data[i][0] = static_cast<short>(-f.segFeatureData[i][0]);
                     quantSign |= static_cast<uint8_t>(1U << i);
+                } else if (j == 5) {
+                    // NVDEC reserves zero for an inactive segment reference.
+                    s.segment_feature_data[i][j] =
+                        f.frameType == kNVAV1KeyFrame ? 0 : static_cast<short>(f.segFeatureData[i][j] + 1);
                 } else {
                     s.segment_feature_data[i][j] = f.segFeatureData[i][j];
                 }
