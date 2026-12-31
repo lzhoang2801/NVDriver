@@ -78,15 +78,18 @@ static NVVAAccel api {};
 
 static CFTypeRef copyProperty(io_service_t svc, CFStringRef key) {
     CFTypeRef mirror = IORegistryEntryCreateCFProperty(svc, CFSTR("NVCLASS"), nullptr, 0);
+    const bool validMirror = mirror && CFGetTypeID(mirror) == CFDictionaryGetTypeID();
     CFTypeRef obj = nullptr;
-    if (mirror && CFGetTypeID(mirror) == CFDictionaryGetTypeID()) {
+    if (validMirror) {
         obj = CFDictionaryGetValue(static_cast<CFDictionaryRef>(mirror), key);
         if (obj)
             CFRetain(obj);
     }
     if (mirror)
         CFRelease(mirror);
-    return obj ? obj : IORegistryEntryCreateCFProperty(svc, key, nullptr, 0);
+    if (obj || (validMirror && CFStringHasPrefix(key, CFSTR("NV"))))
+        return obj;
+    return IORegistryEntryCreateCFProperty(svc, key, nullptr, 0);
 }
 
 static bool number(io_service_t svc, CFStringRef key, uint32_t &out) {

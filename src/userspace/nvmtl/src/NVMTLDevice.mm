@@ -100,15 +100,18 @@ static GPUSelectionPolicy gpuSelectionPolicy() {
 
 static CFTypeRef copyIORegProperty(io_service_t port, CFStringRef key) {
     CFTypeRef mirror = IORegistryEntryCreateCFProperty(port, CFSTR("NVCLASS"), kCFAllocatorDefault, 0);
+    const bool validMirror = mirror && CFGetTypeID(mirror) == CFDictionaryGetTypeID();
     CFTypeRef val = nullptr;
-    if (mirror && CFGetTypeID(mirror) == CFDictionaryGetTypeID()) {
+    if (validMirror) {
         val = CFDictionaryGetValue(static_cast<CFDictionaryRef>(mirror), key);
         if (val)
             CFRetain(val);
     }
     if (mirror)
         CFRelease(mirror);
-    return val ? val : IORegistryEntryCreateCFProperty(port, key, kCFAllocatorDefault, 0);
+    if (val || (validMirror && CFStringHasPrefix(key, CFSTR("NV"))))
+        return val;
+    return IORegistryEntryCreateCFProperty(port, key, kCFAllocatorDefault, 0);
 }
 
 static uint64_t readIORegU64(io_service_t port, CFStringRef key, uint64_t fallback) {
