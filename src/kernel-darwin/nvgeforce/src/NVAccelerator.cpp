@@ -577,17 +577,6 @@ uint32_t NVAccelerator::getStampOffset(int stampIndex) const {
     return offset;
 }
 
-uint64_t NVAccelerator::getStampGpuVa(int stampIndex) const {
-    if (_stampGpuVa == 0) {
-        return 0;
-    }
-    const uint32_t offset = getStampOffset(stampIndex);
-    if (offset == UINT32_MAX) {
-        return 0;
-    }
-    return _stampGpuVa + static_cast<uint64_t>(offset);
-}
-
 int NVAccelerator::allocStampIndex(bool allowReserve) {
     if (!_stampAllocLock) {
         return 0;
@@ -1006,13 +995,9 @@ bool NVAccelerator::drainImports() {
 
 void NVAccelerator::releasePagingSlot(NVPagingSlot &slot) {
     if (_rmAdapter != nullptr && slot.rmMem != nullptr && !slot.cachedSysPin) {
-        if (slot.gpuVa != 0 && !slot.cachedPagingVa) {
-            if (slot.accelMem)
-                unmapImport(slot.accelMem, slot.rmMem, nullptr, slot.gpuVa);
-            else
-                nvrm_kpi_unmap_gpu_va(_rmAdapter, nullptr, slot.rmMem, slot.gpuVa);
-        }
         if (slot.accelMem != nullptr) {
+            if (slot.gpuVa != 0)
+                unmapImport(slot.accelMem, slot.rmMem, nullptr, slot.gpuVa);
             nvrm_kpi_free_memory(_rmAdapter, slot.rmMem);
         } else {
             nvrm_kpi_release_memory(_rmAdapter, slot.rmMem);
@@ -1066,21 +1051,19 @@ uint32_t NVAccelerator::collectRetiredPagingOpsLocked(NVPagingRetireOp *outOps, 
     uint32_t collected = 0;
     while (_pagingRetireHead != _pagingRetireTail && collected < maxOps) {
         NVPagingRetireOp &op = _pagingRetireRing[_pagingRetireHead & (kPagingRetireRingSize - 1U)];
-        if (op.active && static_cast<int32_t>(curStamp - op.stampValue) < 0) {
+        if (static_cast<int32_t>(curStamp - op.stampValue) < 0) {
             break;
         }
-        if (op.active) {
-            if (op.stageEndTotal > _pagingStageRetiredTotal) {
-                _pagingStageRetiredTotal = op.stageEndTotal;
-            }
-            if (op.scrub) {
-                const bool completed = _pagingChannel->stampCompletedByHardware(op.stampValue);
-                NVScopedLock guard(_vramSlabLock);
-                op.scrub->finishScrub(completed);
-            }
-            outOps[collected++] = op;
-            memset(&op, 0, sizeof(op));
+        if (op.stageEndTotal > _pagingStageRetiredTotal) {
+            _pagingStageRetiredTotal = op.stageEndTotal;
         }
+        if (op.scrub) {
+            const bool completed = _pagingChannel->stampCompletedByHardware(op.stampValue);
+            NVScopedLock guard(_vramSlabLock);
+            op.scrub->finishScrub(completed);
+        }
+        outOps[collected++] = op;
+        memset(&op, 0, sizeof(op));
         ++_pagingRetireHead;
     }
     return collected;
@@ -1107,7 +1090,7 @@ bool NVAccelerator::waitForPendingPagingMemLocked(IOAccelMemory *mem) {
     uint32_t targetStamp = 0;
     for (uint64_t idx = _pagingRetireHead; idx != _pagingRetireTail; ++idx) {
         const NVPagingRetireOp &op = _pagingRetireRing[idx & (kPagingRetireRingSize - 1U)];
-        if (op.active && (op.slots[0].accelMem == mem || op.slots[1].accelMem == mem)) {
+        if (op.slots[0].accelMem == mem || op.slots[1].accelMem == mem) {
             if (!found || static_cast<int32_t>(op.stampValue - targetStamp) > 0) {
                 targetStamp = op.stampValue;
                 found = true;
@@ -1438,7 +1421,6 @@ bool NVAccelerator::getOrCacheSysPagingSlot(
         outSlot->gpuVa = va;
         outSlot->baseByteOff = 0;
         outSlot->accelMem = sysMem;
-        outSlot->cachedPagingVa = true;
         outSlot->cachedSysPin = true;
         return true;
     }
@@ -1501,7 +1483,6 @@ bool NVAccelerator::getOrCacheSysPagingSlot(
             outSlot->gpuVa = sysMem->_pagingGpuVa;
             outSlot->baseByteOff = 0;
             outSlot->accelMem = sysMem;
-            outSlot->cachedPagingVa = true;
             outSlot->cachedSysPin = true;
             sysMem->retain();
             duplicateCached = true;
@@ -1517,7 +1498,6 @@ bool NVAccelerator::getOrCacheSysPagingSlot(
             outSlot->gpuVa = gpuVa;
             outSlot->baseByteOff = 0;
             outSlot->accelMem = sysMem;
-            outSlot->cachedPagingVa = true;
             outSlot->cachedSysPin = true;
             outSlot->trimCache = sysPagingOverBudgetLocked();
             IOLockUnlock(_sysPagingCacheLock);
@@ -1538,7 +1518,6 @@ bool NVAccelerator::getOrCacheSysPagingSlot(
     outSlot->gpuVa = gpuVa;
     outSlot->baseByteOff = 0;
     outSlot->accelMem = sysMem;
-    outSlot->cachedPagingVa = false;
     outSlot->cachedSysPin = false;
     return true;
 }
@@ -1556,18 +1535,11 @@ bool NVAccelerator::preparePagingSlot(IOAccelMemory *accelMem,
 
     if (vidRm != nullptr) {
         uint64_t gpuVa = 0;
-        if (auto *vidMem = OSDynamicCast(NVVidMemory, accelMem)) {
-            if (!vidMem->acquirePagingGpuVa(vidRm, &gpuVa, outSlot->slabSlot) || gpuVa == 0) {
-                return false;
-            }
-            outSlot->pagingTag = vidMem->getPagingTag();
-            outSlot->cachedPagingVa = true;
-        } else {
-            const IOReturn mapRc = nvrm_kpi_map_gpu_va(_rmAdapter, nullptr, vidRm, 0, 0, mapBytes, 0, &gpuVa);
-            if (mapRc != kIOReturnSuccess || gpuVa == 0) {
-                return false;
-            }
+        auto *vidMem = OSDynamicCast(NVVidMemory, accelMem);
+        if (!vidMem || !vidMem->acquirePagingGpuVa(vidRm, &gpuVa, outSlot->slabSlot) || gpuVa == 0) {
+            return false;
         }
+        outSlot->pagingTag = vidMem->getPagingTag();
         nvrm_kpi_retain_memory(vidRm);
         outSlot->rmMem = vidRm;
         outSlot->gpuVa = gpuVa;
@@ -1629,7 +1601,6 @@ bool NVAccelerator::preparePagingSlot(IOAccelMemory *accelMem,
     outSlot->gpuVa = gpuVa;
     outSlot->baseByteOff = baseByteOff;
     outSlot->accelMem = accelMem;
-    outSlot->cachedPagingVa = false;
     outSlot->cachedSysPin = false;
     return true;
 }
@@ -1689,7 +1660,6 @@ bool NVAccelerator::submitPagingZero(NVVidMemory *vidMem,
         }
         NVPagingRetireOp &entry = _pagingRetireRing[_pagingRetireTail & (kPagingRetireRingSize - 1U)];
         memset(&entry, 0, sizeof(entry));
-        entry.active = true;
         entry.stampValue = stampRec.value;
         entry.slots[0] = dstSlot;
         ++_pagingRetireTail;
@@ -1780,19 +1750,16 @@ bool NVAccelerator::submitVramScrub(NVVramSlab &slab,
     vendevtCommandRec stamp {};
     stamp.stampIndex = -1;
     _pagingChannel->writeStampCommand(nullptr, &stamp);
-    if (_pagingChannel->emitPagingZeroRanges(slab.backing.pagingVa, ranges, count, nullptr, &stamp) !=
-        kIOReturnSuccess) {
+    if (_pagingChannel->emitPagingZeroRanges(slab.backing.pagingVa, ranges, count, &stamp) != kIOReturnSuccess) {
         guard.unlock();
         if (stamp.stampIndex >= 0)
             _pagingChannel->abortUnsentStamp(stamp.value);
         return false;
     }
     auto &entry = _pagingRetireRing[_pagingRetireTail++ & (kPagingRetireRingSize - 1)];
-    entry.active = true;
     entry.stampValue = stamp.value;
     entry.scrub = &slab;
     entry.slots[0].rmMem = slab.backing.rm;
-    entry.slots[0].cachedPagingVa = true;
     nvrm_kpi_retain_memory(slab.backing.rm);
     return true;
 }
@@ -2075,10 +2042,6 @@ __attribute__((noinline)) bool NVAccelerator::waitForPagingRetireProgressLocked(
     }
     const uint64_t waitedHead = _pagingRetireHead;
     const NVPagingRetireOp &headOp = _pagingRetireRing[waitedHead & (kPagingRetireRingSize - 1U)];
-    if (!headOp.active) {
-        ++_pagingRetireHead;
-        return true;
-    }
     const uint32_t oldest = headOp.stampValue;
     IOLockUnlock(_pagingLock);
     const auto rc = _pagingChannel->waitForStampValue(oldest);
@@ -2258,7 +2221,6 @@ __attribute__((noinline)) NVAccelerator::StagedUpload NVAccelerator::trySubmitSt
             _pagingChannel->setEventStamp(outStampEv);
         NVPagingRetireOp &entry = _pagingRetireRing[_pagingRetireTail & (kPagingRetireRingSize - 1U)];
         memset(&entry, 0, sizeof(entry));
-        entry.active = true;
         entry.stampValue = stampRec.value;
         entry.stageEndTotal = stageEndTotal;
         entry.slots[0] = dstSlot;
@@ -2343,7 +2305,6 @@ __attribute__((noinline)) bool NVAccelerator::emitPagingLinearCopy(const NVPagin
             }
             NVPagingRetireOp &entry = _pagingRetireRing[_pagingRetireTail & (kPagingRetireRingSize - 1U)];
             memset(&entry, 0, sizeof(entry));
-            entry.active = true;
             entry.stampValue = stampRec.value;
             entry.slots[0] = srcSlot;
             entry.slots[1] = dstSlot;
@@ -2667,7 +2628,6 @@ __attribute__((noinline)) bool NVAccelerator::emitPagingTextureCopy(const NVPagi
             }
             NVPagingRetireOp &entry = _pagingRetireRing[_pagingRetireTail & (kPagingRetireRingSize - 1U)];
             memset(&entry, 0, sizeof(entry));
-            entry.active = true;
             entry.stampValue = stampRec.value;
             entry.slots[0] = linearSlot;
             entry.slots[1] = tiledSlot;
@@ -2814,9 +2774,9 @@ bool NVAccelerator::drainPagingForTag(uint64_t tag, NVRMMemoryHandle *rmMem) {
     uint32_t stamp = 0;
     for (uint64_t idx = first; idx != _pagingRetireTail; ++idx) {
         const auto &op = _pagingRetireRing[idx & (kPagingRetireRingSize - 1U)];
-        if (op.active && ((!tag && !rmMem) ||
-                          (tag && (op.slots[0].pagingTag == tag || op.slots[1].pagingTag == tag)) ||
-                          (rmMem && (op.slots[0].rmMem == rmMem || op.slots[1].rmMem == rmMem)))) {
+        if ((!tag && !rmMem) ||
+            (tag && (op.slots[0].pagingTag == tag || op.slots[1].pagingTag == tag)) ||
+            (rmMem && (op.slots[0].rmMem == rmMem || op.slots[1].rmMem == rmMem))) {
             required = idx - first + 1;
             stamp = op.stampValue;
         }
@@ -3365,8 +3325,7 @@ IOAccelStatistics2 *NVAccelerator::newStatistics() {
 IOAccelMemoryMap *NVAccelerator::newMemoryMap() { return NVMemoryMap::withAccelerator(this); }
 
 unsigned int NVAccelerator::resourceTypeForIOSurface(IOSurface *surface) {
-    if (_rmAdapter != nullptr &&
-        nvClassifyIOSurfaceForVram(surface, _gpuInfo.smVersion, nullptr, nullptr, nullptr, nullptr, nullptr)) {
+    if (_rmAdapter != nullptr && nvClassifyIOSurfaceForVram(surface, nullptr, nullptr, nullptr, nullptr, nullptr)) {
         return 0xC0U;
     }
     return 0x80U;
@@ -3416,10 +3375,10 @@ bool NVAccelerator::submitSwapCopy(IOAccelEvent *ev, IOAccelResource2 *src, IOAc
 
         void gather(NVEventMachine *events, IOAccelEvent *wait) const {
             IOAccelEvent pending {};
-            storage->gatherResourceEvents(&pending);
+            storage->gatherPriorEvents(&pending);
             events->mergeEvent(&pending, wait);
             if (wrapper) {
-                wrapper->gatherResourceEvents(&pending);
+                wrapper->gatherPriorEvents(&pending);
                 events->mergeEvent(&pending, wait);
             }
         }

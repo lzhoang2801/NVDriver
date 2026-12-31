@@ -218,12 +218,10 @@ private:
         IOAccelMemory *accelMem;
         uint64_t pagingTag;
         uint32_t slabSlot;
-        bool cachedPagingVa;
         bool cachedSysPin;
         bool trimCache;
     };
     struct NVPagingRetireOp {
-        bool active;
         uint32_t stampValue;
         uint64_t stageEndTotal;
         NVVramSlab *scrub;
@@ -399,7 +397,6 @@ public:
     IOMemoryDescriptor *getStatusPageMem() const { return _statusPageMem; }
     uint32_t getStampOffset(int stampIndex) const;
     void *getStampCpuPtr() const;
-    uint64_t getStampGpuVa(int stampIndex) const;
     int allocStampIndex(bool allowReserve = false);
     void freeStampIndex(int stampIndex);
     uint32_t getStampSlotGen(int stampIndex) const {

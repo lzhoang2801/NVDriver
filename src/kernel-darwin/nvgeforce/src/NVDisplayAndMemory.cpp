@@ -212,13 +212,11 @@ static uint32_t fourccColorBpp(uint32_t fourcc) {
 }
 
 bool nvClassifyIOSurfaceForVram(const IOSurface *surface,
-                                uint32_t smVersion,
                                 uint32_t *outBpp,
                                 uint32_t *outWidth,
                                 uint32_t *outHeight,
                                 uint32_t *outLinearPitch,
                                 uint64_t *outLinearOffset) {
-    (void)smVersion;
     if (surface == nullptr || surface->isSysMemOnly()) {
         return false;
     }
@@ -279,15 +277,6 @@ static void computeBlockLinear2DLayout(bool isBlackwellB,
         yLog2 = 2;
     else if (height >= 11U)
         yLog2 = 1;
-
-    const uint32_t gobsY = (height + 7U) >> 3;
-    uint8_t ceilH = 0;
-    while ((1U << ceilH) < gobsY && ceilH < 5U) {
-        ++ceilH;
-    }
-    if (yLog2 > ceilH) {
-        yLog2 = ceilH;
-    }
 
     uint8_t bwGobKind = 0;
     if (isBlackwellB) {
@@ -1555,7 +1544,6 @@ NVTask *NVTask::withAccelerator(NVAccelerator *accel, bool isKernel) {
 
     t->_taskInitialized = true;
     t->_accel = accel;
-    t->_isKernelTask = isKernel;
     t->_fallbackChLock = IOLockAlloc();
 
     if (!isKernel) {
@@ -2091,8 +2079,6 @@ void NVResource::gatherPriorEvents(IOAccelEvent *outEv) const {
         }
     }
 }
-
-void NVResource::gatherResourceEvents(IOAccelEvent *outEv) const { gatherPriorEvents(outEv); }
 
 void NVResource::recordPagingEventOnResource(const IOAccelEvent *ev) {
     if (!ev || !_accel) {
@@ -3568,9 +3554,8 @@ void NVResource::calculateIOSurfaceDeviceCacheVRAMBytes(unsigned long long *outV
 
     uint32_t bpp = 0, w = 0, h = 0, linPitch = 0;
     uint64_t linOff = 0;
-    const uint32_t smVersion = (_accel != nullptr) ? _accel->getGpuInfo().smVersion : 75U;
     const bool isBlackwellB = (_accel != nullptr && _accel->getGpuInfo().classes.clsCopy >= 0xCAB5U);
-    if (_accel != nullptr && nvClassifyIOSurfaceForVram(surf, smVersion, &bpp, &w, &h, &linPitch, &linOff)) {
+    if (_accel != nullptr && nvClassifyIOSurfaceForVram(surf, &bpp, &w, &h, &linPitch, &linOff)) {
         uint8_t yLog2 = 0, bwGobKind = 0;
         uint32_t tiledRowStride = 0;
         uint64_t rawBytes = 0;

@@ -122,7 +122,6 @@ private:
     NVRMVASpaceHandle *_rmVaspace = nullptr;
     uint64_t _stampGpuVa = 0;
     uint64_t _tsPoolGpuVa = 0;
-    bool _isKernelTask = false;
     bool _taskInitialized = false;
     IOLock *_fallbackChLock = nullptr;
     NVChannel *_fallbackChannel = nullptr;
@@ -281,7 +280,6 @@ private:
 };
 
 bool nvClassifyIOSurfaceForVram(const IOSurface *surface,
-                                uint32_t smVersion,
                                 uint32_t *outBpp,
                                 uint32_t *outWidth,
                                 uint32_t *outHeight,
@@ -411,7 +409,6 @@ public:
     bool hasLinearShadow() const { return _linearShadowInfo != nullptr; }
     void markGpuVidWrite();
     void markFullPageonRequired();
-    void gatherResourceEvents(IOAccelEvent *outEv) const;
     void recordPagingEventOnResource(const IOAccelEvent *ev);
     bool isFallenBackToSysMem() const { return _fallenBackToSysMem; }
     bool isGpuBackedBySysmem() const;
@@ -559,7 +556,6 @@ public:
     NVRMMemoryHandle *retainRmMemory();
     bool isScanout() const { return (_nvResFlags & kNVResFlagScanout) != 0; }
     NVRMDisplaySurfaceHandle *acquireDisplaySurface(NVRMOpenAdapter *adapter, const NVRMDisplaySurfaceDesc &desc);
-    const NVRMMemoryDesc &getRmMemoryDesc() const { return _rmMemDesc; }
     bool isBar1CpuVisible() const { return (_nvResFlags & kNVResFlagBar1CpuVisible) != 0; }
     uint64_t getRmSubOffset() const { return _rmSubOffset; }
     uint64_t getLogicalSizeBytes() const { return _rmMemDesc.sizeBytes; }

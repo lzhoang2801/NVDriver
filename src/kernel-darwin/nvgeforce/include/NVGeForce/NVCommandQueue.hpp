@@ -67,7 +67,7 @@ private:
 
     // Paging has its own stamp even when it uses the same engine class as the queue.
     struct Submission {
-        enum Slot { Graphics, Compute, Copy, Paging, Count };
+        enum Slot { Graphics, Copy, Paging, Count };
         NVBlockFence *fence;
         NVChannel *channel;
         Submission **previous;
@@ -309,10 +309,13 @@ private:
                                           uint32_t startTsTag,
                                           const SubmitContext &submit);
     void recordOwnStampFenceLocked(uint32_t stampValue);
+    bool pushbufReady() const;
+    void emitSemaphoreAcquires(uint32_t *pb, uint32_t &n, const vendevtBarrierRec *barrier, uint32_t count) const;
     bool validBarrier(const vendevtBarrierRec *barrier) const;
     uint64_t resolveStampGpuVa(int stampIndex) const;
-    uint64_t getTimestampStartGpuVa(int32_t slot) const;
-    uint64_t getTimestampEndGpuVa(int32_t slot) const;
+    enum TimestampOffset : uint32_t { Start = 0, End = kTsSlotBytes / 2 };
+    uint64_t getTimestampGpuVa(int32_t slot, TimestampOffset offset) const;
+    uint64_t readTimestampNs(int32_t slot, uint32_t expectedTag, TimestampOffset offset) const;
 
 public:
     static NVChannel *withAccelerator(NVAccelerator *accel,
@@ -333,8 +336,6 @@ public:
     uint32_t getEngineType() const { return _engineType; }
     uint32_t getCompletedStamp() const;
     int32_t allocTimestampSlot(uint32_t *outTag);
-    uint64_t readTimestampStartNs(int32_t slot, uint32_t expectedTag) const;
-    uint64_t readTimestampEndNs(int32_t slot, uint32_t expectedTag) const;
     void attachOwnerQueue(NVCommandQueue *queue);
     void detachOwnerQueue(NVCommandQueue *queue);
     IOReturn waitForStampValue(uint32_t targetStamp);
@@ -348,16 +349,18 @@ public:
                                       bool forceCacheInval,
                                       int32_t startTsSlot,
                                       uint32_t startTsTag,
-                                      bool kickDoorbell = false,
                                       bool *outEmitted = nullptr,
                                       uint32_t submitFlags = 0,
                                       NVBlockFence *fence = nullptr);
-    IOReturn emitBarrierAndStamp(const vendevtBarrierRec *barrier,
-                                 const vendevtCommandRec *stamp,
+    IOReturn emitBarrierAndStamp(const vendevtCommandRec *stamp,
                                  bool needSysmemWrite = true,
                                  int32_t endTsSlot = -1,
                                  uint32_t endTsTag = 0,
                                  NVBlockFence *fence = nullptr);
+    // Media submits a stamp with an explicit null barrier.
+    IOReturn emitBarrierAndStamp(decltype(nullptr), const vendevtCommandRec *stamp, bool needSysmemWrite) {
+        return emitBarrierAndStamp(stamp, needSysmemWrite);
+    }
     IOReturn emitPagingZero(uint64_t dstGpuVa,
                             uint64_t sizeBytes,
                             const vendevtBarrierRec *barrier,
@@ -365,7 +368,6 @@ public:
     IOReturn emitPagingZeroRanges(uint64_t dstBaseVa,
                                   const NVPagingZeroRange *ranges,
                                   uint32_t rangeCount,
-                                  const vendevtBarrierRec *barrier,
                                   const vendevtCommandRec *stamp);
     IOReturn emitPagingCopyLinearMulti(uint64_t srcBaseVa,
                                        uint64_t dstBaseVa,
@@ -410,11 +412,9 @@ private:
 
     NVAccelerator *_accel = nullptr;
     NVChannel *_channel = nullptr;
-    NVChannel *_computeChannel = nullptr;
     NVChannel *_copyChannel = nullptr;
     NVChannel *_activeChannel = nullptr;
     bool _channelIsShared = false;
-    bool _computeChannelTried = false;
     bool _copyChannelTried = false;
     uint32_t _priorityLevel = NVRM_CHANNEL_PRIORITY_MEDIUM;
     IOAccelEvent _pendingBarrierEvent {};
@@ -443,9 +443,10 @@ private:
     uint32_t _lastQueueStampVal = 0;
 
     NVChannel *ensureGrChannel();
-    NVChannel *ensureComputeChannel();
     NVChannel *ensureCopyChannel();
     void teardownChannel(NVChannel *&ch, bool isShared);
+    IOAccelEvent *completionEvent();
+    IOReturn submitTerminalStamp(NVChannel *channel, bool needSysmemWrite, IOAccelEvent *wait = nullptr);
     void flushCoalescedBatch();
     uint32_t &submissionStatus();
     void failSubmission(IOReturn status);
@@ -458,7 +459,6 @@ public:
 
     virtual void free() APPLE_KEXT_OVERRIDE;
     virtual void affectedByHardwareReset(bool causedReset, unsigned int reason) APPLE_KEXT_OVERRIDE;
-    virtual bool commandQueueStart() APPLE_KEXT_OVERRIDE;
     virtual void commandQueueStop() APPLE_KEXT_OVERRIDE;
     virtual IOReturn setPriority(eIOAccelCommandQueuePriority priority) APPLE_KEXT_OVERRIDE;
     virtual IOAccelSegmentResourceList *parseSegmentList(IOAccelShared2 *shared,
