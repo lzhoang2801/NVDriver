@@ -113,8 +113,6 @@ struct NVRMVASpaceHandle {
     volatile SInt32 mappings;
     NvHandle hVASpace;
     NvHandle hVirtMem;
-    uint64_t vaBase;
-    uint64_t vaSize;
     IOLock *reservationLock;
     uint32_t nextReservation;
     NVRMVaReservation reservations[kVaReservationCount];
@@ -147,12 +145,9 @@ struct NVRMMemoryHandle {
     NvHandle hMemory;
     void *kernelCpuAddr;
     uint64_t sizeBytes;
-    uint64_t physOrDmaAddr;
     uint64_t bar1BusAddr;
     uint64_t bar1AccountedBytes;
     uint32_t flags;
-    uint32_t pageCount;
-    uint32_t pteKind;
     volatile SInt32 refCount;
     volatile SInt32 mappings;
     bool imported;
@@ -296,7 +291,7 @@ NV_STATUS rmSyncPowerSource(NVRMOpenAdapter *adapter, bool ac) {
         adapter->rmClient, adapter->rmSubDevice, NV2080_CTRL_CMD_PERF_SET_POWERSTATE, &request, sizeof(request));
 }
 
-NV_STATUS rmReadCurrentPstate(NVRMOpenAdapter *adapter, uint32_t *pstate) {
+static NV_STATUS rmReadCurrentPstate(NVRMOpenAdapter *adapter, uint32_t *pstate) {
     if (!__atomic_load_n(&adapter->rmClientReady, __ATOMIC_ACQUIRE))
         return NV_ERR_INVALID_STATE;
     NV2080_CTRL_PERF_GET_CURRENT_PSTATE_PARAMS params {};
@@ -468,14 +463,6 @@ static NV_STATUS rmUnmapMemDma(
 
 static constexpr uint64_t kLiveTelemetryCoalesceNs = 100ULL * 1000ULL * 1000ULL;
 
-static uint64_t monotonicNowNs() {
-    uint64_t uptime = 0;
-    uint64_t ns = 0;
-    clock_get_uptime(&uptime);
-    absolutetime_to_nanoseconds(uptime, &ns);
-    return ns;
-}
-
 static bool queryDynamicBar1(NVRMOpenAdapter *adapter, uint64_t &available, uint64_t &largest) {
     auto *params =
         static_cast<NV2080_CTRL_FB_GET_INFO_V2_PARAMS *>(IOMallocZero(sizeof(NV2080_CTRL_FB_GET_INFO_V2_PARAMS)));
@@ -541,9 +528,6 @@ static void readRusdNonPolling(NV00DE_SHARED_DATA *rusd, NVRMGpuTelemetry *outTe
 }
 
 static void readRusdClockPower(NV00DE_SHARED_DATA *rusd, NVRMGpuTelemetry *outTelemetry) {
-    if (rusd == nullptr || outTelemetry == nullptr) {
-        return;
-    }
     if ((outTelemetry->validMask & NVRM_TELEMETRY_VALID_CLOCKS) == 0) {
         RUSD_CLK_PUBLIC_DOMAIN_INFOS clkInfos {};
         if (RUSD_READ_DATA(rusd, clkPublicDomainInfos, &clkInfos)) {
@@ -565,43 +549,41 @@ static void readRusdClockPower(NV00DE_SHARED_DATA *rusd, NVRMGpuTelemetry *outTe
             }
         }
     }
-    if ((outTelemetry->validMask & NVRM_TELEMETRY_VALID_POWER) == 0) {
-        RUSD_AVG_POWER_USAGE avg {};
-        RUSD_INST_POWER_USAGE inst {};
-        RUSD_POWER_POLICY_STATUS policy {};
-        RUSD_POWER_LIMITS limits {};
-        if (RUSD_READ_DATA(rusd, avgPowerUsage, &avg))
-            outTelemetry->avgPowerMilliW = avg.info.averageGpuPower;
-        if (RUSD_READ_DATA(rusd, instPowerUsage, &inst))
-            outTelemetry->instPowerMilliW = inst.info.instGpuPower;
-        if (RUSD_READ_DATA(rusd, powerPolicyStatus, &policy))
-            outTelemetry->policyTgpMilliW = policy.info.tgpmW;
-        if (RUSD_READ_DATA(rusd, powerLimitGpu, &limits)) {
-            outTelemetry->enforcedLimitMilliW = limits.info.enforcedmW;
-            outTelemetry->requestedLimitMilliW = limits.info.requestedmW;
-        }
-        if (outTelemetry->avgPowerMilliW ||
-            outTelemetry->instPowerMilliW ||
-            outTelemetry->policyTgpMilliW ||
-            outTelemetry->enforcedLimitMilliW ||
-            outTelemetry->requestedLimitMilliW)
-            outTelemetry->validMask |= NVRM_TELEMETRY_VALID_POWER;
+
+    RUSD_AVG_POWER_USAGE avg {};
+    RUSD_INST_POWER_USAGE inst {};
+    RUSD_POWER_POLICY_STATUS policy {};
+    RUSD_POWER_LIMITS limits {};
+    if (RUSD_READ_DATA(rusd, avgPowerUsage, &avg))
+        outTelemetry->avgPowerMilliW = avg.info.averageGpuPower;
+    if (RUSD_READ_DATA(rusd, instPowerUsage, &inst))
+        outTelemetry->instPowerMilliW = inst.info.instGpuPower;
+    if (RUSD_READ_DATA(rusd, powerPolicyStatus, &policy))
+        outTelemetry->policyTgpMilliW = policy.info.tgpmW;
+    if (RUSD_READ_DATA(rusd, powerLimitGpu, &limits)) {
+        outTelemetry->enforcedLimitMilliW = limits.info.enforcedmW;
+        outTelemetry->requestedLimitMilliW = limits.info.requestedmW;
     }
-    if ((outTelemetry->validMask & NVRM_TELEMETRY_VALID_THROTTLE) == 0) {
-        // Copy only the 16-byte header prefix to avoid placing the 1.8 KiB violation table on the kernel stack.
-        struct RusdThrottlePrefix {
-            NvU64 lastModifiedTimestamp;
-            NvU32 reasonMask;
-        };
-        static_assert(offsetof(RUSD_CLK_THROTTLE_INFO, lastModifiedTimestamp) ==
-                      offsetof(RusdThrottlePrefix, lastModifiedTimestamp));
-        static_assert(offsetof(RUSD_CLK_THROTTLE_INFO, reasonMask) == offsetof(RusdThrottlePrefix, reasonMask));
-        static_assert(sizeof(RusdThrottlePrefix) <= sizeof(RUSD_CLK_THROTTLE_INFO));
-        RusdThrottlePrefix throttle {};
-        if (RUSD_READ_DATA(rusd, clkThrottleInfo, &throttle)) {
-            outTelemetry->throttleReasons = throttle.reasonMask;
-            outTelemetry->validMask |= NVRM_TELEMETRY_VALID_THROTTLE;
-        }
+    if (outTelemetry->avgPowerMilliW ||
+        outTelemetry->instPowerMilliW ||
+        outTelemetry->policyTgpMilliW ||
+        outTelemetry->enforcedLimitMilliW ||
+        outTelemetry->requestedLimitMilliW)
+        outTelemetry->validMask |= NVRM_TELEMETRY_VALID_POWER;
+
+    // Copy only the 16-byte header prefix to avoid placing the 1.8 KiB violation table on the kernel stack.
+    struct RusdThrottlePrefix {
+        NvU64 lastModifiedTimestamp;
+        NvU32 reasonMask;
+    };
+    static_assert(offsetof(RUSD_CLK_THROTTLE_INFO, lastModifiedTimestamp) ==
+                  offsetof(RusdThrottlePrefix, lastModifiedTimestamp));
+    static_assert(offsetof(RUSD_CLK_THROTTLE_INFO, reasonMask) == offsetof(RusdThrottlePrefix, reasonMask));
+    static_assert(sizeof(RusdThrottlePrefix) <= sizeof(RUSD_CLK_THROTTLE_INFO));
+    RusdThrottlePrefix throttle {};
+    if (RUSD_READ_DATA(rusd, clkThrottleInfo, &throttle)) {
+        outTelemetry->throttleReasons = throttle.reasonMask;
+        outTelemetry->validMask |= NVRM_TELEMETRY_VALID_THROTTLE;
     }
 }
 
@@ -642,7 +624,7 @@ IOReturn rmQueryTelemetry(NVRMOpenAdapter *adapter, NVRMGpuTelemetry *outTelemet
     if (adapter->rusdDisablePending && !disableRusdPollingLocked(adapter))
         return kIOReturnIOError;
 
-    const uint64_t nowNs = monotonicNowNs();
+    const uint64_t nowNs = os_get_monotonic_time_ns();
     // Coalesce back-to-back statistics reads within 100 ms to avoid duplicate on-demand RPCs.
     if (adapter->rmLiveTelemetryNs != 0 &&
         nowNs >= adapter->rmLiveTelemetryNs &&
@@ -659,7 +641,7 @@ IOReturn rmQueryTelemetry(NVRMOpenAdapter *adapter, NVRMGpuTelemetry *outTelemet
     if (rmReadCurrentPstate(adapter, &outTelemetry->currentPstate) == NV_OK)
         outTelemetry->validMask |= NVRM_TELEMETRY_VALID_PSTATE;
 
-    if ((outTelemetry->validMask & NVRM_TELEMETRY_VALID_CLOCKS) == 0 && !adapter->pmumonClkUnsupported) {
+    if (!adapter->pmumonClkUnsupported) {
         auto *clk = static_cast<NV2080_CTRL_CLK_PMUMON_CLK_DOMAINS_GET_SAMPLES_PARAMS *>(
             IOMallocZero(sizeof(NV2080_CTRL_CLK_PMUMON_CLK_DOMAINS_GET_SAMPLES_PARAMS)));
         if (clk != nullptr) {
@@ -692,28 +674,26 @@ IOReturn rmQueryTelemetry(NVRMOpenAdapter *adapter, NVRMGpuTelemetry *outTelemet
         }
     }
 
-    if ((outTelemetry->validMask & NVRM_TELEMETRY_VALID_TEMP) == 0) {
-        auto *th = static_cast<NV2080_CTRL_THERMAL_SYSTEM_EXECUTE_V2_PARAMS *>(
-            IOMallocZero(sizeof(NV2080_CTRL_THERMAL_SYSTEM_EXECUTE_V2_PARAMS)));
-        if (th != nullptr) {
-            th->clientAPIVersion = THERMAL_SYSTEM_API_VER;
-            th->clientAPIRevision = THERMAL_SYSTEM_API_REV;
-            th->clientInstructionSizeOf = sizeof(NV2080_CTRL_THERMAL_SYSTEM_INSTRUCTION);
-            th->executeFlags = NV2080_CTRL_THERMAL_SYSTEM_EXECUTE_FLAGS_DEFAULT;
-            th->instructionListSize = 1U;
-            th->instructionList[0].opcode = NV2080_CTRL_THERMAL_SYSTEM_GET_STATUS_SENSOR_READING_OPCODE;
-            th->instructionList[0].operands.getStatusSensorReading.sensorIndex = 0U;
-            if (rmControl(hClient, hSubDevice, NV2080_CTRL_CMD_THERMAL_SYSTEM_EXECUTE_V2, th, sizeof(*th)) == NV_OK &&
-                th->instructionList[0].executed &&
-                th->instructionList[0].result == NV_OK) {
-                outTelemetry->gpuTempMilliC = th->instructionList[0].operands.getStatusSensorReading.value * 1000;
-                outTelemetry->validMask |= NVRM_TELEMETRY_VALID_TEMP;
-            }
-            IOFree(th, sizeof(NV2080_CTRL_THERMAL_SYSTEM_EXECUTE_V2_PARAMS));
+    auto *th = static_cast<NV2080_CTRL_THERMAL_SYSTEM_EXECUTE_V2_PARAMS *>(
+        IOMallocZero(sizeof(NV2080_CTRL_THERMAL_SYSTEM_EXECUTE_V2_PARAMS)));
+    if (th != nullptr) {
+        th->clientAPIVersion = THERMAL_SYSTEM_API_VER;
+        th->clientAPIRevision = THERMAL_SYSTEM_API_REV;
+        th->clientInstructionSizeOf = sizeof(NV2080_CTRL_THERMAL_SYSTEM_INSTRUCTION);
+        th->executeFlags = NV2080_CTRL_THERMAL_SYSTEM_EXECUTE_FLAGS_DEFAULT;
+        th->instructionListSize = 1U;
+        th->instructionList[0].opcode = NV2080_CTRL_THERMAL_SYSTEM_GET_STATUS_SENSOR_READING_OPCODE;
+        th->instructionList[0].operands.getStatusSensorReading.sensorIndex = 0U;
+        if (rmControl(hClient, hSubDevice, NV2080_CTRL_CMD_THERMAL_SYSTEM_EXECUTE_V2, th, sizeof(*th)) == NV_OK &&
+            th->instructionList[0].executed &&
+            th->instructionList[0].result == NV_OK) {
+            outTelemetry->gpuTempMilliC = th->instructionList[0].operands.getStatusSensorReading.value * 1000;
+            outTelemetry->validMask |= NVRM_TELEMETRY_VALID_TEMP;
         }
+        IOFree(th, sizeof(NV2080_CTRL_THERMAL_SYSTEM_EXECUTE_V2_PARAMS));
     }
 
-    if ((outTelemetry->validMask & NVRM_TELEMETRY_VALID_UTIL) == 0 && !adapter->gpumonUtilUnsupported) {
+    if (!adapter->gpumonUtilUnsupported) {
         auto *util = static_cast<NV2080_CTRL_PERF_GET_GPUMON_PERFMON_UTIL_SAMPLES_V2_PARAMS *>(
             IOMallocZero(sizeof(NV2080_CTRL_PERF_GET_GPUMON_PERFMON_UTIL_SAMPLES_V2_PARAMS)));
         if (util != nullptr) {
@@ -750,30 +730,20 @@ IOReturn rmQueryTelemetry(NVRMOpenAdapter *adapter, NVRMGpuTelemetry *outTelemet
     }
 
     if (adapter->rmRusd != 0 && rusd != nullptr && !adapter->rusdPollUnsupported) {
-        uint64_t wantMask = 0ULL;
-        if ((outTelemetry->validMask & NVRM_TELEMETRY_VALID_CLOCKS) == 0) {
-            wantMask |= NV00DE_RUSD_POLL_CLOCK;
-        }
-        if ((outTelemetry->validMask & NVRM_TELEMETRY_VALID_POWER) == 0) {
-            wantMask |= NV00DE_RUSD_POLL_POWER;
-        }
-        if ((outTelemetry->validMask & NVRM_TELEMETRY_VALID_THROTTLE) == 0) {
-            wantMask |= NV00DE_RUSD_POLL_PERF;
-        }
-        if (wantMask != 0ULL) {
-            NV00DE_CTRL_REQUEST_DATA_POLL_PARAMS pollOn {};
-            pollOn.polledDataMask = wantMask;
-            const NV_STATUS pollSt =
-                rmControl(hClient, adapter->rmRusd, NV00DE_CTRL_CMD_REQUEST_DATA_POLL, &pollOn, sizeof(pollOn));
-            if (pollSt == NV_ERR_NOT_SUPPORTED) {
-                adapter->rusdPollUnsupported = true;
-            } else if (pollSt == NV_OK) {
-                readRusdClockPower(rusd, outTelemetry);
-                if (!disableRusdPollingLocked(adapter)) {
-                    memset(outTelemetry, 0, sizeof(*outTelemetry));
-                    NVRM_LOG("Failed to stop on-demand RUSD polling");
-                    return kIOReturnIOError;
-                }
+        NV00DE_CTRL_REQUEST_DATA_POLL_PARAMS pollOn {};
+        pollOn.polledDataMask = NV00DE_RUSD_POLL_POWER | NV00DE_RUSD_POLL_PERF;
+        if ((outTelemetry->validMask & NVRM_TELEMETRY_VALID_CLOCKS) == 0)
+            pollOn.polledDataMask |= NV00DE_RUSD_POLL_CLOCK;
+        const NV_STATUS pollSt =
+            rmControl(hClient, adapter->rmRusd, NV00DE_CTRL_CMD_REQUEST_DATA_POLL, &pollOn, sizeof(pollOn));
+        if (pollSt == NV_ERR_NOT_SUPPORTED) {
+            adapter->rusdPollUnsupported = true;
+        } else if (pollSt == NV_OK) {
+            readRusdClockPower(rusd, outTelemetry);
+            if (!disableRusdPollingLocked(adapter)) {
+                memset(outTelemetry, 0, sizeof(*outTelemetry));
+                NVRM_LOG("Failed to stop on-demand RUSD polling");
+                return kIOReturnIOError;
             }
         }
     }
@@ -784,7 +754,7 @@ IOReturn rmQueryTelemetry(NVRMOpenAdapter *adapter, NVRMGpuTelemetry *outTelemet
         outTelemetry->validMask |= NVRM_TELEMETRY_NOTEBOOK_DIAGNOSTICS;
 #endif
     adapter->rmLiveTelemetryCache = *outTelemetry;
-    adapter->rmLiveTelemetryNs = monotonicNowNs();
+    adapter->rmLiveTelemetryNs = os_get_monotonic_time_ns();
     return kIOReturnSuccess;
 }
 
@@ -838,7 +808,7 @@ void releaseSgtImport(NVRMSgtImport *imp) {
     }
 }
 
-NvHandle rmAllocHandle(NVRMOpenAdapter *adapter) {
+static NvHandle rmAllocHandle(NVRMOpenAdapter *adapter) {
     if (adapter == nullptr) {
         return 0;
     }
@@ -1668,13 +1638,11 @@ void rmClientShutdown(NVRMOpenAdapter *adapter) {
     rmMemoryRelease(adapter, __atomic_exchange_n(&adapter->bar1Readback, nullptr, __ATOMIC_ACQ_REL));
     __atomic_store_n(&adapter->rmClientReady, false, __ATOMIC_RELEASE);
     void *rusdMap = nullptr;
-    if (adapter->rmTelemetryLock != nullptr) {
+    {
         NVScopedLock guard(adapter->rmTelemetryLock);
         if (adapter->rusdDisablePending && !disableRusdPollingLocked(adapter))
             NVRM_LOG("RUSD polling still enabled at RM object teardown");
         adapter->rmLiveTelemetryNs = 0;
-        rusdMap = __atomic_exchange_n(&adapter->rmRusdMap, nullptr, __ATOMIC_ACQ_REL);
-    } else {
         rusdMap = __atomic_exchange_n(&adapter->rmRusdMap, nullptr, __ATOMIC_ACQ_REL);
     }
     const NvHandle hClient = adapter->rmClient;
@@ -1788,8 +1756,6 @@ IOReturn rmVaspaceAlloc(NVRMOpenAdapter *adapter, uint64_t vaBase, uint64_t vaSi
     vas->refCount = 1;
     vas->hVASpace = hVASpace;
     vas->hVirtMem = hVirt;
-    vas->vaBase = vasParams.vaBase;
-    vas->vaSize = vasParams.vaSize;
     *outVaspace = vas;
     return kIOReturnSuccess;
 }
@@ -2019,7 +1985,6 @@ IOReturn rmMemoryAlloc(NVRMOpenAdapter *adapter,
     if (alignedSize < sizeBytes || (alignedSize >> 12) > UINT32_MAX) {
         return kIOReturnBadArgument;
     }
-    const uint32_t pageCount = static_cast<uint32_t>(alignedSize >> 12);
 
     auto *handle = static_cast<NVRMMemoryHandle *>(IOMallocZero(sizeof(NVRMMemoryHandle)));
     if (handle == nullptr) {
@@ -2169,7 +2134,7 @@ IOReturn rmMemoryAlloc(NVRMOpenAdapter *adapter,
             uint64_t bar1Len = 0;
             const bool physOk = (mapSt == NV_OK &&
                                  bar1CpuPtr != nullptr &&
-                                 NVRMOpenRegistry::lookupKernelMappingPhys(bar1CpuPtr, &bar1Phys, &bar1Len, true));
+                                 NVRMOpenRegistry::lookupKernelMappingPhys(bar1CpuPtr, bar1Phys, bar1Len));
             const bool validBar1 =
                 physOk &&
                 bar1Len >= memParams.size &&
@@ -2191,10 +2156,9 @@ IOReturn rmMemoryAlloc(NVRMOpenAdapter *adapter,
         }
 
         handle->sizeBytes = memParams.size;
-        handle->physOrDmaAddr = memParams.offset;
         handle->flags = effectiveFlags;
-        handle->pageCount = static_cast<uint32_t>((memParams.size + 4095ULL) >> 12);
-        handle->pteKind = memParams.format;
+        outDesc->physOrDmaAddr = memParams.offset;
+        outDesc->pteKind = memParams.format;
     } else {
         NvU32 os02Flags = DRF_DEF(OS02, _FLAGS, _LOCATION, _PCI) | DRF_DEF(OS02, _FLAGS, _KERNEL_MAPPING, _MAP);
         os02Flags |= ((flags & NVRM_MEM_FLAG_CONTIGUOUS) != 0) ? DRF_DEF(OS02, _FLAGS, _PHYSICALITY, _CONTIGUOUS)
@@ -2223,20 +2187,17 @@ IOReturn rmMemoryAlloc(NVRMOpenAdapter *adapter,
             handle->kernelCpuAddr = cpuAddr;
             handle->sizeBytes = alignedSize;
             handle->flags = flags;
-            handle->pageCount = pageCount;
         }
     }
 
     if (st == NV_OK) {
         handle->refCount = 1;
         outDesc->sizeBytes = handle->sizeBytes;
-        outDesc->physOrDmaAddr = handle->physOrDmaAddr;
         outDesc->bar1BusAddr = handle->bar1BusAddr;
         outDesc->kernelCpuAddr = handle->kernelCpuAddr;
         outDesc->flags = handle->flags;
-        outDesc->pageCount = handle->pageCount;
+        outDesc->pageCount = static_cast<uint32_t>((handle->sizeBytes + 4095ULL) >> 12);
         outDesc->rmMemoryHandle = handle->hMemory;
-        outDesc->pteKind = handle->pteKind;
         *outHandle = handle;
         return kIOReturnSuccess;
     }
@@ -2344,11 +2305,9 @@ static IOReturn rmMemoryImportPhysInternal(NVRMOpenAdapter *adapter,
         return kIOReturnNoMemory;
     }
     handle->hMemory = hMem;
-    handle->physOrDmaAddr = firstPagePhys;
     handle->imported = true;
     handle->sizeBytes = sizeBytes;
     handle->flags = flags;
-    handle->pageCount = pageCount;
     handle->refCount = 1;
     *outHandle = handle;
     return kIOReturnSuccess;
@@ -3342,8 +3301,7 @@ void rmChannelKickDoorbell(NVRMOpenAdapter *adapter, NVRMChannelHandle *ch, uint
     }
 }
 
-bool rmChannelGetError(NVRMOpenAdapter *adapter, NVRMChannelHandle *ch, uint32_t *outErrorCode) {
-    (void)adapter;
+bool rmChannelGetError(NVRMChannelHandle *ch, uint32_t *outErrorCode) {
     if (ch == nullptr || ch->errorCpuAddr == nullptr) {
         return false;
     }
@@ -3373,7 +3331,7 @@ IOReturn rmChannelReset(NVRMOpenAdapter *adapter, NVRMChannelHandle *ch, uint32_
     if (ch->hChannel != 0) {
 #ifdef DEBUG
         uint32_t rcErrCode = 0;
-        if (gDebugLogging && rmChannelGetError(adapter, ch, &rcErrCode) && rcErrCode == 31U) {
+        if (gDebugLogging && rmChannelGetError(ch, &rcErrCode) && rcErrCode == 31U) {
             auto *faultInfo = static_cast<NV906F_CTRL_GET_MMU_FAULT_INFO_PARAMS *>(
                 IOMallocZero(sizeof(NV906F_CTRL_GET_MMU_FAULT_INFO_PARAMS)));
             if (faultInfo != nullptr) {
@@ -4184,12 +4142,12 @@ static ScanoutClear clearScanout(NVRMOpenAdapter *adapter, NVRMChannelHandle *ch
     constexpr uint32_t kGpfifoEntryDwords = NVC46F_GP_ENTRY__SIZE / sizeof(uint32_t);
     rmChannelKickDoorbell(adapter, channel, slot / kGpfifoEntryDwords);
     for (uint32_t i = 0; i < kTimeoutMs && !*done; ++i) {
-        if (rmChannelGetError(adapter, channel, nullptr))
+        if (rmChannelGetError(channel, nullptr))
             return ScanoutClear::Unconfirmed;
         IOSleep(1);
     }
-    return *done == kCompletion && !rmChannelGetError(adapter, channel, nullptr) ? ScanoutClear::Complete
-                                                                                 : ScanoutClear::Unconfirmed;
+    return *done == kCompletion && !rmChannelGetError(channel, nullptr) ? ScanoutClear::Complete
+                                                                        : ScanoutClear::Unconfirmed;
 }
 
 NvKmsKapiMemory *nvkmsAllocateBlackScanout(NVRMOpenAdapter *adapter, NvKmsKapiDevice *dev, uint64_t size) {
@@ -4650,12 +4608,7 @@ IOReturn nvkmsCommitAuxLocked(NVRMOpenAdapter *adapter,
     memset(&scratch, 0, sizeof(scratch));
     scratch.cfg.headsMask = 1U << headIndex;
     auto &hc = scratch.cfg.headRequestedConfig[headIndex];
-    hc.modeSetConfig.bActive = NV_TRUE;
-    hc.modeSetConfig.numDisplays = 1;
-    hc.modeSetConfig.displays[0] = head.committed().activeDisplay;
-    hc.modeSetConfig.mode = head.committed().activeMode;
-    head.configureVrr(hc);
-    hc.modeSetConfig.olutFpNormScale = NVKMS_OLUT_FP_NORM_SCALE_DEFAULT;
+    head.configureActiveHead(hc);
     hc.modeSetConfig.colorFormat = NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_UNKNOWN;
     head.configureAux(hc, false);
     const auto &cc = hc.cursorRequestedConfig;
@@ -4663,7 +4616,8 @@ IOReturn nvkmsCommitAuxLocked(NVRMOpenAdapter *adapter,
     if (head.flip.busy() && (colorOrVrr || cc.flags.surfaceChanged || head.cursorImageChanged())) {
         return kIOReturnSuccess;
     }
-    const bool needsFlip = colorOrVrr || (cc.flags.surfaceChanged && !head.canUpdateCoreCursor(monotonicNowNs()));
+    const bool needsFlip =
+        colorOrVrr || (cc.flags.surfaceChanged && !head.canUpdateCoreCursor(os_get_monotonic_time_ns()));
     if (needsFlip && !allowFlip) {
         return kIOReturnSuccess;
     }
@@ -4681,7 +4635,7 @@ IOReturn nvkmsCommitAuxLocked(NVRMOpenAdapter *adapter,
         }
     }
     const uint64_t hold = !needsFlip && cc.flags.surfaceChanged ? cursorLatchNs(head) : UINT64_MAX;
-    head.acceptCursor(hc, hold == UINT64_MAX ? hold : monotonicNowNs() + hold, needsFlip);
+    head.acceptCursor(hc, hold == UINT64_MAX ? hold : os_get_monotonic_time_ns() + hold, needsFlip);
     return kIOReturnSuccess;
 }
 
@@ -4846,12 +4800,7 @@ IOReturn nvkmsDisplayFlipEx(NVRMOpenAdapter *adapter, const NVRMDisplayFlipReque
     scratch->cfg.headsMask = (1U << req->headIndex);
 
     struct NvKmsKapiHeadRequestedConfig &hc = scratch->cfg.headRequestedConfig[req->headIndex];
-    hc.modeSetConfig.bActive = NV_TRUE;
-    hc.modeSetConfig.numDisplays = 1;
-    hc.modeSetConfig.displays[0] = head.committed().activeDisplay;
-    hc.modeSetConfig.mode = head.committed().activeMode;
-    head.configureVrr(hc);
-    hc.modeSetConfig.olutFpNormScale = NVKMS_OLUT_FP_NORM_SCALE_DEFAULT;
+    head.configureActiveHead(hc);
     if (req->hasPostLut) {
         hc.flags.olutFpNormScaleChanged = NV_TRUE;
     }

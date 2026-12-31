@@ -474,7 +474,7 @@ static NVFramebufferMapping *mapAperture(NVRMOpenAdapter *adapter,
     const bool mapped = kapi.mapMemory(dev, alias, NVKMS_KAPI_MAPPING_TYPE_KERNEL, &cpu);
     if (mapped && cpu) {
         uint64_t base = 0, length = 0;
-        if (NVRMOpenRegistry::lookupKernelMappingPhys(cpu, &base, &length, true) &&
+        if (NVRMOpenRegistry::lookupKernelMappingPhys(cpu, base, length) &&
             scanoutRangeFits(adapter->info.bar1PhysAddr, adapter->info.bar1Length, base, length, round_page(bytes))) {
             if (auto *entry = createFramebufferMapping(adapter, base, bytes, alias, cpu, nullptr)) {
                 return entry;
@@ -569,7 +569,7 @@ void NVDisplayHeadController::prepareOfflineRange() {
     }
     uint64_t base = 0, length = 0;
     if (desc.sizeBytes >= kOfflineRangeBytes &&
-        NVRMOpenRegistry::lookupKernelMappingPhys(desc.kernelCpuAddr, &base, &length, true) &&
+        NVRMOpenRegistry::lookupKernelMappingPhys(desc.kernelCpuAddr, base, length) &&
         base == desc.bar1BusAddr &&
         scanoutRangeFits(_adapter->info.bar1PhysAddr, _adapter->info.bar1Length, base, length, kOfflineRangeBytes)) {
         if (auto *entry = createFramebufferMapping(_adapter, base, kOfflineRangeBytes, nullptr, nullptr, mem)) {

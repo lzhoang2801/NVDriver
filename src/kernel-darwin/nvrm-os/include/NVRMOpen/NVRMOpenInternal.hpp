@@ -37,6 +37,8 @@ extern "C" {
 #pragma clang diagnostic ignored "-Wshorten-64-to-32"
 #include <nvkms-api.h>
 #pragma clang diagnostic pop
+
+NvU64 NV_API_CALL os_get_monotonic_time_ns(void);
 }
 
 struct os_work_queue;
@@ -415,7 +417,6 @@ public:
     const Layer &layer(unsigned index) const { return _layers[index]; }
     const PrimaryPlane &primaryPlane() const { return _primaryPlane; }
 
-    void invalidateValidatedPrimary() { _validatedPrimary.valid = false; }
     bool matchesValidatedPrimary(uint32_t width,
                                  uint32_t height,
                                  uint32_t pitch,
@@ -487,10 +488,6 @@ public:
         if (vrrPending()) {
             _validatedPrimary.valid = false;
         }
-    }
-    void configureVrr(NvKmsKapiHeadRequestedConfig &hc) const {
-        hc.modeSetConfig.vrrEnabled = vrrRequested();
-        hc.flags.vrrEnabledChanged = vrrPending();
     }
     void requestVrr(bool enabled) {
         _vrrRequested = _vrrSupported && enabled;
@@ -650,6 +647,16 @@ public:
                c.y != cursor.y ||
                c.visible != cursor.visible ||
                c.valid != cursor.valid;
+    }
+
+    void configureActiveHead(NvKmsKapiHeadRequestedConfig &hc) const {
+        hc.modeSetConfig.bActive = NV_TRUE;
+        hc.modeSetConfig.numDisplays = 1;
+        hc.modeSetConfig.displays[0] = _state.activeDisplay;
+        hc.modeSetConfig.mode = _state.activeMode;
+        hc.modeSetConfig.olutFpNormScale = NVKMS_OLUT_FP_NORM_SCALE_DEFAULT;
+        hc.modeSetConfig.vrrEnabled = vrrRequested();
+        hc.flags.vrrEnabledChanged = vrrPending();
     }
 
     void configureAux(NvKmsKapiHeadRequestedConfig &hc, bool modeset) const {
@@ -989,11 +996,6 @@ namespace NVRMOpenRegistry {
 
 bool initialize();
 
-bool retainGlobalRm();
-void releaseGlobalRm();
-bool retainGlobalNvkms();
-void releaseGlobalNvkms();
-
 IOLock *getKernelMapLock();
 IOLock *getConsoleAccessLock();
 bool bootConsoleHeldLocked();
@@ -1014,12 +1016,8 @@ struct NvKmsKapiDevice *retainNvkmsDeviceLocked(NVRMOpenAdapter *adapter);
 struct NvKmsKapiDevice *retainNvkmsDevice(NVRMOpenAdapter *adapter);
 void drainDeferredSurfaces(NVRMOpenAdapter *adapter, struct NvKmsKapiDevice *dev);
 void releaseNvkmsDevice(NVRMOpenAdapter *adapter);
-void drainNvkmsDevice(NVRMOpenAdapter *adapter);
 bool displayWriteCombineAllowed();
-bool lookupKernelMappingPhys(const void *virtualAddr,
-                             uint64_t *outPhysAddr,
-                             uint64_t *outLength,
-                             bool requireWC = false);
+bool lookupKernelMappingPhys(const void *virtualAddr, uint64_t &outPhysAddr, uint64_t &outLength);
 #ifdef DEBUG
 enum class Bar1Owner { Scanout, Handback, Cursor, Lut, Readback, Offline, Metal };
 void logBar1Locked(NVRMOpenAdapter *adapter, Bar1Owner owner, uint64_t bytes, bool failed);
@@ -1043,9 +1041,6 @@ private:
     NVRMOpenAdapter *_adapter = nullptr;
 };
 
-bool registerAdapter(NVRMOpenAdapter *adapter);
-void unregisterAdapter(NVRMOpenAdapter *adapter);
-
 NVRMOpenAdapter *findByBDF(uint32_t domain, uint8_t bus, uint8_t dev, uint8_t func);
 IOPCIDevice *findPciDeviceByBDF(uint32_t domain, uint8_t bus, uint8_t dev, uint8_t func);
 IOPCIDevice *copyDisplayAudioFunction(IOPCIDevice *gpu);
@@ -1059,7 +1054,6 @@ NV_STATUS restorePower(NVRMOpenAdapter *adapter);
 #ifdef DEBUG
 void publishDisplayMask(NVRMOpenAdapter *adapter, uint32_t index, bool connected);
 #endif
-bool isBootConsoleHandedOff();
 bool disableBootConsoleForRm();
 void enableBootConsoleForRm();
 
@@ -1091,7 +1085,6 @@ private:
 
 bool drainClientUnmaps(NVRMOpenAdapter *adapter);
 void drainClientReleases(NVRMOpenAdapter *adapter);
-NvHandle rmAllocHandle(NVRMOpenAdapter *adapter);
 
 IOReturn rmVaspaceAlloc(NVRMOpenAdapter *adapter, uint64_t vaBase, uint64_t vaSize, NVRMVASpaceHandle **outVaspace);
 void rmSetUploadBudget(NVRMOpenAdapter *adapter);
@@ -1193,7 +1186,7 @@ void rmChannelKickDoorbell(NVRMOpenAdapter *adapter, NVRMChannelHandle *channel,
 IOReturn rmChannelInterlock(NVRMChannelHandle *channel, uint64_t *outGpuVa);
 IOReturn rmChannelReset(NVRMOpenAdapter *adapter, NVRMChannelHandle *channel, uint32_t resetReason, uint32_t *outGpGet);
 IOReturn rmChannelSetPriority(NVRMOpenAdapter *adapter, NVRMChannelHandle *channel, uint32_t priorityLevel);
-bool rmChannelGetError(NVRMOpenAdapter *adapter, NVRMChannelHandle *channel, uint32_t *outErrorCode);
+bool rmChannelGetError(NVRMChannelHandle *channel, uint32_t *outErrorCode);
 IOReturn rmReadPtimer(NVRMOpenAdapter *adapter, uint64_t *outGpuNs);
 #ifdef DEBUG
 bool rmGetBar1Usage(
@@ -1208,7 +1201,6 @@ IOReturn rmRegisterVblankCallback(NVRMOpenAdapter *adapter,
 IOReturn rmSetVblankNotification(NVRMOpenAdapter *adapter, NvHandle handle, bool enable);
 void rmUnregisterVblankCallback(NVRMOpenAdapter *adapter, NvHandle handle);
 IOReturn rmQueryTelemetry(NVRMOpenAdapter *adapter, NVRMGpuTelemetry *outTelemetry, bool queryLive);
-NV_STATUS rmReadCurrentPstate(NVRMOpenAdapter *adapter, uint32_t *pstate = nullptr);
 IOReturn resumeAdapter(NVRMOpenAdapter *adapter);
 
 IOReturn nvkmsDisplayGetHeadForFramebuffer(NVRMOpenAdapter *adapter, const void *ioFramebuffer, uint32_t *outHeadIndex);

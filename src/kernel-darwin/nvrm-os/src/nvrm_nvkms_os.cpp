@@ -30,11 +30,9 @@
 extern "C" {
 #include <os/nv_memory_type.h>
 // os-interface.h and the RM API pull in distinct copies of rs_access.h.
-NvU64 NV_API_CALL os_get_monotonic_time_ns(void);
 NV_STATUS NV_API_CALL os_delay_us(NvU32);
 NvBool NV_API_CALL os_semaphore_may_sleep(void);
 NV_STATUS NV_API_CALL os_schedule(void);
-void NV_API_CALL os_dump_stack(void);
 #include <nvidia-modeset-os-interface.h>
 #include <nv-modeset-interface.h>
 #include <nv-kernel-rmapi-ops.h>
@@ -1705,8 +1703,6 @@ void nvkms_yield(void) {
     }
     os_schedule();
 }
-
-void nvkms_dump_stack(void) { os_dump_stack(); }
 
 NvBool nvkms_syncpt_op(enum NvKmsSyncPtOp op, NvKmsSyncPtOpParams *params) {
     (void)op;

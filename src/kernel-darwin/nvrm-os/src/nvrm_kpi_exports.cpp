@@ -139,7 +139,8 @@ NVRM_EXPORT IOReturn nvrm_kpi_channel_set_priority(NVRMOpenAdapter *adapter,
 NVRM_EXPORT bool nvrm_kpi_channel_get_error(NVRMOpenAdapter *adapter,
                                             NVRMChannelHandle *channel,
                                             uint32_t *outErrorCode) {
-    return NVRMOpenRegistry::rmChannelGetError(adapter, channel, outErrorCode);
+    (void)adapter;
+    return NVRMOpenRegistry::rmChannelGetError(channel, outErrorCode);
 }
 
 NVRM_EXPORT IOReturn nvrm_kpi_read_ptimer(NVRMOpenAdapter *adapter, uint64_t *outGpuNs) {

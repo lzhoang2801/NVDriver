@@ -360,11 +360,6 @@ NvBool NV_API_CALL nv_requires_dma_remap(nv_state_t *nv) {
     return NV_FALSE;
 }
 
-NvBool NV_API_CALL nv_is_rm_firmware_active(nv_state_t *nv) {
-    (void)nv;
-    return NV_TRUE;
-}
-
 NvS32 NV_API_CALL nv_start_rc_timer(nv_state_t *nv) {
     if (nv == nullptr || nv->os_state == nullptr) {
         return -1;
@@ -517,14 +512,6 @@ nv_state_t *NV_API_CALL nv_get_state_ptr_from_nvfp(nv_file_private_t *nvfp) {
     }
     return nullptr;
 }
-NvU64 NV_API_CALL nv_get_kern_phys_address(NvU64 address) {
-    (void)address;
-    return 0;
-}
-NvU64 NV_API_CALL nv_get_user_phys_address(NvU64 address) {
-    (void)address;
-    return 0;
-}
 NV_STATUS NV_API_CALL nv_alias_pages(nv_state_t *nv,
                                      NvU32 page_cnt,
                                      NvU64 requestedPageSize,
@@ -635,16 +622,6 @@ void NV_API_CALL nv_unregister_phys_pages(nv_state_t *nv, void *priv) {
     }
 }
 
-NV_STATUS NV_API_CALL
-nv_dma_map_sgt(nv_dma_device_t *dev, NvU64 page_cnt, NvU64 *va, NvU32 cache, NvBool unenc, void **priv) {
-    (void)dev;
-    (void)page_cnt;
-    (void)va;
-    (void)cache;
-    (void)unenc;
-    (void)priv;
-    return NV_OK;
-}
 NV_STATUS NV_API_CALL nv_dma_map_peer(nv_dma_device_t *d1, nv_dma_device_t *d2, NvU8 bar, NvU64 cnt, NvU64 *va) {
     (void)d1;
     (void)d2;
@@ -715,17 +692,6 @@ void NV_API_CALL nv_acpi_methods_init(NvU32 *handles) {
         *handles = 0;
 }
 void NV_API_CALL nv_acpi_methods_uninit(void) {}
-NV_STATUS NV_API_CALL nv_acpi_method(NvU32 a, NvU32 b, NvU32 c, void *d, NvU16 e, NvU32 *f, void *g, NvU16 *h) {
-    (void)a;
-    (void)b;
-    (void)c;
-    (void)d;
-    (void)e;
-    (void)f;
-    (void)g;
-    (void)h;
-    return NV_ERR_NOT_SUPPORTED;
-}
 NV_STATUS NV_API_CALL nv_acpi_d3cold_dsm_for_upstream_port(nv_state_t *nv, NvU8 *a, NvU32 b, NvU32 c, NvU32 *d) {
     (void)nv;
     (void)a;
@@ -1303,7 +1269,6 @@ NV_STATUS NV_API_CALL nv_get_egm_info(nv_state_t *nv, NvU64 *a, NvU64 *b, NvS32 
     (void)c;
     return NV_ERR_NOT_SUPPORTED;
 }
-void NV_API_CALL nv_p2p_free_platform_data(void *data) { (void)data; }
 NV_STATUS NV_API_CALL nv_revoke_gpu_mappings(nv_state_t *nv) {
     auto *adapter = (nv != nullptr) ? static_cast<NVRMOpenAdapter *>(nv->os_state) : nullptr;
     if (adapter != nullptr && adapter->mmapLock != nullptr) {
@@ -1380,13 +1345,10 @@ NV_STATUS NV_API_CALL nv_acquire_fabric_mgmt_cap(int fd, int *dup) {
     (void)dup;
     return NV_ERR_NOT_SUPPORTED;
 }
-int NV_API_CALL nv_cap_drv_init(void) { return 0; }
-void NV_API_CALL nv_cap_drv_exit(void) {}
 void NV_API_CALL nv_get_updated_emu_seg(NvU32 *start, NvU32 *end) {
     (void)start;
     (void)end;
 }
-void NV_API_CALL nv_set_gpu_pg_mask(nv_state_t *nv) { (void)nv; }
 void NV_API_CALL nv_trigger_gpu_flr(nv_state_t *nv) {
     if (nv != nullptr && nv->handle != nullptr) {
         os_pci_trigger_flr(nv->handle);
@@ -1436,11 +1398,6 @@ NV_STATUS NV_API_CALL nv_schedule_uvm_drain_p2p(NvU8 *uuid) {
 void NV_API_CALL nv_schedule_uvm_resume_p2p(NvU8 *uuid) { (void)uuid; }
 NvBool NV_API_CALL nv_platform_supports_s0ix(void) { return NV_FALSE; }
 NvBool NV_API_CALL nv_s2idle_pm_configured(void) { return NV_FALSE; }
-NvBool NV_API_CALL nv_pci_tegra_register_power_domain(nv_state_t *nv, NvBool b) {
-    (void)nv;
-    (void)b;
-    return NV_FALSE;
-}
 NvBool NV_API_CALL nv_pci_tegra_pm_init(nv_state_t *nv) {
     (void)nv;
     return NV_FALSE;
@@ -1482,9 +1439,6 @@ void NV_API_CALL nv_flush_coherent_cpu_cache_range(nv_state_t *nv, NvU64 va, NvU
     (void)sz;
     __asm__ __volatile__("mfence" ::: "memory");
 }
-void NV_API_CALL nv_start_snapshot_timer(void (*cb)(void *)) { (void)cb; }
-void NV_API_CALL nv_flush_snapshot_timer(void) {}
-void NV_API_CALL nv_stop_snapshot_timer(void) {}
 NV_STATUS NV_API_CALL nv_get_syncpoint_aperture(NvU32 id, NvU64 *b, NvU64 *s, NvU32 *st) {
     (void)id;
     (void)b;
@@ -1501,8 +1455,6 @@ void NV_API_CALL nv_pci_cxl_set_caching(nv_state_t *nv, NvBool b) {
     (void)nv;
     (void)b;
 }
-void NV_API_CALL nv_init_coherent_gpu_info(nv_state_t *nv) { (void)nv; }
-void NV_API_CALL nv_init_gpu_numa_info(nv_state_t *nv) { (void)nv; }
 
 NV_STATUS NV_API_CALL nv_bpmp_send_mrq(
     nv_state_t *nv, NvU32 mrq, const void *in, NvU32 in_sz, void *out, NvU32 out_sz, NvS32 *out_err, NvS32 *out_ret) {

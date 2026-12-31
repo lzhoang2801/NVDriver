@@ -341,7 +341,7 @@ bool initialize() {
     return true;
 }
 
-bool retainGlobalRm() {
+static bool retainGlobalRm() {
     if (!initialize()) {
         return false;
     }
@@ -371,7 +371,7 @@ bool retainGlobalRm() {
     return ok;
 }
 
-void releaseGlobalRm() {
+static void releaseGlobalRm() {
     if (!gRegistryLock) {
         return;
     }
@@ -386,7 +386,7 @@ void releaseGlobalRm() {
     }
 }
 
-bool retainGlobalNvkms() {
+static bool retainGlobalNvkms() {
     if (!initialize()) {
         return false;
     }
@@ -407,7 +407,7 @@ bool retainGlobalNvkms() {
     return true;
 }
 
-void releaseGlobalNvkms() {
+static void releaseGlobalNvkms() {
     NVScopedLock guard(gNvkmsLock);
     if (!gNvkmsRefCount || --gNvkmsRefCount) {
         return;
@@ -475,7 +475,7 @@ void releaseNvkmsDevice(NVRMOpenAdapter *adapter) {
     }
 }
 
-void drainNvkmsDevice(NVRMOpenAdapter *adapter) {
+static void drainNvkmsDevice(NVRMOpenAdapter *adapter) {
     if (adapter == nullptr || adapter->nvkmsDeviceLock == nullptr) {
         return;
     }
@@ -509,7 +509,7 @@ static bool hasNvkmsDevice(NVRMOpenAdapter *adapter) {
     return present;
 }
 
-bool registerAdapter(NVRMOpenAdapter *adapter) {
+static bool registerAdapter(NVRMOpenAdapter *adapter) {
     if (!initialize() || !adapter) {
         return false;
     }
@@ -550,7 +550,7 @@ TelemetryReader::~TelemetryReader() {
         IOLockWakeup(gRegistryLock, &_adapter->rmTelemetryReaders, true);
 }
 
-void unregisterAdapter(NVRMOpenAdapter *adapter) {
+static void unregisterAdapter(NVRMOpenAdapter *adapter) {
     if (!gRegistryLock || !adapter) {
         return;
     }
@@ -720,6 +720,23 @@ static bool anyAdapterOwnsBootConsole() {
     return false;
 }
 
+static bool isBootConsoleHandedOff() {
+    if (!gRegistryLock) {
+        return false;
+    }
+    NVScopedLock guard(gRegistryLock);
+    for (uint32_t i = 0; i < kNVRMMaxAdapters; ++i) {
+        NVRMOpenAdapter *a = gAdapters[i];
+        if (a != nullptr &&
+            a->bootConsole.owned() &&
+            (__atomic_load_n(&a->consoleDisabled, __ATOMIC_ACQUIRE) ||
+             __atomic_load_n(&a->nv.is_shutdown, __ATOMIC_ACQUIRE) != NV_FALSE)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool disableBootConsoleForRm() {
     if (!gConsoleAccessLock) {
         return false;
@@ -750,23 +767,6 @@ void enableBootConsoleForRm() {
             (void)platform->setConsoleInfo(nullptr, kPEEnableScreen);
         }
     }
-}
-
-bool isBootConsoleHandedOff() {
-    if (!gRegistryLock) {
-        return false;
-    }
-    NVScopedLock guard(gRegistryLock);
-    for (uint32_t i = 0; i < kNVRMMaxAdapters; ++i) {
-        NVRMOpenAdapter *a = gAdapters[i];
-        if (a != nullptr &&
-            a->bootConsole.owned() &&
-            (__atomic_load_n(&a->consoleDisabled, __ATOMIC_ACQUIRE) ||
-             __atomic_load_n(&a->nv.is_shutdown, __ATOMIC_ACQUIRE) != NV_FALSE)) {
-            return true;
-        }
-    }
-    return false;
 }
 
 NVRMOpenAdapter *findByIndex(uint32_t index) {

@@ -64,7 +64,6 @@ NvBool os_tdisp_enabled = NV_FALSE;
 NvBool os_dma_buf_enabled = NV_FALSE;
 NvBool os_imex_channel_is_supported = NV_FALSE;
 
-const NvBool nv_is_rm_firmware_supported_os = NV_TRUE;
 nv_cap_t *nvidia_caps_root = nullptr;
 }
 
@@ -412,10 +411,6 @@ NvS32 NV_API_CALL os_snprintf(char *buf, NvU32 size, const char *fmt, ...) {
     const int n = vsnprintf(buf, static_cast<size_t>(size), fmt, args);
     va_end(args);
     return static_cast<NvS32>(n);
-}
-
-NvS32 NV_API_CALL os_vsnprintf(char *buf, NvU32 size, const char *fmt, va_list arglist) {
-    return static_cast<NvS32>(vsnprintf(buf, static_cast<size_t>(size), fmt, arglist));
 }
 
 void *NV_API_CALL os_mem_copy(void *dst, const void *src, NvU32 length) {
@@ -1264,7 +1259,6 @@ NvBool NV_API_CALL os_is_bif_reset_supported(void *handle) {
     return NV_FALSE;
 }
 NvBool NV_API_CALL os_is_efi_enabled(void) { return NV_TRUE; }
-NvBool NV_API_CALL os_is_xen_dom0(void) { return NV_FALSE; }
 NvBool NV_API_CALL os_is_vgx_hyper(void) { return NV_FALSE; }
 NV_STATUS NV_API_CALL os_inject_vgx_msi(NvU16 domain, NvU64 addr, NvU32 data) {
     (void)domain;
@@ -1296,12 +1290,6 @@ NV_STATUS NV_API_CALL os_unlock_user_pages(NvU64 pageCount, void *pPrivate, NvU3
     (void)pPrivate;
     (void)flags;
     return NV_ERR_NOT_SUPPORTED;
-}
-NV_STATUS NV_API_CALL os_match_mmap_offset(void *pAllocPrivate, NvU64 offset, NvU64 *pPageIndex) {
-    (void)pAllocPrivate;
-    (void)offset;
-    (void)pPageIndex;
-    return NV_ERR_OBJECT_NOT_FOUND;
 }
 
 NV_STATUS NV_API_CALL os_get_smbios_header(NvU64 *pSmbsAddr) {
@@ -1349,10 +1337,6 @@ NvU32 NV_API_CALL os_get_page_refcount(NvU64 address) {
 NvU32 NV_API_CALL os_count_tail_pages(NvU64 address) {
     (void)address;
     return 0;
-}
-void NV_API_CALL os_free_pages_phys(NvU64 address, NvU32 size) {
-    (void)address;
-    (void)size;
 }
 
 struct NVFbsrFile {
@@ -1466,22 +1450,6 @@ NV_STATUS NV_API_CALL os_read_file(void *pFile, NvU8 *pBuffer, NvU64 size, NvU64
     return status;
 }
 
-NV_STATUS NV_API_CALL os_open_readonly_file(const char *filename, void **ppFile) {
-    (void)filename;
-    (void)ppFile;
-    return NV_ERR_NOT_SUPPORTED;
-}
-NV_STATUS NV_API_CALL os_open_and_read_file(const char *filename, NvU8 *buf, NvU64 count) {
-    (void)filename;
-    (void)buf;
-    (void)count;
-    return NV_ERR_NOT_SUPPORTED;
-}
-
-nv_cap_t *NV_API_CALL os_nv_cap_init(const char *path) {
-    (void)path;
-    return nullptr;
-}
 nv_cap_t *NV_API_CALL os_nv_cap_create_dir_entry(nv_cap_t *parent, const char *name, int mode) {
     (void)parent;
     (void)name;
@@ -1611,32 +1579,19 @@ int NV_API_CALL nv_dev_vprintf(struct nv_state_t *nv, NV_LOG_LEVEL level, const 
 
 bool NVRMOpenRegistry::displayWriteCombineAllowed() { return !rm_disable_iomap_wc(); }
 
-bool NVRMOpenRegistry::lookupKernelMappingPhys(const void *virtualAddr,
-                                               uint64_t *outPhysAddr,
-                                               uint64_t *outLength,
-                                               bool requireWC) {
-    if (virtualAddr == nullptr || outPhysAddr == nullptr) {
+bool NVRMOpenRegistry::lookupKernelMappingPhys(const void *virtualAddr, uint64_t &outPhysAddr, uint64_t &outLength) {
+    IOLock *mapLock = getKernelMapLock();
+    if (!virtualAddr || !mapLock)
         return false;
-    }
-    IOLock *mapLock = NVRMOpenRegistry::getKernelMapLock();
-    if (mapLock == nullptr) {
-        return false;
-    }
-    bool found = false;
-    IOLockLock(mapLock);
+    NVScopedLock guard(mapLock);
     for (NVRMKernelMapping *cur = gKernelMapHead; cur != nullptr; cur = cur->next) {
-        if (cur->virtualAddr == virtualAddr) {
-            if (requireWC && (cur->memMap->getMapOptions() & kIOMapCacheMask) != kIOMapWriteCombineCache) {
-                break;
-            }
-            *outPhysAddr = cur->physAddr;
-            if (outLength != nullptr) {
-                *outLength = cur->length;
-            }
-            found = true;
-            break;
-        }
+        if (cur->virtualAddr != virtualAddr)
+            continue;
+        if ((cur->memMap->getMapOptions() & kIOMapCacheMask) != kIOMapWriteCombineCache)
+            return false;
+        outPhysAddr = cur->physAddr;
+        outLength = cur->length;
+        return true;
     }
-    IOLockUnlock(mapLock);
-    return found;
+    return false;
 }
