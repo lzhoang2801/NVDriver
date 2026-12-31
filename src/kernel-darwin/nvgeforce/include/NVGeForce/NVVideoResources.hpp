@@ -42,7 +42,7 @@ public:
     IOAccelMemory *memory() const;
     bool snapshot(const NVVideoRequest &request, void *header, size_t headerBytes, uint8_t *stream) const;
     bool plane(const IOSurface *surface, unsigned index, const NVVideoPlaneGeometry &g, NVPagingTexBlitDesc &d) const;
-    IOAccelResource2 *bind(NVChannel *channel, IOAccelEvent *dependencies);
+    IOAccelResource2 *bind(NVChannel *channel, IOAccelEvent *dependencies, bool write = true);
 };
 
 class NVVideoMapping {
@@ -84,7 +84,7 @@ class NVVideoBuffer {
     void *cpu = nullptr;
     bool vram = false;
 
-    bool map(NVAccelerator *accel, NVRMVASpaceHandle *vas, uint64_t bytes);
+    bool map(NVAccelerator *accel, NVRMVASpaceHandle *vas, uint64_t bytes, uint32_t flags);
 
 public:
     NVVideoBuffer() = default;
@@ -97,6 +97,7 @@ public:
     void *bytes() const { return cpu; }
     bool inVram() const { return vram; }
     void reset();
+    bool pin(NVAccelerator *accel, NVRMVASpaceHandle *vas, IOAccelMemory *mem, uint64_t bytes, uint32_t flags);
     bool allocate(NVAccelerator *accel, NVRMVASpaceHandle *vas, uint64_t bytes, bool videoMemory);
 };
 
@@ -106,7 +107,6 @@ class NVVideoOutput {
     uint64_t length = 0;
     uint64_t used = 0;
     bool busy = false;
-    void reset();
 
 public:
     bool owns(IOAccelMemory *mem) const { return mapping.backing == mem; }

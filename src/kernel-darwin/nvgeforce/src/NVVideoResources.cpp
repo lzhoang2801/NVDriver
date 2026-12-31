@@ -91,22 +91,28 @@ bool NVVideoResource::plane(const IOSurface *surface,
     const size_t base = surface->getClientAlignedOffset();
     const uint64_t length = _map->getLength();
     const uint32_t elementBytes = g.bps << index;
-    const uint32_t planeWidth = (g.copyWidth + index) >> index;
-    const uint32_t planeHeight = (g.copyHeight + index) >> index;
-    if (surface->getPlaneWidth(index) != ((g.surfaceWidth + index) >> index) ||
-        surface->getPlaneHeight(index) != ((g.surfaceHeight + index) >> index) ||
+    const uint32_t planeWidth = (g.surfaceWidth + index) >> index;
+    const uint32_t planeHeight = (g.surfaceHeight + index) >> index;
+    // Plane size includes extended pixels before the visible offset. The last row needs no trailing pitch.
+    if (!planeHeight || !planeWidth || !pitch || pitch > UINT32_MAX)
+        return false;
+    const uint64_t rowBytes = uint64_t(planeWidth) * elementBytes;
+    const uint64_t span = (planeHeight - 1) * pitch + rowBytes;
+    const auto allocation = surface->getAllocSize();
+    if (surface->getPlaneWidth(index) != planeWidth ||
+        surface->getPlaneHeight(index) != planeHeight ||
         surface->getPlaneBytesPerElement(index) != elementBytes ||
-        !pitch ||
-        pitch < static_cast<uint64_t>(planeWidth) * elementBytes ||
-        pitch > UINT32_MAX ||
-        planeHeight > size / pitch ||
-        offset > surface->getAllocSize() ||
-        size > surface->getAllocSize() - offset ||
+        pitch < rowBytes ||
+        size > allocation ||
+        span > size ||
+        offset > allocation ||
+        span > allocation - offset ||
+        (!index && offset + span > surface->getPlaneOffset(1)) ||
         base > UINT32_MAX ||
         offset > UINT32_MAX - base ||
         IOAccelVideoABI::planeOffset(_resource) != base + offset ||
         base + offset > length ||
-        size > length - (base + offset))
+        span > length - (base + offset))
         return false;
     d.linearOffsetBytes = base + offset;
     d.linearRowPitch = static_cast<uint32_t>(pitch);
@@ -115,16 +121,16 @@ bool NVVideoResource::plane(const IOSurface *surface,
     d.tiledFullWidthBytes = g.tiledPitch;
     d.tiledFullHeightEl = g.tiledHeight[index];
     d.tiledDepthEl = 1;
-    d.lineBytes = planeWidth * elementBytes;
-    d.heightEl = planeHeight;
+    d.lineBytes = ((g.copyWidth + index) >> index) * elementBytes;
+    d.heightEl = (g.copyHeight + index) >> index;
     d.yLog2 = 1;
     d.blackwellGobKind = static_cast<uint8_t>(elementBytes == 1 ? 1 : elementBytes == 2 ? 2 : 0);
     return true;
 }
 
-IOAccelResource2 *NVVideoResource::bind(NVChannel *channel, IOAccelEvent *dependencies) {
-    nvMergeResourceEventsIntoBarrier(channel, _resource, dependencies, true);
-    _resource->addToChannel(channel, 1U);
+IOAccelResource2 *NVVideoResource::bind(NVChannel *channel, IOAccelEvent *dependencies, bool write) {
+    nvMergeResourceEventsIntoBarrier(channel, _resource, dependencies, write);
+    _resource->addToChannel(channel, write ? 1U : 0U);
     auto *bound = _resource;
     _resource = nullptr;
     return bound;
@@ -159,17 +165,21 @@ bool NVVideoPlanes::prepare(const IOAccelContext2 &context,
 }
 
 bool NVVideoPlanes::describe(const NVVideoPlaneGeometry &geometry) {
-    return resources[0].plane(surface, 0, geometry, blits[0]) &&
-           resources[1].plane(surface, 1, geometry, blits[1]) &&
-           surface->getPlaneOffset(0) + surface->getPlaneSize(0) <= surface->getPlaneOffset(1);
+    return geometry.copyWidth &&
+           geometry.copyHeight &&
+           geometry.copyWidth <= geometry.surfaceWidth &&
+           geometry.copyHeight <= geometry.surfaceHeight &&
+           resources[0].plane(surface, 0, geometry, blits[0]) &&
+           resources[1].plane(surface, 1, geometry, blits[1]);
 }
 
 uint64_t NVVideoPlanes::length() const {
-    return blits[1].linearOffsetBytes + static_cast<uint64_t>(blits[1].linearRowPitch) * blits[1].heightEl;
+    const auto &uv = blits[1];
+    return uv.linearOffsetBytes + uint64_t(uv.linearRowPitch) * (uv.heightEl - 1) + uv.lineBytes;
 }
 
 bool NVVideoPlanes::waitForRead(NVChannel *channel, NVEventMachine *events) const {
-    IOAccelEvent dependencies {};
+    alignas(8) IOAccelEvent dependencies {};
     events->initEvent(&dependencies);
     for (const auto &plane : resources)
         nvMergeResourceEventsIntoBarrier(channel, plane._resource, &dependencies, false);
@@ -208,11 +218,11 @@ void NVVideoBuffer::reset() {
     vram = false;
 }
 
-bool NVVideoBuffer::map(NVAccelerator *accel, NVRMVASpaceHandle *vas, uint64_t bytes) {
+bool NVVideoBuffer::map(NVAccelerator *accel, NVRMVASpaceHandle *vas, uint64_t bytes, uint32_t flags) {
     owner = accel;
     space = vas;
     if (size < bytes ||
-        nvrm_kpi_map_gpu_va(owner->getRmAdapter(), space, memory, 0, 0, size, 0, &va) != kIOReturnSuccess ||
+        nvrm_kpi_map_gpu_va(owner->getRmAdapter(), space, memory, 0, 0, size, flags, &va) != kIOReturnSuccess ||
         !va ||
         (va & 255) ||
         va >= kNVVideoVaSize ||
@@ -234,7 +244,7 @@ bool NVVideoBuffer::allocate(NVAccelerator *accel, NVRMVASpaceHandle *vas, uint6
         return false;
     cpu = desc.kernelCpuAddr;
     size = desc.sizeBytes;
-    if (!map(accel, vas, bytes))
+    if (!map(accel, vas, bytes, 0))
         return false;
     if (!videoMemory && (!cpu || (reinterpret_cast<uintptr_t>(cpu) & 4095U))) {
         reset();
@@ -246,12 +256,6 @@ bool NVVideoBuffer::allocate(NVAccelerator *accel, NVRMVASpaceHandle *vas, uint6
     return true;
 }
 
-void NVVideoOutput::reset() {
-    mapping.reset();
-    descriptor = nullptr;
-    length = used = 0;
-}
-
 bool NVVideoOutput::matches(uint64_t bytes) const {
     return mapping.backing &&
            mapping.address() &&
@@ -260,30 +264,34 @@ bool NVVideoOutput::matches(uint64_t bytes) const {
 }
 
 bool NVVideoOutput::pin(NVAccelerator *accel, NVRMVASpaceHandle *vas, IOAccelMemory *mem, uint64_t bytes) {
-    auto *rm = accel->getRmAdapter();
     if (busy)
         return false;
+    const bool pinned = mapping.pin(accel, vas, mem, bytes, 0);
+    descriptor = pinned ? nvGetSysMemoryDescriptor(mem) : nullptr;
+    length = pinned ? bytes : 0;
+    used = 0;
+    return pinned;
+}
+
+bool NVVideoBuffer::pin(
+    NVAccelerator *accel, NVRMVASpaceHandle *vas, IOAccelMemory *mem, uint64_t bytes, uint32_t flags) {
     reset();
     // Keep the backing wired until after the private VA has been unmapped.
-    if (!mem->prepare())
+    if (!bytes || bytes > mem->getLength() || !mem->prepare())
         return false;
     mem->retain();
-    mapping.backing = mem;
-    descriptor = nvGetSysMemoryDescriptor(mem);
-    length = bytes;
+    backing = mem;
+    auto *descriptor = nvGetSysMemoryDescriptor(mem);
     uint64_t *pages = nullptr;
     uint32_t count = 0;
     if (!descriptor ||
+        bytes > descriptor->getLength() ||
         !nvExtractPagesFromAccelMemory(mem, bytes, &pages, &count) ||
-        nvrm_kpi_import_phys_memory_owned(rm, pages, count, nvSysMemoryImportFlags(mem), &mapping.memory) !=
+        nvrm_kpi_import_phys_memory_owned(accel->getRmAdapter(), pages, count, nvSysMemoryImportFlags(mem), &memory) !=
             kIOReturnSuccess) {
         reset();
         return false;
     }
-    mapping.size = static_cast<uint64_t>(count) << 12;
-    if (!mapping.map(accel, vas, bytes)) {
-        reset();
-        return false;
-    }
-    return true;
+    size = static_cast<uint64_t>(count) << 12;
+    return map(accel, vas, bytes, flags);
 }

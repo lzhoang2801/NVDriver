@@ -15,7 +15,9 @@ uint32_t NVEncodeSetup::pack(const NVEncodePicture &p,
                              uint32_t number,
                              uint32_t idrID,
                              uint64_t vram,
-                             NVEncodeHistory history) {
+                             NVEncodeHistory history,
+                             uint64_t tiled) {
+    constexpr uint64_t kNVVideoVaLimit = 1ULL << 40;
     const auto *entry = nvVideoEncodeClass(cls);
     if (!entry || l.layout != entry->layout || !nvVideoSingleCodec(p.codec) || !(entry->mask & p.codec))
         return 0;
@@ -24,11 +26,14 @@ uint32_t NVEncodeSetup::pack(const NVEncodePicture &p,
         !base ||
         !vram ||
         ((base | vram) & 65535) ||
-        base >= (1ULL << 40) ||
-        vram >= (1ULL << 40) ||
+        base >= kNVVideoVaLimit ||
+        vram >= kNVVideoVaLimit ||
+        l.input >= l.output ||
+        l.output >= l.recon ||
         l.recon >= l.bytes ||
-        base + l.recon > (1ULL << 40) ||
-        vram + (l.bytes - l.recon) > (1ULL << 40) ||
+        (tiled && ((tiled & 65535) || tiled >= kNVVideoVaLimit || tiled + (l.output - l.input) > kNVVideoVaLimit)) ||
+        base + l.recon > kNVVideoVaLimit ||
+        vram + (l.bytes - l.recon) > kNVVideoVaLimit ||
         (base < vram + (l.bytes - l.recon) && vram < base + l.recon) ||
         p.idr != (number == 0) ||
         number > frame ||
@@ -50,8 +55,10 @@ uint32_t NVEncodeSetup::pack(const NVEncodePicture &p,
         pc.short_term_rps.delta_poc_s0_minus1[0] = history.gap;
         pc.temp_dist_l0[0] = history.gap + 1;
     }
-    return entry->tu10x() ? methodsC4B7(p, l, base, vram, number, entry->payload(frame), number - history.skipped)
-                          : methodsC9B7(p, l, base, vram, frame, frame - history.skipped);
+    const uint64_t input = tiled ? tiled : base + l.input;
+    return entry->tu10x()
+               ? methodsC4B7(p, l, base, vram, input, number, entry->payload(frame), number - history.skipped)
+               : methodsC9B7(p, l, base, vram, input, frame, frame - history.skipped);
 }
 
 void NVEncodeSetup::method(uint32_t &n, uint32_t reg, uint32_t value) {
@@ -63,10 +70,18 @@ void NVEncodeSetup::method(uint32_t &n, uint32_t reg, uint32_t value) {
     commands[n++] = value;
 }
 
+void NVEncodeSetup::inputMethods(uint32_t &n, uint64_t input, uint32_t chromaOffset) {
+    const auto chroma = static_cast<uint32_t>((input + chromaOffset) >> 8);
+    method(n, NVC9B7_SET_IN_CUR_PIC, static_cast<uint32_t>(input >> 8));
+    method(n, NVC9B7_SET_IN_CUR_PIC_CHROMA_U, chroma);
+    method(n, NVC9B7_SET_IN_CUR_PIC_CHROMA_V, chroma);
+}
+
 uint32_t NVEncodeSetup::methodsC4B7(const NVEncodePicture &p,
                                     const NVEncodeLayout &l,
                                     uint64_t base,
                                     uint64_t vram,
+                                    uint64_t input,
                                     uint32_t number,
                                     uint32_t payload,
                                     uint32_t recon) {
@@ -98,9 +113,7 @@ uint32_t NVEncodeSetup::methodsC4B7(const NVEncodePicture &p,
     address(NVC9B7_SET_OUT_REF_PIC_CHROMA, rec);
     address(NVC9B7_SET_OUT_ENC_STATUS, l.status);
     address(NVC9B7_SET_OUT_BITSTREAM, l.output);
-    address(NVC9B7_SET_IN_CUR_PIC, l.input);
-    address(NVC9B7_SET_IN_CUR_PIC_CHROMA_U, l.input);
-    address(NVC9B7_SET_IN_CUR_PIC_CHROMA_V, l.input);
+    inputMethods(n, input, 0);
     address(NVC9B7_SET_IN_RCDATA, l.rcData);
     for (unsigned i = 0; i < recon && i < (h ? 1U : 3U); ++i) {
         const auto slot = (recon - i - 1) % l.slots;
@@ -113,8 +126,13 @@ uint32_t NVEncodeSetup::methodsC4B7(const NVEncodePicture &p,
     return finishMethods(n, base, payload);
 }
 
-uint32_t NVEncodeSetup::methodsC9B7(
-    const NVEncodePicture &p, const NVEncodeLayout &l, uint64_t base, uint64_t vram, uint32_t frame, uint32_t recon) {
+uint32_t NVEncodeSetup::methodsC9B7(const NVEncodePicture &p,
+                                    const NVEncodeLayout &l,
+                                    uint64_t base,
+                                    uint64_t vram,
+                                    uint64_t input,
+                                    uint32_t frame,
+                                    uint32_t recon) {
     const bool h = p.codec == kNVVideoCodecHEVC;
     uint32_t n = 0;
     auto address = [&](uint32_t m, uint32_t offset) {
@@ -135,9 +153,7 @@ uint32_t NVEncodeSetup::methodsC9B7(
     address(NVC9B7_SET_OUT_REF_PIC_CHROMA, rec + l.reconLuma);
     address(NVC9B7_SET_OUT_ENC_STATUS, l.status);
     address(NVC9B7_SET_OUT_BITSTREAM, l.output);
-    address(NVC9B7_SET_IN_CUR_PIC, l.input);
-    address(NVC9B7_SET_IN_CUR_PIC_CHROMA_U, l.input + l.luma);
-    address(NVC9B7_SET_IN_CUR_PIC_CHROMA_V, l.input + l.luma);
+    inputMethods(n, input, l.luma);
     address(NVC9B7_SET_IO_RC_PROCESS, l.state);
     address(NVC9B7_SET_IN_RCDATA, l.rcData);
     if (!p.idr) {

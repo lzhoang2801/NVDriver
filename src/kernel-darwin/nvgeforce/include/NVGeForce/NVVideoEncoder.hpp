@@ -38,7 +38,8 @@ struct NVEncodeSetup {
                   uint32_t number,
                   uint32_t idrID = 0,
                   uint64_t vram = 0,
-                  NVEncodeHistory history = NVEncodeHistory {});
+                  NVEncodeHistory history = NVEncodeHistory {},
+                  uint64_t tiled = 0);
 
 private:
     static void setupAvcQuantization(nvenc_h264_quant_control_s &q);
@@ -61,6 +62,7 @@ private:
                          const NVEncodeLayout &l,
                          uint64_t base,
                          uint64_t vram,
+                         uint64_t input,
                          uint32_t number,
                          uint32_t payload,
                          uint32_t recon);
@@ -68,8 +70,10 @@ private:
                          const NVEncodeLayout &l,
                          uint64_t base,
                          uint64_t vram,
+                         uint64_t input,
                          uint32_t frame,
                          uint32_t recon);
+    void inputMethods(uint32_t &n, uint64_t input, uint32_t chromaOffset);
     uint32_t finishMethods(uint32_t n, uint64_t base, uint32_t payload);
     void method(uint32_t &n, uint32_t reg, uint32_t value);
 };
@@ -115,7 +119,7 @@ class NVEncodeReport {
             if (hardware != 2 ||
                 status.pic_type != (picture.idr ? 3 : 0) ||
                 status.num_slices != 1 ||
-                start != (hevc ? 255U : 0U) ||
+                start != tuStart(picture) ||
                 bytes < (hevc ? 6U : 5U) ||
                 status.last_valid_byte_offset != (hevc ? 0U : bytes))
                 return false;
@@ -129,6 +133,7 @@ class NVEncodeReport {
     }
 
 public:
+    static uint32_t tuStart(const NVEncodePicture &p) { return p.codec == kNVVideoCodecHEVC ? 255U : 0U; }
     uint32_t offset() const { return start; }
     uint32_t error() const { return hardware; }
     uint32_t ucodeError() const { return firmware; }

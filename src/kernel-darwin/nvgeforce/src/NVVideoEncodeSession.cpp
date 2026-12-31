@@ -17,8 +17,17 @@ class NVVideoEncodeSession final : public NVVideoSession {
     NVEncodePicture picture;
     NVEncodeHistory history {};
     NVEncodeLayout layout;
-    NVVideoBuffer upload;
-    uint32_t number, idrID, encodeStamp, baseOffset;
+    NVVideoBuffer upload, tiled, linear;
+    IOAccelResource2 *readers[2] {};
+    alignas(8) IOAccelEvent producers {};
+    uint32_t number, idrID, encodeStamp, baseOffset, copyStamp;
+
+    void retireJobs() override;
+    uint64_t tiledAddress() const { return (tiled.address() + 65535) & ~65535ULL; }
+    IOReturn tileOnCpu(NVVideoPlanes &source);
+    IOReturn transfer(uint64_t src, const NVPagingTexBlitDesc *blits, uint32_t count, const vendevtBarrierRec *wait);
+    IOReturn padInput(const NVVideoPlanes &source);
+    IOReturn copyInput(NVVideoPlanes &source, vendevtBarrierRec &barrier);
 
     IOReturn launch(NVVideoPlanes &source);
     IOReturn finish(NVVideoResource &output, uint32_t bytes);
@@ -28,6 +37,126 @@ void NVVideoContext::releaseEncoder() {
     if (_encoder)
         _encoder->close();
     _encoder = nullptr;
+}
+
+void NVVideoEncodeSession::retireJobs() {
+    linear.reset();
+    for (auto *&plane : readers) {
+        if (plane) {
+            plane->complete();
+            OSSafeReleaseNULL(plane);
+        }
+    }
+}
+
+IOReturn NVVideoEncodeSession::tileOnCpu(NVVideoPlanes &source) {
+    auto *base = static_cast<uint8_t *>(upload.bytes()) + baseOffset;
+    const auto &l = layout;
+    if (!source.waitForRead(engine, accel->getEventMachine()) || generation != resetGeneration())
+        return kIOReturnAborted;
+    NVVideoMapping input(source.resources[0], 0, source.length(), false);
+    const auto *src = input.bytes();
+    if (!src)
+        return kIOReturnBadArgument;
+    for (unsigned i = 0; i < 2; ++i) {
+        const auto &b = source.blits[i];
+        nvEncodeTile(base + l.input + (i ? l.luma : 0),
+                     l.pitch * (picture.depth == 10 ? 2U : 1U),
+                     src + b.linearOffsetBytes,
+                     b.linearRowPitch,
+                     b.lineBytes,
+                     b.heightEl,
+                     l.codedHeight >> i,
+                     i ? (picture.depth == 10 ? 2 : 1) : 0,
+                     l.codedWidth * (picture.depth == 10 ? 2U : 1U));
+    }
+    return kIOReturnSuccess;
+}
+
+IOReturn NVVideoEncodeSession::transfer(uint64_t src,
+                                        const NVPagingTexBlitDesc *blits,
+                                        uint32_t count,
+                                        const vendevtBarrierRec *wait) {
+    copy->incrementStamp();
+    vendevtCommandRec stamp {};
+    copy->writeStampCommand(nullptr, &stamp);
+    const auto rc = copy->emitPagingCopyTexture(src, tiledAddress(), blits, count, true, false, wait, &stamp);
+    if (rc != kIOReturnSuccess)
+        copy->abortUnsentStamp(stamp.value);
+    else
+        copyStamp = stamp.value;
+    return rc;
+}
+
+IOReturn NVVideoEncodeSession::padInput(const NVVideoPlanes &source) {
+    // Dimensions are fixed for the session. Seed only the right and bottom strips from the unused CPU input slot.
+    NVPagingTexBlitDesc edges[4];
+    unsigned count = 0;
+    const uint32_t width = layout.codedWidth * (picture.depth == 10 ? 2U : 1U);
+    auto *base = static_cast<uint8_t *>(upload.bytes()) + baseOffset + layout.input;
+    for (unsigned i = 0; i < 2; ++i) {
+        const auto &b = source.blits[i];
+        uint32_t bytes = 0;
+        for (unsigned bottom = 0; bottom < 2; ++bottom) {
+            const uint32_t columns = bottom ? width : width - b.lineBytes;
+            const uint32_t rows = bottom ? b.tiledFullHeightEl - b.heightEl : b.heightEl;
+            if (!columns || !rows)
+                continue;
+            auto &d = edges[count++];
+            d = b;
+            d.linearOffsetBytes = b.tiledOffsetBytes;
+            d.linearRowPitch = d.lineBytes = columns;
+            d.heightEl = rows;
+            d.tiledOriginXBytes = bottom ? 0 : b.lineBytes;
+            d.tiledOriginYEl = bottom ? b.heightEl : 0;
+            if (columns * rows > bytes)
+                bytes = columns * rows;
+        }
+        auto *fill = base + b.tiledOffsetBytes;
+        if (i && picture.depth == 10) {
+            for (uint32_t j = 0; j < bytes / 2; ++j)
+                reinterpret_cast<uint16_t *>(fill)[j] = 0x8000;
+        } else
+            memset(fill, i ? 0x80 : 0, bytes);
+    }
+    return count ? transfer(upload.address() + baseOffset + layout.input, edges, count, nullptr) : kIOReturnSuccess;
+}
+
+IOReturn NVVideoEncodeSession::copyInput(NVVideoPlanes &source, vendevtBarrierRec &barrier) {
+    if (!linear.pin(accel, vas, source.resources[0].memory(), source.length(), NVRM_MEM_FLAG_READ_ONLY))
+        return tileOnCpu(source);
+    const bool first = !tiled.address();
+    if (first && !tiled.allocate(accel, vas, layout.output - layout.input + 65536, true)) {
+        linear.reset();
+        return tileOnCpu(source);
+    }
+    for (unsigned i = 0; i < 2; ++i) {
+        auto &b = source.blits[i];
+        b.tiledOffsetBytes = i ? layout.luma : 0;
+        b.tiledRowPitch = b.tiledFullWidthBytes = layout.pitch * (picture.depth == 10 ? 2U : 1U);
+        b.tiledFullHeightEl = layout.codedHeight >> i;
+        b.linearToTiled = 1;
+    }
+    if (first) {
+        const auto rc = padInput(source);
+        if (rc != kIOReturnSuccess)
+            return rc;
+    }
+    accel->getEventMachine()->initEvent(&producers);
+    for (unsigned i = 0; i < 2; ++i)
+        readers[i] = source.resources[i].bind(copy, &producers, false);
+    vendevtBarrierRec wait {};
+    copy->writeEventBarrierCommand(nullptr, &producers, &wait);
+    const auto rc = transfer(linear.address(), source.blits, 2, &wait);
+    // Publish the COPY reader stamp now. Keep both prepares and the private import until hardware completion.
+    for (auto *plane : readers)
+        plane->removeFromChannel(copy);
+    if (rc != kIOReturnSuccess)
+        return rc;
+    // DPB clear and optional padding precede both plane copies on the same FIFO.
+    barrier.count = 1;
+    barrier.entries[0] = vendevtBarrierEntry {copy->getStampIndex(), copyStamp};
+    return kIOReturnSuccess;
 }
 
 IOReturn NVVideoEncodeSession::launch(NVVideoPlanes &source) {
@@ -47,41 +176,34 @@ IOReturn NVVideoEncodeSession::launch(NVVideoPlanes &source) {
         if (!upload.allocate(accel, vas, uint64_t(l.recon) + 65536, false))
             return kIOReturnNoMemory;
         baseOffset = static_cast<uint32_t>((65536 - (upload.address() & 65535)) & 65535);
-        memset(upload.bytes(), 0, upload.length());
+        if (!tu)
+            memset(static_cast<uint8_t *>(upload.bytes()) + baseOffset + l.state, 0, l.recon - l.state);
         const IOReturn rc = clearVram(uint64_t(l.bytes) - l.recon + 65536, barrier);
         if (rc != kIOReturnSuccess)
             return rc;
     }
     auto *base = static_cast<uint8_t *>(upload.bytes()) + baseOffset;
-    if (!source.waitForRead(engine, accel->getEventMachine()) || generation != resetGeneration())
+    const auto inputRc = copyInput(source, barrier);
+    if (inputRc != kIOReturnSuccess)
+        return inputRc;
+    if (generation != resetGeneration())
         return kIOReturnAborted;
-    NVVideoMapping input(source.resources[0], 0, source.length(), false);
-    const auto *src = input.bytes();
-    if (!src)
-        return kIOReturnBadArgument;
-    for (unsigned i = 0; i < 2; ++i) {
-        const auto &b = source.blits[i];
-        nvEncodeTile(base + l.input + (i ? l.luma : 0),
-                     l.pitch * (picture.depth == 10 ? 2U : 1U),
-                     src + b.linearOffsetBytes,
-                     b.linearRowPitch,
-                     b.lineBytes,
-                     b.heightEl,
-                     l.codedHeight >> i,
-                     i ? (picture.depth == 10 ? 2 : 1) : 0,
-                     l.codedWidth * (picture.depth == 10 ? 2U : 1U));
-    }
     if (!frame && picture.rate && !tu)
         NVEncodeSetup::initializeRate(*reinterpret_cast<nvenc_persistent_state_s *>(base + l.state), picture);
-    memset(base + l.status, 0, l.statusSize);
-    memset(base + l.output, 0, l.streamSize);
+    // Both codecs report a 128-byte picture status. Slice statistics and payload are output-only.
+    memset(base + l.status, 0, sizeof(nvenc_pic_stat_s));
+    // Invalidate the Annex B marker checked at retirement even if the previous frame used the same offset.
+    if (tu)
+        memset(base + l.output + NVEncodeReport::tuStart(picture), 0, 4);
     if (frame && picture.idr)
         idrID ^= 1;
     number = picture.idr ? 0 : number + 1;
     const uint64_t va = upload.address() + baseOffset;
     const uint64_t vram = (dpb.address() + 65535) & ~65535ULL;
     auto *setup = reinterpret_cast<NVEncodeSetup *>(base);
-    const uint32_t words = setup->pack(picture, l, cls, va, static_cast<uint32_t>(frame), number, idrID, vram, history);
+    const uint64_t input = linear.address() ? tiledAddress() : 0;
+    const uint32_t words =
+        setup->pack(picture, l, cls, va, static_cast<uint32_t>(frame), number, idrID, vram, history, input);
     if (!words)
         return kIOReturnUnsupported;
     NVGpfifoWireEntry entry {va + offsetof(NVEncodeSetup, commands), words, 1};
@@ -96,6 +218,14 @@ IOReturn NVVideoEncodeSession::launch(NVVideoPlanes &source) {
 IOReturn NVVideoEncodeSession::finish(NVVideoResource &output, uint32_t bytes) {
     if (frame != retired + 1 || bytes != sizeof(NVEncodeResult) + picture.capacity)
         return kIOReturnBadArgument;
+    if (linear.address()) {
+        if (static_cast<int32_t>(copy->getCompletedStamp() - copyStamp) < 0)
+            return kIOReturnNotReady;
+        if (!copy->stampCompletedByHardware(copyStamp) ||
+            !accel->getEventMachine()->isEventHardwareComplete(&producers))
+            return kIOReturnAborted;
+        retireJobs();
+    }
     if (static_cast<int32_t>(engine->getCompletedStamp() - encodeStamp) < 0)
         return kIOReturnNotReady;
     const auto *base = static_cast<const uint8_t *>(upload.bytes()) + baseOffset;
