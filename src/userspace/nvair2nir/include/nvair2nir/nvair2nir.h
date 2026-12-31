@@ -8,7 +8,7 @@
 #ifndef NVAIR2NIR_NVAIR2NIR_H
 #define NVAIR2NIR_NVAIR2NIR_H
 
-#define NVAIR_CODEGEN_REVISION 140u
+#define NVAIR_CODEGEN_REVISION 170u
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -62,6 +62,7 @@ extern "C" {
 #define NVAIR_ATTRIBUTE_STRIDE_DYNAMIC UINT32_MAX
 #define NV_MAX_HW_CBUFS 7u
 #define NV_HW_CBUF_MAX_BYTES 65536u
+#define NV_HW_CBUF_SIZE_ALIGNMENT 16u
 
 // One binding per root slot plus the object payload.
 #define NVAIR_MAX_BINDINGS                                                                                             \
@@ -166,6 +167,7 @@ typedef struct NVAirIcbComputeTemplate {
     uint32_t fixed_size[3];
     uint32_t smem_limit;
     uint32_t tg_mask;
+    uint32_t requires_full_groups;
 } NVAirIcbComputeTemplate;
 
 #define NV_ICB_COMPUTE_PUSH_DWORDS 8u
@@ -231,6 +233,26 @@ typedef struct NVAirIcbRenderTemplate {
 #define NV_ICB_RENDER_TMPL_STRM_MASK_OFF offsetof(NVAirIcbRenderTemplate, stream_mask)
 #define NV_ICB_RENDER_TMPL_STRIDES_OFF offsetof(NVAirIcbRenderTemplate, strides)
 #define NV_ICB_RENDER_TMPL_DWORDS_OFF offsetof(NVAirIcbRenderTemplate, words)
+
+// Compute builtins bind their parameters directly as CB0. The target shader keeps its Metal root layout.
+typedef struct NVAirIndirectDispatchParams {
+    uint64_t indirect_va;
+    uint64_t qmd_va;
+    uint64_t cbuf_va;
+    uint64_t out_push_va;
+    uint32_t push[4];
+    uint32_t tg_threads[3];
+} NVAirIndirectDispatchParams;
+
+typedef struct NVAirBufferBlitParams {
+    uint64_t src_va;
+    uint64_t dst_va;
+    uint32_t vec4_count;
+    uint32_t fill;
+} NVAirBufferBlitParams;
+
+// ICB preparation reads the default Metal root at default_cbuf_va through CB1.
+#define NV_ICB_COMPUTE_DEFAULT_CBUF_INDEX 1u
 
 typedef struct NVAirIcbComputePrepParams {
     uint64_t icb_va;
@@ -756,6 +778,13 @@ typedef struct NVAirShaderResult {
     char error_msg[512];
 } NVAirShaderResult;
 
+// A validated workgroup reserves a full private frame for every lane in the last warp.
+static inline uint32_t nvair_workgroup_smem_size(const NVAirShaderResult *result, uint32_t threads) {
+    const uint32_t lanes = (threads + NVAIR_WARP_SIZE - 1u) & ~(NVAIR_WARP_SIZE - 1u);
+    const uint32_t scratch = lanes * result->smem_scratch_per_thread;
+    return scratch > result->smem_size ? scratch : result->smem_size;
+}
+
 typedef struct NVAirQmdCbuf {
     uint32_t index;
     uint32_t size;
@@ -764,7 +793,7 @@ typedef struct NVAirQmdCbuf {
 
 typedef struct NVAirQmdDesc {
     uint64_t program_addr;
-    uint32_t smem_size;
+    uint32_t smem_size; // Total bytes including dynamic bindings. Zero selects the workgroup minimum.
     uint32_t grid_size[3];
     uint16_t local_size[3];
     uint32_t num_cbufs;

@@ -713,32 +713,56 @@ bool nvmtl_emit_compute_channel_init(const NVMTLDeviceInfo *dev,
     return true;
 }
 
+static bool begin_graphics_slm(const NVMTLDeviceInfo *dev,
+                               NVMTLPushBuf *pb,
+                               uint64_t va,
+                               uint64_t size,
+                               uint32_t per_warp,
+                               bool compute,
+                               struct nv_push *p) {
+    // Reserve two words per P_IMMD when the compiler cannot fold the payload.
+    const size_t graphics_dw = 2u + 2u + 6u;
+    const size_t compute_dw = 2u + 3u + 4u;
+    if (!dev ||
+        !va ||
+        !size ||
+        (va >> 32) > DRF_MASK(NV9097_SET_SHADER_LOCAL_MEMORY_A_ADDRESS_UPPER) ||
+        !graphics_slm_size_fits(dev->cls_eng3d, size) ||
+        per_warp > DRF_MASK(NV9097_SET_SHADER_LOCAL_MEMORY_E_DEFAULT_SIZE_PER_WARP) ||
+        !push_begin(pb, graphics_dw + (compute ? compute_dw : 0u), p)) {
+        return false;
+    }
+
+    if (compute) {
+        P_IMMD(p, NVA0C0, WAIT_FOR_IDLE, 0u);
+    }
+    P_IMMD(p, NV9097, FLUSH_PENDING_WRITES, 0u);
+    P_IMMD(p, NV9097, WAIT_FOR_IDLE, 0u);
+    return true;
+}
+
+bool nvmtl_emit_slm_state_graphics(
+    const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, uint64_t va, uint64_t size, uint32_t per_warp) {
+    struct nv_push p;
+    if (!begin_graphics_slm(dev, pb, va, size, per_warp, false, &p))
+        return false;
+    emit_graphics_slm(&p, dev->cls_eng3d, va, size, per_warp);
+    push_end(pb, &p);
+    return true;
+}
+
 bool nvmtl_emit_slm_state(const NVMTLDeviceInfo *dev,
                           NVMTLPushBuf *pb,
                           uint64_t slm_gpu_va,
                           uint64_t slm_size_bytes,
                           uint64_t slm_per_tpc,
                           uint32_t slm_per_warp) {
-    if (!dev ||
-        !pb ||
-        slm_gpu_va == 0u ||
-        slm_size_bytes == 0u ||
-        slm_per_tpc == 0u ||
-        (slm_gpu_va >> 32) > DRF_MASK(NV9097_SET_SHADER_LOCAL_MEMORY_A_ADDRESS_UPPER) ||
-        !graphics_slm_size_fits(dev->cls_eng3d, slm_size_bytes) ||
-        (slm_per_tpc >> 32) > DRF_MASK(NVC3C0_SET_SHADER_LOCAL_MEMORY_NON_THROTTLED_A_SIZE_UPPER) ||
-        slm_per_warp > DRF_MASK(NV9097_SET_SHADER_LOCAL_MEMORY_E_DEFAULT_SIZE_PER_WARP)) {
-        return false;
-    }
-
     struct nv_push p;
-    if (!push_begin(pb, 32u, &p)) {
+    if (!slm_per_tpc ||
+        (slm_per_tpc >> 32) > DRF_MASK(NVC3C0_SET_SHADER_LOCAL_MEMORY_NON_THROTTLED_A_SIZE_UPPER) ||
+        !begin_graphics_slm(dev, pb, slm_gpu_va, slm_size_bytes, slm_per_warp, true, &p)) {
         return false;
     }
-
-    P_IMMD(&p, NVA0C0, WAIT_FOR_IDLE, 0u);
-    P_IMMD(&p, NV9097, FLUSH_PENDING_WRITES, 0u);
-    P_IMMD(&p, NV9097, WAIT_FOR_IDLE, 0u);
 
     if (dev->cls_compute >= BLACKWELL_COMPUTE_A) {
         P_MTHD(&p, NVCDC0, SET_SHADER_LOCAL_MEMORY_A);
@@ -2834,34 +2858,46 @@ bool nvmtl_emit_draw_mesh_indirect(const NVMTLDeviceInfo *dev,
     return true;
 }
 
-bool nvmtl_emit_compute_dispatch(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, uint64_t qmd_gpu_va) {
-    if (!dev || !pb)
-        return false;
-    const size_t bytes = dev->cls_compute >= BLACKWELL_COMPUTE_A ? NVAIR_MAX_QMD_SIZE : NVMTL_QMD_ALIGNMENT;
-    if (!nvmtl_qmd_range_valid(qmd_gpu_va, bytes)) {
-        return false;
-    }
-
-    struct nv_push p;
-    if (!push_begin(pb, 12u, &p)) {
-        return false;
-    }
-
-    P_MTHD(&p, NVA0C0, SEND_PCAS_A);
-    P_NVA0C0_SEND_PCAS_A(&p, (uint32_t)(qmd_gpu_va / NVMTL_QMD_ALIGNMENT));
-
-    if (dev->cls_compute <= TURING_COMPUTE_A) {
-        P_IMMD(&p,
-               NVA0C0,
-               SEND_SIGNALING_PCAS_B,
-               {
-                   .invalidate = INVALIDATE_TRUE,
-                   .schedule = SCHEDULE_TRUE,
-               });
+static void emit_compute_pcas(struct nv_push *p, uint32_t cls_compute, uint64_t qmd_gpu_va) {
+    P_MTHD(p, NVA0C0, SEND_PCAS_A);
+    P_NVA0C0_SEND_PCAS_A(p, (uint32_t)(qmd_gpu_va / NVMTL_QMD_ALIGNMENT));
+    if (cls_compute <= TURING_COMPUTE_A) {
+        P_IMMD_WORD(p,
+                    NVA0C0,
+                    SEND_SIGNALING_PCAS_B,
+                    {
+                        .invalidate = INVALIDATE_TRUE,
+                        .schedule = SCHEDULE_TRUE,
+                    });
     } else {
-        P_IMMD(&p, NVC6C0, SEND_SIGNALING_PCAS2_B, PCAS_ACTION_INVALIDATE_COPY_SCHEDULE);
+        P_IMMD_WORD(p, NVC6C0, SEND_SIGNALING_PCAS2_B, PCAS_ACTION_INVALIDATE_COPY_SCHEDULE);
     }
+}
 
+static bool valid_compute_qmd(const NVMTLDeviceInfo *dev, uint64_t qmd_gpu_va) {
+    const size_t bytes = dev->cls_compute >= BLACKWELL_COMPUTE_A ? NVAIR_MAX_QMD_SIZE : NVMTL_QMD_ALIGNMENT;
+    return nvmtl_qmd_range_valid(qmd_gpu_va, bytes);
+}
+
+bool nvmtl_fill_indirect_dispatch_words(const NVMTLDeviceInfo *dev, NVAirIndirectDispatchParams *params) {
+    _Static_assert(ARRAY_SIZE(params->push) == NVMTL_COMPUTE_DISPATCH_DWORDS + 1, "Indirect PCAS and NOP");
+    if (!dev || !params || !valid_compute_qmd(dev, params->qmd_va))
+        return false;
+    struct nv_push p;
+    nv_push_init(&p, params->push, ARRAY_SIZE(params->push), SUBC_MASK_ALL);
+    emit_compute_pcas(&p, dev->cls_compute, params->qmd_va);
+    P_IMMD_WORD(&p, NVA0C0, NO_OPERATION, 0u);
+    return true;
+}
+
+bool nvmtl_emit_compute_dispatch(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, uint64_t qmd_gpu_va) {
+    if (!dev || !pb || !valid_compute_qmd(dev, qmd_gpu_va))
+        return false;
+    struct nv_push p;
+    if (!push_begin(pb, NVMTL_COMPUTE_DISPATCH_DWORDS, &p)) {
+        return false;
+    }
+    emit_compute_pcas(&p, dev->cls_compute, qmd_gpu_va);
     push_end(pb, &p);
     return true;
 }
@@ -3588,37 +3624,37 @@ bool nvmtl_emit_cb_prologue(const NVMTLDeviceInfo *dev,
     }
 
     struct nv_push p;
-    if (!push_begin(pb, 24u, &p)) {
+    if (!push_begin(pb, 9u, &p)) {
         return false;
     }
 
     if (inval_sked) {
-        P_IMMD(&p, NVB1C0, INVALIDATE_SKED_CACHES, 0u);
+        P_IMMD_WORD(&p, NVB1C0, INVALIDATE_SKED_CACHES, 0u);
     }
     if (inval_data || inval_const) {
-        P_IMMD(&p,
-               NVA0C0,
-               INVALIDATE_SHADER_CACHES_NO_WFI,
-               {
-                   .global_data = inval_data ? GLOBAL_DATA_TRUE : GLOBAL_DATA_FALSE,
-                   .constant = (inval_data || inval_const) ? CONSTANT_TRUE : CONSTANT_FALSE,
-               });
+        P_IMMD_WORD(&p,
+                    NVA0C0,
+                    INVALIDATE_SHADER_CACHES_NO_WFI,
+                    {
+                        .global_data = inval_data ? GLOBAL_DATA_TRUE : GLOBAL_DATA_FALSE,
+                        .constant = (inval_data || inval_const) ? CONSTANT_TRUE : CONSTANT_FALSE,
+                    });
     }
     if (inval_data) {
-        P_IMMD(&p, NVA0C0, INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI, {.lines = LINES_ALL});
+        P_IMMD_WORD(&p, NVA0C0, INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI, {.lines = LINES_ALL});
     }
 
     if (inval_tic) {
-        P_IMMD(&p, NV9097, INVALIDATE_TEXTURE_HEADER_CACHE_NO_WFI, {.lines = LINES_ALL});
-        P_IMMD(&p, NVA0C0, INVALIDATE_TEXTURE_HEADER_CACHE_NO_WFI, {.lines = LINES_ALL});
+        P_IMMD_WORD(&p, NV9097, INVALIDATE_TEXTURE_HEADER_CACHE_NO_WFI, {.lines = LINES_ALL});
+        P_IMMD_WORD(&p, NVA0C0, INVALIDATE_TEXTURE_HEADER_CACHE_NO_WFI, {.lines = LINES_ALL});
     }
     if (inval_tsc) {
-        P_IMMD(&p, NV9097, INVALIDATE_SAMPLER_CACHE_NO_WFI, {.lines = LINES_ALL});
-        P_IMMD(&p, NVA0C0, INVALIDATE_SAMPLER_CACHE_NO_WFI, {.lines = LINES_ALL});
+        P_IMMD_WORD(&p, NV9097, INVALIDATE_SAMPLER_CACHE_NO_WFI, {.lines = LINES_ALL});
+        P_IMMD_WORD(&p, NVA0C0, INVALIDATE_SAMPLER_CACHE_NO_WFI, {.lines = LINES_ALL});
     }
     if (inval_icache) {
-        P_IMMD(&p, NV9097, INVALIDATE_SHADER_CACHES, {.instruction = INSTRUCTION_TRUE});
-        P_IMMD(&p, NVA0C0, INVALIDATE_SHADER_CACHES, {.instruction = INSTRUCTION_TRUE});
+        P_IMMD_WORD(&p, NV9097, INVALIDATE_SHADER_CACHES, {.instruction = INSTRUCTION_TRUE});
+        P_IMMD_WORD(&p, NVA0C0, INVALIDATE_SHADER_CACHES, {.instruction = INSTRUCTION_TRUE});
     }
 
     push_end(pb, &p);
@@ -3642,33 +3678,33 @@ bool nvmtl_emit_cb_prologue_compute(const NVMTLDeviceInfo *dev,
     }
 
     struct nv_push p;
-    if (!push_begin(pb, 20u, &p)) {
+    if (!push_begin(pb, 6u, &p)) {
         return false;
     }
 
     if (inval_sked) {
-        P_IMMD(&p, NVB1C0, INVALIDATE_SKED_CACHES, 0u);
+        P_IMMD_WORD(&p, NVB1C0, INVALIDATE_SKED_CACHES, 0u);
     }
     if (inval_data || inval_const) {
-        P_IMMD(&p,
-               NVA0C0,
-               INVALIDATE_SHADER_CACHES_NO_WFI,
-               {
-                   .global_data = inval_data ? GLOBAL_DATA_TRUE : GLOBAL_DATA_FALSE,
-                   .constant = (inval_data || inval_const) ? CONSTANT_TRUE : CONSTANT_FALSE,
-               });
+        P_IMMD_WORD(&p,
+                    NVA0C0,
+                    INVALIDATE_SHADER_CACHES_NO_WFI,
+                    {
+                        .global_data = inval_data ? GLOBAL_DATA_TRUE : GLOBAL_DATA_FALSE,
+                        .constant = (inval_data || inval_const) ? CONSTANT_TRUE : CONSTANT_FALSE,
+                    });
     }
     if (inval_data) {
-        P_IMMD(&p, NVA0C0, INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI, {.lines = LINES_ALL});
+        P_IMMD_WORD(&p, NVA0C0, INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI, {.lines = LINES_ALL});
     }
     if (inval_tic) {
-        P_IMMD(&p, NVA0C0, INVALIDATE_TEXTURE_HEADER_CACHE_NO_WFI, {.lines = LINES_ALL});
+        P_IMMD_WORD(&p, NVA0C0, INVALIDATE_TEXTURE_HEADER_CACHE_NO_WFI, {.lines = LINES_ALL});
     }
     if (inval_tsc) {
-        P_IMMD(&p, NVA0C0, INVALIDATE_SAMPLER_CACHE_NO_WFI, {.lines = LINES_ALL});
+        P_IMMD_WORD(&p, NVA0C0, INVALIDATE_SAMPLER_CACHE_NO_WFI, {.lines = LINES_ALL});
     }
     if (inval_icache) {
-        P_IMMD(&p, NVA0C0, INVALIDATE_SHADER_CACHES, {.instruction = INSTRUCTION_TRUE});
+        P_IMMD_WORD(&p, NVA0C0, INVALIDATE_SHADER_CACHES, {.instruction = INSTRUCTION_TRUE});
     }
 
     push_end(pb, &p);
@@ -3748,27 +3784,27 @@ bool nvmtl_emit_compute_barrier_scoped(
     }
 
     struct nv_push p;
-    if (!push_begin(pb, 6u, &p)) {
+    if (!push_begin(pb, 2u, &p)) {
         return false;
     }
 
     if (flush_data || inv_data || inv_const) {
-        P_IMMD(&p,
-               NVA0C0,
-               INVALIDATE_SHADER_CACHES,
-               {
-                   .data = inv_data ? DATA_TRUE : DATA_FALSE,
-                   .constant = inv_const ? CONSTANT_TRUE : CONSTANT_FALSE,
-                   .flush_data = flush_data ? FLUSH_DATA_TRUE : FLUSH_DATA_FALSE,
-               });
+        P_IMMD_WORD(&p,
+                    NVA0C0,
+                    INVALIDATE_SHADER_CACHES,
+                    {
+                        .data = inv_data ? DATA_TRUE : DATA_FALSE,
+                        .constant = inv_const ? CONSTANT_TRUE : CONSTANT_FALSE,
+                        .flush_data = flush_data ? FLUSH_DATA_TRUE : FLUSH_DATA_FALSE,
+                    });
     }
     if (inv_tex) {
-        P_IMMD(&p,
-               NVA0C0,
-               INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI,
-               {
-                   .lines = LINES_ALL,
-               });
+        P_IMMD_WORD(&p,
+                    NVA0C0,
+                    INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI,
+                    {
+                        .lines = LINES_ALL,
+                    });
     }
 
     push_end(pb, &p);
@@ -4300,19 +4336,11 @@ void nvmtl_icb_fill_compute_hw_words(const NVMTLDeviceInfo *dev, NVAirIcbCompute
         return;
     }
 
-    uint32_t scratch[16] = {};
+    uint32_t scratch[3u + NVMTL_COMPUTE_DISPATCH_DWORDS];
     struct nv_push p;
-
-    // Use P_IMMD_WORD so single-dword immediate methods never expand to 2-dword INC headers in -O0.
-    nv_push_init(&p, scratch, 16u, SUBC_MASK_ALL);
+    nv_push_init(&p, scratch, ARRAY_SIZE(scratch), SUBC_MASK_ALL);
     P_IMMD_WORD(&p, NVA0C0, NO_OPERATION, 0u);
-    params->hw_nop = scratch[0];
-
-    nv_push_init(&p, scratch, 16u, SUBC_MASK_ALL);
     P_IMMD_WORD(&p, NVA0C0, WAIT_FOR_IDLE, 0u);
-    params->hw_wfi = scratch[0];
-
-    nv_push_init(&p, scratch, 16u, SUBC_MASK_ALL);
     P_IMMD_WORD(&p,
                 NVA0C0,
                 INVALIDATE_SHADER_CACHES,
@@ -4320,26 +4348,13 @@ void nvmtl_icb_fill_compute_hw_words(const NVMTLDeviceInfo *dev, NVAirIcbCompute
                     .data = DATA_TRUE,
                     .constant = CONSTANT_TRUE,
                 });
-    params->hw_inv_cache = scratch[0];
-
-    nv_push_init(&p, scratch, 16u, SUBC_MASK_ALL);
-    P_MTHD(&p, NVA0C0, SEND_PCAS_A);
-    P_NVA0C0_SEND_PCAS_A(&p, 0u);
-    params->hw_pcas_a_hdr = scratch[0];
-
-    nv_push_init(&p, scratch, 16u, SUBC_MASK_ALL);
-    if (dev->cls_compute <= TURING_COMPUTE_A) {
-        P_IMMD_WORD(&p,
-                    NVA0C0,
-                    SEND_SIGNALING_PCAS_B,
-                    {
-                        .invalidate = INVALIDATE_TRUE,
-                        .schedule = SCHEDULE_TRUE,
-                    });
-    } else {
-        P_IMMD_WORD(&p, NVC6C0, SEND_SIGNALING_PCAS2_B, PCAS_ACTION_INVALIDATE_COPY_SCHEDULE);
-    }
-    params->hw_pcas_b_immd = scratch[0];
+    // The ICB prep shader supplies the QMD address between these two method words.
+    emit_compute_pcas(&p, dev->cls_compute, 0u);
+    params->hw_nop = scratch[0];
+    params->hw_wfi = scratch[1];
+    params->hw_inv_cache = scratch[2];
+    params->hw_pcas_a_hdr = scratch[3];
+    params->hw_pcas_b_immd = scratch[5];
 }
 
 void nvmtl_icb_render_draw_state(uint32_t words[4]) {

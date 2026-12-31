@@ -2212,7 +2212,7 @@ void AirToNirConverter::lower_call(const AirInst &inst) {
                 }
             }
         }
-        return nir_var_mem_shared | nir_var_mem_global;
+        return nir_var_mem_shared | nir_var_mem_global | (opencl ? 0u : nir_var_image);
     };
     // Barriers: decode Metal mem_flags (operand 1) and thread_scope (operand 2) to avoid spurious L1/GPU flushes.
     if (cname.find("air.wg.barrier") == 0 ||
@@ -2707,8 +2707,9 @@ void AirToNirConverter::lower_call(const AirInst &inst) {
                 std::min<uint32_t>(std::max<uint32_t>(1u, bits / 8u), get_ptr_max_align(inst.operands[1]));
             auto *guard = atomic_guard(bits);
             nir_def *v = (aspace == kAddrSpaceObjectPayload) ? emit_load_task_payload(&b, 1, bits, ptr, align)
-                         : (aspace == kAddrSpaceThreadgroup) ? emit_load_shared(&b, 1, bits, ptr, align, true)
-                                                             : emit_load_global(&b, 1, bits, ptr, align, false, true);
+                         : (aspace == kAddrSpaceThreadgroup)
+                             ? emit_load_shared(&b, 1, bits, ptr, align, true)
+                             : emit_load_global(&b, 1, bits, ptr, align, false, ACCESS_ATOMIC);
             bind_val(inst.result_val, end_shared(guard, v));
             return;
         }
@@ -2723,7 +2724,7 @@ void AirToNirConverter::lower_call(const AirInst &inst) {
                 emit_store_shared(&b, v, ptr, align, true);
                 end_shared(guard);
             } else
-                emit_store_global(&b, v, ptr, align, true);
+                emit_store_global(&b, v, ptr, align, ACCESS_ATOMIC);
             return;
         }
         if (cname.find(".cmpxchg.") != std::string::npos && inst.operands.size() >= 4) {
@@ -2897,6 +2898,98 @@ static nir_def *pack_rg11b10f(nir_builder *b, nir_def *rgb) {
     auto *value = nir_bcsel(b, nir_feq(b, rgb, nir_imm_float(b, INFINITY)), inf, finite);
     value = nir_bcsel(b, nir_fneu(b, rgb, rgb), nir_ior_imm(b, inf, 1), value);
     return nir_format_pack_uint_unmasked(b, value, widths, std::size(widths));
+}
+
+static nir_def *scale_exponent(nir_builder *b, nir_def *x, nir_def *exponent) {
+    const unsigned bits = x->bit_size;
+    auto *e = nir_i2iN(b, exponent, 32);
+    if (bits == 64)
+        return nir_ldexp(b, x, e);
+
+    // Scale the significand as an integer so FP32 flush-to-zero cannot discard either subnormal endpoint.
+    const unsigned fraction = bits == 16 ? 10 : 23;
+    const unsigned hidden = 1u << fraction;
+    const unsigned sign = 1u << (bits - 1);
+    const unsigned infinity = sign - hidden;
+    auto *word = nir_u2uN(b, x, 32);
+    auto *a = nir_iand_imm(b, word, sign - 1);
+    auto *raw = nir_ushr_imm(b, a, fraction);
+    auto *small = nir_ieq_imm(b, raw, 0);
+    auto *shift = nir_isub_imm(b, fraction, nir_ufind_msb(b, a));
+    auto *mantissa = nir_bcsel(b, small, nir_ishl(b, a, shift), nir_ior_imm(b, nir_iand_imm(b, a, hidden - 1), hidden));
+    auto *biased = nir_bcsel(b, small, nir_isub_imm(b, 1, shift), raw);
+    const int range = (infinity >> fraction) + fraction;
+    biased = nir_iadd(b, biased, nir_iclamp(b, e, nir_imm_int(b, -range), nir_imm_int(b, range)));
+    auto *normal = nir_ior(b, nir_ishl_imm(b, biased, fraction), nir_iand_imm(b, mantissa, hidden - 1));
+    normal = nir_bcsel(b, nir_ige_imm(b, biased, infinity >> fraction), nir_imm_int(b, infinity), normal);
+
+    // Round once to nearest even, including a carry into the smallest normal.
+    auto *drop = nir_iclamp(b, nir_isub_imm(b, 1, biased), nir_imm_int(b, 1), nir_imm_int(b, fraction + 2));
+    auto *odd = nir_iand_imm(b, nir_ushr(b, mantissa, drop), 1);
+    auto *half = nir_ishl(b, nir_imm_int(b, 1), nir_iadd_imm(b, drop, -1));
+    auto *rounded = nir_ushr(b, nir_iadd(b, mantissa, nir_iadd(b, nir_iadd_imm(b, half, -1), odd)), drop);
+    auto *scaled = nir_bcsel(b, nir_ilt_imm(b, biased, 1), rounded, normal);
+    auto *special = nir_ior(b, nir_ieq_imm(b, a, 0), nir_uge_imm(b, a, infinity));
+    return nir_u2uN(b, nir_bcsel(b, special, word, nir_ior(b, scaled, nir_iand_imm(b, word, sign))), bits);
+}
+
+static nir_def *large_angle_turns(nir_builder *b, nir_def *a) {
+    // Select 96 fractional bits of 2^(exponent - 23) / (2*pi). The extra leading bit keeps SHFR shifts in 0..31.
+    static constexpr uint32_t inv_four_pi[] {
+        0x145f306d, 0xc9c882a5, 0x3f84eafa, 0x3ea69bb8, 0x1b6c52b3, 0x27887208, 0x3fca2c75};
+    auto *power = nir_iadd_imm(b, nir_ushr_imm(b, a, 23), -(127 + 23));
+    auto *shift = nir_iand_imm(b, nir_inot(b, power), 31);
+    nir_def *words[4];
+    for (unsigned i = 0; i < 4; ++i) {
+        words[i] = nir_imm_int(b, inv_four_pi[i]);
+        for (unsigned j = 1; j <= 3; ++j)
+            words[i] = nir_bcsel(b, nir_uge_imm(b, power, 32 * j), nir_imm_int(b, inv_four_pi[i + j]), words[i]);
+    }
+    auto *hi = nir_shfr(b, words[0], words[1], shift);
+    auto *lo = nir_shfr(b, words[1], words[2], shift);
+    auto *guard = nir_shfr(b, words[2], words[3], shift);
+    auto *m = nir_ior_imm(b, nir_iand_imm(b, a, 0x7fffff), 0x800000);
+    auto *ends = nir_pack_64_2x32_split(b, nir_umul_high(b, m, guard), nir_imul(b, m, hi));
+    return nir_iadd(b, nir_umul_2x32_64(b, m, lo), ends);
+}
+
+static std::pair<nir_def *, nir_def *> precise_sincos(nir_builder *b, nir_def *input) {
+    b->fp_math_ctrl = nir_fp_no_fast_math;
+    // Static initializers require constant SSA values even for mixed-magnitude vectors.
+    if (b->constant_fold_alu)
+        return {nir_fsin(b, input), nir_fcos(b, input)};
+    auto *x = nir_f2fN(b, input, 32);
+    auto *a = nir_iand_imm(b, x, INT32_MAX);
+    // Three FP32 terms of pi/2 keep cancellation inside each fused subtraction.
+    auto *q = nir_fround_even(b, nir_fmul_imm(b, a, 0.63661977236758134));
+    auto *r = nir_ffma(b, q, nir_imm_float(b, -0x1.921fb6p+0f), a);
+    r = nir_ffma(b, q, nir_imm_float(b, 0x1.777a5cp-25f), r);
+    r = nir_ffma(b, q, nir_imm_float(b, 0x1.ee59dap-50f), r);
+    auto *phase = nir_fmul_imm(b, r, 0.15915494309189534);
+    auto *quadrant = nir_f2u32(b, nir_fmin(b, q, nir_imm_float(b, 0x1p23f)));
+    if (input->bit_size == 32) {
+        auto *large = nir_iand(b, nir_fge_imm(b, a, 0x1p23f), nir_flt_imm(b, a, INFINITY));
+        auto *region = nir_push_if(b, nir_bany(b, large));
+        auto *turns = large_angle_turns(b, a);
+        auto *top = nir_unpack_64_2x32_split_y(b, turns);
+        auto *nearest = nir_ushr_imm(b, nir_iadd_imm(b, top, 1u << 29), 30);
+        // The signed low 62 bits are the distance to the nearest quarter turn.
+        auto *residual = nir_fmul_imm(b, nir_i2f32(b, nir_ishl_imm(b, turns, 2)), 0x1p-66f);
+        auto *new_q = nir_bcsel(b, large, nearest, quadrant);
+        auto *new_phase = nir_bcsel(b, large, residual, phase);
+        nir_pop_if(b, region);
+        quadrant = nir_if_phi(b, new_q, quadrant);
+        phase = nir_if_phi(b, new_phase, phase);
+    }
+    auto *s = nir_fsin_normalized_2_pi(b, phase);
+    auto *c = nir_fcos_normalized_2_pi(b, phase);
+    auto *odd = nir_ine_imm(b, nir_iand_imm(b, quadrant, 1), 0);
+    auto *sin_sign = nir_ixor(b, nir_ishl_imm(b, quadrant, 30), x);
+    auto *cos_sign = nir_ishl_imm(b, nir_iadd_imm(b, quadrant, 1), 30);
+    auto *sine = nir_ixor(b, nir_bcsel(b, odd, c, s), nir_iand_imm(b, sin_sign, INT32_MIN));
+    auto *cosine = nir_ixor(b, nir_bcsel(b, odd, s, c), nir_iand_imm(b, cos_sign, INT32_MIN));
+    sine = nir_bcsel(b, nir_flt_imm(b, a, 0x1p-13f), x, sine);
+    return {nir_f2fN(b, sine, input->bit_size), nir_f2fN(b, cosine, input->bit_size)};
 }
 
 static nir_def *precise_atan2(nir_builder *b, nir_def *y, nir_def *x, bool half) {
@@ -3174,7 +3267,8 @@ void AirToNirConverter::lower_math_call(const AirInst &inst, const std::string &
                 const uint32_t space = get_ptr_space(dst);
                 if ((space == kAddrSpacePrivate || space == kAddrSpaceDevice || space == kAddrSpaceThreadgroup) &&
                     check_call_output(inst, 2)) {
-                    nir_def *x = nir_f2f32(&b, arg(0));
+                    auto *angle = arg(0);
+                    nir_def *x = nir_f2fN(&b, angle, 32);
                     nir_def *sign = nullptr;
                     nir_def *phase = nullptr;
                     if (pi) {
@@ -3187,8 +3281,8 @@ void AirToNirConverter::lower_math_call(const AirInst &inst, const std::string &
                         auto *fold = nir_bcsel(&b, nir_fgt_imm(&b, phase, 0.5), nir_fsub_imm(&b, 1.0, phase), phase);
                         x = nir_fmul_imm(&b, fold, 3.14159265358979323846);
                     }
-                    auto *sine = nir_fsin(&b, x);
-                    auto *cosine = nir_fcos(&b, x);
+                    auto [sine, cosine] =
+                        precise && !pi ? precise_sincos(&b, angle) : std::pair {nir_fsin(&b, x), nir_fcos(&b, x)};
                     if (pi) {
                         sine = nir_ixor(&b, sine, sign);
                         cosine = nir_bcsel(&b, nir_fgt_imm(&b, phase, 0.5), nir_fneg(&b, cosine), cosine);
@@ -3207,9 +3301,9 @@ void AirToNirConverter::lower_math_call(const AirInst &inst, const std::string &
             nir_def *x = nir_fmul_imm(&b, arg(0), 3.14159265358979323846);
             res = divide(nir_fsin(&b, x), nir_fcos(&b, x));
         } else if (m.find("sin.") == 0) {
-            res = nir_fsin(&b, arg(0));
+            res = precise ? precise_sincos(&b, arg(0)).first : nir_fsin(&b, arg(0));
         } else if (m.find("cos.") == 0) {
-            res = nir_fcos(&b, arg(0));
+            res = precise ? precise_sincos(&b, arg(0)).second : nir_fcos(&b, arg(0));
         } else if (m.find("tan.") == 0) {
             nir_def *x = arg(0);
             res = divide(nir_fsin(&b, x), nir_fcos(&b, x));
@@ -3279,12 +3373,15 @@ void AirToNirConverter::lower_math_call(const AirInst &inst, const std::string &
                 res = build_atan2(s, x);
             }
         } else if (m.find("asinh.") == 0) {
-            nir_def *x = arg(0);
+            auto *input = arg(0);
+            auto *x = input->bit_size == 16 ? nir_f2f32(&b, input) : input;
             nir_def *ax = nir_fabs(&b, x);
             nir_def *one = nir_imm_floatN_t(&b, 1.0, x->bit_size);
             nir_def *ln = nir_fmul_imm(
                 &b, nir_flog2(&b, nir_fadd(&b, ax, nir_fsqrt(&b, nir_ffma(&b, ax, ax, one)))), 0.6931471805599453);
             res = nir_bcsel(&b, nir_flt_imm(&b, x, 0.0), nir_fneg(&b, ln), ln);
+            if (input->bit_size == 16)
+                res = nir_f2f16(&b, nir_bcsel(&b, nir_flt_imm(&b, ax, 0x1p-5f), x, res));
         } else if (m.find("acosh.") == 0) {
             nir_def *orig = arg(0);
             const bool f16 = (orig->bit_size == 16u);
@@ -3346,9 +3443,7 @@ void AirToNirConverter::lower_math_call(const AirInst &inst, const std::string &
                           nir_iand(&b, x, nir_imm_intN_t(&b, static_cast<int64_t>(~sign_bit), bs)),
                           nir_iand(&b, y, nir_imm_intN_t(&b, static_cast<int64_t>(sign_bit), bs)));
         } else if (m.find("ldexp.") == 0) {
-            nir_def *x = arg(0);
-            nir_def *e = nir_i2fN(&b, arg(1), x->bit_size);
-            res = nir_fmul(&b, x, nir_fexp2(&b, e));
+            res = scale_exponent(&b, arg(0), arg(1));
         } else if (m.find("mulhi.") == 0 || m.find("mul_hi.") == 0) {
             res = (m.find(".s.") != std::string::npos) ? nir_imul_high(&b, arg(0), arg(1))
                                                        : nir_umul_high(&b, arg(0), arg(1));

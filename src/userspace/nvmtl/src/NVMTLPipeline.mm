@@ -1901,7 +1901,7 @@ static void readGLPipelineFlags(NVMTLRenderPipelineHW &hw, id descriptor) {
         _vertexShaderBuffer = slice.backingBuffer;
         if (tess.enabled) {
             auto bind = [&](NVAirBuiltinShader kind, NVMTLShaderBindHW &shader) -> NVMTLBuffer * {
-                const auto code = [device builtinShaderSlice:kind error:error];
+                const auto code = [device builtinShaderSlice:kind result:nullptr error:error];
                 if (!code.valid)
                     return nil;
                 shader.enabled = true;
@@ -2649,7 +2649,6 @@ struct NVMTLComputeVariant {
     NVAirShaderResult *result = nullptr;
     NVMTLComputeBindingSummary bindings {};
     NVMTLShaderCodeSlice slice {};
-    NVMTLBuffer *__strong buffer = nil;
     ~NVMTLComputeVariant() {
         if (result) {
             nvair_result_destroy(result);
@@ -2767,22 +2766,19 @@ struct NVMTLComputeVariant {
         }
         if (variant.result) {
             variant.slice = [self->_nvDevice uploadShaderResult:variant.result includeSph:NO error:error];
-            if (variant.slice.valid) {
+            if (variant.slice.valid)
                 buildComputeBindingSummary(variant.result, &variant.bindings);
-                variant.buffer = variant.slice.backingBuffer;
-            }
         }
     });
     return _nonuniform.slice.valid;
 }
 
-- (const NVAirShaderResult *_Nullable)
-    airResultForThreadsPerGroup:(MTLSize)threads
-                     nonuniform:(BOOL)nonuniform
-                disjointBuffers:(BOOL)disjointBuffers
-                   outCodeSlice:(NVMTLShaderCodeSlice *)outSlice
-                outShaderBuffer:(NVMTLBuffer *__autoreleasing _Nullable *_Nullable)outBuffer
-              outBindingSummary:(const NVMTLComputeBindingSummary *_Nullable *_Nullable)outSummary {
+- (const NVAirShaderResult *_Nullable)airResultForThreadsPerGroup:(MTLSize)threads
+                                                       nonuniform:(BOOL)nonuniform
+                                                  disjointBuffers:(BOOL)disjointBuffers
+                                                     outCodeSlice:(NVMTLShaderCodeSlice *)outSlice
+                                                outBindingSummary:
+                                                    (const NVMTLComputeBindingSummary *_Nullable *_Nullable)outSummary {
     if (!_airResult || !nvair_workgroup_fits(&_airResult->reflection, threads.width, threads.height, threads.depth)) {
         return nullptr;
     }
@@ -2842,7 +2838,6 @@ struct NVMTLComputeVariant {
                 return;
             }
             fast.result = result;
-            fast.buffer = fast.slice.backingBuffer;
             buildComputeBindingSummary(result, &fast.bindings);
         });
         if (fast.result &&
@@ -2851,8 +2846,6 @@ struct NVMTLComputeVariant {
     }
     if (outSlice)
         *outSlice = variant ? variant->slice : _codeSlice;
-    if (outBuffer)
-        *outBuffer = variant ? variant->buffer : _shaderBuffer;
     if (outSummary)
         *outSummary = variant ? &variant->bindings : &_bindingSummary;
     return variant ? variant->result : _airResult;
@@ -2894,14 +2887,23 @@ struct NVMTLComputeVariant {
 }
 
 - (BOOL)buildComputeTemplate:(NSError **)error {
-    // A GPU-written command can select either a full grid or any of its edge boxes.
-    const bool fixed = _airResult->reflection.has_fixed_workgroup_size;
-    if (!fixed && ![self prepareNonuniformVariant:error]) {
+    // A descriptor fixes the nominal shape. Only a fixed AIR entry forbids shorter edge groups.
+    const auto &primary = _airResult->reflection;
+    const bool useEdge = !primary.has_fixed_workgroup_size || _requiredSize[0];
+    if (useEdge && _archiveOnly && !_nonuniform.result) {
+        if (error) {
+            *error = [NSError errorWithDomain:MTLBinaryArchiveDomain
+                                         code:MTLBinaryArchiveErrorUnexpectedElement
+                                     userInfo:@{NSLocalizedDescriptionKey : @"Missing indirect compute grid variant"}];
+        }
         return NO;
     }
-    const auto &slice = fixed ? _codeSlice : _nonuniform.slice;
-    const auto *res = fixed ? _airResult : _nonuniform.result;
-    const auto &summary = fixed ? _bindingSummary : _nonuniform.bindings;
+    if (useEdge && ![self prepareNonuniformVariant:error]) {
+        return NO;
+    }
+    const auto &slice = useEdge ? _nonuniform.slice : _codeSlice;
+    const auto *res = useEdge ? _nonuniform.result : _airResult;
+    const auto &summary = useEdge ? _nonuniform.bindings : _bindingSummary;
     NVAirIcbComputeTemplate data {};
     const uint32_t bytes = _nvDevice.qmdSizeBytes;
     if (!res ||
@@ -2920,6 +2922,10 @@ struct NVMTLComputeVariant {
     _maxTotalThreadsPerThreadgroup =
         MIN(_maxTotalThreadsPerThreadgroup, computeMaxThreadsForResult(res, data.smem_limit));
     data.max_threads = static_cast<uint32_t>(_maxTotalThreadsPerThreadgroup);
+    const auto &shape = primary.workgroup_size;
+    if (primary.has_fixed_workgroup_size && nvair_workgroup_threads(shape[0], shape[1], shape[2]) > data.max_threads)
+        return NO;
+    data.requires_full_groups = res->reflection.has_fixed_workgroup_size;
     for (uint32_t i = 0; i < res->reflection.num_inline_samplers; ++i) {
         data.inline_samplers[i] = [_nvDevice allocateInlineSamplerHandle:&res->reflection.inline_samplers[i]];
         if (!data.inline_samplers[i]) {
@@ -2931,8 +2937,8 @@ struct NVMTLComputeVariant {
     qd.smem_size = data.smem_limit;
     for (unsigned i = 0; i < 3; ++i) {
         qd.grid_size[i] = 1u;
-        qd.local_size[i] = fixed ? res->reflection.workgroup_size[i] : 1u;
-        data.fixed_size[i] = fixed ? res->reflection.workgroup_size[i] : 0u;
+        qd.local_size[i] = data.requires_full_groups ? res->reflection.workgroup_size[i] : 1u;
+        data.fixed_size[i] = primary.has_fixed_workgroup_size ? shape[i] : 0u;
     }
     qd.num_cbufs = 1u;
     qd.cbufs[0].index = NV_ROOT_CBUF_INDEX;
@@ -2942,6 +2948,7 @@ struct NVMTLComputeVariant {
     }
     _icbTemplateGpuVa = [_nvDevice publishComputeTemplate:&data shader:res backing:&_icbTemplateBacking];
     _icbShaderBuffer = slice.backingBuffer;
+    _icbShaderResult = res;
     return _icbTemplateGpuVa != 0u;
 }
 
@@ -3051,7 +3058,6 @@ struct NVMTLComputeVariant {
             if (_singleWarp.slice.valid) {
                 _singleWarp.result = candidate;
                 buildComputeBindingSummary(candidate, &_singleWarp.bindings);
-                _singleWarp.buffer = _singleWarp.slice.backingBuffer;
             }
         }
         if (!_singleWarp.result) {
@@ -3063,17 +3069,6 @@ struct NVMTLComputeVariant {
             [self loadNonuniformVariantFromArchive:static_cast<NVMTLBinaryArchive *>(archive)]) {
             break;
         }
-    }
-    if (desc.supportIndirectCommandBuffers &&
-        !_airResult->reflection.has_fixed_workgroup_size &&
-        _archiveOnly &&
-        !_nonuniform.result) {
-        if (error) {
-            *error = [NSError errorWithDomain:MTLBinaryArchiveDomain
-                                         code:MTLBinaryArchiveErrorUnexpectedElement
-                                     userInfo:@{NSLocalizedDescriptionKey : @"Missing indirect compute grid variant"}];
-        }
-        return nil;
     }
     NSError *uploadError = nil;
     if (desc.supportIndirectCommandBuffers && ![self buildComputeTemplate:&uploadError]) {
@@ -3277,14 +3272,14 @@ struct NVMTLComputeVariant {
     if (!computeThreadgroupRequirements(descriptor, reqMaxThreads, requiredSize, error)) {
         return NO;
     }
-    auto compile = [&](bool nonuniform, uint8_t *key) {
+    auto compile = [&](bool nonuniform, uint16_t limit, uint8_t *key) {
         return compileFunctionToAir(static_cast<NVMTLDevice *>(self.device),
                                     descriptor.computeFunction,
                                     descriptor.linkedFunctions,
                                     preloaded.count > 0u ? preloaded : nil,
                                     descriptor.binaryArchives,
                                     MTLPipelineOptionNone,
-                                    reqMaxThreads,
+                                    limit,
                                     nullptr,
                                     key,
                                     error,
@@ -3296,13 +3291,14 @@ struct NVMTLComputeVariant {
                                     descriptor.stageInputDescriptor);
     };
     uint8_t key[kNVMTLCacheKeyBytes] {};
-    NVAirShaderResult *res = compile(false, key);
+    NVAirShaderResult *res = compile(false, reqMaxThreads, key);
     if (!res) {
         return NO;
     }
     uint8_t edgeKey[kNVMTLCacheKeyBytes] {};
     nonuniformArchiveKey(key, edgeKey);
-    NVAirShaderResult *edge = compile(true, nullptr);
+    const auto limit = computeMaxThreadsForResult(res, [self.device maxThreadgroupMemoryLength]);
+    NVAirShaderResult *edge = compile(true, static_cast<uint16_t>(limit), nullptr);
     BOOL ok = edge && [self storeCompiledResult:edge key:edgeKey name:nil error:error];
     nvair_result_destroy(edge);
     if (ok) {

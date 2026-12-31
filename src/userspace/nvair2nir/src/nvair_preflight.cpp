@@ -15,7 +15,6 @@
 #include <string>
 
 #include "compiler/nir/nir.h"
-#include "nouveau/headers/nvidia/classes/clc3c0.h"
 #include "nouveau/headers/nvidia/classes/clc597.h"
 #include "nouveau/headers/nvidia/classes/clc5c0.h"
 #include "nouveau/headers/nvidia/classes/clc6c0.h"
@@ -30,9 +29,8 @@ static constexpr uint32_t kCrsAlignMask = 512u - 1;
 static constexpr uint32_t kLocalSizeMask = (1u << 24) - 1;
 static constexpr uint32_t kGsVertexLimit = (1u << 12) - 1;
 static constexpr uint64_t kProgramAlignMask = 256u - 1;
-static constexpr uint32_t kSmemAlignMask = 256u - 1;
 static constexpr uint64_t kCbufAddressAlignMask = 64u - 1;
-static constexpr uint32_t kCbufSizeAlignMask = 16u - 1;
+static constexpr uint32_t kCbufSizeAlignMask = NV_HW_CBUF_SIZE_ALIGNMENT - 1u;
 static constexpr uint32_t kSlmAlignMask = 16u - 1;
 
 static bool is_valid_bit_size(unsigned bits) {
@@ -343,6 +341,17 @@ static bool validate_intrinsic_instr(const nir_intrinsic_instr *intrin,
             intrin->src[0].ssa->num_components != intrin->def.num_components ||
             (post_lower && intrin->def.num_components != 1)) {
             out_err = "NAK pre-flight: invalid derivative width or shape";
+            return false;
+        }
+        return true;
+    case nir_intrinsic_load_local_invocation_index:
+        if (mesa_shader_stage_is_mesh(nir->info.stage))
+            return true;
+        [[fallthrough]];
+    case nir_intrinsic_load_global_invocation_id:
+    case nir_intrinsic_load_workgroup_size:
+        if (post_lower || !mesa_shader_stage_uses_workgroup(nir->info.stage)) {
+            out_err = "NAK pre-flight: unexpected workgroup system value";
             return false;
         }
         return true;
@@ -904,120 +913,52 @@ NVAirStatus nvair_validate_sph_for_nak(const struct nv_device_info *dev, const n
     return NVAIR_OK;
 }
 
-NVAirStatus nvair_validate_qmd_for_nak(const struct nv_device_info *dev,
-                                       const struct nak_shader_info *info,
-                                       const struct nak_qmd_info *qmd_info,
-                                       size_t qmd_size,
-                                       std::string &out_err) {
-    if (!dev || !info || !qmd_info) {
-        out_err = "NAK QMD pre-flight: null argument";
-        return NVAIR_ERR_INVALID_ARG;
-    }
-    if (!nv_gpu_profile(dev->sm) || dev->cls_compute < TURING_COMPUTE_A) {
-        out_err = "NAK QMD pre-flight: unsupported compute class or SM";
-        return NVAIR_ERR_UNSUPPORTED_SM;
-    }
-    if (info->stage != MESA_SHADER_COMPUTE) {
-        out_err = "NAK QMD pre-flight: QMD requires compute shader";
-        return NVAIR_ERR_INVALID_ARG;
-    }
-    const uint32_t expected_sz = nak_qmd_size_B(dev);
-    if (qmd_size != expected_sz) {
-        out_err = "NAK QMD pre-flight: QMD buffer size mismatch";
-        return NVAIR_ERR_INVALID_ARG;
-    }
+NVAirStatus nvair_validate_qmd_for_nak(const struct nv_device_info &dev,
+                                       const struct nak_shader_info &info,
+                                       const struct nak_qmd_info &qmd_info) {
     // Only Turing accepts a nonzero CRS allocation, rounded within a 24-bit field.
-    if (dev->cls_compute >= AMPERE_COMPUTE_A && info->crs_size != 0u) {
-        out_err = "NAK QMD pre-flight: non-zero crs_size on Ampere+ QMD";
+    const uint32_t max_crs = dev.cls_compute >= AMPERE_COMPUTE_A ? 0u : (kLocalSizeMask & ~kCrsAlignMask);
+    if (info.crs_size > max_crs)
         return NVAIR_ERR_UNSUPPORTED_IR;
-    }
-    if (dev->cls_compute < AMPERE_COMPUTE_A) {
-        if (info->crs_size > UINT32_MAX - kCrsAlignMask ||
-            ((info->crs_size + kCrsAlignMask) & ~kCrsAlignMask) > kLocalSizeMask) {
-            out_err = "NAK QMD pre-flight: crs_size exceeds 24-bit QMD field";
-            return NVAIR_ERR_UNSUPPORTED_IR;
-        }
-    }
-    if (info->num_control_barriers > 31u) {
-        out_err = "NAK QMD pre-flight: num_control_barriers exceeds 5-bit BARRIER_COUNT field";
+    if (info.num_control_barriers > 31u || info.slm_size > UINT32_MAX - kSlmAlignMask)
         return NVAIR_ERR_INVALID_ARG;
-    }
     // NAK rounds slm_size up to a 16-byte multiple before packing (including Blackwell SHIFTED4).
-    const uint32_t max_slm_per_lane = nv_max_slm_per_lane(dev->cls_compute);
-    if (info->slm_size > UINT32_MAX - kSlmAlignMask) {
-        out_err = "NAK QMD pre-flight: slm_size overflows 16-byte alignment";
+    const uint32_t aligned_slm = (info.slm_size + kSlmAlignMask) & ~kSlmAlignMask;
+    if (aligned_slm > nv_max_slm_per_lane(dev.cls_compute))
+        return NVAIR_ERR_UNSUPPORTED_IR;
+
+    // nvair_workgroup_fits already bounded the product and checked the shader's required shape.
+    const auto &local = info.cs.local_size;
+    const uint32_t threads = static_cast<uint32_t>(local[0]) * local[1] * local[2];
+    const uint32_t warps = (threads + NVAIR_WARP_SIZE - 1u) / NVAIR_WARP_SIZE;
+    if (info.max_warps_per_sm < warps)
+        return NVAIR_ERR_UNSUPPORTED_IR;
+    if (qmd_info.global_size[1] > UINT16_MAX || qmd_info.global_size[2] > UINT16_MAX)
         return NVAIR_ERR_INVALID_ARG;
-    }
-    const uint32_t aligned_slm = (info->slm_size + kSlmAlignMask) & ~kSlmAlignMask;
-    if (aligned_slm > max_slm_per_lane) {
-        out_err = "NAK QMD pre-flight: aligned slm_size exceeds hardware limit";
+
+    const uint32_t max_smem = static_cast<uint32_t>(dev.max_smem_per_wg_kB) * 1024u;
+    const uint32_t highest_hw_smem = static_cast<uint32_t>(dev.sm_smem_sizes_kB[dev.sm_smem_size_count - 1u]) * 1024u;
+    const uint32_t rounded_smem = ALIGN_POT(qmd_info.smem_size, kSharedMemoryAlignment);
+    if (qmd_info.smem_size > max_smem || rounded_smem < qmd_info.smem_size || rounded_smem > highest_hw_smem)
         return NVAIR_ERR_UNSUPPORTED_IR;
-    }
-    const uint32_t lx = info->cs.local_size[0];
-    const uint32_t ly = info->cs.local_size[1];
-    const uint32_t lz = info->cs.local_size[2];
-    const uint32_t total_threads = nvair_workgroup_threads(lx, ly, lz);
-    if (!total_threads) {
-        out_err = "NAK QMD pre-flight: invalid local workgroup size";
-        return NVAIR_ERR_UNSUPPORTED_IR;
-    }
-    const uint32_t warps = (total_threads + 31u) / 32u;
-    if (info->max_warps_per_sm < warps) {
-        out_err = "NAK QMD pre-flight: max_warps_per_sm smaller than CTA warp count";
-        return NVAIR_ERR_UNSUPPORTED_IR;
-    }
-    if (qmd_info->global_size[0] == 0u || qmd_info->global_size[1] == 0u || qmd_info->global_size[2] == 0u) {
-        out_err = "NAK QMD pre-flight: zero grid dimension";
-        return NVAIR_ERR_UNSUPPORTED_IR;
-    }
-    if (qmd_info->global_size[1] > UINT16_MAX || qmd_info->global_size[2] > UINT16_MAX) {
-        out_err = "NAK QMD pre-flight: grid height/depth exceeds 16-bit QMD bitfield";
-        return NVAIR_ERR_INVALID_ARG;
-    }
-    if (dev->sm_smem_size_count == 0u) {
-        out_err = "NAK QMD pre-flight: empty SM shared memory config table";
-        return NVAIR_ERR_UNSUPPORTED_IR;
-    }
-    for (uint8_t i = 0u; i < dev->sm_smem_size_count; ++i) {
-        if ((dev->sm_smem_sizes_kB[i] % 4u) != 0u) {
-            out_err = "NAK QMD pre-flight: SM shared memory config entry not 4 KiB aligned";
-            return NVAIR_ERR_UNSUPPORTED_IR;
-        }
-    }
-    const uint32_t max_smem = static_cast<uint32_t>(dev->max_smem_per_wg_kB) * 1024u;
-    const uint32_t highest_hw_smem = static_cast<uint32_t>(dev->sm_smem_sizes_kB[dev->sm_smem_size_count - 1u]) * 1024u;
-    const uint32_t rounded_smem = (qmd_info->smem_size + kSmemAlignMask) & ~kSmemAlignMask;
-    if (qmd_info->smem_size > max_smem || rounded_smem < qmd_info->smem_size || rounded_smem > highest_hw_smem) {
-        out_err = "NAK QMD pre-flight: shared memory exceeds target SM limit";
-        return NVAIR_ERR_UNSUPPORTED_IR;
-    }
+
     // Both address fields span 49 bits on QMD 2.2/3.0 and 57 bits after the distinct shifts on QMD 5.0.
     constexpr uint64_t kQmdAddressLimit = UINT64_C(1) << 49;
     constexpr uint64_t kBlackwellAddressLimit = UINT64_C(1) << 57;
-    const uint64_t limit = dev->cls_compute >= BLACKWELL_COMPUTE_A ? kBlackwellAddressLimit : kQmdAddressLimit;
-    if (qmd_info->addr >= limit || (qmd_info->addr & kProgramAlignMask) != 0ull) {
-        out_err = "NAK QMD pre-flight: invalid program address";
+    const uint64_t limit = dev.cls_compute >= BLACKWELL_COMPUTE_A ? kBlackwellAddressLimit : kQmdAddressLimit;
+    if (qmd_info.addr >= limit || (qmd_info.addr & kProgramAlignMask) != 0ull || qmd_info.num_cbufs > 8u)
         return NVAIR_ERR_UNSUPPORTED_IR;
-    }
-    if (qmd_info->num_cbufs > 8u) {
-        out_err = "NAK QMD pre-flight: constant buffer count exceeds 8";
-        return NVAIR_ERR_UNSUPPORTED_IR;
-    }
-    const uint64_t cb_addr_align_mask = (dev->cls_compute >= HOPPER_COMPUTE_A) ? kCbufAddressAlignMask : 0ull;
-    const uint32_t cb_size_align_mask = (dev->cls_compute >= VOLTA_COMPUTE_A) ? kCbufSizeAlignMask : 0u;
-    for (uint32_t i = 0u; i < qmd_info->num_cbufs; ++i) {
-        const auto &cb = qmd_info->cbufs[i];
-        if (cb.size == 0u) {
+    const uint64_t cb_addr_align_mask = dev.cls_compute >= HOPPER_COMPUTE_A ? kCbufAddressAlignMask : 0ull;
+    for (uint32_t i = 0u; i < qmd_info.num_cbufs; ++i) {
+        const auto &cb = qmd_info.cbufs[i];
+        if (cb.size == 0u)
             continue;
-        }
         if (cb.index >= 8u ||
             cb.size > NV_HW_CBUF_MAX_BYTES ||
             cb.addr > limit - cb.size ||
             (cb.addr & cb_addr_align_mask) != 0ull ||
-            (cb.size & cb_size_align_mask) != 0u) {
-            out_err = "NAK QMD pre-flight: invalid constant buffer descriptor";
+            (cb.size & kCbufSizeAlignMask) != 0u)
             return NVAIR_ERR_UNSUPPORTED_IR;
-        }
     }
     return NVAIR_OK;
 }

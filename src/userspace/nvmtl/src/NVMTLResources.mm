@@ -7,6 +7,7 @@
 
 #import "nvmtl_internal.hpp"
 #import <objc/message.h>
+#import <os/log.h>
 
 #include "../../../NVGpuCapabilities.h"
 #include "cl9097.h"
@@ -761,20 +762,26 @@ static bool supportsLockedSurfaceAccess(IOSurfaceRef surface, NSUInteger plane, 
     if (plane != 0 ||
         IOSurfaceGetPlaneCount(surface) != 0 ||
         !IOSurfaceIsDisplayable ||
-        IOSurfaceIsDisplayable(surface) ||
         !IOSurfaceGetOffsetOfPlane ||
         IOSurfaceGetOffsetOfPlane(surface, plane) != 0) {
         return false;
     }
+    const OSType fourCC = IOSurfaceGetPixelFormat(surface);
+    const size_t width = IOSurfaceGetWidth(surface);
+    const size_t height = IOSurfaceGetHeight(surface);
+    if (IOSurfaceIsDisplayable(surface) &&
+        ((fourCC != 'BGRA' && fourCC != 'RGBA') || desc.width != width || desc.height != height)) {
+        return false;
+    }
     return desc.storageMode == MTLStorageModeManaged &&
            desc.textureType == MTLTextureType2D &&
-           matchesSurfaceFormat(IOSurfaceGetPixelFormat(surface), desc.pixelFormat) &&
+           matchesSurfaceFormat(fourCC, desc.pixelFormat) &&
            desc.mipmapLevelCount == 1 &&
            desc.arrayLength == 1 &&
            desc.sampleCount == 1 &&
            desc.depth == 1 &&
-           desc.width <= IOSurfaceGetWidth(surface) &&
-           desc.height <= IOSurfaceGetHeight(surface);
+           desc.width <= width &&
+           desc.height <= height;
 }
 
 static bool validLinearRegion(const NVMTLTextureLayout &layout,
@@ -1992,11 +1999,19 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
             return;
         }
         const bool needsStaging = !_usesLockedSurfaceAccess && _isVramBacked && _nvDevice;
+        const NSUInteger plane = [self iosurfacePlane];
         if (needsStaging && ![_nvDevice syncVramIOSurfaceTexture:self toSysmem:YES]) {
+            os_log_error(
+                OS_LOG_DEFAULT, "NVMTL: replaceRegion failed to read back IOSurface plane %lu from VRAM", plane);
             return;
         }
-        const NSUInteger plane = [self iosurfacePlane];
-        if (IOSurfaceLock(_surfaceRef, 0, nullptr) != kIOReturnSuccess) {
+        const auto lockStatus = IOSurfaceLock(_surfaceRef, 0, nullptr);
+        if (lockStatus != kIOReturnSuccess) {
+            if (needsStaging)
+                os_log_error(OS_LOG_DEFAULT,
+                             "NVMTL: replaceRegion failed to lock IOSurface plane %lu (0x%x)",
+                             plane,
+                             lockStatus);
             return;
         }
         void *base = IOSurfaceGetPlaneCount(_surfaceRef) ? IOSurfaceGetBaseAddressOfPlane(_surfaceRef, plane)
@@ -2029,9 +2044,20 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
                                          bytesPerRow,
                                          bytesPerImage);
             }
+        } else if (needsStaging) {
+            os_log_error(OS_LOG_DEFAULT, "NVMTL: replaceRegion missing base address for IOSurface plane %lu", plane);
         }
-        if (IOSurfaceUnlock(_surfaceRef, 0, nullptr) == kIOReturnSuccess && base && needsStaging) {
-            (void)[_nvDevice syncVramIOSurfaceTexture:self toSysmem:NO];
+        const auto unlockStatus = IOSurfaceUnlock(_surfaceRef, 0, nullptr);
+        if (unlockStatus != kIOReturnSuccess) {
+            if (needsStaging)
+                os_log_error(OS_LOG_DEFAULT,
+                             "NVMTL: replaceRegion failed to unlock IOSurface plane %lu (0x%x)",
+                             plane,
+                             unlockStatus);
+            return;
+        }
+        if (base && needsStaging && ![_nvDevice syncVramIOSurfaceTexture:self toSysmem:NO]) {
+            os_log_error(OS_LOG_DEFAULT, "NVMTL: replaceRegion failed to upload IOSurface plane %lu to VRAM", plane);
         }
         return;
     }

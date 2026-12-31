@@ -95,6 +95,8 @@ struct NVMTLChannelState {
 struct NVMTLSubmissionState {
     uint64_t sequence;
     bool usedGraphics;
+    bool graphicsOnly;
+    bool usesComputeScratch;
     bool updatesChannel;
     NVMTLChannelState graphics;
     NVMTLChannelState compute;
@@ -118,6 +120,17 @@ struct NVMTLPacketPrefix {
     NVMTLKernelCmdHeader header;
     uint32_t operand;
     uint32_t flags;
+};
+
+static constexpr size_t kInlineSubmitEntries = 4;
+
+template <typename T, size_t Capacity = kInlineSubmitEntries> struct NVMTLSubmitBuffer {
+    T local[Capacity] {};
+    std::vector<T> spill;
+
+    explicit NVMTLSubmitBuffer(size_t count) : spill(count > Capacity ? count : 0) {}
+
+    T *data() { return spill.empty() ? local : spill.data(); }
 };
 
 struct NVMTLPteRequirement {
@@ -147,7 +160,10 @@ struct NVMTLPendingPacket {
     bool selectsRenderTemplates;
 };
 
-static bool validatePendingPackets(const uint8_t *start, size_t bytes, const std::vector<NVMTLPendingPacket> &packets) {
+static bool validatePendingPackets(const uint8_t *start,
+                                   size_t bytes,
+                                   const std::vector<NVMTLPendingPacket> &packets,
+                                   size_t &prologueCount) {
     size_t end = 0;
     for (const auto &packet : packets) {
         if (packet.offset < end ||
@@ -166,6 +182,8 @@ static bool validatePendingPackets(const uint8_t *start, size_t bytes, const std
                 prefix.flags ||
                 packet.size != sizeof(prefix) + packet.operand * sizeof(NVMTLGpfifoWireEntry))
                 return false;
+            if (packet.prologue.valid)
+                ++prologueCount;
             for (size_t index = 0; index < packet.operand; ++index) {
                 NVMTLGpfifoWireEntry entry {};
                 memcpy(&entry, start + packet.offset + sizeof(prefix) + index * sizeof(entry), sizeof(entry));
@@ -228,6 +246,7 @@ static bool supportsRejectionCallbacks() {
     NVMTLSubmissionState _channelState;
     uint64_t _submissionSequence;
     uint64_t _invalidatedSequence;
+    NSUInteger _computeScratchInFlight;
     dispatch_queue_t _rejectionQueue;
     std::mutex _submitLock;
     std::mutex _queueLock;
@@ -409,15 +428,22 @@ static bool supportsRejectionCallbacks() {
     const bool needIcache = needInit || !state.shader.matches(devShaderGen);
     const bool needTic = needInit || !state.tic.matches(devTicGen);
     const bool needTsc = needInit || !state.tsc.matches(devTscGen);
+    const bool updatesChannel = needIcache || needTic || needTsc;
     if (needInit && ![_nvDevice emitChannelInit:&prologue computeOnly:isComputeOnly])
         return NO;
     // A fallback channel can switch queues between segments, invalidating queue-local scratch state.
     if (slm.buffer) {
-        const bool slmOk =
-            isComputeOnly
-                ? nvmtl_emit_slm_state_compute(_nvDevice.hwInfo, &prologue, slm.gpuVa, slm.sizeBytes, slm.bytesPerTpc)
-                : nvmtl_emit_slm_state(
-                      _nvDevice.hwInfo, &prologue, slm.gpuVa, slm.sizeBytes, slm.bytesPerTpc, slm.bytesPerWarp);
+        bool slmOk;
+        if (isComputeOnly) {
+            slmOk =
+                nvmtl_emit_slm_state_compute(_nvDevice.hwInfo, &prologue, slm.gpuVa, slm.sizeBytes, slm.bytesPerTpc);
+        } else if (candidate.graphicsOnly && state.submittedSequence && !updatesChannel && !_computeScratchInFlight) {
+            slmOk =
+                nvmtl_emit_slm_state_graphics(_nvDevice.hwInfo, &prologue, slm.gpuVa, slm.sizeBytes, slm.bytesPerWarp);
+        } else {
+            slmOk = nvmtl_emit_slm_state(
+                _nvDevice.hwInfo, &prologue, slm.gpuVa, slm.sizeBytes, slm.bytesPerTpc, slm.bytesPerWarp);
+        }
         if (!slmOk) {
             return NO;
         }
@@ -438,7 +464,7 @@ static bool supportsRejectionCallbacks() {
         return NO;
     }
 
-    candidate.updatesChannel |= needIcache || needTic || needTsc;
+    candidate.updatesChannel |= updatesChannel;
     if (needInit) {
         state.submittedSequence = 0;
         state.init = NVMTLChannelField {generation, candidate.sequence, true};
@@ -474,9 +500,21 @@ static bool supportsRejectionCallbacks() {
     _channelState.usedGraphics |= candidate.usedGraphics;
 }
 
-- (void)completeSubmission:(const NVMTLSubmissionState &)candidate success:(BOOL)success {
+- (void)acceptSubmissionLocked:(const NVMTLSubmissionState &)candidate deferPromotion:(bool)defer {
+    if (candidate.usesComputeScratch)
+        ++_computeScratchInFlight;
+    if (!defer)
+        [self promoteSubmissionLocked:candidate];
+}
+
+- (void)completeSubmission:(const NVMTLSubmissionState &)candidate success:(BOOL)success retired:(BOOL)retired {
     std::lock_guard<std::mutex> lock(_queueLock);
+    // Schedule errors invalidate the channel before the completion callback retires scratch.
+    if (retired && candidate.usesComputeScratch)
+        --_computeScratchInFlight;
     if (success) {
+        if (!candidate.updatesChannel)
+            return;
         [self promoteSubmissionLocked:candidate];
         auto &channel = candidate.usedGraphics ? _channelState.graphics : _channelState.compute;
         // Only the command that actually emitted a field can confirm it.
@@ -634,6 +672,19 @@ struct NVMTLZcullState {
     }
 };
 
+struct alignas(16) NVMTLComputeTemplateRange {
+    uint64_t base;
+    uint64_t bytes;
+};
+
+struct NVMTLComputeAdmission {
+    uint64_t ranges;
+    uint32_t count;
+    uint32_t strideMask;
+    uint64_t error;
+};
+static_assert(offsetof(NVMTLComputeAdmission, error) == sizeof(NVMTLComputeTemplateRange));
+
 struct NVMTLRecordedSegment {
     struct Resource {
         NVIOAccelResourceInfo info;
@@ -645,6 +696,7 @@ struct NVMTLRecordedSegment {
     };
     uint32_t slmBytesPerLane;
     uint32_t crsBytesPerWarp;
+    NVMTLGpuSlabAlloc computeAdmission;
     std::vector<NVMTLPteRequirement> pteRequirements;
     std::vector<NVAirIcbRenderPrepParams *> templateDemand;
     std::vector<Resource> resources;
@@ -666,6 +718,7 @@ struct NVMTLDeferredSegment {
 
 struct NVMTLSegmentState : NVMTLRecordedSegment {
     NVMTLSegmentProvider provider;
+    bool hasHeaderSelector;
     NVMTLZcullState zcull;
     void *resourceList;
     size_t firstPacket;
@@ -710,6 +763,10 @@ static bool readCursor(MTLIOAccelCommandBuffer *cb, NVMTLKernelCursor &cursor) {
            (!cursor.hasStart || (cursor.start && cursor.start <= cursor.current));
 }
 
+@interface NVMTLDevice (Retirement)
+- (void)recycleTransientSlabs:(NSArray<NVMTLBuffer *> *)slabs completingCommandBuffer:(BOOL)counted;
+@end
+
 struct NVMTLRetirement {
     uint64_t generation;
     NVMTLDevice *device;
@@ -728,15 +785,12 @@ struct NVMTLRetirement {
         packets.clear();
         fenceOps.clear();
         segments.clear();
-        if (slabs.count)
-            [device recycleTransientSlabs:slabs];
+        [device recycleTransientSlabs:slabs completingCommandBuffer:counted];
         [slabs removeAllObjects];
         for (uint32_t slot : tics)
             [device freeTicSlots:slot count:1];
         for (uint32_t slot : tscs)
             [device freeTscSlot:slot];
-        if (counted)
-            [device commandBufferDidComplete];
     }
 };
 
@@ -1069,7 +1123,7 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
 
 - (NVMTLPushBuf *)ensurePushSpaceDwords:(size_t)needDwords {
     // Any command after the pass header can introduce shader writes or explicit synchronization.
-    if (_generation->liveEncoder)
+    if (_generation->clearOnly && _generation->liveEncoder)
         _generation->clearOnly = false;
     auto &pb = _generation->pb;
     if (!hasPushSpace(&pb, needDwords)) {
@@ -1178,7 +1232,7 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
                 [self retireFenceSignals];
             }
         }
-        [_nvQueue completeSubmission:_generation->submission success:NO];
+        [_nvQueue completeSubmission:_generation->submission success:NO retired:NO];
     }
     [super didScheduleWithStartTime:startTime endTime:endTime error:error];
 }
@@ -1210,10 +1264,10 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
     if (!effError &&
         _generation->admissionError.valid &&
         *static_cast<const volatile uint32_t *>(_generation->admissionError.cpuPtr)) {
-        effError = [NSError
-            errorWithDomain:MTLCommandBufferErrorDomain
-                       code:MTLCommandBufferErrorInvalidResource
-                   userInfo:@{NSLocalizedDescriptionKey : @"Indirect render pipeline exceeds registered resources"}];
+        effError =
+            [NSError errorWithDomain:MTLCommandBufferErrorDomain
+                                code:MTLCommandBufferErrorInvalidResource
+                            userInfo:@{NSLocalizedDescriptionKey : @"Indirect pipeline exceeds registered resources"}];
     }
     if (effError) {
         for (NVMTLTexture *root : _generation->compressedTextures)
@@ -1222,8 +1276,9 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
     _generation->compressedTextures.clear();
     if (phase == NVMTLGenerationPhase::Submitted) {
         [self retireFenceSignals];
-        if (effError || _generation->submission.updatesChannel)
-            [_nvQueue completeSubmission:_generation->submission success:!effError];
+        const auto &submission = _generation->submission;
+        if (effError || submission.updatesChannel || submission.usesComputeScratch)
+            [_nvQueue completeSubmission:submission success:!effError retired:YES];
     }
     _generation->fences.clear();
     if (reset)
@@ -1346,8 +1401,14 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
     }
 }
 
+- (BOOL)ensureRecordingSegment {
+    // Begin proved selector availability. Storage and the native header can still change.
+    auto *storage = _generation->segment.active() ? [self commandBufferStorage] : resolveCmdBufStorage(self);
+    return [self ensureSegmentBegunWithStorage:storage];
+}
+
 - (void)recordRenderTemplateDemand:(NVAirIcbRenderPrepParams *)params {
-    if (!params || ![self ensureSegmentBegunWithStorage:resolveCmdBufStorage(self)]) {
+    if (!params || ![self ensureRecordingSegment]) {
         _generation->pbOverflowError = YES;
         return;
     }
@@ -1358,8 +1419,47 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
         _generation->pbOverflowError = YES;
 }
 
+- (uint64_t)recordComputeTemplateDemand {
+    if (![self ensureRecordingSegment])
+        return 0;
+    auto &admission = _generation->segment.computeAdmission;
+    if (!admission.valid)
+        admission = [self allocTransientBytes:sizeof(NVMTLComputeAdmission) align:alignof(NVMTLComputeTemplateRange)];
+    return admission.gpuVa;
+}
+
+- (void)admitComputeTemplateSlabs:(nullable NSArray<NVMTLBuffer *> *)templates lastBytes:(size_t)lastBytes {
+    static_assert(NV_ICB_TEMPLATE_SLAB_BYTES % kNVMTLComputeTemplateStride == 0);
+    static_assert((kNVMTLComputeTemplateStride & (kNVMTLComputeTemplateStride - 1)) == 0);
+    const auto count = templates.count;
+    if (count > UINT32_MAX) {
+        _generation->pbOverflowError = YES;
+        return;
+    }
+    NVMTLGpuSlabAlloc ranges {};
+    if (count) {
+        ranges = [self allocTransientBytes:count * sizeof(NVMTLComputeTemplateRange)
+                                     align:alignof(NVMTLComputeTemplateRange)];
+        if (!ranges.valid) {
+            _generation->pbOverflowError = YES;
+            return;
+        }
+        [self addResourceToActiveSegment:_generation->transientSlabs[_generation->curSlabIndex]
+                                  access:kNVMTLResAccessRead];
+        auto *dst = static_cast<NVMTLComputeTemplateRange *>(ranges.cpuPtr);
+        NVMTLBuffer *last = templates.lastObject;
+        for (NVMTLBuffer *slab in templates) {
+            [self trackResource:slab access:kNVMTLResAccessRead];
+            *dst++ = NVMTLComputeTemplateRange {slab.gpuAddress, slab == last ? lastBytes : NV_ICB_TEMPLATE_SLAB_BYTES};
+        }
+    }
+    auto *admission = static_cast<NVMTLComputeAdmission *>(_generation->segment.computeAdmission.cpuPtr);
+    *admission = NVMTLComputeAdmission {
+        ranges.gpuVa, static_cast<uint32_t>(count), kNVMTLComputeTemplateStride - 1, _generation->admissionError.gpuVa};
+}
+
 - (void)recordSlmForBytesPerLane:(uint32_t)slmBytesPerLane crsBytesPerWarp:(uint32_t)crsBytesPerWarp {
-    if (![self ensureSegmentBegunWithStorage:resolveCmdBufStorage(self)])
+    if (![self ensureRecordingSegment])
         return;
     if (slmBytesPerLane > _generation->segment.slmBytesPerLane) {
         _generation->segment.slmBytesPerLane = slmBytesPerLane;
@@ -1403,12 +1503,8 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
     if (_retainedRefs && _generation->retainedObjects) {
         [_generation->retainedObjects addObject:heap];
     }
-    MTLIOAccelCommandBufferStorage *storage = resolveCmdBufStorage(self);
-    if (!storage) {
-        _generation->pbOverflowError = YES;
+    if (![self ensureRecordingSegment])
         return;
-    }
-    [self ensureSegmentBegunWithStorage:storage];
     if ([heap isKindOfClass:[NVMTLHeap class]]) {
         NVMTLHeap *nvHeap = static_cast<NVMTLHeap *>(heap);
         if (nvHeap.backingResource) {
@@ -1471,14 +1567,15 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
     }
 }
 
-- (void)trackResource:(nullable id)resource access:(uint32_t)access {
+- (void)trackResource:(nullable __unsafe_unretained id)resource access:(uint32_t)access {
     if (!resource) {
         return;
     }
-    if (![self ensureSegmentBegunWithStorage:resolveCmdBufStorage(self)])
+    if (![self ensureRecordingSegment])
         return;
+    auto &segment = _generation->segment;
     const uint8_t reqAcc = static_cast<uint8_t>(access ? (access & kNVMTLResAccessReadWrite) : kNVMTLResAccessRead);
-    const auto &zcull = _generation->segment.zcull;
+    const auto &zcull = segment.zcull;
     if (zcull.root && [resource isKindOfClass:[NVMTLTexture class]]) {
         auto *texture = static_cast<NVMTLTexture *>(resource);
         const bool externalWrite = (reqAcc & kNVMTLResAccessWrite) && !(access & kNVMTLDepthAttachment);
@@ -1488,12 +1585,12 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
     const void *rawPtr = (__bridge const void *)resource;
     const uintptr_t bits = reinterpret_cast<uintptr_t>(rawPtr);
     const uint32_t slot = static_cast<uint32_t>(((bits >> 4) ^ (bits >> 11)) & (kNVMTLTrackedResCacheSize - 1u));
-    const bool sameSlotPtr = (_generation->segment.active() && _generation->segment.cache[slot].ptr == rawPtr);
-    if (sameSlotPtr && (_generation->segment.cache[slot].access & reqAcc) == reqAcc) {
+    auto &entry = segment.cache[slot];
+    const bool sameSlotPtr = segment.active() && entry.ptr == rawPtr;
+    if (sameSlotPtr && (entry.access & reqAcc) == reqAcc) {
         return;
     }
-    const uint8_t mergedAcc =
-        sameSlotPtr ? static_cast<uint8_t>(_generation->segment.cache[slot].access | reqAcc) : reqAcc;
+    const uint8_t mergedAcc = sameSlotPtr ? static_cast<uint8_t>(entry.access | reqAcc) : reqAcc;
 
     if (_retainedRefs && _generation->retainedObjects && !sameSlotPtr) {
         [_generation->retainedObjects addObject:resource];
@@ -1568,9 +1665,9 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
             _generation->needSysmemWrite = YES;
     }
 
-    if (_generation->segment.active() && !_generation->pbOverflowError) {
-        _generation->segment.cache[slot].ptr = rawPtr;
-        _generation->segment.cache[slot].access = mergedAcc;
+    if (segment.active() && !_generation->pbOverflowError) {
+        entry.ptr = rawPtr;
+        entry.access = mergedAcc;
     }
 }
 
@@ -1581,12 +1678,8 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
     if (_retainedRefs && _generation->retainedObjects) {
         [_generation->retainedObjects addObject:resource];
     }
-    MTLIOAccelCommandBufferStorage *storage = resolveCmdBufStorage(self);
-    if (!storage) {
-        _generation->pbOverflowError = YES;
+    if (![self ensureRecordingSegment])
         return;
-    }
-    [self ensureSegmentBegunWithStorage:storage];
     [self addResourceToActiveSegment:resource access:access];
 }
 
@@ -1595,11 +1688,12 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
 }
 
 - (BOOL)ownsOpenSegment:(MTLIOAccelCommandBufferStorage *)storage {
-    if (!_generation->segment.active() ||
+    const auto &segment = _generation->segment;
+    if (!segment.active() ||
         !storage ||
         storage != _generation->storage ||
-        !_generation->segment.resourceList ||
-        ([self respondsToSelector:@selector(getSegmentListHeader)] && ![self getSegmentListHeader])) {
+        !segment.resourceList ||
+        (segment.hasHeaderSelector && ![self getSegmentListHeader])) {
         _generation->pbOverflowError = YES;
         return NO;
     }
@@ -1634,8 +1728,9 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
         [self beginSegment:current];
     else
         abi.beginSegment(storage, current);
+    _generation->segment.hasHeaderSelector = [self respondsToSelector:@selector(getSegmentListHeader)];
     if (resolveCmdBufStorage(self) != storage ||
-        ([self respondsToSelector:@selector(getSegmentListHeader)] && ![self getSegmentListHeader])) {
+        (_generation->segment.hasHeaderSelector && ![self getSegmentListHeader])) {
         _generation->pbOverflowError = YES;
         return NO;
     }
@@ -1685,15 +1780,32 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
     }
     record.firstPacket = _generation->segment.firstPacket;
     record.endPacket = _generation->packets.size();
-    auto slmBytesPerLane = _generation->segment.slmBytesPerLane;
-    auto crsBytesPerWarp = _generation->segment.crsBytesPerWarp;
     record.templateDemand.swap(_generation->segment.templateDemand);
     bool needsPrologue = false;
     for (size_t i = record.firstPacket; i < record.endPacket; ++i)
         needsPrologue |= _generation->packets[i].prologue.valid;
     if (!needsPrologue)
-        return record.templateDemand.empty();
+        return record.templateDemand.empty() && !_generation->segment.computeAdmission.valid;
 
+    if (!record.templateDemand.empty() || _generation->segment.computeAdmission.valid) {
+        auto &error = _generation->admissionError;
+        if (!error.valid) {
+            error = [self allocTransientBytes:sizeof(uint32_t) align:alignof(uint32_t)];
+            if (!error.valid)
+                return NO;
+            *static_cast<uint32_t *>(error.cpuPtr) = 0;
+            _generation->admissionSlab = _generation->curSlabIndex;
+        }
+        NVMTLBuffer *status = _generation->transientSlabs[_generation->admissionSlab];
+        [self addResourceToActiveSegment:status access:kNVMTLResAccessReadWrite];
+        if (!status.isBar1Vram)
+            _generation->needSysmemWrite = YES;
+    }
+    // A GPU-selected compute pipeline may have been published after its ICB was encoded.
+    if (_generation->segment.computeAdmission.valid)
+        [_nvDevice trackComputeTemplates:self];
+    auto slmBytesPerLane = _generation->segment.slmBytesPerLane;
+    auto crsBytesPerWarp = _generation->segment.crsBytesPerWarp;
     NVMTLBuffer *descriptors = _nvDevice.descriptorBuffer;
     if (!descriptors)
         return NO;
@@ -1718,18 +1830,6 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
                                       access:kNVMTLResAccessRead];
         }
         record.admitted = table;
-        auto &error = _generation->admissionError;
-        if (!error.valid) {
-            error = [self allocTransientBytes:sizeof(uint32_t) align:alignof(uint32_t)];
-            if (!error.valid)
-                return NO;
-            *static_cast<uint32_t *>(error.cpuPtr) = 0;
-            _generation->admissionSlab = _generation->curSlabIndex;
-        }
-        NVMTLBuffer *status = _generation->transientSlabs[_generation->admissionSlab];
-        [self addResourceToActiveSegment:status access:kNVMTLResAccessReadWrite];
-        if (!status.isBar1Vram)
-            _generation->needSysmemWrite = YES;
         for (NVMTLBuffer *buffer in record.frontier.templates)
             [self trackResource:buffer access:kNVMTLResAccessRead];
         for (NVMTLBuffer *buffer in record.frontier.shaders)
@@ -2050,24 +2150,24 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
         }
     }
     try {
-        const bool reservePrologueSlot = prologue.valid;
-        std::vector<NVMTLGpfifoWireEntry> batch;
-        batch.reserve(_generation->pendingGpfifo.size() + (reservePrologueSlot ? 1u : 0u));
-        if (reservePrologueSlot) {
-            NVMTLGpfifoWireEntry placeholder {};
-            batch.push_back(placeholder);
-        }
-        batch.insert(batch.end(), _generation->pendingGpfifo.begin(), _generation->pendingGpfifo.end());
-        _generation->pendingGpfifo.clear();
-
-        if (batch.size() > (UINT32_MAX - sizeof(NVMTLPacketPrefix)) / sizeof(NVMTLGpfifoWireEntry)) {
+        auto &pending = _generation->pendingGpfifo;
+        const size_t count = pending.size() + (prologue.valid ? 1u : 0u);
+        if (count > (UINT32_MAX - sizeof(NVMTLPacketPrefix)) / sizeof(NVMTLGpfifoWireEntry)) {
             _generation->pbOverflowError = YES;
             return;
         }
-        const size_t pktCap = sizeof(NVMTLPacketPrefix) + batch.size() * sizeof(NVMTLGpfifoWireEntry);
-        std::vector<uint8_t> packet(pktCap);
-        const size_t pktSize = nvmtl_encode_gpfifo_kernel_cmd(
-            packet.data(), packet.size(), batch.data(), static_cast<uint32_t>(batch.size()));
+        NVMTLSubmitBuffer<NVMTLGpfifoWireEntry> batch(prologue.valid ? count : 0u);
+        const auto *entries = pending.data();
+        if (prologue.valid) {
+            std::copy(pending.begin(), pending.end(), batch.data() + 1);
+            entries = batch.data();
+        }
+        constexpr size_t inlineBytes = sizeof(NVMTLPacketPrefix) + kInlineSubmitEntries * sizeof(NVMTLGpfifoWireEntry);
+        const size_t pktCap = sizeof(NVMTLPacketPrefix) + count * sizeof(NVMTLGpfifoWireEntry);
+        NVMTLSubmitBuffer<uint8_t, inlineBytes> packet(pktCap);
+        const size_t pktSize =
+            nvmtl_encode_gpfifo_kernel_cmd(packet.data(), pktCap, entries, static_cast<uint32_t>(count));
+        pending.clear();
         [self stagePacket:packet.data() size:pktSize storage:storage prologue:prologue];
     } catch (const std::bad_alloc &) {
         _generation->pbOverflowError = YES;
@@ -2097,9 +2197,8 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
         return NO;
     }
     // A failed PTE prepass can discard initialization or new cache invalidations before the doorbell.
-    _generation->requiresPteAdmission &= _generation->submission.updatesChannel;
-    if (!_generation->requiresPteAdmission)
-        [queue promoteSubmissionLocked:_generation->submission];
+    _generation->requiresPteAdmission &= prepared.updatesChannel;
+    [queue acceptSubmissionLocked:prepared deferPromotion:_generation->requiresPteAdmission];
     return YES;
 }
 
@@ -2140,9 +2239,10 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
             return NO;
         uintptr_t base = cursor.hasStart ? cursor.start : _generation->packetBase;
         uint8_t *start = reinterpret_cast<uint8_t *>(base);
+        size_t prologueCount = 0;
         if (!base ||
             cursor.current <= base ||
-            !validatePendingPackets(start, cursor.current - base, _generation->packets))
+            !validatePendingPackets(start, cursor.current - base, _generation->packets, prologueCount))
             return NO;
         struct PreparedEntry {
             uint8_t *destination;
@@ -2152,7 +2252,9 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
         const uint64_t generation = _nvDevice.channelInitGeneration;
         if (generation & 1U)
             return NO;
-        std::vector<PreparedEntry> entries;
+        candidate.graphicsOnly = _generation->usedGraphicsEngine && !_generation->usedComputeEngine;
+        NVMTLSubmitBuffer<PreparedEntry> entries(prologueCount);
+        auto *next = entries.data();
         for (const auto &packet : _generation->packets) {
             if (packet.type == NVMTL_KERNEL_CMD_REQUIRE_PTE_KINDS)
                 _generation->requiresPteAdmission = true;
@@ -2173,8 +2275,9 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
                                           outEntry:&entry]) {
                 return NO;
             }
+            candidate.usesComputeScratch |= _generation->usedComputeEngine && packet.slm.buffer;
             _generation->submission = candidate;
-            entries.push_back({firstEntry, entry});
+            *next++ = PreparedEntry {firstEntry, entry};
         }
 
         uint32_t submitFlags = NVMTL_SUBMIT_FLAG_EXPLICIT_COH;
@@ -2202,7 +2305,7 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
         } else if (_generation->usedNonCopyEngine() || inlineSmallBlit) {
             if (!candidate.usedGraphics)
                 submitFlags |= NVMTL_SUBMIT_FLAG_COMPUTE_ONLY;
-            else if (!inlineSmallBlit && _generation->usedGraphicsEngine && !_generation->usedComputeEngine)
+            else if (candidate.graphicsOnly)
                 submitFlags |= NVMTL_SUBMIT_FLAG_NO_COMPUTE;
             submitFlags |= inlineSmallBlit || channel.submittedSequence ? NVMTL_SUBMIT_FLAG_REUSE_CHANNEL
                                                                         : NVMTL_SUBMIT_FLAG_INIT_CHANNEL;
@@ -2221,8 +2324,8 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
         __builtin_ia32_sfence();
         std::atomic_thread_fence(std::memory_order_release);
 
-        for (const auto &entry : entries)
-            memcpy(entry.destination, &entry.value, sizeof(entry.value));
+        for (auto *entry = entries.data(); entry != next; ++entry)
+            memcpy(entry->destination, &entry->value, sizeof(entry->value));
         publishPackets(start, _generation->packets, submitFlags);
         return YES;
     } catch (const std::bad_alloc &) {
@@ -2607,6 +2710,7 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
     if (!_generation->segment.active() &&
         record.resources.empty() &&
         record.packets.empty() &&
+        !record.computeAdmission.valid &&
         record.templateDemand.empty() &&
         record.pteRequirements.empty())
         return;
@@ -2652,7 +2756,7 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
     auto &segment = _generation->segment;
     auto &pending = _generation->deferredSegments;
     // Metal attaches the queue's current residency sets at command-buffer commit.
-    bool defer = !segment.templateDemand.empty() || !pending.empty();
+    bool defer = segment.computeAdmission.valid || !segment.templateDemand.empty() || !pending.empty();
     if (@available(macOS 15.0, *))
         defer |= segment.active();
     if (defer) {

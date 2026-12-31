@@ -71,6 +71,11 @@ bool AirToNirConverter::lower_integer_call(const AirInst &inst, const std::strin
             auto *word = nir_ishl_imm(&b, byte, bits - CHAR_BIT - i);
             result = result ? nir_ior(&b, result, word) : word;
         }
+    } else if (extract && bits == 32) {
+        // Mesa adds offset and width as signed ints during constant folding.
+        auto *offset = nir_umin_imm(&b, y, bits);
+        auto *width = nir_umin(&b, z, nir_isub_imm(&b, bits, offset));
+        result = sign ? nir_ibitfield_extract(&b, x, offset, width) : nir_ubitfield_extract(&b, x, offset, width);
     } else if (extract || insert) {
         auto *offset = args[values], *width = args[values + 1];
         auto *shift = nir_isub(&b, nir_imm_int(&b, bits), width);

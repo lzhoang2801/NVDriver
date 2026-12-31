@@ -114,32 +114,24 @@ NVAirStatus nvair_compile_builtin_shader(NVAirCompiler *compiler,
     nir_builder b = nir_builder_init_simple_shader(stage, nak_nir_options(compiler->nak), "%s", name);
     nir_shader *nir = b.shader;
 
-    auto ldc_root = [&](unsigned comps, unsigned bits, uint32_t off) -> nir_def * {
+    auto ldc_root = [&](unsigned comps, unsigned bits, uint32_t off, unsigned index = NV_ROOT_CBUF_INDEX) {
         _nir_ldc_nv_indices idx {};
-        idx.access = static_cast<gl_access_qualifier>(ACCESS_CAN_REORDER);
+        idx.access = ACCESS_CAN_REORDER;
         idx.align_mul = 16;
         idx.align_offset = off & 15u;
-        return _nir_build_ldc_nv(&b, comps, bits, nir_imm_int(&b, NV_ROOT_CBUF_INDEX), nir_imm_int(&b, off), idx);
+        return _nir_build_ldc_nv(&b, comps, bits, nir_imm_int(&b, index), nir_imm_int(&b, off), idx);
     };
 
     auto store_glob = [&](nir_def *val, nir_def *addr, uint32_t align) {
-        nir_intrinsic_instr *st = nir_intrinsic_instr_create(nir, nir_intrinsic_store_global);
-        st->src[0] = nir_src_for_ssa(val);
-        st->src[1] = nir_src_for_ssa(addr);
-        st->num_components = val->num_components;
-        nir_intrinsic_set_write_mask(st, (1u << val->num_components) - 1u);
-        nir_intrinsic_set_align(st, align, 0);
-        nir_builder_instr_insert(&b, &st->instr);
+        _nir_store_global_indices idx {};
+        idx.align_mul = align;
+        _nir_build_store_global(&b, val, addr, idx);
     };
 
-    auto load_glob = [&](unsigned comps, unsigned bits, nir_def *addr, uint32_t align) -> nir_def * {
-        nir_intrinsic_instr *ld = nir_intrinsic_instr_create(nir, nir_intrinsic_load_global);
-        ld->src[0] = nir_src_for_ssa(addr);
-        ld->num_components = comps;
-        nir_intrinsic_set_align(ld, align, 0);
-        nir_def_init(&ld->instr, &ld->def, comps, bits);
-        nir_builder_instr_insert(&b, &ld->instr);
-        return &ld->def;
+    auto load_glob = [&](unsigned comps, unsigned bits, nir_def *addr, uint32_t align) {
+        _nir_load_global_indices idx {};
+        idx.align_mul = align;
+        return _nir_build_load_global(&b, comps, bits, addr, idx);
     };
 
     // A blit transfers only the slot. Recheck its command and every bound index against the destination header.
@@ -390,17 +382,22 @@ NVAirStatus nvair_compile_builtin_shader(NVAirCompiler *compiler,
         nir->info.workgroup_size[1] = 1;
         nir->info.workgroup_size[2] = 1;
 
-        nir_def *ind_va = ldc_root(1, 64, NV_ROOT_CBUF_BUFFERS_OFFSET + 0u * 8u);
-        nir_def *qx_va = ldc_root(1, 64, NV_ROOT_CBUF_BUFFERS_OFFSET + 1u * 8u);
-        nir_def *qy_va = ldc_root(1, 64, NV_ROOT_CBUF_BUFFERS_OFFSET + 2u * 8u);
-        nir_def *qz_va = ldc_root(1, 64, NV_ROOT_CBUF_BUFFERS_OFFSET + 3u * 8u);
-        nir_def *cb_va = ldc_root(1, 64, NV_ROOT_CBUF_BUFFERS_OFFSET + 4u * 8u);
-        nir_def *out_push_va = ldc_root(1, 64, NV_ROOT_CBUF_BUFFERS_OFFSET + 5u * 8u);
-        nir_def *tg = ldc_root(3, 32, NV_ROOT_CBUF_TG_THREADS_OFFSET);
-        nir_def *qmd_shr8 = ldc_root(1, 32, NV_ROOT_CBUF_TG_THREADS_OFFSET + 12u);
-        nir_def *hw_nop = ldc_root(1, 32, NV_ROOT_CBUF_BASE_DRAW_OFFSET + 4u);
-        nir_def *hw_pcas_a = ldc_root(1, 32, NV_ROOT_CBUF_BASE_DRAW_OFFSET + 8u);
-        nir_def *hw_pcas_b = ldc_root(1, 32, NV_ROOT_CBUF_BASE_DRAW_OFFSET + 12u);
+        uint32_t offsets[3] {}, widths[3] {};
+        if (!nvair_qmd_dispatch_size_layout(compiler, offsets, widths) ||
+            widths[0] != sizeof(uint32_t) ||
+            widths[1] != widths[2] ||
+            (widths[1] != sizeof(uint16_t) && widths[1] != sizeof(uint32_t))) {
+            ralloc_free(nir);
+            return NVAIR_ERR_UNSUPPORTED_SM;
+        }
+        using Params = NVAirIndirectDispatchParams;
+        nir_def *ind_va = ldc_root(1, 64, offsetof(Params, indirect_va));
+        nir_def *qmd_va = ldc_root(1, 64, offsetof(Params, qmd_va));
+        nir_def *cb_va = ldc_root(1, 64, offsetof(Params, cbuf_va));
+        nir_def *out_push_va = ldc_root(1, 64, offsetof(Params, out_push_va));
+        nir_def *tg = ldc_root(3, 32, offsetof(Params, tg_threads));
+        nir_def *push = ldc_root(4, 32, offsetof(Params, push));
+        nir_def *hw_nop = nir_channel(&b, push, 3);
 
         nir_def *g = load_glob(3, 32, ind_va, 4);
         nir_def *gx = nir_channel(&b, g, 0);
@@ -413,28 +410,65 @@ NVAirStatus nvair_compile_builtin_shader(NVAirCompiler *compiler,
         nir_push_if(&b, valid);
         store_glob(g, nir_iadd_imm(&b, cb_va, NV_ROOT_CBUF_GRID_GROUPS_OFFSET), 4);
         store_glob(nir_imul(&b, g, tg), nir_iadd_imm(&b, cb_va, NV_ROOT_CBUF_GRID_THREADS_OFFSET), 4);
-        store_glob(gx, qx_va, 4);
-        const auto layout = nak_get_qmd_dispatch_size_layout(&compiler->dev);
-        if (layout.y_end - layout.y_start == 16) {
-            store_glob(nir_u2u16(&b, gy), qy_va, 2);
-            store_glob(nir_u2u16(&b, gz), qz_va, 2);
-        } else {
-            store_glob(gy, qy_va, 4);
-            store_glob(gz, qz_va, 4);
+        for (unsigned i = 0; i < 3; ++i) {
+            nir_def *value = nir_u2uN(&b, nir_channel(&b, g, i), widths[i] * 8u);
+            store_glob(value, nir_iadd_imm(&b, qmd_va, offsets[i]), widths[i]);
         }
         nir_pop_if(&b, nullptr);
-        store_glob(nir_bcsel(&b, valid, hw_pcas_a, hw_nop), out_push_va, 4);
-        store_glob(nir_bcsel(&b, valid, qmd_shr8, hw_nop), nir_iadd_imm(&b, out_push_va, 4), 4);
-        store_glob(nir_bcsel(&b, valid, hw_pcas_b, hw_nop), nir_iadd_imm(&b, out_push_va, 8), 4);
-        store_glob(hw_nop, nir_iadd_imm(&b, out_push_va, 12), 4);
+        store_glob(nir_bcsel(&b, valid, push, nir_replicate(&b, hw_nop, 4)), out_push_va, 16);
     } else if (kind == NVAIR_BUILTIN_ICB_COMPUTE_PREP_CS) {
         nir->info.workgroup_size[0] = NVAIR_WARP_SIZE;
         nir->info.workgroup_size[1] = 1;
         nir->info.workgroup_size[2] = 1;
 
-        nir_def *p_va = ldc_root(1, 64, NV_ROOT_CBUF_BUFFERS_OFFSET);
-        auto p64 = [&](size_t off) { return load_glob(1, 64, nir_iadd_imm(&b, p_va, off), 8); };
-        auto p32 = [&](size_t off) { return load_glob(1, 32, nir_iadd_imm(&b, p_va, off), 4); };
+        constexpr uint32_t vecBytes = 4 * sizeof(uint32_t);
+        static_assert(NV_ROOT_CBUF_TOTAL_SIZE % vecBytes == 0);
+        static_assert(NV_ROOT_CBUF_MAX_INLINE_SAMPLERS % 4 == 0);
+        static_assert(NV_ICB_COMPUTE_PUSH_DWORDS % 4 == 0);
+        const uint32_t qmdBytes = nvair_qmd_size(compiler);
+        constexpr uint32_t batchBytes = 4 * vecBytes;
+        if (qmdBytes % batchBytes || qmdBytes > sizeof(NVAirIcbComputeTemplate::qmd)) {
+            ralloc_free(nir);
+            return NVAIR_ERR_UNSUPPORTED_SM;
+        }
+
+        auto p64 = [&](uint32_t off) { return ldc_root(1, 64, off); };
+        auto p32 = [&](uint32_t off) { return ldc_root(1, 32, off); };
+
+        auto admitComputeTemplate = [&](nir_def *candidate, nir_def *inherit) {
+            auto *selected = nir_local_variable_create(b.impl, glsl_uint64_t_type(), "compute_template");
+            nir_store_var(&b, selected, nir_bcsel(&b, inherit, candidate, nir_imm_int64(&b, 0)), 1);
+            nir_push_if(&b, nir_iand(&b, nir_inot(&b, inherit), nir_ine_imm(&b, candidate, 0)));
+            // The aligned CB0 tail points to {ranges, count, stride mask, error VA} fixed at native seal.
+            auto *admission = p64(sizeof(NVAirIcbComputePrepParams));
+            auto *header = load_glob(4, 32, admission, vecBytes);
+            auto *ranges = nir_pack_64_2x32(&b, nir_channels(&b, header, 0x3));
+            auto *mask = nir_channel(&b, header, 3);
+            auto *remaining = nir_local_variable_create(b.impl, glsl_uint_type(), "remaining_slabs");
+            nir_store_var(&b, remaining, nir_channel(&b, header, 2), 1);
+            nir_push_loop(&b);
+            auto *count = nir_load_var(&b, remaining);
+            nir_push_if(&b, nir_ieq_imm(&b, count, 0));
+            auto *error = load_glob(1, 64, nir_iadd_imm(&b, admission, vecBytes), alignof(uint64_t));
+            nir_global_atomic(&b, 32, error, nir_imm_int(&b, 1), ACCESS_COHERENT, nir_atomic_op_ior);
+            nir_jump(&b, nir_jump_break);
+            nir_pop_if(&b, nullptr);
+            auto *index = nir_iadd_imm(&b, count, -1);
+            auto *offset = nir_imul_imm(&b, nir_u2u64(&b, index), vecBytes);
+            auto *range = load_glob(4, 32, nir_iadd(&b, ranges, offset), vecBytes);
+            auto *base = nir_pack_64_2x32(&b, nir_channels(&b, range, 0x3));
+            auto *bytes = nir_pack_64_2x32(&b, nir_channels(&b, range, 0xc));
+            auto *delta = nir_isub(&b, candidate, base);
+            auto *aligned = nir_ieq_imm(&b, nir_iand(&b, nir_u2u32(&b, delta), mask), 0);
+            nir_push_if(&b, nir_iand(&b, aligned, nir_ult(&b, delta, bytes)));
+            nir_store_var(&b, selected, candidate, 1);
+            nir_jump(&b, nir_jump_break);
+            nir_pop_if(&b, nullptr);
+            nir_store_var(&b, remaining, index, 1);
+            nir_pop_loop(&b, nullptr);
+            nir_pop_if(&b, nullptr);
+            return nir_load_var(&b, selected);
+        };
 
         nir_def *tid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
         nir_def *max_range = p32(offsetof(NVAirIcbComputePrepParams, max_range));
@@ -447,7 +481,6 @@ NVAirStatus nvair_compile_builtin_shader(NVAirCompiler *compiler,
             nir_def *icb_va = p64(offsetof(NVAirIcbComputePrepParams, icb_va));
             nir_def *ind_range_va = p64(offsetof(NVAirIcbComputePrepParams, indirect_range_va));
             nir_def *def_qmd_va = p64(offsetof(NVAirIcbComputePrepParams, default_qmd_va));
-            nir_def *def_cbuf_va = p64(offsetof(NVAirIcbComputePrepParams, default_cbuf_va));
             nir_def *out_push_va = p64(offsetof(NVAirIcbComputePrepParams, out_push_va));
             nir_def *out_qmd_pool = p64(offsetof(NVAirIcbComputePrepParams, out_qmd_pool_va));
             nir_def *out_cbuf_pool = p64(offsetof(NVAirIcbComputePrepParams, out_cbuf_pool_va));
@@ -472,9 +505,9 @@ NVAirStatus nvair_compile_builtin_shader(NVAirCompiler *compiler,
 
             nir_def *push_slot_va =
                 nir_iadd(&b, out_push_va, nir_imul_imm(&b, nir_u2u64(&b, tid), NV_ICB_COMPUTE_PUSH_DWORDS * 4u));
-            for (uint32_t d = 0; d < NV_ICB_COMPUTE_PUSH_DWORDS; ++d) {
-                store_glob(hw_nop, nir_iadd_imm(&b, push_slot_va, d * 4u), 4);
-            }
+            nir_def *nops = nir_replicate(&b, hw_nop, 4);
+            for (uint32_t d = 0; d < NV_ICB_COMPUTE_PUSH_DWORDS; d += 4)
+                store_glob(nops, nir_iadd_imm(&b, push_slot_va, d * sizeof(uint32_t)), vecBytes);
 
             nir_def *loc = nir_load_var(&b, loc_v);
             nir_def *len = nir_load_var(&b, len_v);
@@ -488,7 +521,9 @@ NVAirStatus nvair_compile_builtin_shader(NVAirCompiler *compiler,
                     &b,
                     icb_va,
                     nir_iadd_imm(&b, nir_ishl_imm(&b, nir_u2u64(&b, cmd_idx), NV_ICB_SLOT_SHIFT), NV_ICB_HEADER_BYTES));
-                auto *cmd_type = icb_field(slot_va, NV_ICB_OFF_CMD_TYPE);
+                static_assert(NV_ICB_OFF_CMD_TYPE == 0 && NV_ICB_OFF_FLAGS == 4 && NV_ICB_OFF_PIPELINE_ID == 8);
+                auto *header = load_glob(4, 32, slot_va, vecBytes);
+                auto *cmd_type = nir_channel(&b, header, 0);
                 auto *types = icb_field(icb_va, offsetof(NVAirIcbHeader, command_types));
                 auto *is_groups =
                     icb_command(types, cmd_type, NV_ICB_CMD_DISPATCH_GROUPS, NV_ICB_ALLOW_DISPATCH_GROUPS);
@@ -500,24 +535,34 @@ NVAirStatus nvair_compile_builtin_shader(NVAirCompiler *compiler,
                     &b,
                     nir_iand(&b, allowed, icb_bindings(icb_va, bmask, offsetof(NVAirIcbHeader, max_kernel_bindings))));
                 {
-                    nir_def *sflags = load_glob(1, 32, nir_iadd_imm(&b, slot_va, NV_ICB_OFF_FLAGS), 4);
-                    nir_def *pipe_id = load_glob(1, 64, nir_iadd_imm(&b, slot_va, NV_ICB_OFF_PIPELINE_ID), 8);
+                    auto *sflags = nir_channel(&b, header, 1);
+                    auto *pipe_id = nir_pack_64_2x32(&b, nir_channels(&b, header, 0xc));
                     nir_def *inherit_pipe =
                         nir_ine_imm(&b, nir_iand_imm(&b, pflags, NV_ICB_COMPUTE_INHERIT_PIPELINE), 0);
                     nir_def *has_pipe = nir_iand(&b,
                                                  nir_ine_imm(&b, nir_iand_imm(&b, sflags, NV_ICB_FLAG_HAS_PIPELINE), 0),
                                                  nir_ine_imm(&b, pipe_id, 0));
-                    nir_def *src_qmd_va = icb_pipeline(&b, inherit_pipe, has_pipe, pipe_id, def_qmd_va);
-                    nir_push_if(&b, nir_ine_imm(&b, src_qmd_va, 0));
-                    auto field = [&](size_t offset) {
-                        return load_glob(1, 32, nir_iadd_imm(&b, src_qmd_va, offset), 4);
+                    auto *candidate = icb_pipeline(&b, inherit_pipe, has_pipe, pipe_id, def_qmd_va);
+                    auto *src_qmd_va = admitComputeTemplate(candidate, inherit_pipe);
+                    nir_def *aligned = nir_ieq_imm(&b, nir_iand_imm(&b, src_qmd_va, vecBytes - 1u), 0);
+                    nir_push_if(&b, nir_iand(&b, nir_ine_imm(&b, src_qmd_va, 0), aligned));
+                    // Published compute templates are immutable. Slot and range loads remain ordered.
+                    auto load_template = [&](unsigned n, unsigned bits, size_t off) {
+                        _nir_load_global_indices idx {};
+                        idx.align_mul = vecBytes;
+                        idx.align_offset = off % vecBytes;
+                        idx.access = ACCESS_CAN_REORDER;
+                        return _nir_build_load_global(&b, n, bits, nir_iadd_imm(&b, src_qmd_va, off), idx);
                     };
+                    auto field = [&](size_t offset) { return load_template(1, 32, offset); };
                     nir_def *tg[3], *grid[3], *logical[3], *groups[3], *local[3], *origin[3];
                     auto *bound = icb_field(slot_va, NV_ICB_OFF_TG_MEM_MASK);
                     auto *required_tg = field(offsetof(NVAirIcbComputeTemplate, tg_mask));
                     static_assert(NV_ROOT_CBUF_MAX_TG_BUFFERS == NV_ROOT_CBUF_MAX_BUFFERS);
                     auto *valid = icb_bindings(icb_va, bound, offsetof(NVAirIcbHeader, max_tg_bindings));
                     valid = nir_iand(&b, valid, nir_ieq(&b, nir_iand(&b, bound, required_tg), required_tg));
+                    auto *requires_full =
+                        nir_ine_imm(&b, field(offsetof(NVAirIcbComputeTemplate, requires_full_groups)), 0);
                     // One bit per axis picks the short group. A short-only axis stays in box zero.
                     for (unsigned i = 0; i < 3; ++i) {
                         nir_def *n = load_glob(1, 32, nir_iadd_imm(&b, slot_va, NV_ICB_OFF_P0 + i * 4), 4);
@@ -545,11 +590,9 @@ NVAirStatus nvair_compile_builtin_shader(NVAirCompiler *compiler,
                                                      nir_iadd_imm(&b, tg[i], -1),
                                                      i == 2 ? NVAIR_MAX_WORKGROUP_DEPTH : NVAIR_MAX_WORKGROUP_THREADS));
                         nir_def *required = field(offsetof(NVAirIcbComputeTemplate, fixed_size) + 4 * i);
-                        valid = nir_iand(&b,
-                                         valid,
-                                         nir_ior(&b,
-                                                 nir_ieq_imm(&b, required, 0),
-                                                 nir_iand(&b, nir_ieq(&b, required, tg[i]), nir_inot(&b, partial))));
+                        valid = nir_iand(
+                            &b, valid, nir_ior(&b, nir_ieq_imm(&b, required, 0), nir_ieq(&b, required, tg[i])));
+                        valid = nir_iand(&b, valid, nir_inot(&b, nir_iand(&b, requires_full, partial)));
                         if (i)
                             valid = nir_iand(&b, valid, nir_ult_imm(&b, full, UINT16_MAX + 1u));
                         else
@@ -566,26 +609,15 @@ NVAirStatus nvair_compile_builtin_shader(NVAirCompiler *compiler,
                         nir_def *dst_qmd_va =
                             nir_iadd(&b, out_qmd_pool, nir_imul(&b, nir_u2u64(&b, tid), nir_u2u64(&b, qmd_stride)));
 
-                        // Copy inherited root cbuf, clearing buffer slots when inheritBuffers is false.
-                        nir_def *inherit_bufs =
-                            nir_ine_imm(&b, nir_iand_imm(&b, pflags, NV_ICB_COMPUTE_INHERIT_BUFFERS), 0);
-                        nir_variable *ci = nir_local_variable_create(b.impl, glsl_uint_type(), "ci");
-                        nir_store_var(&b, ci, nir_imm_int(&b, 0), 1);
-                        nir_push_loop(&b);
-                        {
-                            nir_def *i = nir_load_var(&b, ci);
-                            nir_push_if(&b, nir_uge_imm(&b, i, NV_ROOT_CBUF_TOTAL_SIZE / 4u));
-                            nir_jump(&b, nir_jump_break);
-                            nir_pop_if(&b, nullptr);
-                            nir_def *boff = nir_ishl_imm(&b, nir_u2u64(&b, i), 2);
-                            nir_def *dw = load_glob(1, 32, nir_iadd(&b, def_cbuf_va, boff), 4);
-                            nir_def *is_buf_region = is_buffer_word(i);
-                            dw = nir_bcsel(
-                                &b, nir_iand(&b, nir_inot(&b, inherit_bufs), is_buf_region), nir_imm_int(&b, 0), dw);
-                            store_glob(dw, nir_iadd(&b, dst_cbuf_va, boff), 4);
-                            nir_store_var(&b, ci, nir_iadd_imm(&b, i, 1), 1);
+                        for (uint32_t off = 0; off < NV_ROOT_CBUF_TOTAL_SIZE; off += vecBytes) {
+                            // Dispatch dimensions and inline samplers are replaced in full below.
+                            if ((off >= NV_ROOT_CBUF_GRID_THREADS_OFFSET && off <= NV_ROOT_CBUF_DISPATCH_TG_OFFSET) ||
+                                (off >= NV_ROOT_CBUF_INLINE_SAMPLERS_OFFSET &&
+                                 off < NV_ROOT_CBUF_INLINE_SAMPLERS_OFFSET + NV_ROOT_CBUF_MAX_INLINE_SAMPLERS * 4u))
+                                continue;
+                            nir_def *data = ldc_root(4, 32, off, NV_ICB_COMPUTE_DEFAULT_CBUF_INDEX);
+                            store_glob(data, nir_iadd_imm(&b, dst_cbuf_va, off), vecBytes);
                         }
-                        nir_pop_loop(&b, nullptr);
 
                         nir_push_if(&b, nir_ine_imm(&b, nir_iand_imm(&b, sflags, NV_ICB_FLAG_HAS_STAGE_IN), 0));
                         {
@@ -603,39 +635,32 @@ NVAirStatus nvair_compile_builtin_shader(NVAirCompiler *compiler,
                         }
                         nir_pop_if(&b, nullptr);
 
+                        nir_def *inherit_bufs =
+                            nir_ine_imm(&b, nir_iand_imm(&b, pflags, NV_ICB_COMPUTE_INHERIT_BUFFERS), 0);
                         bmask = nir_bcsel(&b, inherit_bufs, nir_imm_int(&b, 0), bmask);
-                        nir_variable *bi = nir_local_variable_create(b.impl, glsl_uint_type(), "bi");
-                        nir_store_var(&b, bi, nir_imm_int(&b, 0), 1);
+                        nir_variable *bindings = nir_local_variable_create(b.impl, glsl_uint_type(), "bindings");
+                        nir_store_var(&b, bindings, bmask, 1);
                         nir_push_loop(&b);
                         {
-                            nir_def *i = nir_load_var(&b, bi);
-                            nir_push_if(&b, nir_uge_imm(&b, i, NV_ROOT_CBUF_MAX_BUFFERS));
+                            nir_def *bits = nir_load_var(&b, bindings);
+                            nir_push_if(&b, nir_ieq_imm(&b, bits, 0));
                             nir_jump(&b, nir_jump_break);
                             nir_pop_if(&b, nullptr);
-                            nir_def *bit = nir_iand_imm(&b, nir_ushr(&b, bmask, i), 1u);
-                            nir_push_if(&b, nir_ine_imm(&b, bit, 0));
-                            {
-                                copy_icb_input(slot_va, dst_cbuf_va, i, pflags, false);
-                            }
-                            nir_pop_if(&b, nullptr);
-                            nir_store_var(&b, bi, nir_iadd_imm(&b, i, 1), 1);
+                            copy_icb_input(slot_va, dst_cbuf_va, nir_find_lsb(&b, bits), pflags, false);
+                            nir_store_var(&b, bindings, nir_iand(&b, bits, nir_iadd_imm(&b, bits, -1)), 1);
                         }
                         nir_pop_loop(&b, nullptr);
 
-                        nir_def *rodata = load_glob(
-                            1, 64, nir_iadd_imm(&b, src_qmd_va, offsetof(NVAirIcbComputeTemplate, rodata)), 8);
+                        auto *rodata = load_template(1, 64, offsetof(NVAirIcbComputeTemplate, rodata));
                         store_glob(rodata, nir_iadd_imm(&b, dst_cbuf_va, NV_ROOT_CBUF_RODATA_VA_OFFSET), 8);
-                        for (unsigned i = 0; i < NV_ROOT_CBUF_MAX_INLINE_SAMPLERS; i += 4) {
-                            nir_def *samplers = load_glob(
-                                4,
-                                32,
-                                nir_iadd_imm(
-                                    &b, src_qmd_va, offsetof(NVAirIcbComputeTemplate, inline_samplers) + i * 4),
-                                16);
-                            store_glob(samplers,
+                        nir_def *samplers[NV_ROOT_CBUF_MAX_INLINE_SAMPLERS / 4];
+                        for (unsigned i = 0; i < NV_ROOT_CBUF_MAX_INLINE_SAMPLERS; i += 4)
+                            samplers[i / 4] =
+                                load_template(4, 32, offsetof(NVAirIcbComputeTemplate, inline_samplers) + i * 4);
+                        for (unsigned i = 0; i < NV_ROOT_CBUF_MAX_INLINE_SAMPLERS; i += 4)
+                            store_glob(samplers[i / 4],
                                        nir_iadd_imm(&b, dst_cbuf_va, NV_ROOT_CBUF_INLINE_SAMPLERS_OFFSET + i * 4),
-                                       16);
-                        }
+                                       vecBytes);
                         auto store_size = [&](uint32_t offset, nir_def **v) {
                             store_glob(nir_vec4(&b, v[0], v[1], v[2], nir_imm_int(&b, 0)),
                                        nir_iadd_imm(&b, dst_cbuf_va, offset),
@@ -673,54 +698,41 @@ NVAirStatus nvair_compile_builtin_shader(NVAirCompiler *compiler,
                         nir_pop_loop(&b, nullptr);
                         nir_push_if(&b, nir_uge(&b, nir_u2u64(&b, limit), nir_load_var(&b, cursor)));
 
-                        // Copy template QMD and patch grid_size, local_size, and CB0 using nak layout metadata.
-                        const uint32_t qmd_dws = nak_qmd_size_B(&compiler->dev) / 4u;
-                        const struct nak_qmd_dispatch_size_layout dl = nak_get_qmd_dispatch_size_layout(&compiler->dev);
-                        const struct nak_qmd_cbuf_desc_layout cbl = nak_get_qmd_cbuf_desc_layout(&compiler->dev, 0);
-                        nir_variable *qi = nir_local_variable_create(b.impl, glsl_uint_type(), "qi");
-                        nir_store_var(&b, qi, nir_imm_int(&b, 0), 1);
-                        nir_push_loop(&b);
-                        {
-                            nir_def *i = nir_load_var(&b, qi);
-                            nir_push_if(&b, nir_uge_imm(&b, i, qmd_dws));
-                            nir_jump(&b, nir_jump_break);
-                            nir_pop_if(&b, nullptr);
-                            nir_def *qoff = nir_ishl_imm(&b, nir_u2u64(&b, i), 2);
-                            store_glob(
-                                load_glob(1, 32, nir_iadd(&b, src_qmd_va, qoff), 4), nir_iadd(&b, dst_qmd_va, qoff), 4);
-                            nir_store_var(&b, qi, nir_iadd_imm(&b, i, 1), 1);
-                        }
-                        nir_pop_loop(&b, nullptr);
-
-                        auto patch_qmd_bits = [&](uint16_t bit_start, uint16_t bit_end, nir_def *val) {
-                            const uint32_t dw_idx = bit_start / 32u;
-                            const uint32_t shift = bit_start % 32u;
-                            const uint32_t width = bit_end - bit_start;
-                            nir_def *addr = nir_iadd_imm(&b, dst_qmd_va, dw_idx * 4u);
-                            if (shift == 0u && width == 32u) {
-                                store_glob(val, addr, 4);
-                            } else {
-                                const uint32_t mask = ((1u << width) - 1u) << shift;
-                                nir_def *old_dw = load_glob(1, 32, addr, 4);
-                                nir_def *new_dw = nir_ior(&b,
-                                                          nir_iand_imm(&b, old_dw, ~mask),
-                                                          nir_iand_imm(&b, nir_ishl_imm(&b, val, shift), mask));
-                                store_glob(new_dw, addr, 4);
-                            }
-                        };
-
-                        patch_qmd_bits(dl.x_start, dl.x_end, groups[0]);
-                        patch_qmd_bits(dl.y_start, dl.y_end, groups[1]);
-                        patch_qmd_bits(dl.z_start, dl.z_end, groups[2]);
-                        patch_qmd_bits(dl.local_x_start, dl.local_x_end, local[0]);
-                        patch_qmd_bits(dl.local_y_start, dl.local_y_end, local[1]);
-                        patch_qmd_bits(dl.local_z_start, dl.local_z_end, local[2]);
-
+                        const auto dl = nak_get_qmd_dispatch_size_layout(&compiler->dev);
+                        const auto cbl = nak_get_qmd_cbuf_desc_layout(&compiler->dev, 0);
                         nir_def *cb0_shifted = nir_ushr_imm(&b, dst_cbuf_va, cbl.addr_shift);
-                        patch_qmd_bits(cbl.addr_lo_start, cbl.addr_lo_end, nir_unpack_64_2x32_split_x(&b, cb0_shifted));
-                        patch_qmd_bits(cbl.addr_hi_start, cbl.addr_hi_end, nir_unpack_64_2x32_split_y(&b, cb0_shifted));
 
-                        // Emit compute barrier (if requested) + SEND_PCAS_A/B into out_push[tid].
+                        auto *cb_lo = nir_unpack_64_2x32_split_x(&b, cb0_shifted);
+                        auto *cb_hi = nir_unpack_64_2x32_split_y(&b, cb0_shifted);
+                        // Keep several reads in flight without holding the entire QMD in registers.
+                        for (uint32_t base = 0; base < qmdBytes; base += batchBytes) {
+                            nir_def *qmd[batchBytes / vecBytes];
+                            for (uint32_t i = 0; i < batchBytes; i += vecBytes)
+                                qmd[i / vecBytes] = load_template(4, 32, base + i);
+                            for (uint32_t i = 0; i < batchBytes; i += vecBytes) {
+                                const uint32_t off = base + i;
+                                nir_def *v = qmd[i / vecBytes];
+                                auto patch = [&](uint16_t start, uint16_t end, nir_def *value) {
+                                    if (start / 8u < off || start / 8u >= off + vecBytes)
+                                        return;
+                                    const unsigned idx = start / 32u % 4u;
+                                    auto *word = nir_channel(&b, v, idx);
+                                    word = nir_bitfield_insert_imm(&b, word, value, start % 32u, end - start);
+                                    v = nir_vector_insert_imm(&b, v, word, idx);
+                                };
+                                patch(dl.x_start, dl.x_end, groups[0]);
+                                patch(dl.y_start, dl.y_end, groups[1]);
+                                patch(dl.z_start, dl.z_end, groups[2]);
+                                patch(dl.local_x_start, dl.local_x_end, local[0]);
+                                patch(dl.local_y_start, dl.local_y_end, local[1]);
+                                patch(dl.local_z_start, dl.local_z_end, local[2]);
+                                patch(cbl.addr_lo_start, cbl.addr_lo_end, cb_lo);
+                                patch(cbl.addr_hi_start, cbl.addr_hi_end, cb_hi);
+                                store_glob(v, nir_iadd_imm(&b, dst_qmd_va, off), vecBytes);
+                            }
+                        }
+
+                        // Only the first box of a command can need a barrier.
                         nir_def *want_bar =
                             nir_ior(&b,
                                     nir_ine_imm(&b, nir_iand_imm(&b, sflags, NV_ICB_FLAG_BARRIER), 0),
@@ -733,12 +745,13 @@ NVAirStatus nvair_compile_builtin_shader(NVAirCompiler *compiler,
                         nir_def *hw_pcas_a = p32(offsetof(NVAirIcbComputePrepParams, hw_pcas_a_hdr));
                         nir_def *hw_pcas_b = p32(offsetof(NVAirIcbComputePrepParams, hw_pcas_b_immd));
 
-                        store_glob(nir_bcsel(&b, want_bar, hw_wfi, hw_nop), nir_iadd_imm(&b, push_slot_va, 0), 4);
-                        store_glob(nir_bcsel(&b, want_bar, hw_inv, hw_nop), nir_iadd_imm(&b, push_slot_va, 4), 4);
-                        store_glob(hw_pcas_a, nir_iadd_imm(&b, push_slot_va, 8), 4);
-                        store_glob(
-                            nir_u2u32(&b, nir_ushr_imm(&b, dst_qmd_va, 8)), nir_iadd_imm(&b, push_slot_va, 12), 4);
-                        store_glob(hw_pcas_b, nir_iadd_imm(&b, push_slot_va, 16), 4);
+                        nir_def *push = nir_vec4(&b,
+                                                 nir_bcsel(&b, want_bar, hw_wfi, hw_nop),
+                                                 nir_bcsel(&b, want_bar, hw_inv, hw_nop),
+                                                 hw_pcas_a,
+                                                 nir_u2u32(&b, nir_ushr_imm(&b, dst_qmd_va, 8)));
+                        store_glob(push, push_slot_va, vecBytes);
+                        store_glob(hw_pcas_b, nir_iadd_imm(&b, push_slot_va, vecBytes), 4);
                         nir_pop_if(&b, nullptr);
                     }
                     nir_pop_if(&b, nullptr);
@@ -1389,37 +1402,25 @@ NVAirStatus nvair_compile_builtin_shader(NVAirCompiler *compiler,
             nir_pop_if(&b, nullptr);
         }
         nir_pop_if(&b, nullptr);
-    } else if (kind == NVAIR_BUILTIN_BUFFER_COPY_CS) {
+    } else if (kind == NVAIR_BUILTIN_BUFFER_COPY_CS || kind == NVAIR_BUILTIN_BUFFER_FILL_CS) {
         nir->info.workgroup_size[0] = NVAIR_BLIT_WORKGROUP_THREADS;
         nir->info.workgroup_size[1] = 1;
         nir->info.workgroup_size[2] = 1;
 
-        nir_def *src_va = ldc_root(1, 64, NV_ROOT_CBUF_BUFFERS_OFFSET + 0u * 8u);
-        nir_def *dst_va = ldc_root(1, 64, NV_ROOT_CBUF_BUFFERS_OFFSET + 1u * 8u);
-        nir_def *count = ldc_root(1, 32, NV_ROOT_CBUF_BASE_DRAW_OFFSET + 0u);
+        using Params = NVAirBufferBlitParams;
+        nir_def *dst_va = ldc_root(1, 64, offsetof(Params, dst_va));
+        nir_def *count = ldc_root(1, 32, offsetof(Params, vec4_count));
         nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
-
         nir_push_if(&b, nir_ult(&b, gid, count));
         {
             nir_def *off = nir_ishl_imm(&b, nir_u2u64(&b, gid), 4);
-            nir_def *val = load_glob(4, 32, nir_iadd(&b, src_va, off), 16);
-            store_glob(val, nir_iadd(&b, dst_va, off), 16);
-        }
-        nir_pop_if(&b, nullptr);
-    } else if (kind == NVAIR_BUILTIN_BUFFER_FILL_CS) {
-        nir->info.workgroup_size[0] = NVAIR_BLIT_WORKGROUP_THREADS;
-        nir->info.workgroup_size[1] = 1;
-        nir->info.workgroup_size[2] = 1;
-
-        nir_def *dst_va = ldc_root(1, 64, NV_ROOT_CBUF_BUFFERS_OFFSET + 0u * 8u);
-        nir_def *count = ldc_root(1, 32, NV_ROOT_CBUF_BASE_DRAW_OFFSET + 0u);
-        nir_def *fill32 = ldc_root(1, 32, NV_ROOT_CBUF_BASE_DRAW_OFFSET + 4u);
-        nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
-
-        nir_push_if(&b, nir_ult(&b, gid, count));
-        {
-            nir_def *off = nir_ishl_imm(&b, nir_u2u64(&b, gid), 4);
-            nir_def *val = nir_vec4(&b, fill32, fill32, fill32, fill32);
+            nir_def *val;
+            if (kind == NVAIR_BUILTIN_BUFFER_COPY_CS) {
+                nir_def *src_va = ldc_root(1, 64, offsetof(Params, src_va));
+                val = load_glob(4, 32, nir_iadd(&b, src_va, off), 16);
+            } else {
+                val = nir_replicate(&b, ldc_root(1, 32, offsetof(Params, fill)), 4);
+            }
             store_glob(val, nir_iadd(&b, dst_va, off), 16);
         }
         nir_pop_if(&b, nullptr);

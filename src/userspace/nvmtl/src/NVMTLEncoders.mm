@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstring>
 #include <initializer_list>
+#include <type_traits>
 
 static constexpr uint32_t kMaxChunkDw = 1u << 20;
 static constexpr uint32_t kRenderPushDwords = 2048u;
@@ -50,7 +51,7 @@ static bool recordTableOwner(NVMTLFunctionTableOwners &owners, NSUInteger index,
     }
 }
 
-static bool compatibleFunctionTables(const NVMTLFunctionTableOwners &owners, id pipeline) {
+static bool compatibleFunctionTables(const NVMTLFunctionTableOwners &owners, __unsafe_unretained id pipeline) {
     for (const auto &entry : owners)
         if (entry.second != pipeline)
             return false;
@@ -678,11 +679,17 @@ struct NVMTLDispatchPlan {
 struct NVMTLRenderBuffers {
     __strong id<MTLBuffer> slots[NV_ROOT_CBUF_MAX_BUFFERS] {};
     uint32_t bound = 0u;
+    uint32_t trackedMask = 0u;
+    uint32_t trackedWriteMask = 0u;
 
     void bind(NSUInteger index, id<MTLBuffer> buffer) {
+        if (slots[index] == buffer)
+            return;
         slots[index] = buffer;
         const uint32_t bit = 1u << index;
         bound = buffer ? bound | bit : bound & ~bit;
+        trackedMask &= ~bit;
+        trackedWriteMask &= ~bit;
     }
 };
 
@@ -1393,15 +1400,21 @@ struct NVMTLRenderBuffers {
     }
 }
 
-- (void)trackRenderBuffers:(const NVMTLRenderBuffers &)buffers stage:(const NVMTLStageHwCbufs *)stage {
+- (void)trackRenderBuffers:(NVMTLRenderBuffers &)buffers stage:(const NVMTLStageHwCbufs *)stage {
     const uint32_t reads = stage && !_isDetached ? stage->readOnlyBuffers : 0u;
-    for (uint32_t mask = buffers.bound; mask; mask &= mask - 1u) {
+    // A pipeline switch or indirect draw can upgrade an unchanged binding to writable.
+    const uint32_t covered = buffers.trackedWriteMask | (buffers.trackedMask & reads);
+    for (uint32_t mask = buffers.bound & ~covered; mask; mask &= mask - 1u) {
         const unsigned index = __builtin_ctz(mask);
+        const uint32_t bit = 1u << index;
         id<MTLBuffer> buffer = buffers.slots[index];
-        const bool readOnly = (reads & (1u << index)) &&
+        const bool readOnly = (reads & bit) &&
                               [buffer isKindOfClass:[NVMTLBuffer class]] &&
                               !static_cast<NVMTLBuffer *>(buffer).parentHeap;
         [self trackRes:buffer access:readOnly ? kNVMTLResAccessRead : kNVMTLResAccessReadWrite];
+        buffers.trackedMask |= bit;
+        if (!readOnly)
+            buffers.trackedWriteMask |= bit;
     }
 }
 
@@ -3489,6 +3502,10 @@ struct NVMTLRenderBuffers {
         return;
     }
     NVMTLIndirectCommandBuffer *icb = static_cast<NVMTLIndirectCommandBuffer *>(indirectCommandBuffer);
+    if (icb.nvDevice != _nvDevice || (indirectRangeBuffer && indirectRangeBuffer.device != _nvDevice)) {
+        [self markEncodingError];
+        return;
+    }
     const NSUInteger maxCmds = icb.maxCommandCount;
     const NSUInteger maxRange = indirectRangeBuffer ? maxCmds : directLength;
     const BOOL inheritPipe = icb.icbDescriptor.inheritPipelineState;
@@ -3509,7 +3526,7 @@ struct NVMTLRenderBuffers {
     }
     NVMTLRenderPipelineState *icbPipe = inheritPipe ? _pipeline : nil;
     uint64_t requiredPipeline = 0;
-    if ((inheritPipe && !icbPipe) ||
+    if ((inheritPipe && icbPipe.nvDevice != _nvDevice) ||
         (inheritBufs && !resolveIcbPipeline(icbPipe, true, {&_vsTableOwners, &_fsTableOwners}, requiredPipeline))) {
         [self markEncodingError];
         return;
@@ -3522,8 +3539,8 @@ struct NVMTLRenderBuffers {
         icbPipe = [_pipeline icbNoHwCbufPipeline];
         requiredPipeline = icbPipe.icbTemplateGpuVa;
     }
-    const NVAirShaderResult *prepRes = [_nvDevice builtinIcbRenderPrepResult];
-    NVMTLShaderCodeSlice prepSlice = [_nvDevice builtinShaderSlice:NVAIR_BUILTIN_ICB_RENDER_PREP_CS];
+    const NVAirShaderResult *prepRes = nullptr;
+    const auto prepSlice = [_nvDevice builtinShaderSlice:NVAIR_BUILTIN_ICB_RENDER_PREP_CS result:&prepRes error:nil];
     if (!prepRes ||
         !prepSlice.valid ||
         !prepSlice.gpuVa ||
@@ -4188,8 +4205,8 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
     if (threads == 0u || threads > NVAIR_MAX_WORKGROUP_THREADS || mask >> NV_ROOT_CBUF_MAX_TG_BUFFERS) {
         return false;
     }
-    const uint64_t scratch = ((threads + 31u) & ~31ull) * res->smem_scratch_per_thread;
-    uint64_t cursor = ((scratch > res->smem_size ? scratch : res->smem_size) + 15u) & ~15ull;
+    const uint64_t minimum = nvair_workgroup_smem_size(res, static_cast<uint32_t>(threads));
+    uint64_t cursor = (minimum + 15u) & ~15ull;
     // Clear slots from the previous pipeline even when the new shader has no dynamic storage.
     uint32_t slots = mask | previousMask;
     while (slots) {
@@ -4208,6 +4225,54 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
     previousMask = mask;
     bytes = static_cast<uint32_t>(cursor);
     return true;
+}
+
+// The 256- and 384-byte QMDs both leave the following CB0 aligned to 64 bytes.
+static NVMTLGpuSlabAlloc allocComputeDispatch(__unsafe_unretained NVMTLCommandBuffer *cmd,
+                                              size_t qmdBytes,
+                                              size_t payloadBytes) {
+    const auto slab = [cmd allocTransientBytes:qmdBytes + payloadBytes align:kNVMTLSlabAlignment];
+    if (!slab.valid || !slab.cpuPtr || !nvmtl_qmd_range_valid(slab.gpuVa, qmdBytes))
+        return {};
+    return slab;
+}
+
+template <typename Params>
+static uint64_t uploadBuiltinDispatch(
+    NVMTLCommandBuffer *cmd, uint64_t program, const NVAirShaderResult *res, uint32_t groups, const Params &params) {
+    constexpr uint32_t size = __builtin_align_up(sizeof(Params), NV_HW_CBUF_SIZE_ALIGNMENT);
+    NVMTLDevice *device = cmd.nvDevice;
+    const uint32_t qmdBytes = device.qmdSizeBytes;
+    const auto slab = allocComputeDispatch(cmd, qmdBytes, size);
+    if (!slab.valid)
+        return 0;
+
+    NVAirQmdDesc qd {};
+    qd.program_addr = program;
+    qd.grid_size[0] = groups;
+    qd.grid_size[1] = qd.grid_size[2] = 1u;
+    qd.num_cbufs = 1;
+    qd.cbufs[0] = NVAirQmdCbuf {NV_ROOT_CBUF_INDEX, size, slab.gpuVa + qmdBytes};
+    if constexpr (std::is_same_v<Params, NVAirIcbComputePrepParams>) {
+        qd.cbufs[1] = NVAirQmdCbuf {NV_ICB_COMPUTE_DEFAULT_CBUF_INDEX, NV_ROOT_CBUF_TOTAL_SIZE, params.default_cbuf_va};
+        qd.num_cbufs = 2;
+    }
+    if (nvair_fill_qmd(device.airCompiler, res, &qd, slab.cpuPtr, qmdBytes) != NVAIR_OK)
+        return 0;
+    auto *payload = static_cast<uint8_t *>(slab.cpuPtr) + qmdBytes;
+    memcpy(payload, &params, sizeof(params));
+    if constexpr (std::is_same_v<Params, NVAirIcbComputePrepParams>) {
+        // CB0's final aligned word points to the explicit segment's admission record.
+        static_assert(sizeof(params) + sizeof(uint64_t) == size);
+        uint64_t admission = 0;
+        if (!(params.flags & NV_ICB_COMPUTE_INHERIT_PIPELINE)) {
+            admission = [cmd recordComputeTemplateDemand];
+            if (!admission)
+                return 0;
+        }
+        memcpy(payload + sizeof(params), &admission, sizeof(admission));
+    }
+    return slab.gpuVa;
 }
 
 struct NVMTLStorageTextures {
@@ -4307,7 +4372,6 @@ struct NVMTLStorageTextures {
 - (void)setComputePipelineState:(id<MTLComputePipelineState>)state {
     if (state && [state isKindOfClass:[NVMTLComputePipelineState class]]) {
         _pipeline = static_cast<NVMTLComputePipelineState *>(state);
-        [_cmdBuf trackResource:_pipeline.shaderBuffer access:kNVMTLResAccessRead];
         memcpy(_cbuf.inline_samplers, _pipeline.inlineSamplers, sizeof(_cbuf.inline_samplers));
     }
 }
@@ -4620,22 +4684,18 @@ static bool textureHasExternalBacking(NVMTLTexture *texture) {
     const NVMTLDispatchPlan plan(gridThreads, threadsPerGroup, groups);
     const NSUInteger totalTgThreads = threadsPerGroup.width * threadsPerGroup.height * threadsPerGroup.depth;
     NVMTLShaderCodeSlice slice {};
-    NVMTLBuffer *shBuf = nil;
     const NVMTLComputeBindingSummary *summary = nullptr;
     const NVAirShaderResult *res = [_pipeline airResultForThreadsPerGroup:threadsPerGroup
                                                                nonuniform:plan.needsOrigin()
                                                           disjointBuffers:[self hasDisjointBuffers:base->reflection]
                                                              outCodeSlice:&slice
-                                                          outShaderBuffer:&shBuf
                                                         outBindingSummary:&summary];
     // A descriptor constrains the nominal size. Only the selected shader can constrain a short edge group.
     if (!res || !slice.valid || !summary || (plan.partial && res->reflection.has_fixed_workgroup_size)) {
         [_cmdBuf markComputePipelineError];
         return;
     }
-    if (shBuf) {
-        [_cmdBuf trackResource:shBuf access:kNVMTLResAccessRead];
-    }
+    [_cmdBuf trackResource:slice.backingBuffer access:kNVMTLResAccessRead];
 
     static Class sClsTex = [NVMTLTexture class];
     const bool incomplete = !summary->numBindings || summary->hasIndirectArgBuf;
@@ -4662,7 +4722,7 @@ static bool textureHasExternalBacking(NVMTLTexture *texture) {
     while (bmask != 0u) {
         const uint32_t i = static_cast<uint32_t>(__builtin_ctz(bmask));
         bmask &= bmask - 1u;
-        id<MTLBuffer> buf = _csBufObjs[i];
+        const auto &buf = _csBufObjs[i];
         if (!buf) {
             continue;
         }
@@ -4690,7 +4750,7 @@ static bool textureHasExternalBacking(NVMTLTexture *texture) {
             const uint32_t bit = static_cast<uint32_t>(__builtin_ctzll(tmask));
             tmask &= tmask - 1ull;
             const uint32_t i = (word << 6) | bit;
-            id<MTLTexture> tex = _csTexObjs[i];
+            const auto &tex = _csTexObjs[i];
             if (!tex) {
                 continue;
             }
@@ -4738,7 +4798,7 @@ static bool textureHasExternalBacking(NVMTLTexture *texture) {
     }
 
     const size_t count = plan.count;
-    const size_t pushWords = (res->reflection.num_hw_cbufs ? 160u : 32u) + 12u * (count - 1u);
+    const size_t pushWords = (res->reflection.num_hw_cbufs ? 160u : 32u) + NVMTL_COMPUTE_DISPATCH_DWORDS * (count - 1u);
     NVMTLPushBuf *pb = [_cmdBuf ensurePushSpaceDwords:pushWords];
     if (!pb || !pb->cur || pb->overflowed || static_cast<size_t>(pb->limit - pb->cur) < pushWords) {
         [_cmdBuf markComputePipelineError];
@@ -4746,15 +4806,10 @@ static bool textureHasExternalBacking(NVMTLTexture *texture) {
     }
     const uint32_t qmdBytes = _nvDevice.qmdSizeBytes;
     const uint32_t stride = (qmdBytes + kNVMTLSlabMask) & ~kNVMTLSlabMask;
-    NVMTLGpuSlabAlloc cbSlab = [_cmdBuf allocTransientBytes:NV_ROOT_CBUF_TOTAL_SIZE * count align:kNVMTLSlabAlignment];
-    NVMTLGpuSlabAlloc qmdSlab = [_cmdBuf allocTransientBytes:stride * (count - 1u) + qmdBytes
-                                                       align:kNVMTLSlabAlignment];
-    if (!cbSlab.valid ||
-        !cbSlab.cpuPtr ||
-        !cbSlab.gpuVa ||
-        !qmdSlab.valid ||
-        !qmdSlab.cpuPtr ||
-        !nvmtl_qmd_range_valid(qmdSlab.gpuVa, qmdSlab.size)) {
+    // PCAS limits only the QMD span. The roots can extend beyond it.
+    const size_t rootOffset = stride * (count - 1u) + qmdBytes;
+    const auto slab = allocComputeDispatch(_cmdBuf, rootOffset, NV_ROOT_CBUF_TOTAL_SIZE * count);
+    if (!slab.valid) {
         [_cmdBuf markComputePipelineError];
         return;
     }
@@ -4868,18 +4923,19 @@ static bool textureHasExternalBacking(NVMTLTexture *texture) {
 
     root.rodata_va = slice.rodataGpuVa;
     // Prepare every immutable root and QMD before publishing any part of the logical dispatch.
+    auto *roots = static_cast<uint8_t *>(slab.cpuPtr) + rootOffset;
     for (size_t i = 0; i < count; ++i) {
         plan.select(i, root, qd);
-        memcpy(static_cast<NVMTLRootCbuf *>(cbSlab.cpuPtr) + i, &root, sizeof(root));
-        qd.cbufs[0].addr = cbSlab.gpuVa + i * NV_ROOT_CBUF_TOTAL_SIZE;
-        auto *qmd = static_cast<uint8_t *>(qmdSlab.cpuPtr) + i * stride;
+        memcpy(roots + i * sizeof(root), &root, sizeof(root));
+        qd.cbufs[0].addr = slab.gpuVa + rootOffset + i * sizeof(root);
+        auto *qmd = static_cast<uint8_t *>(slab.cpuPtr) + i * stride;
         if (nvair_fill_qmd(_nvDevice.airCompiler, res, &qd, qmd, qmdBytes) != NVAIR_OK) {
             [_cmdBuf markComputePipelineError];
             return;
         }
     }
     for (size_t i = 0; i < count; ++i) {
-        if (!nvmtl_emit_compute_dispatch(_nvDevice.hwInfo, pb, qmdSlab.gpuVa + i * stride)) {
+        if (!nvmtl_emit_compute_dispatch(_nvDevice.hwInfo, pb, slab.gpuVa + i * stride)) {
             [_cmdBuf markComputePipelineError];
             return;
         }
@@ -4988,6 +5044,29 @@ static bool textureHasExternalBacking(NVMTLTexture *texture) {
     [self dispatchGridGroups:groups gridThreads:threadsPerGrid threadsPerGroup:threadsPerThreadgroup];
 }
 
+- (NVMTLStorageTextures)trackIndirectResources:(const NVMTLComputeBindingSummary *)summary buffers:(uint32_t)buffers {
+    // ICB replay can select a different pipeline for every command.
+    const bool incomplete = !summary || !summary->numBindings || summary->hasIndirectArgBuf;
+    if (!incomplete)
+        buffers &= summary->activeBufMask;
+    for (; buffers; buffers &= buffers - 1u) {
+        const uint32_t i = __builtin_ctz(buffers);
+        [_cmdBuf trackResource:_csBufObjs[i] access:incomplete ? kNVMTLResAccessReadWrite : summary->bufAcc[i]];
+    }
+    NVMTLStorageTextures storage;
+    for (uint32_t word = 0; word < 2; ++word) {
+        uint64_t mask = incomplete ? _boundTexMask[word] : (_boundTexMask[word] & summary->activeTexMask[word]);
+        for (; mask; mask &= mask - 1u) {
+            const uint32_t i = word * 64 + static_cast<uint32_t>(__builtin_ctzll(mask));
+            const auto &tex = _csTexObjs[i];
+            [_cmdBuf trackResource:tex access:incomplete ? kNVMTLResAccessReadWrite : summary->texAcc[i]];
+            if (summary && [tex isKindOfClass:[NVMTLTexture class]])
+                storage.record(i, *summary, static_cast<NVMTLTexture *>(tex).hwLayout);
+        }
+    }
+    return storage;
+}
+
 - (void)dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)indirectBuffer
                           indirectBufferOffset:(NSUInteger)indirectBufferOffset
                          threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup {
@@ -5005,48 +5084,29 @@ static bool textureHasExternalBacking(NVMTLTexture *texture) {
         return;
     }
     const uint64_t indVa = resolveBufferGpuVa(indirectBuffer, indirectBufferOffset);
-    uint32_t qmdOff[3] {};
-    uint32_t qmdSz[3] {};
-    const NVAirShaderResult *prepRes = [_nvDevice builtinIndirectDispatchPrepResult];
-    NVMTLShaderCodeSlice prepSlice = [_nvDevice builtinShaderSlice:NVAIR_BUILTIN_INDIRECT_DISPATCH_PREP_CS];
-    if (!indVa ||
-        !prepRes ||
-        !prepSlice.valid ||
-        !nvair_qmd_dispatch_size_layout(_nvDevice.airCompiler, qmdOff, qmdSz)) {
+    const NVAirShaderResult *prepRes = nullptr;
+    const auto prepSlice = [_nvDevice builtinShaderSlice:NVAIR_BUILTIN_INDIRECT_DISPATCH_PREP_CS
+                                                  result:&prepRes
+                                                   error:nil];
+    if (!indVa || !prepRes || !prepSlice.valid) {
         [_cmdBuf markComputePipelineError];
         return;
     }
     [_cmdBuf trackResource:indirectBuffer access:kNVMTLResAccessRead];
     [_cmdBuf trackResource:prepSlice.backingBuffer access:kNVMTLResAccessRead];
     NVMTLShaderCodeSlice targetSlice {};
-    NVMTLBuffer *targetShBuf = nil;
     const NVMTLComputeBindingSummary *summary = nullptr;
     const NVAirShaderResult *res = [_pipeline airResultForThreadsPerGroup:threadsPerThreadgroup
                                                                nonuniform:NO
                                                           disjointBuffers:[self hasDisjointBuffers:base->reflection]
                                                              outCodeSlice:&targetSlice
-                                                          outShaderBuffer:&targetShBuf
                                                         outBindingSummary:&summary];
     if (!res || !targetSlice.valid || !summary) {
         [_cmdBuf markComputePipelineError];
         return;
     }
-    if (targetShBuf) {
-        [_cmdBuf trackResource:targetShBuf access:kNVMTLResAccessRead];
-    }
-    for (uint32_t i = 0u; i < NV_ROOT_CBUF_MAX_BUFFERS; ++i) {
-        if (_csBufObjs[i])
-            [_cmdBuf trackResource:_csBufObjs[i] access:kNVMTLResAccessReadWrite];
-    }
-    NVMTLStorageTextures storage;
-    for (uint32_t i = 0u; i < NV_ROOT_CBUF_MAX_TEXTURES; ++i) {
-        id<MTLTexture> tex = _csTexObjs[i];
-        if (!tex)
-            continue;
-        [_cmdBuf trackResource:tex access:kNVMTLResAccessReadWrite];
-        if ([tex isKindOfClass:[NVMTLTexture class]])
-            storage.record(i, *summary, static_cast<NVMTLTexture *>(tex).hwLayout);
-    }
+    [_cmdBuf trackResource:targetSlice.backingBuffer access:kNVMTLResAccessRead];
+    const auto storage = [self trackIndirectResources:summary buffers:_boundBufMask];
 
     uint32_t smemCursor = 0u;
     if (!layoutThreadgroupMemory(res,
@@ -5072,23 +5132,10 @@ static bool textureHasExternalBacking(NVMTLTexture *texture) {
     _cbuf.tg_threads[3] = 0u;
     memcpy(_cbuf.dispatch_tg, _cbuf.tg_threads, sizeof(_cbuf.dispatch_tg));
 
-    NVMTLGpuSlabAlloc targetCbSlab = [_cmdBuf allocTransientBytes:NV_ROOT_CBUF_TOTAL_SIZE align:kNVMTLSlabAlignment];
     const uint32_t qmdBytes = _nvDevice.qmdSizeBytes;
-    NVMTLGpuSlabAlloc targetQmdSlab = [_cmdBuf allocTransientBytes:qmdBytes align:kNVMTLSlabAlignment];
-    NVMTLGpuSlabAlloc prepCbSlab = [_cmdBuf allocTransientBytes:NV_ROOT_CBUF_TOTAL_SIZE align:kNVMTLSlabAlignment];
-    NVMTLGpuSlabAlloc prepQmdSlab = [_cmdBuf allocTransientBytes:qmdBytes align:kNVMTLSlabAlignment];
-    NVMTLGpuSlabAlloc outPushSlab = [_cmdBuf allocTransientBytes:(4u * sizeof(uint32_t)) align:kNVMTLSlabAlignment];
-    if (!targetCbSlab.valid ||
-        !targetCbSlab.cpuPtr ||
-        !targetQmdSlab.valid ||
-        !targetQmdSlab.cpuPtr ||
-        !nvmtl_qmd_range_valid(targetQmdSlab.gpuVa, qmdBytes) ||
-        !prepCbSlab.valid ||
-        !prepCbSlab.cpuPtr ||
-        !prepQmdSlab.valid ||
-        !prepQmdSlab.cpuPtr ||
-        !outPushSlab.valid ||
-        !outPushSlab.cpuPtr) {
+    const auto target =
+        allocComputeDispatch(_cmdBuf, qmdBytes, sizeof(_cbuf) + sizeof(NVAirIndirectDispatchParams::push));
+    if (!target.valid) {
         [_cmdBuf markComputePipelineError];
         return;
     }
@@ -5098,7 +5145,7 @@ static bool textureHasExternalBacking(NVMTLTexture *texture) {
         [_cmdBuf markComputePipelineError];
         return;
     }
-    memcpy(targetCbSlab.cpuPtr, storage.any() ? &adjusted : &_cbuf, sizeof(_cbuf));
+    memcpy(static_cast<uint8_t *>(target.cpuPtr) + qmdBytes, storage.any() ? &adjusted : &_cbuf, sizeof(_cbuf));
 
     uint32_t reqSlm = (res->slm_size > prepRes->slm_size) ? res->slm_size : prepRes->slm_size;
     uint32_t reqCrs = (res->crs_size > prepRes->crs_size) ? res->crs_size : prepRes->crs_size;
@@ -5123,56 +5170,27 @@ static bool textureHasExternalBacking(NVMTLTexture *texture) {
     targetQd.num_cbufs = 1u;
     targetQd.cbufs[0].index = NV_ROOT_CBUF_INDEX;
     targetQd.cbufs[0].size = NV_ROOT_CBUF_TOTAL_SIZE;
-    targetQd.cbufs[0].addr = targetCbSlab.gpuVa;
+    targetQd.cbufs[0].addr = target.gpuVa + qmdBytes;
+    NVAirIndirectDispatchParams params {};
+    params.indirect_va = indVa;
+    params.qmd_va = target.gpuVa;
+    params.cbuf_va = targetQd.cbufs[0].addr;
+    params.out_push_va = params.cbuf_va + sizeof(_cbuf);
+    memcpy(params.tg_threads, _cbuf.tg_threads, sizeof(params.tg_threads));
     if (![self populateHwCbufsOnQmd:&targetQd forResult:res pushBuf:pb] ||
-        nvair_fill_qmd(_nvDevice.airCompiler, res, &targetQd, targetQmdSlab.cpuPtr, qmdBytes) != NVAIR_OK) {
+        nvair_fill_qmd(_nvDevice.airCompiler, res, &targetQd, target.cpuPtr, qmdBytes) != NVAIR_OK ||
+        !nvmtl_fill_indirect_dispatch_words(_nvDevice.hwInfo, &params)) {
         [_cmdBuf markComputePipelineError];
         return;
     }
-
-    NVAirIcbComputePrepParams hwWords {};
-    nvmtl_icb_fill_compute_hw_words(_nvDevice.hwInfo, &hwWords);
-
-    NVMTLRootCbuf prepCb {};
-    prepCb.buffers[0] = indVa;
-    prepCb.buffers[1] = targetQmdSlab.gpuVa + qmdOff[0];
-    prepCb.buffers[2] = targetQmdSlab.gpuVa + qmdOff[1];
-    prepCb.buffers[3] = targetQmdSlab.gpuVa + qmdOff[2];
-    prepCb.buffers[4] = targetCbSlab.gpuVa;
-    prepCb.buffers[5] = outPushSlab.gpuVa;
-    prepCb.tg_threads[0] = _cbuf.tg_threads[0];
-    prepCb.tg_threads[1] = _cbuf.tg_threads[1];
-    prepCb.tg_threads[2] = _cbuf.tg_threads[2];
-    prepCb.tg_threads[3] = static_cast<uint32_t>(targetQmdSlab.gpuVa / NVMTL_QMD_ALIGNMENT);
-    prepCb.base_draw[1] = hwWords.hw_nop;
-    prepCb.base_draw[2] = hwWords.hw_pcas_a_hdr;
-    prepCb.base_draw[3] = hwWords.hw_pcas_b_immd;
-    memcpy(prepCbSlab.cpuPtr, &prepCb, sizeof(prepCb));
-
-    NVAirQmdDesc prepQd {};
-    prepQd.program_addr = prepSlice.gpuVa;
-    prepQd.smem_size = prepRes->smem_size;
-    prepQd.grid_size[0] = 1u;
-    prepQd.grid_size[1] = 1u;
-    prepQd.grid_size[2] = 1u;
-    prepQd.local_size[0] = 1u;
-    prepQd.local_size[1] = 1u;
-    prepQd.local_size[2] = 1u;
-    prepQd.num_cbufs = 1u;
-    prepQd.cbufs[0].index = NV_ROOT_CBUF_INDEX;
-    prepQd.cbufs[0].size = NV_ROOT_CBUF_TOTAL_SIZE;
-    prepQd.cbufs[0].addr = prepCbSlab.gpuVa;
-    if (nvair_fill_qmd(_nvDevice.airCompiler, prepRes, &prepQd, prepQmdSlab.cpuPtr, qmdBytes) != NVAIR_OK) {
-        [_cmdBuf markComputePipelineError];
-        return;
-    }
-
-    if (!nvmtl_emit_compute_dispatch(_nvDevice.hwInfo, pb, prepQmdSlab.gpuVa) ||
+    const auto prepQmd = uploadBuiltinDispatch(_cmdBuf, prepSlice.gpuVa, prepRes, 1u, params);
+    if (!prepQmd ||
+        !nvmtl_emit_compute_dispatch(_nvDevice.hwInfo, pb, prepQmd) ||
         !nvmtl_emit_indirect_push_barrier(_nvDevice.hwInfo, pb)) {
         [_cmdBuf markComputePipelineError];
         return;
     }
-    [_cmdBuf appendIndirectPushGpuVa:outPushSlab.gpuVa dwordCount:4u syncWait:YES];
+    [_cmdBuf appendIndirectPushGpuVa:params.out_push_va dwordCount:std::size(params.push) syncWait:YES];
     if (![_cmdBuf canCreateEncoder])
         return;
     if (flush)
@@ -5244,10 +5262,15 @@ static bool textureHasExternalBacking(NVMTLTexture *texture) {
              directLength:(NSUInteger)directLength
            indirectBuffer:(nullable id<MTLBuffer>)indirectRangeBuffer
      indirectBufferOffset:(NSUInteger)indirectBufferOffset {
-    if (!indirectCommandBuffer || ![indirectCommandBuffer isKindOfClass:[NVMTLIndirectCommandBuffer class]]) {
+    if (![indirectCommandBuffer isKindOfClass:[NVMTLIndirectCommandBuffer class]]) {
+        [_cmdBuf markComputePipelineError];
         return;
     }
     NVMTLIndirectCommandBuffer *icb = static_cast<NVMTLIndirectCommandBuffer *>(indirectCommandBuffer);
+    if (icb.nvDevice != _nvDevice || (indirectRangeBuffer && indirectRangeBuffer.device != _nvDevice)) {
+        [_cmdBuf markComputePipelineError];
+        return;
+    }
     [_cmdBuf trackResource:icb access:kNVMTLResAccessRead];
     if (indirectRangeBuffer) {
         [_cmdBuf trackResource:indirectRangeBuffer access:kNVMTLResAccessRead];
@@ -5264,7 +5287,7 @@ static bool textureHasExternalBacking(NVMTLTexture *texture) {
     const BOOL inheritPipe = icb.icbDescriptor.inheritPipelineState;
     const BOOL inheritBufs = icb.icbDescriptor.inheritBuffers;
     uint64_t requiredPipeline = 0;
-    if ((inheritPipe && !_pipeline) ||
+    if ((inheritPipe && _pipeline.nvDevice != _nvDevice) ||
         !resolveIcbPipeline(inheritPipe ? _pipeline : nil, inheritBufs, {&_csTableOwners}, requiredPipeline)) {
         [_cmdBuf markComputePipelineError];
         return;
@@ -5272,8 +5295,8 @@ static bool textureHasExternalBacking(NVMTLTexture *texture) {
     const uint32_t boxShift =
         (icb.icbDescriptor.commandTypes & MTLIndirectCommandTypeConcurrentDispatchThreads) ? 3u : 0u;
     const uint64_t rangeVa = indirectRangeBuffer ? resolveBufferGpuVa(indirectRangeBuffer, indirectBufferOffset) : 0u;
-    const NVAirShaderResult *prepRes = [_nvDevice builtinIcbComputePrepResult];
-    NVMTLShaderCodeSlice prepSlice = [_nvDevice builtinShaderSlice:NVAIR_BUILTIN_ICB_COMPUTE_PREP_CS];
+    const NVAirShaderResult *prepRes = nullptr;
+    const auto prepSlice = [_nvDevice builtinShaderSlice:NVAIR_BUILTIN_ICB_COMPUTE_PREP_CS result:&prepRes error:nil];
     if (!prepRes ||
         !prepSlice.valid ||
         directLocation > maxCmds ||
@@ -5285,15 +5308,22 @@ static bool textureHasExternalBacking(NVMTLTexture *texture) {
         [_cmdBuf markComputePipelineError];
         return;
     }
-    [_nvDevice trackComputeTemplates:_cmdBuf];
-    for (uint32_t i = 0u; i < NV_ROOT_CBUF_MAX_BUFFERS; ++i) {
-        if (_csBufObjs[i])
-            [_cmdBuf trackResource:_csBufObjs[i] access:kNVMTLResAccessReadWrite];
+    uint32_t slm = prepRes->slm_size, crs = prepRes->crs_size;
+    if (inheritPipe) {
+        const auto *target = _pipeline.icbShaderResult;
+        NVMTLBuffer *shader = _pipeline.icbShaderBuffer;
+        NVMTLBuffer *backing = _pipeline.icbTemplateBacking;
+        if (!target || !shader || !backing || !prepSlice.backingBuffer) {
+            [_cmdBuf markComputePipelineError];
+            return;
+        }
+        [_cmdBuf trackResource:prepSlice.backingBuffer access:kNVMTLResAccessRead];
+        [_cmdBuf trackResource:shader access:kNVMTLResAccessRead];
+        [_cmdBuf trackResource:backing access:kNVMTLResAccessRead];
+        slm = std::max(slm, target->slm_size);
+        crs = std::max(crs, target->crs_size);
     }
-    for (uint32_t i = 0u; i < NV_ROOT_CBUF_MAX_TEXTURES; ++i) {
-        if (_csTexObjs[i])
-            [_cmdBuf trackResource:_csTexObjs[i] access:kNVMTLResAccessReadWrite];
-    }
+    [self trackIndirectResources:nullptr buffers:inheritBufs ? _boundBufMask : 0u];
 
     const size_t boxes = maxRange << boxShift;
     const uint32_t qmdBytes = _nvDevice.qmdSizeBytes;
@@ -5307,23 +5337,26 @@ static bool textureHasExternalBacking(NVMTLTexture *texture) {
     NVMTLGpuSlabAlloc outPushSlab = [_cmdBuf allocTransientBytes:totalPushBytes align:kNVMTLSlabAlignment];
     NVMTLGpuSlabAlloc outQmdPool = [_cmdBuf allocTransientBytes:totalQmdBytes align:kNVMTLSlabAlignment];
     NVMTLGpuSlabAlloc outCbPool = [_cmdBuf allocTransientBytes:totalCbufBytes align:kNVMTLSlabAlignment];
-    NVMTLGpuSlabAlloc paramsSlab = [_cmdBuf allocTransientBytes:sizeof(NVAirIcbComputePrepParams)
-                                                          align:kNVMTLSlabAlignment];
-    NVMTLGpuSlabAlloc prepCbSlab = [_cmdBuf allocTransientBytes:NV_ROOT_CBUF_TOTAL_SIZE align:kNVMTLSlabAlignment];
-    NVMTLGpuSlabAlloc prepQmdSlab = [_cmdBuf allocTransientBytes:qmdBytes align:kNVMTLSlabAlignment];
     if (!defCbSlab.valid ||
         !outPushSlab.valid ||
         !outQmdPool.valid ||
         !nvmtl_qmd_range_valid(outQmdPool.gpuVa, totalQmdBytes) ||
-        !outCbPool.valid ||
-        !paramsSlab.valid ||
-        !prepCbSlab.valid ||
-        !prepQmdSlab.valid) {
+        !outCbPool.valid) {
         [_cmdBuf markComputePipelineError];
         return;
     }
 
-    memcpy(defCbSlab.cpuPtr, &_cbuf, sizeof(_cbuf));
+    if (inheritBufs) {
+        memcpy(defCbSlab.cpuPtr, &_cbuf, sizeof(_cbuf));
+    } else {
+        // Clear buffer addresses (including indirect stage-in), lengths and strides once for the whole ICB.
+        constexpr size_t start = NV_ROOT_CBUF_TEXTURES_OFFSET;
+        constexpr size_t end = NV_ROOT_CBUF_ATTRIBUTE_STRIDES_OFFSET;
+        auto *dst = static_cast<uint8_t *>(defCbSlab.cpuPtr);
+        memset(dst, 0, start);
+        memcpy(dst + start, reinterpret_cast<const uint8_t *>(&_cbuf) + start, end - start);
+        memset(dst + end, 0, sizeof(_cbuf) - end);
+    }
 
     NVAirIcbComputePrepParams params {};
     params.icb_va = icb.backingGpuVa;
@@ -5347,50 +5380,22 @@ static bool textureHasExternalBacking(NVMTLTexture *texture) {
     }
     params.qmd_stride = qmdStride;
     nvmtl_icb_fill_compute_hw_words(_nvDevice.hwInfo, &params);
-    memcpy(paramsSlab.cpuPtr, &params, sizeof(params));
-
-    NVMTLRootCbuf prepCb {};
-    prepCb.buffers[0] = paramsSlab.gpuVa;
-    prepCb.buffer_sizes[0] = sizeof(params);
     const uint32_t groupsX = static_cast<uint32_t>((boxes + NVAIR_WARP_SIZE - 1u) / NVAIR_WARP_SIZE);
-    prepCb.grid_groups[0] = groupsX;
-    prepCb.grid_groups[1] = 1u;
-    prepCb.grid_groups[2] = 1u;
-    prepCb.grid_threads[0] = groupsX * NVAIR_WARP_SIZE;
-    prepCb.grid_threads[1] = 1u;
-    prepCb.grid_threads[2] = 1u;
-    prepCb.tg_threads[0] = NVAIR_WARP_SIZE;
-    prepCb.tg_threads[1] = 1u;
-    prepCb.tg_threads[2] = 1u;
-    memcpy(prepCbSlab.cpuPtr, &prepCb, sizeof(prepCb));
-
-    NVAirQmdDesc prepQd {};
-    prepQd.program_addr = prepSlice.gpuVa;
-    prepQd.smem_size = prepRes->smem_size;
-    prepQd.grid_size[0] = groupsX;
-    prepQd.grid_size[1] = 1u;
-    prepQd.grid_size[2] = 1u;
-    prepQd.local_size[0] = NVAIR_WARP_SIZE;
-    prepQd.local_size[1] = 1u;
-    prepQd.local_size[2] = 1u;
-    prepQd.num_cbufs = 1u;
-    prepQd.cbufs[0].index = NV_ROOT_CBUF_INDEX;
-    prepQd.cbufs[0].size = NV_ROOT_CBUF_TOTAL_SIZE;
-    prepQd.cbufs[0].addr = prepCbSlab.gpuVa;
-    if (nvair_fill_qmd(_nvDevice.airCompiler, prepRes, &prepQd, prepQmdSlab.cpuPtr, qmdBytes) != NVAIR_OK) {
+    const auto prepQmd = uploadBuiltinDispatch(_cmdBuf, prepSlice.gpuVa, prepRes, groupsX, params);
+    if (!prepQmd) {
         [_cmdBuf markComputePipelineError];
         return;
     }
 
     NVMTLComputeHazardState *hz = [_cmdBuf computeHazardState];
-    [_cmdBuf recordSlmForBytesPerLane:prepRes->slm_size crsBytesPerWarp:prepRes->crs_size];
+    [_cmdBuf recordSlmForBytesPerLane:slm crsBytesPerWarp:crs];
     NVMTLPushBuf *pb = [_cmdBuf ensurePushSpaceDwords:40u];
     const bool flush = (hz->hasDispatched && _dispatchType == MTLDispatchTypeSerial) || hz->needsIndirectBarrier();
     if (!pb || (flush && !nvmtl_emit_compute_barrier(_nvDevice.hwInfo, pb))) {
         [_cmdBuf markComputePipelineError];
         return;
     }
-    if (!nvmtl_emit_compute_dispatch(_nvDevice.hwInfo, pb, prepQmdSlab.gpuVa) ||
+    if (!nvmtl_emit_compute_dispatch(_nvDevice.hwInfo, pb, prepQmd) ||
         !nvmtl_emit_indirect_push_barrier(_nvDevice.hwInfo, pb)) {
         [_cmdBuf markComputePipelineError];
         return;
@@ -5741,137 +5746,34 @@ enum class NVMTLBlitLastEngine : uint8_t {
     return true;
 }
 
-- (BOOL)emitComputeBufferCopySrcVa:(uint64_t)srcVa dstVa:(uint64_t)dstVa bytes:(uint64_t)bytes {
-    const NVAirShaderResult *res = [_nvDevice builtinBufferCopyResult];
-    NVMTLShaderCodeSlice slice = [_nvDevice builtinShaderSlice:NVAIR_BUILTIN_BUFFER_COPY_CS];
-    const uint32_t qmdBytes = _nvDevice.qmdSizeBytes;
-    if (!res || !slice.valid || qmdBytes == 0u) {
+- (BOOL)emitComputeBlit:(NVAirBuiltinShader)kind
+                  srcVa:(uint64_t)srcVa
+                  dstVa:(uint64_t)dstVa
+                  bytes:(uint64_t)bytes
+                 fill32:(uint32_t)fill32 {
+    const NVAirShaderResult *res = nullptr;
+    const auto slice = [_nvDevice builtinShaderSlice:kind result:&res error:nil];
+    if (!res || !slice.valid)
         return NO;
-    }
     [_cmdBuf markUsedComputeEngine];
     [_cmdBuf trackResource:slice.backingBuffer access:kNVMTLResAccessRead];
     [_cmdBuf recordSlmForBytesPerLane:res->slm_size crsBytesPerWarp:res->crs_size];
 
     static constexpr uint64_t kMaxChunkBytes = 1ull << 30;
-    BOOL firstChunk = YES;
-    uint64_t rem = bytes;
-    while (rem >= 16ull) {
-        uint64_t chunk = (rem > kMaxChunkBytes) ? kMaxChunkBytes : (rem & ~15ull);
-        uint32_t vec4Count = static_cast<uint32_t>(chunk >> 4);
-        uint32_t groups = (vec4Count + NVAIR_BLIT_WORKGROUP_THREADS - 1u) / NVAIR_BLIT_WORKGROUP_THREADS;
-
-        NVMTLGpuSlabAlloc cbSlab = [_cmdBuf allocTransientBytes:NV_ROOT_CBUF_TOTAL_SIZE align:kNVMTLSlabAlignment];
-        NVMTLGpuSlabAlloc qmdSlab = [_cmdBuf allocTransientBytes:qmdBytes align:kNVMTLSlabAlignment];
-        if (!cbSlab.valid || !cbSlab.cpuPtr || !qmdSlab.valid || !qmdSlab.cpuPtr) {
+    for (uint64_t offset = 0; offset < bytes;) {
+        const uint64_t chunk = std::min(bytes - offset, kMaxChunkBytes);
+        const uint32_t count = static_cast<uint32_t>(chunk / 16u);
+        const uint32_t groups = (count + NVAIR_BLIT_WORKGROUP_THREADS - 1u) / NVAIR_BLIT_WORKGROUP_THREADS;
+        const NVAirBufferBlitParams params {srcVa + offset, dstVa + offset, count, fill32};
+        const auto qmd = uploadBuiltinDispatch(_cmdBuf, slice.gpuVa, res, groups, params);
+        if (!qmd)
             return NO;
-        }
-
-        NVMTLRootCbuf cb {};
-        cb.buffers[0] = srcVa;
-        cb.buffers[1] = dstVa;
-        cb.base_draw[0] = vec4Count;
-        cb.grid_groups[0] = groups;
-        cb.grid_groups[1] = 1u;
-        cb.grid_groups[2] = 1u;
-        cb.tg_threads[0] = NVAIR_BLIT_WORKGROUP_THREADS;
-        cb.tg_threads[1] = 1u;
-        cb.tg_threads[2] = 1u;
-        memcpy(cbSlab.cpuPtr, &cb, sizeof(cb));
-
-        NVAirQmdDesc qd {};
-        qd.program_addr = slice.gpuVa;
-        qd.smem_size = res->smem_size;
-        qd.grid_size[0] = groups;
-        qd.grid_size[1] = 1u;
-        qd.grid_size[2] = 1u;
-        qd.local_size[0] = NVAIR_BLIT_WORKGROUP_THREADS;
-        qd.local_size[1] = 1u;
-        qd.local_size[2] = 1u;
-        qd.num_cbufs = 1u;
-        qd.cbufs[0].index = NV_ROOT_CBUF_INDEX;
-        qd.cbufs[0].size = NV_ROOT_CBUF_TOTAL_SIZE;
-        qd.cbufs[0].addr = cbSlab.gpuVa;
-        if (nvair_fill_qmd(_nvDevice.airCompiler, res, &qd, qmdSlab.cpuPtr, qmdBytes) != NVAIR_OK) {
-            return NO;
-        }
-
         NVMTLPushBuf *pb = [_cmdBuf ensurePushSpaceDwords:48u];
-        if ((firstChunk && ![self prepareForComputeOpOnPushBuf:pb]) ||
-            !nvmtl_emit_compute_dispatch(_nvDevice.hwInfo, pb, qmdSlab.gpuVa))
+        if ((!offset && ![self prepareForComputeOpOnPushBuf:pb]) ||
+            !nvmtl_emit_compute_dispatch(_nvDevice.hwInfo, pb, qmd))
             return NO;
-        firstChunk = NO;
         _lastEngine = NVMTLBlitLastEngine::Compute;
-
-        srcVa += chunk;
-        dstVa += chunk;
-        rem -= chunk;
-    }
-    return YES;
-}
-
-- (BOOL)emitComputeBufferFillDstVa:(uint64_t)dstVa bytes:(uint64_t)bytes fill32:(uint32_t)fill32 {
-    const NVAirShaderResult *res = [_nvDevice builtinBufferFillResult];
-    NVMTLShaderCodeSlice slice = [_nvDevice builtinShaderSlice:NVAIR_BUILTIN_BUFFER_FILL_CS];
-    const uint32_t qmdBytes = _nvDevice.qmdSizeBytes;
-    if (!res || !slice.valid || qmdBytes == 0u) {
-        return NO;
-    }
-    [_cmdBuf markUsedComputeEngine];
-    [_cmdBuf trackResource:slice.backingBuffer access:kNVMTLResAccessRead];
-    [_cmdBuf recordSlmForBytesPerLane:res->slm_size crsBytesPerWarp:res->crs_size];
-
-    static constexpr uint64_t kMaxChunkBytes = 1ull << 30;
-    BOOL firstChunk = YES;
-    uint64_t rem = bytes;
-    while (rem >= 16ull) {
-        uint64_t chunk = (rem > kMaxChunkBytes) ? kMaxChunkBytes : (rem & ~15ull);
-        uint32_t vec4Count = static_cast<uint32_t>(chunk >> 4);
-        uint32_t groups = (vec4Count + NVAIR_BLIT_WORKGROUP_THREADS - 1u) / NVAIR_BLIT_WORKGROUP_THREADS;
-
-        NVMTLGpuSlabAlloc cbSlab = [_cmdBuf allocTransientBytes:NV_ROOT_CBUF_TOTAL_SIZE align:kNVMTLSlabAlignment];
-        NVMTLGpuSlabAlloc qmdSlab = [_cmdBuf allocTransientBytes:qmdBytes align:kNVMTLSlabAlignment];
-        if (!cbSlab.valid || !cbSlab.cpuPtr || !qmdSlab.valid || !qmdSlab.cpuPtr) {
-            return NO;
-        }
-
-        NVMTLRootCbuf cb {};
-        cb.buffers[0] = dstVa;
-        cb.base_draw[0] = vec4Count;
-        cb.base_draw[1] = fill32;
-        cb.grid_groups[0] = groups;
-        cb.grid_groups[1] = 1u;
-        cb.grid_groups[2] = 1u;
-        cb.tg_threads[0] = NVAIR_BLIT_WORKGROUP_THREADS;
-        cb.tg_threads[1] = 1u;
-        cb.tg_threads[2] = 1u;
-        memcpy(cbSlab.cpuPtr, &cb, sizeof(cb));
-
-        NVAirQmdDesc qd {};
-        qd.program_addr = slice.gpuVa;
-        qd.smem_size = res->smem_size;
-        qd.grid_size[0] = groups;
-        qd.grid_size[1] = 1u;
-        qd.grid_size[2] = 1u;
-        qd.local_size[0] = NVAIR_BLIT_WORKGROUP_THREADS;
-        qd.local_size[1] = 1u;
-        qd.local_size[2] = 1u;
-        qd.num_cbufs = 1u;
-        qd.cbufs[0].index = NV_ROOT_CBUF_INDEX;
-        qd.cbufs[0].size = NV_ROOT_CBUF_TOTAL_SIZE;
-        qd.cbufs[0].addr = cbSlab.gpuVa;
-        if (nvair_fill_qmd(_nvDevice.airCompiler, res, &qd, qmdSlab.cpuPtr, qmdBytes) != NVAIR_OK) {
-            return NO;
-        }
-
-        NVMTLPushBuf *pb = [_cmdBuf ensurePushSpaceDwords:48u];
-        if ((firstChunk && ![self prepareForComputeOpOnPushBuf:pb]) ||
-            !nvmtl_emit_compute_dispatch(_nvDevice.hwInfo, pb, qmdSlab.gpuVa))
-            return NO;
-        firstChunk = NO;
-        _lastEngine = NVMTLBlitLastEngine::Compute;
-
-        dstVa += chunk;
-        rem -= chunk;
+        offset += chunk;
     }
     return YES;
 }
@@ -5928,7 +5830,7 @@ enum class NVMTLBlitLastEngine : uint8_t {
         nonOverlapping) {
         const uint64_t vecBytes = sz64 & ~15ull;
         const uint64_t tailBytes = sz64 & 15ull;
-        if (![self emitComputeBufferCopySrcVa:srcVa dstVa:dstVa bytes:vecBytes]) {
+        if (![self emitComputeBlit:NVAIR_BUILTIN_BUFFER_COPY_CS srcVa:srcVa dstVa:dstVa bytes:vecBytes fill32:0u]) {
             [_cmdBuf markPushBufferError];
             return;
         }
@@ -5958,7 +5860,7 @@ enum class NVMTLBlitLastEngine : uint8_t {
         const uint32_t fill32 = static_cast<uint32_t>(value) * (UINT32_MAX / UINT8_MAX);
         const uint64_t vecBytes = sz64 & ~15ull;
         const uint64_t tailBytes = sz64 & 15ull;
-        if (![self emitComputeBufferFillDstVa:dstVa bytes:vecBytes fill32:fill32]) {
+        if (![self emitComputeBlit:NVAIR_BUILTIN_BUFFER_FILL_CS srcVa:0u dstVa:dstVa bytes:vecBytes fill32:fill32]) {
             [_cmdBuf markPushBufferError];
             return;
         }

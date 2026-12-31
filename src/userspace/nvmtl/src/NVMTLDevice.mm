@@ -6,15 +6,18 @@
 //
 
 #import "NVMTLReflection.hpp"
+#import <CommonCrypto/CommonDigest.h>
 #import <IOKit/IOKitKeys.h>
 #import <objc/message.h>
+#import <os/log.h>
 
 #include "../../../NVGpuCapabilities.h"
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <condition_variable>
 #include <memory>
-#include <string_view>
+#include <unordered_map>
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
@@ -306,20 +309,62 @@ struct NVMTLShaderRange {
     BOOL isPrivate;
 };
 
-struct NVMTLShaderUpload {
-    uint64_t generation;
-    size_t hash;
-    NVAirStage stage;
-    uint8_t sm;
-    bool sph;
-    bool gs;
-    uint32_t rodataSize;
-    std::vector<uint8_t> image;
+struct NVMTLBuiltinShader {
+    std::atomic<bool> ready {false};
+    NVMTLShaderCodeSlice slice {};
+    NVAirShaderResult *result = nullptr;
+};
+
+using NVMTLShaderKey = std::array<uint8_t, CC_SHA256_DIGEST_LENGTH>;
+
+struct NVMTLShaderKeyHash {
+    size_t operator()(const NVMTLShaderKey &key) const {
+        size_t hash;
+        memcpy(&hash, key.data(), sizeof(hash));
+        return hash;
+    }
+};
+
+static NVMTLShaderKey shaderUploadKey(const NVAirShaderResult &result, bool sph, bool gs) {
+    // Include both lengths so the boundaries between variable-sized inputs are unambiguous.
+    const uint32_t metadata[] {static_cast<uint32_t>(result.stage),
+                               result.sm,
+                               sph,
+                               gs,
+                               result.code_size,
+                               result.rodata_size,
+                               result.num_gprs,
+                               result.smem_size,
+                               result.local_size[0],
+                               result.local_size[1],
+                               result.local_size[2]};
+    CC_SHA256_CTX ctx;
+    CC_SHA256_Init(&ctx);
+    CC_SHA256_Update(&ctx, metadata, sizeof(metadata));
+    if (sph)
+        CC_SHA256_Update(&ctx, result.sph, sizeof(result.sph));
+    CC_SHA256_Update(&ctx, result.code, result.code_size);
+    if (gs)
+        CC_SHA256_Update(&ctx, result.gs_sph, sizeof(result.gs_sph));
+    if (result.rodata_size)
+        CC_SHA256_Update(&ctx, result.rodata, result.rodata_size);
+    NVMTLShaderKey key;
+    CC_SHA256_Final(key.data(), &ctx);
+    return key;
+}
+
+struct NVMTLPendingShaderUpload {
     NVMTLShaderCodeSlice slice {};
     NSError *error = nil;
     std::condition_variable completed;
     bool copied = false;
     bool done = false;
+};
+
+struct NVMTLShaderUpload {
+    __unsafe_unretained NVMTLBuffer *slab;
+    uint64_t gpuVa;
+    std::shared_ptr<NVMTLPendingShaderUpload> pending;
 };
 
 static NVMTLShaderCodeSlice shaderUploadFailure(NSError **error, NVAirStatus status, NSString *reason) {
@@ -404,21 +449,16 @@ static NSError *shaderCopyError(NSString *reason, NSError *cause = nil) {
     uint64_t _bar1TrimDeadline;
     bool _bar1TrimScheduled;
     std::mutex _builtinLock;
-    NVMTLShaderCodeSlice _builtinSlices[NVAIR_BUILTIN_COUNT];
-    std::shared_ptr<NVMTLShaderUpload> _recentUploads[8];
-    std::vector<std::shared_ptr<NVMTLShaderUpload>> _pendingUploads;
+    NVMTLBuiltinShader _builtins[NVAIR_BUILTIN_COUNT];
+    std::unordered_map<NVMTLShaderKey, NVMTLShaderUpload, NVMTLShaderKeyHash> _shaderUploads;
+    uint64_t _uploadGeneration;
+    size_t _pendingUploadCount;
 #ifdef DEBUG
     bool _captureShaderUploads;
     uint64_t _uploadHits;
     uint64_t _uploadJoins;
     uint64_t _uploadFailures;
 #endif
-    size_t _nextUpload;
-    NVAirShaderResult *_builtinIndirectPrepResult;
-    NVAirShaderResult *_builtinIcbComputePrepResult;
-    NVAirShaderResult *_builtinIcbRenderPrepResult;
-    NVAirShaderResult *_builtinBufferCopyResult;
-    NVAirShaderResult *_builtinBufferFillResult;
     NSMutableArray<NVMTLBuffer *> *_renderTemplateSlabs;
     NSMutableArray<NVMTLBuffer *> *_computeTemplateSlabs;
     size_t _renderTemplateCursor;
@@ -626,12 +666,6 @@ static NSError *shaderCopyError(NSString *reason, NSError *cause = nil) {
     _freeTransientSlabs = [[NSMutableArray alloc] initWithCapacity:16];
     _freeTransientBytes = 0u;
     _freeBar1TransientBytes = 0u;
-    memset(_builtinSlices, 0, sizeof(_builtinSlices));
-    _builtinIndirectPrepResult = nullptr;
-    _builtinIcbComputePrepResult = nullptr;
-    _builtinIcbRenderPrepResult = nullptr;
-    _builtinBufferCopyResult = nullptr;
-    _builtinBufferFillResult = nullptr;
     _dirtyRingReady.store(false, std::memory_order_relaxed);
 
     NVMTLBuffer *statusBuf = [[NVMTLBuffer alloc] initStatusPageWithDevice:self];
@@ -718,26 +752,8 @@ static NSError *shaderCopyError(NSString *reason, NSError *cause = nil) {
     _statusPage = nullptr;
     _statusPageBuffer = nil;
     _shaderUploadQueue = nil;
-    if (_builtinIndirectPrepResult) {
-        nvair_result_destroy(_builtinIndirectPrepResult);
-        _builtinIndirectPrepResult = nullptr;
-    }
-    if (_builtinIcbComputePrepResult) {
-        nvair_result_destroy(_builtinIcbComputePrepResult);
-        _builtinIcbComputePrepResult = nullptr;
-    }
-    if (_builtinIcbRenderPrepResult) {
-        nvair_result_destroy(_builtinIcbRenderPrepResult);
-        _builtinIcbRenderPrepResult = nullptr;
-    }
-    if (_builtinBufferCopyResult) {
-        nvair_result_destroy(_builtinBufferCopyResult);
-        _builtinBufferCopyResult = nullptr;
-    }
-    if (_builtinBufferFillResult) {
-        nvair_result_destroy(_builtinBufferFillResult);
-        _builtinBufferFillResult = nullptr;
-    }
+    for (const auto &shader : _builtins)
+        nvair_result_destroy(shader.result);
     if (_airCompiler) {
         nvair_compiler_destroy(_airCompiler);
         _airCompiler = nullptr;
@@ -1212,6 +1228,14 @@ static bool copySurfaceRows(IOSurfaceRef surface,
     return IOSurfaceUnlock(surface, flags, nullptr) == kIOReturnSuccess && base;
 }
 
+- (nullable NVMTLCommandQueue *)uploadQueueWithCapacity:(NSUInteger)capacity NS_RETURNS_RETAINED {
+    std::lock_guard<std::mutex> lock(_shaderUploadLock);
+    if (!_shaderUploadQueue)
+        _shaderUploadQueue = [[NVMTLCommandQueue alloc] initAsyncCopyQueueWithDevice:self
+                                                               maxCommandBufferCount:capacity];
+    return _shaderUploadQueue;
+}
+
 - (BOOL)syncVramIOSurfaceTexture:(NVMTLTexture *)tex toSysmem:(BOOL)toSysmem {
     if (!tex || !tex.surfaceRef || !tex.isVramBacked) {
         return NO;
@@ -1261,16 +1285,9 @@ static bool copySurfaceRows(IOSurfaceRef surface,
         return NO;
     }
 
-    std::lock_guard<std::mutex> uploadLock(_shaderUploadLock);
-    if (!_shaderUploadQueue) {
-        _shaderUploadQueue = [[NVMTLCommandQueue alloc] initAsyncCopyQueueWithDevice:self maxCommandBufferCount:64u];
-        if (!_shaderUploadQueue) {
-            return NO;
-        }
-    }
-    id<MTLCommandBuffer> cb = [_shaderUploadQueue commandBuffer];
-    id<MTLBlitCommandEncoder> blit = cb ? [cb blitCommandEncoder] : nil;
-    if (!cb || !blit) {
+    id<MTLCommandBuffer> cb = [[self uploadQueueWithCapacity:64u] commandBuffer];
+    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+    if (!blit) {
         return NO;
     }
     if (toSysmem) {
@@ -1299,6 +1316,11 @@ static bool copySurfaceRows(IOSurfaceRef surface,
     [cb waitUntilCompleted];
 
     if (cb.status != MTLCommandBufferStatusCompleted || cb.error) {
+        if (!toSysmem)
+            os_log_error(OS_LOG_DEFAULT,
+                         "NVMTL: IOSurface upload failed (status %lu, error %ld)",
+                         static_cast<unsigned long>(cb.status),
+                         static_cast<long>(cb.error.code));
         return NO;
     }
     return !toSysmem || copySurfaceRows(surf, plane, staged, surfPitch, rowBytes, layout->height, true);
@@ -1309,14 +1331,7 @@ static bool copySurfaceRows(IOSurfaceRef surface,
                                   offset:(size_t)dstOff
                                   length:(size_t)totalBytes
                                    error:(NSError **)error {
-    NVMTLCommandQueue *queue;
-    {
-        std::lock_guard<std::mutex> uploadLock(_shaderUploadLock);
-        if (!_shaderUploadQueue)
-            _shaderUploadQueue = [[NVMTLCommandQueue alloc] initAsyncCopyQueueWithDevice:self
-                                                                   maxCommandBufferCount:64u];
-        queue = _shaderUploadQueue;
-    }
+    NVMTLCommandQueue *queue = [self uploadQueueWithCapacity:64u];
     id<MTLCommandBuffer> cb = [queue commandBuffer];
     id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
     if (!blit) {
@@ -1353,14 +1368,7 @@ static bool copySurfaceRows(IOSurfaceRef surface,
     if (!length || start > length) {
         return NO;
     }
-    NVMTLCommandQueue *queue;
-    {
-        std::lock_guard<std::mutex> uploadLock(_shaderUploadLock);
-        if (!_shaderUploadQueue)
-            _shaderUploadQueue = [[NVMTLCommandQueue alloc] initAsyncCopyQueueWithDevice:self
-                                                                   maxCommandBufferCount:16u];
-        queue = _shaderUploadQueue;
-    }
+    NVMTLCommandQueue *queue = [self uploadQueueWithCapacity:16u];
     id<MTLCommandBuffer> cb = [queue commandBuffer];
     id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
     if (!cb || !blit) {
@@ -1434,9 +1442,22 @@ static bool copySurfaceRows(IOSurfaceRef surface,
     if (afterCode > UINT32_MAX || totalBytes > UINT32_MAX)
         return shaderUploadFailure(error, NVAIR_ERR_INVALID_ARG, @"Shader upload exceeds the 32-bit size limit");
     const size_t reserved = alignUp(totalBytes, NVAIR_SHADER_ALIGNMENT);
-    const size_t hash =
-        std::hash<std::string_view> {}({reinterpret_cast<const char *>(result->code), result->code_size});
-    std::shared_ptr<NVMTLShaderUpload> upload;
+    const auto key = shaderUploadKey(*result, includeSph, hasGsSph);
+    auto makeSlice = [&](NVMTLBuffer *slab, uint64_t gpuVa) {
+        NVMTLShaderCodeSlice code {};
+        code.backingBuffer = slab;
+        code.gpuVa = gpuVa;
+        code.gsHdrGpuVa = hasGsSph ? gpuVa + gsSphOff : 0u;
+        code.rodataGpuVa = hasRodata ? gpuVa + rodataOff : 0u;
+        code.totalSize = static_cast<uint32_t>(sphBytes + result->code_size);
+        code.numGprs = result->num_gprs;
+        code.smemSize = result->smem_size;
+        memcpy(code.localSize, result->local_size, sizeof(code.localSize));
+        code.valid = true;
+        return code;
+    };
+    uint64_t generation;
+    std::shared_ptr<NVMTLPendingShaderUpload> upload;
     auto reportFailure = [&] {
         if (upload->copied && retry)
             *retry = true;
@@ -1445,76 +1466,39 @@ static bool copySurfaceRows(IOSurfaceRef surface,
     };
     {
         std::unique_lock<std::mutex> lock(_poolLock);
-        const uint64_t generation = self.liveChannelResetGeneration;
-        auto matches = [&](const std::shared_ptr<NVMTLShaderUpload> &entry) {
-            if (!entry ||
-                entry->hash != hash ||
-                entry->generation != generation ||
-                entry->stage != result->stage ||
-                entry->sm != result->sm ||
-                entry->sph != bool(includeSph) ||
-                entry->gs != hasGsSph ||
-                entry->rodataSize != rodataBytes ||
-                entry->slice.totalSize != sphBytes + result->code_size ||
-                entry->slice.numGprs != result->num_gprs ||
-                entry->slice.smemSize != result->smem_size ||
-                memcmp(entry->slice.localSize, result->local_size, sizeof(entry->slice.localSize)))
-                return false;
-            const auto *data = entry->image.data();
-            return (!sphBytes || !memcmp(data, result->sph, sphBytes)) &&
-                   !memcmp(data + sphBytes, result->code, result->code_size) &&
-                   (!hasGsSph || !memcmp(data + gsSphOff, result->gs_sph, gsSphBytes)) &&
-                   (!hasRodata || !memcmp(data + rodataOff, result->rodata, rodataBytes));
-        };
-        for (const auto &entry : _recentUploads) {
-            if (matches(entry)) {
+        generation = self.liveChannelResetGeneration;
+        if (_uploadGeneration != generation) {
+            // Published ranges may still be referenced by PSOs and ICBs.
+            _shaderUploads.clear();
+            _uploadGeneration = generation;
+        }
+        auto it = _shaderUploads.find(key);
+        if (it != _shaderUploads.end()) {
+            upload = it->second.pending;
+            if (!upload) {
 #ifdef DEBUG
                 if (_captureShaderUploads)
                     ++_uploadHits;
 #endif
-                return entry->slice;
+                return makeSlice(it->second.slab, it->second.gpuVa);
             }
-        }
-        auto pending = std::find_if(_pendingUploads.begin(), _pendingUploads.end(), matches);
-        if (pending != _pendingUploads.end()) {
-            upload = *pending;
 #ifdef DEBUG
             if (_captureShaderUploads)
                 ++_uploadJoins;
 #endif
             upload->completed.wait(lock, [&] { return upload->done; });
-            if (upload->slice.valid && upload->generation == self.liveChannelResetGeneration)
+            if (upload->slice.valid && generation == self.liveChannelResetGeneration)
                 return upload->slice;
             reportFailure();
             return {};
         }
         try {
             // A failed copy must be able to return its range without allocating.
-            _freeShaderRanges.reserve(_freeShaderRanges.size() + _pendingUploads.size() + 1);
-            upload = std::make_shared<NVMTLShaderUpload>();
-            upload->image.resize(totalBytes);
+            _freeShaderRanges.reserve(_freeShaderRanges.size() + _pendingUploadCount + 1);
+            upload = std::make_shared<NVMTLPendingShaderUpload>();
         } catch (const std::bad_alloc &) {
-            return shaderUploadFailure(error, NVAIR_ERR_OUT_OF_MEMORY, @"Cannot allocate shader upload image");
+            return shaderUploadFailure(error, NVAIR_ERR_OUT_OF_MEMORY, @"Cannot allocate shader upload record");
         }
-        upload->generation = generation;
-        upload->hash = hash;
-        upload->stage = result->stage;
-        upload->sm = result->sm;
-        upload->sph = includeSph;
-        upload->gs = hasGsSph;
-        upload->rodataSize = result->rodata_size;
-        upload->slice.totalSize = static_cast<uint32_t>(sphBytes + result->code_size);
-        upload->slice.numGprs = result->num_gprs;
-        upload->slice.smemSize = result->smem_size;
-        memcpy(upload->slice.localSize, result->local_size, sizeof(upload->slice.localSize));
-        auto *data = upload->image.data();
-        if (includeSph)
-            memcpy(data, result->sph, sphBytes);
-        memcpy(data + sphBytes, result->code, result->code_size);
-        if (hasGsSph)
-            memcpy(data + gsSphOff, result->gs_sph, gsSphBytes);
-        if (hasRodata)
-            memcpy(data + rodataOff, result->rodata, rodataBytes);
         const auto available = std::find_if(_freeShaderRanges.begin(), _freeShaderRanges.end(), [&](const auto &range) {
             return range.size >= reserved;
         });
@@ -1550,10 +1534,13 @@ static bool copySurfaceRows(IOSurfaceRef surface,
             if (!stage.contents || !stage.gpuAddress || stage.length < totalBytes)
                 return shaderUploadFailure(error, NVAIR_ERR_OUT_OF_MEMORY, @"Cannot allocate shader staging buffer");
         }
-        if (!appendCommandRecord(_pendingUploads, upload)) {
+        try {
+            _shaderUploads.emplace(key, NVMTLShaderUpload {nil, 0, upload});
+        } catch (const std::bad_alloc &) {
             [self recycleTransientSlab:stage];
             return shaderUploadFailure(error, NVAIR_ERR_OUT_OF_MEMORY, @"Cannot record pending shader upload");
         }
+        ++_pendingUploadCount;
         if (reuse) {
             available->offset += reserved;
             available->size -= reserved;
@@ -1572,7 +1559,18 @@ static bool copySurfaceRows(IOSurfaceRef surface,
 
     auto *dst =
         static_cast<uint8_t *>(targetPrivate ? stage.contents : targetSlab.contents) + (targetPrivate ? 0 : targetOff);
-    memcpy(dst, upload->image.data(), totalBytes);
+    if (includeSph)
+        memcpy(dst, result->sph, sphBytes);
+    memcpy(dst + sphBytes, result->code, result->code_size);
+    if (hasGsSph) {
+        const size_t codeEnd = sphBytes + result->code_size;
+        memset(dst + codeEnd, 0, gsSphOff - codeEnd);
+        memcpy(dst + gsSphOff, result->gs_sph, gsSphBytes);
+    }
+    if (hasRodata) {
+        memset(dst + afterCode, 0, rodataOff - afterCode);
+        memcpy(dst + rodataOff, result->rodata, rodataBytes);
+    }
 #if defined(__x86_64__)
     __builtin_ia32_sfence();
 #endif
@@ -1591,21 +1589,18 @@ static bool copySurfaceRows(IOSurfaceRef surface,
 
     {
         std::lock_guard<std::mutex> lock(_poolLock);
-        _pendingUploads.erase(std::find(_pendingUploads.begin(), _pendingUploads.end(), upload));
+        --_pendingUploadCount;
         upload->copied = status == MTLCommandBufferStatusCompleted;
-        if (upload->copied && upload->generation == self.liveChannelResetGeneration) {
-            const uint64_t targetGpuVa = targetSlab.gpuAddress + targetOff;
+        auto it = _shaderUploads.find(key);
+        const bool current = it != _shaderUploads.end() && it->second.pending == upload;
+        if (upload->copied && current && generation == self.liveChannelResetGeneration) {
             // Published slices stay immutable. Consumers must see the new generation before the program VA.
             _shaderSlabGeneration.fetch_add(1u, std::memory_order_release);
-            slice = upload->slice;
-            slice.backingBuffer = targetSlab;
-            slice.gpuVa = targetGpuVa;
-            slice.gsHdrGpuVa = hasGsSph ? targetGpuVa + gsSphOff : 0u;
-            slice.rodataGpuVa = hasRodata ? targetGpuVa + rodataOff : 0u;
-            slice.valid = true;
-            _recentUploads[_nextUpload] = upload;
-            _nextUpload = (_nextUpload + 1u) % std::size(_recentUploads);
+            slice = makeSlice(targetSlab, targetSlab.gpuAddress + targetOff);
+            it->second = NVMTLShaderUpload {targetSlab, slice.gpuVa, nullptr};
         } else {
+            if (current)
+                _shaderUploads.erase(it);
             upload->error = failure;
             reportFailure();
             if (retired)
@@ -1623,109 +1618,61 @@ static bool copySurfaceRows(IOSurfaceRef surface,
 }
 
 - (NVMTLShaderCodeSlice)builtinShaderSlice:(NVAirBuiltinShader)kind {
-    return [self builtinShaderSlice:kind error:nil];
+    return [self builtinShaderSlice:kind result:nullptr error:nil];
 }
 
-- (NVMTLShaderCodeSlice)builtinShaderSlice:(NVAirBuiltinShader)kind error:(NSError **)error {
+- (NVMTLShaderCodeSlice)builtinShaderSlice:(NVAirBuiltinShader)kind
+                                    result:(const NVAirShaderResult **)outResult
+                                     error:(NSError **)error {
+    if (outResult)
+        *outResult = nullptr;
     const uint32_t idx = static_cast<uint32_t>(kind);
     if (idx >= NVAIR_BUILTIN_COUNT)
         return shaderUploadFailure(error, NVAIR_ERR_INVALID_ARG, @"Invalid builtin shader");
     if (!_airCompiler)
         return shaderUploadFailure(error, NVAIR_ERR_NAK_COMPILE, @"Builtin shader compiler unavailable");
 
-    std::lock_guard<std::mutex> lock(_builtinLock);
-    if (_builtinSlices[idx].valid) {
-        return _builtinSlices[idx];
+    // A successful upload publishes both fields for the device lifetime. Failed uploads remain retryable.
+    auto &shader = _builtins[idx];
+    if (!shader.ready.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lock(_builtinLock);
+        if (!shader.slice.valid) {
+            NVAirShaderResult *res = nullptr;
+            const auto status = nvair_compile_builtin_shader(_airCompiler, kind, &res);
+            if (status != NVAIR_OK || !res) {
+                nvair_result_destroy(res);
+                return shaderUploadFailure(error,
+                                           status == NVAIR_OK ? NVAIR_ERR_NAK_COMPILE : status,
+                                           [NSString stringWithFormat:@"Cannot compile builtin shader %u", idx]);
+            }
+            const bool compute = res->stage == NVAIR_STAGE_COMPUTE;
+            shader.slice = [self uploadShaderResult:res includeSph:!compute error:error];
+            if (compute && shader.slice.valid)
+                shader.result = res;
+            else
+                nvair_result_destroy(res);
+            if (!shader.slice.valid)
+                return {};
+            shader.ready.store(true, std::memory_order_release);
+        }
     }
-
-    NVAirShaderResult *res = nullptr;
-    const auto status = nvair_compile_builtin_shader(_airCompiler, kind, &res);
-    if (status != NVAIR_OK || !res) {
-        if (res)
-            nvair_result_destroy(res);
-        return shaderUploadFailure(error,
-                                   status == NVAIR_OK ? NVAIR_ERR_NAK_COMPILE : status,
-                                   [NSString stringWithFormat:@"Cannot compile builtin shader %u", idx]);
-    }
-
-    BOOL isComputeBuiltin = (kind == NVAIR_BUILTIN_INDIRECT_DISPATCH_PREP_CS ||
-                             kind == NVAIR_BUILTIN_ICB_COMPUTE_PREP_CS ||
-                             kind == NVAIR_BUILTIN_ICB_RENDER_PREP_CS ||
-                             kind == NVAIR_BUILTIN_BUFFER_COPY_CS ||
-                             kind == NVAIR_BUILTIN_BUFFER_FILL_CS);
-    NVMTLShaderCodeSlice slice = [self uploadShaderResult:res includeSph:!isComputeBuiltin error:error];
-    if (kind == NVAIR_BUILTIN_INDIRECT_DISPATCH_PREP_CS && slice.valid) {
-        _builtinIndirectPrepResult = res;
-    } else if (kind == NVAIR_BUILTIN_ICB_COMPUTE_PREP_CS && slice.valid) {
-        _builtinIcbComputePrepResult = res;
-    } else if (kind == NVAIR_BUILTIN_ICB_RENDER_PREP_CS && slice.valid) {
-        _builtinIcbRenderPrepResult = res;
-    } else if (kind == NVAIR_BUILTIN_BUFFER_COPY_CS && slice.valid) {
-        _builtinBufferCopyResult = res;
-    } else if (kind == NVAIR_BUILTIN_BUFFER_FILL_CS && slice.valid) {
-        _builtinBufferFillResult = res;
-    } else {
-        nvair_result_destroy(res);
-    }
-    if (slice.valid) {
-        _builtinSlices[idx] = slice;
-    }
-    return slice;
-}
-
-- (const NVAirShaderResult *_Nullable)builtinIndirectDispatchPrepResult {
-    NVMTLShaderCodeSlice slice = [self builtinShaderSlice:NVAIR_BUILTIN_INDIRECT_DISPATCH_PREP_CS];
-    if (!slice.valid) {
-        return nullptr;
-    }
-    std::lock_guard<std::mutex> lock(_builtinLock);
-    return _builtinIndirectPrepResult;
-}
-
-- (const NVAirShaderResult *_Nullable)builtinIcbComputePrepResult {
-    NVMTLShaderCodeSlice slice = [self builtinShaderSlice:NVAIR_BUILTIN_ICB_COMPUTE_PREP_CS];
-    if (!slice.valid) {
-        return nullptr;
-    }
-    std::lock_guard<std::mutex> lock(_builtinLock);
-    return _builtinIcbComputePrepResult;
-}
-
-- (const NVAirShaderResult *_Nullable)builtinIcbRenderPrepResult {
-    NVMTLShaderCodeSlice slice = [self builtinShaderSlice:NVAIR_BUILTIN_ICB_RENDER_PREP_CS];
-    if (!slice.valid) {
-        return nullptr;
-    }
-    std::lock_guard<std::mutex> lock(_builtinLock);
-    return _builtinIcbRenderPrepResult;
-}
-
-- (const NVAirShaderResult *_Nullable)builtinBufferCopyResult {
-    NVMTLShaderCodeSlice slice = [self builtinShaderSlice:NVAIR_BUILTIN_BUFFER_COPY_CS];
-    if (!slice.valid) {
-        return nullptr;
-    }
-    std::lock_guard<std::mutex> lock(_builtinLock);
-    return _builtinBufferCopyResult;
-}
-
-- (const NVAirShaderResult *_Nullable)builtinBufferFillResult {
-    NVMTLShaderCodeSlice slice = [self builtinShaderSlice:NVAIR_BUILTIN_BUFFER_FILL_CS];
-    if (!slice.valid) {
-        return nullptr;
-    }
-    std::lock_guard<std::mutex> lock(_builtinLock);
-    return _builtinBufferFillResult;
+    if (outResult)
+        *outResult = shader.result;
+    return shader.slice;
 }
 
 - (NVMTLGpuSlabAlloc)allocIcbTemplateForRender:(BOOL)render
                                        backing:(NVMTLBuffer *__strong _Nullable *_Nullable)backing {
+    std::lock_guard<std::mutex> lock(_poolLock);
+    return [self allocLockedIcbTemplateForRender:render backing:backing];
+}
+
+- (NVMTLGpuSlabAlloc)allocLockedIcbTemplateForRender:(BOOL)render
+                                             backing:(NVMTLBuffer *__strong _Nullable *_Nullable)backing {
     static_assert(NV_ICB_TEMPLATE_SLAB_BYTES % kVramSlabAlignment == 0);
     static_assert(NV_ICB_TEMPLATE_SLAB_BYTES % NV_ICB_RENDER_TMPL_BYTES == 0);
     static_assert(sizeof(NVAirIcbComputeTemplate) <= NV_ICB_TEMPLATE_SLAB_BYTES);
-    const size_t stride =
-        render ? NV_ICB_RENDER_TMPL_BYTES : alignUp(sizeof(NVAirIcbComputeTemplate), kNVMTLSlabAlignment);
-    std::lock_guard<std::mutex> lock(_poolLock);
+    const size_t stride = render ? NV_ICB_RENDER_TMPL_BYTES : kNVMTLComputeTemplateStride;
     auto &slabs = render ? _renderTemplateSlabs : _computeTemplateSlabs;
     auto &cursor = render ? _renderTemplateCursor : _computeTemplateCursor;
     NVMTLBuffer *slab = slabs.lastObject;
@@ -1770,13 +1717,14 @@ static bool copySurfaceRows(IOSurfaceRef surface,
 - (uint64_t)publishComputeTemplate:(const NVAirIcbComputeTemplate *)data
                             shader:(const NVAirShaderResult *)shader
                            backing:(NVMTLBuffer *__strong _Nullable *_Nonnull)backing {
-    NVMTLGpuSlabAlloc slot = [self allocIcbTemplateForRender:NO backing:backing];
+    // The cursor is the published prefix. A seal must see the payload and scratch requirements together.
+    std::lock_guard<std::mutex> lock(_poolLock);
+    NVMTLGpuSlabAlloc slot = [self allocLockedIcbTemplateForRender:NO backing:backing];
     if (!slot.valid) {
         return 0u;
     }
     memcpy(slot.cpuPtr, data, sizeof(*data));
-    // GPU-written pipeline IDs can reference any template in these device-lifetime slabs.
-    std::lock_guard<std::mutex> lock(_poolLock);
+    __builtin_ia32_sfence();
     _icbSlmBytesPerLane = MAX(_icbSlmBytesPerLane, shader->slm_size);
     _icbCrsBytesPerWarp = MAX(_icbCrsBytesPerWarp, shader->crs_size);
     return slot.gpuVa;
@@ -1786,17 +1734,17 @@ static bool copySurfaceRows(IOSurfaceRef surface,
     NSArray<NVMTLBuffer *> *templates;
     NSArray<NVMTLBuffer *> *shaders;
     uint32_t slm, crs;
+    size_t lastBytes;
     {
         std::lock_guard<std::mutex> lock(_poolLock);
         templates = [_computeTemplateSlabs copy];
+        lastBytes = _computeTemplateCursor;
         shaders = [_shaderSlabs copy];
         slm = _icbSlmBytesPerLane;
         crs = _icbCrsBytesPerWarp;
     }
     [commandBuffer recordSlmForBytesPerLane:slm crsBytesPerWarp:crs];
-    for (NVMTLBuffer *buffer in templates) {
-        [commandBuffer trackResource:buffer access:kNVMTLResAccessRead];
-    }
+    [commandBuffer admitComputeTemplateSlabs:templates lastBytes:lastBytes];
     for (NVMTLBuffer *buffer in shaders) {
         [commandBuffer trackResource:buffer access:kNVMTLResAccessRead];
     }
@@ -1985,13 +1933,20 @@ static bool copySurfaceRows(IOSurfaceRef surface,
 }
 
 - (void)recycleTransientSlabs:(NSArray<NVMTLBuffer *> *)slabs {
-    if (slabs.count == 0u) {
+    [self recycleTransientSlabs:slabs completingCommandBuffer:NO];
+}
+
+- (void)recycleTransientSlabs:(NSArray<NVMTLBuffer *> *)slabs completingCommandBuffer:(BOOL)counted {
+    if (!slabs.count) {
+        if (counted)
+            [self commandBufferDidComplete];
         return;
     }
     std::lock_guard<std::mutex> lock(_transientPoolLock);
-    for (NVMTLBuffer *slab in slabs) {
+    for (NVMTLBuffer *slab in slabs)
         [self recycleTransientSlabLocked:slab];
-    }
+    if (counted)
+        _inFlightCommandBuffers.fetch_sub(1u, std::memory_order_acq_rel);
     [self scheduleIdleBar1TrimLocked];
 }
 
@@ -2941,14 +2896,10 @@ NSData *extractLibraryContainerData(id<MTLLibrary> library) {
                                                                                   descriptor:desc
                                                                                        error:nil];
             if (csb) {
-                std::lock_guard<std::mutex> uploadLock(_shaderUploadLock);
-                if (!_shaderUploadQueue) {
-                    _shaderUploadQueue = [[NVMTLCommandQueue alloc] initAsyncCopyQueueWithDevice:self
-                                                                           maxCommandBufferCount:16u];
-                }
+                NVMTLCommandQueue *queue = [self uploadQueueWithCapacity:16u];
                 uint64_t bestSpan = UINT64_MAX;
                 for (NSUInteger i = 0; i < sampleCount; ++i) {
-                    id<MTLCommandBuffer> cb = [_shaderUploadQueue commandBuffer];
+                    id<MTLCommandBuffer> cb = [queue commandBuffer];
                     id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
                     if (!blit) {
                         break;

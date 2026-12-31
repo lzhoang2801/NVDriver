@@ -352,6 +352,17 @@ nir_def *emit_ldc(
     return is_bool ? nir_ine_imm(b, &intrin->def, 0) : &intrin->def;
 }
 
+static gl_access_qualifier global_access(bool is_atomic, bool is_volatile, bool is_coherent = false) {
+    unsigned access = 0;
+    if (is_coherent)
+        access |= ACCESS_COHERENT;
+    if (is_atomic)
+        access |= ACCESS_ATOMIC;
+    if (is_volatile)
+        access |= ACCESS_VOLATILE;
+    return static_cast<gl_access_qualifier>(access);
+}
+
 nir_def *emit_load_global(nir_builder *b,
                           unsigned comps,
                           unsigned bit_size,
@@ -360,43 +371,48 @@ nir_def *emit_load_global(nir_builder *b,
                           bool is_const,
                           bool is_coherent,
                           bool is_volatile) {
+    return emit_load_global(b, comps, bit_size, addr, align, is_const, global_access(false, is_volatile, is_coherent));
+}
+
+nir_def *emit_load_global(nir_builder *b,
+                          unsigned comps,
+                          unsigned bit_size,
+                          nir_def *addr,
+                          uint32_t align,
+                          bool is_const,
+                          gl_access_qualifier access) {
     const bool is_bool = (bit_size == 1u);
     const unsigned mem_bits = is_bool ? 8u : bit_size;
     // Another raster-ordered fragment can change memory that this shader only reads.
     const bool ordered = b->shader->info.stage == MESA_SHADER_FRAGMENT && b->shader->info.fs.pixel_interlock_ordered;
-    const bool use_const = is_const && !is_coherent && !is_volatile && !ordered;
+    const bool use_const = is_const && !access && !ordered;
     const nir_intrinsic_op op = use_const ? nir_intrinsic_load_global_constant : nir_intrinsic_load_global;
     nir_intrinsic_instr *intrin = nir_intrinsic_instr_create(b->shader, op);
     intrin->num_components = static_cast<uint8_t>(comps);
     intrin->src[0] = nir_src_for_ssa(addr);
-    const bool triple = comps == 3 && bit_size >= 16 && !is_coherent && !is_volatile;
+    const bool triple = comps == 3 && bit_size >= 16 && !access;
     const auto load_align = triple ? std::min(normalize_align_mul(align, mem_bits), 2 * mem_bits / CHAR_BIT)
                                    : effective_access_align(comps, mem_bits, align);
     nir_intrinsic_set_align_mul(intrin, is_bool ? 1u : load_align);
     nir_intrinsic_set_align_offset(intrin, 0);
-    unsigned acc = 0u;
     if (use_const) {
-        acc |= ACCESS_CAN_REORDER | ACCESS_NON_WRITEABLE;
-    } else {
-        if (is_coherent || is_volatile || ordered) {
-            acc |= ACCESS_COHERENT;
-        }
-        if (is_volatile) {
-            acc |= ACCESS_VOLATILE;
-        }
-    }
-    if (acc != 0u) {
-        nir_intrinsic_set_access(intrin, static_cast<gl_access_qualifier>(acc));
+        nir_intrinsic_set_access(intrin, static_cast<gl_access_qualifier>(ACCESS_CAN_REORDER | ACCESS_NON_WRITEABLE));
+    } else if (access || ordered) {
+        nir_intrinsic_set_access(intrin, static_cast<gl_access_qualifier>(access | ACCESS_COHERENT));
     }
     nir_def_init(&intrin->instr, &intrin->def, comps, mem_bits);
     nir_builder_instr_insert(b, &intrin->instr);
-    if (is_coherent || is_volatile)
+    if (access)
         nir_use(b, &intrin->def);
     return is_bool ? nir_ine_imm(b, &intrin->def, 0) : &intrin->def;
 }
 
 void emit_store_global(
     nir_builder *b, nir_def *val, nir_def *addr, uint32_t align, bool is_coherent, bool is_volatile) {
+    emit_store_global(b, val, addr, align, global_access(false, is_volatile, is_coherent));
+}
+
+void emit_store_global(nir_builder *b, nir_def *val, nir_def *addr, uint32_t align, gl_access_qualifier access) {
     const bool is_bool = (val->bit_size == 1u);
     nir_def *mval = is_bool ? nir_b2i8(b, val) : val;
     nir_intrinsic_instr *intrin = nir_intrinsic_instr_create(b->shader, nir_intrinsic_store_global);
@@ -405,10 +421,7 @@ void emit_store_global(
     intrin->src[1] = nir_src_for_ssa(addr);
     nir_intrinsic_set_write_mask(intrin, (1u << mval->num_components) - 1u);
     unsigned store_align = effective_access_align(mval->num_components, mval->bit_size, align);
-    if (mval->num_components == 3 &&
-        !is_coherent &&
-        !is_volatile &&
-        nir_def_instr(mval)->type == nir_instr_type_intrinsic) {
+    if (mval->num_components == 3 && !access && nir_def_instr(mval)->type == nir_instr_type_intrinsic) {
         auto *src = nir_def_as_intrinsic(mval);
         if (src->intrinsic == nir_intrinsic_load_global || src->intrinsic == nir_intrinsic_load_global_constant)
             store_align =
@@ -416,16 +429,8 @@ void emit_store_global(
     }
     nir_intrinsic_set_align_mul(intrin, is_bool ? 1u : store_align);
     nir_intrinsic_set_align_offset(intrin, 0);
-    unsigned acc = 0u;
-    if (is_coherent || is_volatile) {
-        acc |= ACCESS_COHERENT;
-    }
-    if (is_volatile) {
-        acc |= ACCESS_VOLATILE;
-    }
-    if (acc != 0u) {
-        nir_intrinsic_set_access(intrin, static_cast<gl_access_qualifier>(acc));
-    }
+    if (access)
+        nir_intrinsic_set_access(intrin, static_cast<gl_access_qualifier>(access | ACCESS_COHERENT));
     nir_builder_instr_insert(b, &intrin->instr);
 }
 
@@ -547,8 +552,9 @@ nir_def *emit_atomic_cas_loop(nir_builder *b, uint32_t aspace, nir_def *addr, ni
     const glsl_type *vty = (bits == 64u) ? glsl_uint64_t_type() : glsl_uint_type();
     nir_variable *cur_var = nir_local_variable_create(b->impl, vty, "cas_old");
     nir_def *init_val = (aspace == kAddrSpaceObjectPayload) ? emit_load_task_payload(b, 1, bits, addr, align)
-                        : (aspace == kAddrSpaceThreadgroup) ? emit_load_shared(b, 1, bits, addr, align)
-                                                            : emit_load_global(b, 1, bits, addr, align, false, true);
+                        : (aspace == kAddrSpaceThreadgroup)
+                            ? emit_load_shared(b, 1, bits, addr, align)
+                            : emit_load_global(b, 1, bits, addr, align, false, ACCESS_ATOMIC);
     nir_store_var(b, cur_var, init_val, 1);
     nir_push_loop(b);
     {
@@ -2283,68 +2289,25 @@ nir_def *AirToNirConverter::lower_gep(const AirInst &inst) {
     };
 
     auto peel_index_offset = [ptr_bits](nir_def *v32, bool is_zext, uint64_t &out_const) -> nir_def * {
-        if (!v32 || v32->bit_size != 32u || v32->num_components != 1u) {
+        auto *alu = nir_def_as_alu_or_null(v32);
+        if (!alu || v32->bit_size != 32u || v32->num_components != 1u)
             return v32;
-        }
-        nir_instr *ins = nir_def_instr(v32);
-        if (ins->type != nir_instr_type_alu) {
+        if (alu->op == nir_op_ior)
+            return match_disjoint_ior(v32, out_const);
+        // Share a scaled record base only when the addition commutes with the index extension.
+        if (ptr_bits != 64u || alu->op != nir_op_iadd || !(is_zext ? alu->no_unsigned_wrap : alu->no_signed_wrap))
             return v32;
-        }
-        nir_alu_instr *alu = nir_instr_as_alu(ins);
-        const bool no_wrap =
-            ptr_bits == 64u && alu->op == nir_op_iadd && (is_zext ? alu->no_unsigned_wrap : alu->no_signed_wrap);
-        if (alu->op != nir_op_ior && !no_wrap) {
+        const unsigned c = nir_src_is_const(alu->src[1].src) ? 1u : 0u;
+        auto *base = alu->src[1u - c].src.ssa;
+        auto *op = nir_def_as_alu_or_null(base);
+        if (!nir_src_is_const(alu->src[c].src) ||
+            !op ||
+            base->num_components != 1u ||
+            (op->op != nir_op_imul && op->op != nir_op_ishl))
             return v32;
-        }
-        nir_def *var_side = nullptr;
-        uint64_t cval = 0;
-        if (nir_src_is_const(alu->src[1].src)) {
-            var_side = alu->src[0].src.ssa;
-            cval = nir_src_as_uint(alu->src[1].src);
-        } else if (nir_src_is_const(alu->src[0].src)) {
-            var_side = alu->src[1].src.ssa;
-            cval = nir_src_as_uint(alu->src[0].src);
-        } else {
-            return v32;
-        }
-        if (!var_side || var_side->bit_size != 32u || var_side->num_components != 1u || !nir_def_is_alu(var_side)) {
-            return v32;
-        }
-        nir_alu_instr *valu = nir_def_as_alu(var_side);
-        if (no_wrap) {
-            // Share a scaled record base only when the addition commutes with the index extension.
-            if (valu->op != nir_op_imul && valu->op != nir_op_ishl) {
-                return v32;
-            }
-            out_const = is_zext ? cval : static_cast<int32_t>(cval);
-            return var_side;
-        }
-        // Bit 31 must stay clear so signed and unsigned extensions agree without carry.
-        if (cval == 0 || (cval & (uint64_t {1} << 31)) != 0ULL) {
-            return v32;
-        }
-        if (valu->op == nir_op_ishl && nir_src_is_const(valu->src[1].src)) {
-            const uint64_t sh = nir_src_as_uint(valu->src[1].src) & 31u;
-            if (sh > 0 && sh < 32 && cval < (1ULL << sh)) {
-                out_const = cval;
-                return var_side;
-            }
-        } else if (valu->op == nir_op_iand) {
-            uint64_t mask = 0;
-            bool has_mask = false;
-            if (nir_src_is_const(valu->src[1].src)) {
-                mask = nir_src_as_uint(valu->src[1].src);
-                has_mask = true;
-            } else if (nir_src_is_const(valu->src[0].src)) {
-                mask = nir_src_as_uint(valu->src[0].src);
-                has_mask = true;
-            }
-            if (has_mask && (mask & cval) == 0ULL) {
-                out_const = cval;
-                return var_side;
-            }
-        }
-        return v32;
+        const uint64_t value = nir_alu_src_as_uint(alu->src[c]);
+        out_const = is_zext ? value : static_cast<int32_t>(value);
+        return base;
     };
 
     auto add_dynamic_gep_term = [&](uint32_t idx_vid, uint64_t stride) {
@@ -2622,7 +2585,7 @@ void AirToNirConverter::store_value(
     } else if (aspace == kAddrSpacePrivate) {
         emit_store_scratch(&b, val, coerce_bits(&b, addr, 32, false), align);
     } else {
-        emit_store_global(&b, val, coerce_bits(&b, addr, 64, false), align, is_atomic_st, is_vol);
+        emit_store_global(&b, val, coerce_bits(&b, addr, 64, false), align, global_access(is_atomic_st, is_vol));
     }
     if (ordering == kSequentiallyConsistent) {
         emit_atomic_ordering_post_barrier(ordering, aspace);
@@ -3092,7 +3055,7 @@ void AirToNirConverter::lower_instruction(const AirInst &inst) {
                 } else if (aspace == kAddrSpacePrivate) {
                     lv = emit_load_scratch(&b, lcomps, lbits, laddr, lalign);
                 } else {
-                    lv = emit_load_global(&b, lcomps, lbits, laddr, lalign, is_ro, is_atomic_ld, is_vol);
+                    lv = emit_load_global(&b, lcomps, lbits, laddr, lalign, is_ro, false, is_vol);
                 }
                 av.fields.push_back(lv);
             }
@@ -3217,7 +3180,7 @@ void AirToNirConverter::lower_instruction(const AirInst &inst) {
                     b.cursor = nir_after_block(nir_cursor_current_block(b.cursor));
                 }
             } else {
-                val = emit_load_global(&b, comps, bits, addr, align, is_ro, is_atomic_ld, is_vol);
+                val = emit_load_global(&b, comps, bits, addr, align, is_ro, global_access(is_atomic_ld, is_vol));
             }
         }
         if (is_atomic_ld) {
@@ -3299,7 +3262,7 @@ void AirToNirConverter::lower_instruction(const AirInst &inst) {
                 } else if (aspace == kAddrSpacePrivate) {
                     emit_store_scratch(&b, lv, laddr, lalign);
                 } else {
-                    emit_store_global(&b, lv, laddr, lalign, is_atomic_st, is_vol);
+                    emit_store_global(&b, lv, laddr, lalign, false, is_vol);
                 }
             }
             end_shared(guard);

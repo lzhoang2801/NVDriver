@@ -16,13 +16,16 @@
 #include "../../nv_device_profile.h"
 
 struct NVAirCompiler {
-    struct nv_device_info dev;
+    const struct nv_device_info dev;
     struct nak_compiler *nak;
     uint8_t matrix_k;
+    const uint32_t qmd_size;
     nvair::ShaderCache cache;
 };
 
 namespace nvair {
+
+inline constexpr uint32_t kSharedMemoryAlignment = 256u;
 
 struct ResultHolder {
     NVAirShaderResult pub;
@@ -81,11 +84,9 @@ NVAirStatus nvair_validate_nir_for_nak(const nir_shader *nir,
                                        uint8_t matrix_k,
                                        bool *requires_matrix = nullptr);
 
-NVAirStatus nvair_validate_qmd_for_nak(const struct nv_device_info *dev,
-                                       const struct nak_shader_info *info,
-                                       const struct nak_qmd_info *qmd_info,
-                                       size_t qmd_size,
-                                       std::string &out_err);
+NVAirStatus nvair_validate_qmd_for_nak(const struct nv_device_info &dev,
+                                       const struct nak_shader_info &info,
+                                       const struct nak_qmd_info &qmd_info);
 
 NVAirStatus nvair_validate_sph_for_nak(const struct nv_device_info *dev, const nir_shader *nir, std::string &out_err);
 
@@ -96,7 +97,15 @@ NVAirStatus compile_checked(NVAirCompiler *compiler,
                             std::string &err,
                             bool *requires_matrix = nullptr);
 
-bool nvair_opt_compact_scratch(nir_shader *nir, ScratchLayoutInfo *layout);
+nir_def *emit_load_global(nir_builder *b,
+                          unsigned comps,
+                          unsigned bit_size,
+                          nir_def *addr,
+                          uint32_t align,
+                          bool is_const,
+                          gl_access_qualifier access);
+void emit_store_global(nir_builder *b, nir_def *val, nir_def *addr, uint32_t align, gl_access_qualifier access);
+
 bool nvair_opt_promote_scratch(nir_shader *nir, ScratchLayoutInfo *layout, bool allow_partial = true);
 bool nvair_opt_lower_scratch_to_smem(nir_shader *nir,
                                      const struct nv_device_info &dev,
@@ -122,8 +131,10 @@ inline bool is_shared_access(nir_intrinsic_op op) {
 
 bool nvair_can_bound_shared(nir_shader *shader);
 void nvair_guard_shared(nir_shader *shader);
+void nvair_lower_byte_pitch_reads(nir_function_impl *impl);
+bool nvair_specialize_reads(nir_shader *shader, unsigned budget);
 void nvair_opt_predicate_zero_loads(nir_shader *shader, const NVAirReflection &refl, const FixedCbufReads &reads);
-void nvair_opt_conditional_accumulations(nir_shader *shader);
+void nvair_opt_compute_branches(nir_shader *shader);
 unsigned nvair_opt_global_chunks(nir_shader *shader);
 bool nvair_opt_pipeline_tiles(nir_shader *shader);
 void nvair_opt_strip_mine_loops(nir_shader *nir);
@@ -131,14 +142,15 @@ void nvair_mark_dont_unroll_barrier_loops(nir_shader *nir);
 bool nir_has_loops(const nir_shader *nir);
 void split_64bit_phis_to_u32(nir_shader *nir);
 bool nvair_opt_fuse_dp4a(nir_shader *nir);
+nir_def *match_disjoint_ior(nir_def *index, uint64_t &offset);
 bool nvair_opt_canonicalize_disjoint_ior_addr(nir_shader *nir);
 bool nvair_opt_fold_ldsm_movm(nir_shader *nir);
 bool nvair_opt_fuse_hmma_m16(nir_shader *nir);
 bool nvair_opt_fuse_hmma_k16(nir_shader *nir);
+bool nvair_opt_fuse_ldsm(nir_shader *nir);
 
 bool lower_nvair_sysval_intrin(nir_builder *b, nir_intrinsic_instr *intrin, void *cb_data);
 ResultHolder *alloc_error_result(NVAirStatus st, uint8_t sm, const std::string &err);
-mesa_shader_stage to_mesa_stage(NVAirStage stage);
 
 }
 

@@ -783,6 +783,9 @@ bool nvmtl_emit_slm_state(const NVMTLDeviceInfo *dev,
 bool nvmtl_emit_slm_state_compute(
     const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, uint64_t slm_gpu_va, uint64_t slm_size_bytes, uint64_t slm_per_tpc);
 
+bool nvmtl_emit_slm_state_graphics(
+    const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, uint64_t slm_gpu_va, uint64_t slm_size_bytes, uint32_t slm_per_warp);
+
 bool nvmtl_emit_cb_prologue(const NVMTLDeviceInfo *dev,
                             NVMTLPushBuf *pb,
                             bool inval_sked,
@@ -929,7 +932,7 @@ bool nvmtl_emit_draw_mesh_indirect(const NVMTLDeviceInfo *dev,
                                    const uint32_t threads[3]);
 
 // SEND_PCAS_A encodes a single 32-bit address in units of 256 bytes.
-enum { NVMTL_QMD_ALIGNMENT = 256 };
+enum { NVMTL_QMD_ALIGNMENT = 256, NVMTL_COMPUTE_DISPATCH_DWORDS = 3 };
 
 static inline bool nvmtl_qmd_range_valid(uint64_t va, size_t bytes) {
     const uint64_t limit = (UINT64_C(1) + UINT32_MAX) * NVMTL_QMD_ALIGNMENT;
@@ -937,6 +940,7 @@ static inline bool nvmtl_qmd_range_valid(uint64_t va, size_t bytes) {
 }
 
 bool nvmtl_emit_compute_dispatch(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, uint64_t qmd_gpu_va);
+bool nvmtl_fill_indirect_dispatch_words(const NVMTLDeviceInfo *dev, NVAirIndirectDispatchParams *params);
 
 bool nvmtl_emit_copy_buffer(
     const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, uint64_t src_va, uint64_t dst_va, uint64_t size_bytes);
