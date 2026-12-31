@@ -2943,24 +2943,30 @@ static void publishPcieSlot(NVAccelerator *accel, IOPCIDevice *device) {
     auto *port = OSDynamicCast(IOPCIDevice, bridge->getProvider());
     if (!port)
         return;
-    auto readNumber = [port](const char *name) {
+    auto readNumber = [port](const char *name, uint32_t &out) {
         OSObject *value = port->copyProperty(name);
         auto *number = OSDynamicCast(OSNumber, value);
-        const uint32_t result = number ? number->unsigned32BitValue() : 0U;
+        const bool valid = number != nullptr;
+        if (valid)
+            out = number->unsigned32BitValue();
         OSSafeReleaseNULL(value);
-        return result;
+        return valid;
     };
-    const uint32_t caps = readNumber(kIOPCIExpressCapabilitiesKey);
-    const uint32_t type = (caps >> 4) & 0xf;
-    if ((type != 4 && type != 6) || !(caps & (1U << 8)) || !(readNumber(kIOPCIExpressSlotStatusKey) & (1U << 6)))
+    uint32_t caps, slotStatus, slotCaps;
+    if (!readNumber(kIOPCIExpressCapabilitiesKey, caps))
         return;
-    const uint32_t slot = readNumber(kIOPCIExpressSlotCapabilitiesKey) >> 19;
-    if (slot) {
-        char name[sizeof("Slot-8191")];
-        const int length = snprintf(name, sizeof(name), "Slot-%u", slot);
-        if (length > 0 && static_cast<size_t>(length) < sizeof(name))
-            accel->setProperty(key, name, static_cast<unsigned>(length + 1));
-    }
+    const uint32_t type = (caps >> 4) & 0xf;
+    if ((type != 4 && type != 6) || !(caps & (1U << 8)))
+        return;
+    if (!readNumber(kIOPCIExpressSlotStatusKey, slotStatus) || !(slotStatus & (1U << 6)))
+        return;
+    if (!readNumber(kIOPCIExpressSlotCapabilitiesKey, slotCaps))
+        return;
+    const uint32_t slot = slotCaps >> 19;
+    char name[sizeof("Slot-8191")];
+    const int length = snprintf(name, sizeof(name), "Slot-%u", slot);
+    if (length > 0 && static_cast<size_t>(length) < sizeof(name))
+        accel->setProperty(key, name, static_cast<unsigned>(length + 1));
 }
 
 void NVAccelerator::applyAcceleratorProperties() {
