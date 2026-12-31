@@ -146,7 +146,6 @@ private:
     IOLock *_pagingUploadLock = nullptr;
     NVRMMemoryHandle *_pagingStageRm = nullptr;
     uint8_t *_pagingStageCpu = nullptr;
-    uint8_t *_pagingStageBounce = nullptr;
     uint64_t _pagingStageGpuVa = 0;
     uint64_t _pagingStagePutTotal = 0;
     uint64_t _pagingStageRetiredTotal = 0;
@@ -250,6 +249,8 @@ private:
     uint32_t _sysPagingPressureMisses = 0;
     uint64_t _sysPagingCacheBytes = 0;
 #ifdef DEBUG
+    uint64_t _pagingStagedBytes = 0;
+    uint64_t _pagingRangeImportPages = 0;
     uint64_t _sysPagingCacheHits = 0;
     uint64_t _sysPagingPromotionsRetained = 0;
 #endif
@@ -308,17 +309,33 @@ private:
     enum class StagedUpload : uint8_t { Fallback, Submitted, Failed };
     bool waitForPendingPagingMemLocked(IOAccelMemory *mem);
     bool reservePagingStageLocked(uint32_t bytes, uint32_t *outRingOff, uint64_t *outEndTotal);
-    __attribute__((noinline)) StagedUpload trySubmitStagedLinearUpload(IOAccelMemory *srcMem,
-                                                                       IOAccelMemory *dstMem,
-                                                                       NVRMMemoryHandle *dstVidRm,
-                                                                       uint64_t dstTotalBytes,
-                                                                       uint64_t minSrcOff,
-                                                                       uint64_t maxSrcEnd,
-                                                                       const NVPagingLinearCopyRange *ranges,
-                                                                       uint32_t rangeCount,
-                                                                       const IOAccelEvent *waitEv,
-                                                                       IOAccelEvent *outStampEv,
-                                                                       NVBlockFence *fence);
+    uint32_t packStagedLinearUpload(IOMemoryDescriptor *srcMd,
+                                    uint8_t *stage,
+                                    uint32_t packedBytes,
+                                    uint64_t minSrcOff,
+                                    uint64_t maxSrcEnd,
+                                    const NVPagingLinearCopyRange *ranges,
+                                    uint32_t rangeCount);
+    uint32_t packStagedTextureUpload(IOMemoryDescriptor *srcMd,
+                                     uint8_t *stage,
+                                     uint32_t packedBytes,
+                                     uint64_t minLinOff,
+                                     uint64_t maxLinEnd,
+                                     const NVPagingTexBlitDesc *blits,
+                                     uint32_t blitCount);
+    __attribute__((noinline)) StagedUpload trySubmitStagedUpload(IOAccelMemory *srcMem,
+                                                                 IOAccelMemory *dstMem,
+                                                                 NVRMMemoryHandle *dstVidRm,
+                                                                 uint64_t dstTotalBytes,
+                                                                 uint64_t minSrcOff,
+                                                                 uint64_t maxSrcEnd,
+                                                                 const NVPagingLinearCopyRange *ranges,
+                                                                 const NVPagingTexBlitDesc *blits,
+                                                                 uint32_t count,
+                                                                 uint32_t packedBytes,
+                                                                 const IOAccelEvent *waitEv,
+                                                                 IOAccelEvent *outStampEv,
+                                                                 NVBlockFence *fence);
     __attribute__((noinline)) bool emitPagingLinearCopy(const NVPagingSlot &srcSlot,
                                                         const NVPagingSlot &dstSlot,
                                                         const NVPagingLinearCopyRange *ranges,
@@ -328,17 +345,6 @@ private:
                                                         const IOAccelEvent *waitEv,
                                                         IOAccelEvent *outStampEv,
                                                         NVBlockFence *fence);
-    __attribute__((noinline)) StagedUpload trySubmitStagedTextureUpload(IOAccelMemory *linearMem,
-                                                                        IOAccelMemory *tiledMem,
-                                                                        NVRMMemoryHandle *tiledVidRm,
-                                                                        uint64_t tiledBytes,
-                                                                        uint64_t minLinOff,
-                                                                        uint64_t maxLinEnd,
-                                                                        const NVPagingTexBlitDesc *blits,
-                                                                        uint32_t blitCount,
-                                                                        const IOAccelEvent *waitEv,
-                                                                        IOAccelEvent *outStampEv,
-                                                                        NVBlockFence *fence);
     __attribute__((noinline)) bool emitPagingTextureCopy(const NVPagingSlot &linearSlot,
                                                          const NVPagingSlot &tiledSlot,
                                                          const NVPagingTexBlitDesc *blits,
@@ -352,13 +358,17 @@ private:
     void linkSysPagingLocked(NVSysMemory *sysMem, bool reused);
     void unlinkSysPagingLocked(NVSysMemory *sysMem);
     bool isSysPagingCached(NVSysMemory *sysMem);
-    bool getOrCacheSysPagingSlot(NVSysMemory *sysMem, uint64_t fullBytes, NVPagingSlot *outSlot);
+    bool getOrCacheSysPagingSlot(
+        NVSysMemory *sysMem, uint64_t fullBytes, uint64_t mapBytes, bool readback, NVPagingSlot *outSlot);
+    bool sysPagingOverBudgetLocked() const {
+        return _sysPagingCacheCount > kSysPagingMaxEntries || _sysPagingCacheBytes > kSysPagingMaxTotalBytes;
+    }
     void releaseSysPagingPin(NVSysMemory *sysMem);
     void evictSysPagingOverBudget();
     void flushSysPagingCache(bool disableFuture);
     bool preparePagingSlot(IOAccelMemory *accelMem,
                            NVRMMemoryHandle *vidRm,
-                           bool isSysmem,
+                           bool readback,
                            uint64_t mapStartOff,
                            uint64_t mapBytes,
                            NVPagingSlot *outSlot);

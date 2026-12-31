@@ -3298,8 +3298,6 @@ bool NVResource::prepare() {
     return true;
 }
 
-void NVResource::complete() { super::complete(); }
-
 NVResource::SyncResult NVResource::syncResourceAsync(uint32_t op,
                                                      uint32_t flags,
                                                      uint32_t slice,

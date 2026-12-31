@@ -438,7 +438,6 @@ public:
     virtual bool allocMemory(IOAccelShared2 *shared) APPLE_KEXT_OVERRIDE;
     virtual void sharedRelease(IOAccelShared2 *shared) APPLE_KEXT_OVERRIDE;
     virtual bool prepare() APPLE_KEXT_OVERRIDE;
-    virtual void complete() APPLE_KEXT_OVERRIDE;
     virtual void unload() APPLE_KEXT_OVERRIDE;
     virtual void pageonIfNeeded() APPLE_KEXT_OVERRIDE;
     virtual void pageoffIfNeeded(unsigned int faces, unsigned int levels) APPLE_KEXT_OVERRIDE;

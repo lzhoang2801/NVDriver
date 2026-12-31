@@ -9,6 +9,7 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include <kern/clock.h>
+#include <kern/task.h>
 #include <drf.h>
 #include <nvidia/classes/clc597.h>
 #include <nvidia/classes/clc86f.h>
@@ -623,6 +624,14 @@ bool NVChannel::hasHardwareGpGet() const {
     return _chanInfo.clsGpfifo < kClsGpfifoBlackwellA && _chanInfo.userdCpuAddr;
 }
 
+void NVChannel::kickDoorbellLocked() {
+    if (!_gpPutDirty)
+        return;
+    // Recovery can recreate USERD and the doorbell token under _ringLock alone.
+    nvrm_kpi_channel_kick_doorbell(_accel->getRmAdapter(), _rmChannel, _gpPut);
+    _gpPutDirty = false;
+}
+
 IOReturn NVChannel::waitForGpfifoSpaceLocked(uint32_t neededSlots, const SubmitContext &submit) {
     if (_chanInfo.gpfifoEntries == 0) {
         return kIOReturnSuccess;
@@ -638,7 +647,6 @@ IOReturn NVChannel::waitForGpfifoSpaceLocked(uint32_t neededSlots, const SubmitC
 
     const bool hasHwGpGet = hasHardwareGpGet();
     const uint32_t startGen = _resetGeneration;
-    bool kicked = false;
     uint64_t finalDeadline = 0;
     clock_interval_to_deadline(2000U, kMillisecondScale, &finalDeadline);
 
@@ -666,10 +674,7 @@ IOReturn NVChannel::waitForGpfifoSpaceLocked(uint32_t neededSlots, const SubmitC
         if (freeSlots >= neededSlots) {
             return kIOReturnSuccess;
         }
-        if (!kicked && _accel != nullptr && _rmChannel != nullptr) {
-            nvrm_kpi_channel_kick_doorbell(_accel->getRmAdapter(), _rmChannel, _gpPut);
-            kicked = true;
-        }
+        kickDoorbellLocked();
         uint32_t errCode = 0;
         if (_accel != nullptr && nvrm_kpi_channel_get_error(_accel->getRmAdapter(), _rmChannel, &errCode)) {
             return kIOReturnAborted;
@@ -711,7 +716,6 @@ IOReturn NVChannel::waitForSemaphoreLocked(volatile uint32_t *word,
                                            bool allowWhileSleeping,
                                            const SubmitContext &submit) {
     const uint32_t startGen = _resetGeneration;
-    bool kicked = false;
     uint64_t finalDeadline = 0;
     clock_interval_to_deadline(5000U, kMillisecondScale, &finalDeadline);
 
@@ -727,10 +731,7 @@ IOReturn NVChannel::waitForSemaphoreLocked(volatile uint32_t *word,
             sweepRetiredPushbufLocked();
             return kIOReturnSuccess;
         }
-        if (!kicked) {
-            nvrm_kpi_channel_kick_doorbell(_accel->getRmAdapter(), _rmChannel, _gpPut);
-            kicked = true;
-        }
+        kickDoorbellLocked();
         uint32_t errCode = 0;
         if (nvrm_kpi_channel_get_error(_accel->getRmAdapter(), _rmChannel, &errCode)) {
             return kIOReturnAborted;
@@ -890,6 +891,7 @@ IOReturn NVChannel::writeGpfifoLocked(uint64_t gpuVa, uint32_t dwordCount, bool 
         static_cast<uint32_t>((gpuVa >> 32) & 0xFFULL) | ((dwordCount & 0x1FFFFFU) << 10) | (sync ? (1U << 31) : 0U);
     ring[_gpPut & mask] = static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32);
     _gpPut = (_gpPut + 1U) & mask;
+    _gpPutDirty = true;
     _unfenced = true;
     return kIOReturnSuccess;
 }
@@ -912,44 +914,6 @@ IOReturn NVChannel::appendEntriesLocked(const NVGpfifoWireEntry *entries,
         ++submitted;
     }
     return kIOReturnSuccess;
-}
-
-IOReturn NVChannel::submitGpfifoEntries(const NVGpfifoWireEntry *entries, uint32_t count, bool kickDoorbell) {
-    if (entries == nullptr || count == 0 || _rmChannel == nullptr || _chanInfo.gpfifoCpuAddr == nullptr) {
-        return kIOReturnBadArgument;
-    }
-    if (_chanInfo.gpfifoEntries == 0 || _submitLock == nullptr || _ringLock == nullptr) {
-        return kIOReturnNotReady;
-    }
-
-    IOLockLock(_submitLock);
-    IOLockLock(_ringLock);
-    const SubmitContext submit {};
-    if (!canSubmitLocked(submit)) {
-        IOLockUnlock(_ringLock);
-        IOLockUnlock(_submitLock);
-        return kIOReturnNotReady;
-    }
-    const uint32_t startGen = _resetGeneration;
-    uint32_t submitted = 0;
-    const IOReturn rc = appendEntriesLocked(entries, count, startGen, submitted, submit);
-    if (submitted > 0 && kickDoorbell && _resetGeneration == startGen && !_sleeping) {
-        nvrm_kpi_channel_kick_doorbell(_accel->getRmAdapter(), _rmChannel, _gpPut);
-    }
-    IOLockUnlock(_ringLock);
-    IOLockUnlock(_submitLock);
-    return rc;
-}
-
-void NVChannel::flushDoorbell() {
-    if (_ringLock == nullptr || _accel == nullptr || _rmChannel == nullptr) {
-        return;
-    }
-    IOLockLock(_ringLock);
-    if (!_sleeping && !_recovering) {
-        nvrm_kpi_channel_kick_doorbell(_accel->getRmAdapter(), _rmChannel, _gpPut);
-    }
-    IOLockUnlock(_ringLock);
 }
 
 uint64_t NVChannel::resolveStampGpuVa(int stampIndex) const {
@@ -1097,7 +1061,8 @@ void NVChannel::mergeDependency(IOAccelEvent *source, IOAccelEvent *merged, bool
                     }
                 }
                 if (!updated && _pendingForeignCount < kMaxPendingForeign) {
-                    _pendingForeign[_pendingForeignCount++] = {static_cast<uint16_t>(index), target, gen};
+                    _pendingForeign[_pendingForeignCount++] =
+                        PendingForeign {static_cast<uint16_t>(index), target, gen};
                 }
             }
         }
@@ -1388,7 +1353,7 @@ IOReturn NVChannel::submitGpfifoWithPrologue(const NVGpfifoWireEntry *entries,
         *outEmitted = submitted > 0 || _gpPut != startPut;
     }
     if (submitted > 0 && kickDoorbell && _resetGeneration == startGen && !_sleeping) {
-        nvrm_kpi_channel_kick_doorbell(_accel->getRmAdapter(), _rmChannel, _gpPut);
+        kickDoorbellLocked();
     }
     IOLockUnlock(_ringLock);
     IOLockUnlock(_submitLock);
@@ -1550,7 +1515,7 @@ IOReturn NVChannel::emitBarrierAndStamp(const vendevtBarrierRec *barrier,
             if (fence) {
                 trackSubmissionLocked(fence, stamp);
             }
-            nvrm_kpi_channel_kick_doorbell(_accel->getRmAdapter(), _rmChannel, _gpPut);
+            kickDoorbellLocked();
         }
     }
 
@@ -1757,7 +1722,7 @@ IOReturn NVChannel::emitPagingZero(uint64_t dstGpuVa,
         if (trackOwnStamp) {
             recordOwnStampFenceLocked(stamp->value);
         }
-        nvrm_kpi_channel_kick_doorbell(_accel->getRmAdapter(), _rmChannel, _gpPut);
+        kickDoorbellLocked();
     }
     IOLockUnlock(_ringLock);
     IOLockUnlock(_submitLock);
@@ -1924,22 +1889,11 @@ IOReturn NVChannel::emitPagingZeroRanges(uint64_t dstBaseVa,
         if (trackOwnStamp) {
             recordOwnStampFenceLocked(stamp->value);
         }
-        nvrm_kpi_channel_kick_doorbell(_accel->getRmAdapter(), _rmChannel, _gpPut);
+        kickDoorbellLocked();
     }
     IOLockUnlock(_ringLock);
     IOLockUnlock(_submitLock);
     return rc;
-}
-
-IOReturn NVChannel::emitPagingCopyLinear(uint64_t srcGpuVa,
-                                         uint64_t dstGpuVa,
-                                         uint64_t sizeBytes,
-                                         bool srcIsSysmem,
-                                         bool dstIsSysmem,
-                                         const vendevtBarrierRec *barrier,
-                                         const vendevtCommandRec *stamp) {
-    NVPagingLinearCopyRange range {0ULL, 0ULL, sizeBytes};
-    return emitPagingCopyLinearMulti(srcGpuVa, dstGpuVa, &range, 1U, srcIsSysmem, dstIsSysmem, barrier, stamp);
 }
 
 IOReturn NVChannel::emitPagingCopyLinearMulti(uint64_t srcBaseVa,
@@ -2106,7 +2060,7 @@ IOReturn NVChannel::emitPagingCopyLinearMulti(uint64_t srcBaseVa,
         if (fence) {
             trackSubmissionLocked(fence, stamp);
         }
-        nvrm_kpi_channel_kick_doorbell(_accel->getRmAdapter(), _rmChannel, _gpPut);
+        kickDoorbellLocked();
     }
     IOLockUnlock(_ringLock);
     IOLockUnlock(_submitLock);
@@ -2268,7 +2222,7 @@ IOReturn NVChannel::emitPagingCopyTexture(uint64_t linearBaseVa,
             if (fence) {
                 trackSubmissionLocked(fence, stamp);
             }
-            nvrm_kpi_channel_kick_doorbell(_accel->getRmAdapter(), _rmChannel, _gpPut);
+            kickDoorbellLocked();
         }
     }
     IOLockUnlock(_ringLock);
@@ -2627,6 +2581,7 @@ bool NVChannel::resetLocked(uint32_t error) {
     _progressTarget = 0;
     const uint32_t mask = (_chanInfo.gpfifoEntries > 0) ? (_chanInfo.gpfifoEntries - 1U) : 0U;
     _gpPut = hwGpGet & mask;
+    _gpPutDirty = false;
     _retiredGpGet = _gpPut;
     _lastStampGpPut = _gpPut;
     _pbPutTotal = 0;
@@ -2787,11 +2742,22 @@ NVChannel *NVCommandQueue::ensureCopyChannel() {
     return ensureGrChannel();
 }
 
-static uint32_t mapQueuePriorityToRm(eIOAccelCommandQueuePriority priority) {
+static uint32_t mapQueuePriorityToRm(eIOAccelCommandQueuePriority priority, task_t owner) {
     switch (static_cast<int32_t>(priority)) {
     case 0:
-    case 4:
-        return NVRM_CHANNEL_PRIORITY_HIGH;
+    case 4: {
+        // IOAccel selects foreground priority but does not authorize explicit HIGH requests.
+        if (!owner)
+            return NVRM_CHANNEL_PRIORITY_MEDIUM;
+        if (owner == current_task() &&
+            IOUserClient::clientHasPrivilege(owner, kIOClientPrivilegeAdministrator) == kIOReturnSuccess)
+            return NVRM_CHANNEL_PRIORITY_HIGH;
+        auto *entitlement =
+            IOUserClient::copyClientEntitlement(owner, "com.apple.private.allow-explicit-graphics-priority");
+        const bool allowed = entitlement == kOSBooleanTrue;
+        OSSafeReleaseNULL(entitlement);
+        return allowed ? NVRM_CHANNEL_PRIORITY_HIGH : NVRM_CHANNEL_PRIORITY_MEDIUM;
+    }
     case 2:
     case 3:
     case 5:
@@ -2805,8 +2771,8 @@ IOReturn NVCommandQueue::setPriority(eIOAccelCommandQueuePriority priority) {
     NVAccelerator::GpuUse use(_accel);
     if (!use)
         return kIOReturnNotReady;
-    const IOReturn rc = super::setPriority(priority);
-    _priorityLevel = mapQueuePriorityToRm(priority);
+    super::setPriority(priority);
+    _priorityLevel = mapQueuePriorityToRm(priority, getOwningTask());
     if (_channel != nullptr && !_channelIsShared) {
         _channel->setPriority(_priorityLevel);
     }
@@ -2816,7 +2782,7 @@ IOReturn NVCommandQueue::setPriority(eIOAccelCommandQueuePriority priority) {
     if (_copyChannel != nullptr) {
         _copyChannel->setPriority(_priorityLevel);
     }
-    return rc;
+    return kIOReturnSuccess;
 }
 
 bool NVCommandQueue::commandQueueStart() {

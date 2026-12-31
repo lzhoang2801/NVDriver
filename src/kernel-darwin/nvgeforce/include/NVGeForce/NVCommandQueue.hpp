@@ -259,6 +259,7 @@ private:
     uint32_t _extendedBase = 0;
     bool _extBaseValid = false;
     bool _needSubchBind = true;
+    bool _gpPutDirty = false;
     uint64_t _interlockVa = 0;
     bool _interlockInitialized = false;
     bool _interlockBound = false;
@@ -279,6 +280,7 @@ private:
 
     void sweepRetiredPushbufLocked();
     bool hasHardwareGpGet() const;
+    void kickDoorbellLocked();
     IOReturn waitForGpfifoSpaceLocked(uint32_t neededSlots, const SubmitContext &submit);
     IOReturn waitForSemaphoreLocked(volatile uint32_t *word,
                                     uint32_t target,
@@ -337,7 +339,6 @@ public:
     void detachOwnerQueue(NVCommandQueue *queue);
     IOReturn waitForStampValue(uint32_t targetStamp);
     bool stampCompletedByHardware(uint32_t stamp) const;
-    IOReturn submitGpfifoEntries(const NVGpfifoWireEntry *entries, uint32_t count, bool kickDoorbell = true);
     IOReturn submitGpfifoWithPrologue(const NVGpfifoWireEntry *entries,
                                       uint32_t count,
                                       bool emitPrologue,
@@ -351,7 +352,6 @@ public:
                                       bool *outEmitted = nullptr,
                                       uint32_t submitFlags = 0,
                                       NVBlockFence *fence = nullptr);
-    void flushDoorbell();
     IOReturn emitBarrierAndStamp(const vendevtBarrierRec *barrier,
                                  const vendevtCommandRec *stamp,
                                  bool needSysmemWrite = true,
@@ -365,13 +365,6 @@ public:
     IOReturn emitPagingZeroRanges(uint64_t dstBaseVa,
                                   const NVPagingZeroRange *ranges,
                                   uint32_t rangeCount,
-                                  const vendevtBarrierRec *barrier,
-                                  const vendevtCommandRec *stamp);
-    IOReturn emitPagingCopyLinear(uint64_t srcGpuVa,
-                                  uint64_t dstGpuVa,
-                                  uint64_t sizeBytes,
-                                  bool srcIsSysmem,
-                                  bool dstIsSysmem,
                                   const vendevtBarrierRec *barrier,
                                   const vendevtCommandRec *stamp);
     IOReturn emitPagingCopyLinearMulti(uint64_t srcBaseVa,
