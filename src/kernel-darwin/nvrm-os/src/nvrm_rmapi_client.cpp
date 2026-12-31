@@ -18,7 +18,6 @@
 #include "NVRMOpen/NVRMOpenInternal.hpp"
 
 extern "C" {
-extern NvBool NV_API_CALL os_is_administrator(void);
 #include <os/nv_memory_type.h>
 #include <nvos.h>
 #include <nv-kernel-rmapi-ops.h>
@@ -2703,14 +2702,16 @@ static void applyTsgInterleaveLevel(NVRMOpenAdapter *adapter, NVRMChannelHandle 
     }
     NVA06C_CTRL_SET_INTERLEAVE_LEVEL_PARAMS ilParams {};
     ilParams.tsgInterleaveLevel = translatePriorityToInterleave(ch->priorityLevel);
-    if (ilParams.tsgInterleaveLevel == NVA06C_CTRL_INTERLEAVE_LEVEL_HIGH && !os_is_administrator()) {
-        ilParams.tsgInterleaveLevel = NVA06C_CTRL_INTERLEAVE_LEVEL_MEDIUM;
-    }
     NV_STATUS st =
         rmControl(adapter->rmClient, ch->hTsg, NVA06C_CTRL_CMD_SET_INTERLEAVE_LEVEL, &ilParams, sizeof(ilParams));
-    if (st != NV_OK && ilParams.tsgInterleaveLevel == NVA06C_CTRL_INTERLEAVE_LEVEL_HIGH) {
+    if (st == NV_OK)
+        return;
+    NVRM_DBG("TSG interleave level %u failed (0x%x)", ilParams.tsgInterleaveLevel, st);
+    if (ilParams.tsgInterleaveLevel == NVA06C_CTRL_INTERLEAVE_LEVEL_HIGH) {
         ilParams.tsgInterleaveLevel = NVA06C_CTRL_INTERLEAVE_LEVEL_MEDIUM;
-        (void)rmControl(adapter->rmClient, ch->hTsg, NVA06C_CTRL_CMD_SET_INTERLEAVE_LEVEL, &ilParams, sizeof(ilParams));
+        st = rmControl(adapter->rmClient, ch->hTsg, NVA06C_CTRL_CMD_SET_INTERLEAVE_LEVEL, &ilParams, sizeof(ilParams));
+        if (st != NV_OK)
+            NVRM_DBG("TSG interleave MEDIUM fallback failed (0x%x)", st);
     }
 }
 
@@ -2732,7 +2733,7 @@ static bool releaseZcullMemory(NVRMOpenAdapter *adapter, NVRMChannelHandle *ch) 
     return true;
 }
 
-static void bindZcull(NVRMOpenAdapter *adapter, NVRMChannelHandle *ch) {
+static bool bindZcull(NVRMOpenAdapter *adapter, NVRMChannelHandle *ch) {
     NV2080_CTRL_GR_GET_ENGINE_CONTEXT_PROPERTIES_PARAMS props {};
     props.grRouteInfo.flags = NV2080_CTRL_GR_ROUTE_INFO_FLAGS_TYPE_CHANNEL;
     props.grRouteInfo.route = ch->hChannel;
@@ -2746,34 +2747,63 @@ static void bindZcull(NVRMOpenAdapter *adapter, NVRMChannelHandle *ch) {
         props.size == UINT32_MAX ||
         !props.alignment ||
         props.alignment == UINT32_MAX)
-        return;
+        return false;
 
     const uint64_t length = uint64_t(props.size) + props.alignment - 1;
     NVRMMemoryDesc desc {};
     if (rmMemoryAlloc(adapter, length, NVRM_MEM_FLAG_SYSMEM | NVRM_MEM_FLAG_CACHED, &ch->zcullMemory, &desc) !=
         kIOReturnSuccess)
-        return;
+        return false;
     memset(desc.kernelCpuAddr, 0, desc.sizeBytes);
     __asm__ __volatile__("sfence" ::: "memory");
     if (rmMemoryMapGpuVa(adapter, ch->vaspace, ch->zcullMemory, 0, 0, 0, 0, &ch->zcullMapBase) != kIOReturnSuccess) {
         releaseZcullMemory(adapter, ch);
-        return;
+        return false;
     }
     const uint64_t base = ch->zcullMapBase;
     if (!base || base > UINT64_MAX - length)
-        return;
+        return false;
     NV2080_CTRL_GR_CTXSW_ZCULL_BIND_PARAMS bind {};
     bind.hClient = client;
     bind.hChannel = ch->hChannel;
     bind.vMemPtr = ((base + props.alignment - 1) / props.alignment) * props.alignment;
     bind.zcullMode = NV2080_CTRL_CTXSW_ZCULL_MODE_SEPARATE_BUFFER;
     // Even an unsuccessful bind may have installed the save address in the context.
-    if (rmControl(client, subdevice, NV2080_CTRL_CMD_GR_CTXSW_ZCULL_BIND, &bind, sizeof(bind)) != NV_OK)
+    return rmControl(client, subdevice, NV2080_CTRL_CMD_GR_CTXSW_ZCULL_BIND, &bind, sizeof(bind)) == NV_OK;
+}
+
+static void configureGrContext(NVRMOpenAdapter *adapter, NVRMChannelHandle *ch) {
+    const bool zcullBound = ch->engineType == NVRM_ENGINE_GR &&
+                            adapter->info.classes.clsEng3D &&
+                            adapter->info.zcull.subregionCount &&
+                            bindZcull(adapter, ch);
+    const bool compute = ch->vaspace && adapter->info.classes.clsCompute;
+    if (!zcullBound && !compute)
         return;
+
+    const auto client = adapter->rmClient;
+    const auto subdevice = adapter->rmSubDevice;
     NV2080_CTRL_GR_GET_CTXSW_MODES_PARAMS modes {};
     modes.hChannel = ch->hChannel;
-    ch->zcullReady = rmControl(client, subdevice, NV2080_CTRL_CMD_GR_GET_CTXSW_MODES, &modes, sizeof(modes)) == NV_OK &&
-                     modes.zcullMode == NV2080_CTRL_CTXSW_ZCULL_MODE_SEPARATE_BUFFER;
+    NV_STATUS st = rmControl(client, subdevice, NV2080_CTRL_CMD_GR_GET_CTXSW_MODES, &modes, sizeof(modes));
+    if (st != NV_OK) {
+        NVRM_DBG("GR GET_CTXSW_MODES failed (0x%x)", st);
+        return;
+    }
+    ch->zcullReady = zcullBound && modes.zcullMode == NV2080_CTRL_CTXSW_ZCULL_MODE_SEPARATE_BUFFER;
+    // Preserve an existing CTA or CILP mode and leave graphics preemption untouched.
+    if (!compute || modes.cilpPreemptMode != NV2080_CTRL_SET_CTXSW_PREEMPTION_MODE_COMPUTE_WFI)
+        return;
+
+    NV2080_CTRL_GR_SET_CTXSW_PREEMPTION_MODE_PARAMS request {};
+    request.hChannel = ch->hChannel;
+    request.grRouteInfo.flags = NV2080_CTRL_GR_ROUTE_INFO_FLAGS_TYPE_CHANNEL;
+    request.grRouteInfo.route = ch->hChannel;
+    request.flags = DRF_DEF(2080_CTRL_GR_SET_CTXSW, _PREEMPTION_MODE_FLAGS, _CILP, _SET);
+    request.cilpPreemptMode = NV2080_CTRL_SET_CTXSW_PREEMPTION_MODE_COMPUTE_CTA;
+    st = rmControl(client, subdevice, NV2080_CTRL_CMD_GR_SET_CTXSW_PREEMPTION_MODE, &request, sizeof(request));
+    if (st != NV_OK)
+        NVRM_DBG("GR SET_CTXSW_PREEMPTION_MODE CTA failed (0x%x)", st);
 }
 
 static bool releaseChannelHwObjects(NVRMOpenAdapter *adapter, NVRMChannelHandle *ch) {
@@ -2947,8 +2977,8 @@ static IOReturn bindChannelHwObjects(NVRMOpenAdapter *adapter, NVRMChannelHandle
             return kIOReturnIOError;
         }
     }
-    if (ch->engineType == NVRM_ENGINE_GR && adapter->info.classes.clsEng3D && adapter->info.zcull.subregionCount)
-        bindZcull(adapter, ch);
+    if (ch->engineType == NVRM_ENGINE_GR || ch->engineType == NVRM_ENGINE_ASYNC_COMPUTE)
+        configureGrContext(adapter, ch);
     return kIOReturnSuccess;
 }
 

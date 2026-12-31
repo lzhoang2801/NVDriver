@@ -21,9 +21,11 @@
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOPlatformExpert.h>
+#include <IOKit/IOUserClient.h>
 #include <IOKit/pci/IOPCIDevice.h>
 #include <kern/clock.h>
 #include <kern/locks.h>
+#include <kern/task.h>
 #include <kern/thread.h>
 #include <kern/thread_call.h>
 #include <kern/sched_prim.h>
@@ -338,8 +340,15 @@ NvU32 NV_API_CALL os_get_current_process_flags(void) {
 NvBool NV_API_CALL os_is_administrator(void) { return (kauth_cred_getuid(kauth_cred_get()) == 0) ? NV_TRUE : NV_FALSE; }
 
 NvBool NV_API_CALL os_check_access(RsAccessRight accessRight) {
-    (void)accessRight;
-    return os_is_administrator();
+    const NvBool admin = os_is_administrator();
+    if (admin || accessRight != RS_ACCESS_NICE) {
+        return admin;
+    }
+    auto *entitlement =
+        IOUserClient::copyClientEntitlement(current_task(), "com.apple.private.allow-explicit-graphics-priority");
+    const bool allowed = entitlement == kOSBooleanTrue;
+    OSSafeReleaseNULL(entitlement);
+    return allowed ? NV_TRUE : NV_FALSE;
 }
 
 NV_STATUS NV_API_CALL os_get_euid(NvU32 *pSecToken) {

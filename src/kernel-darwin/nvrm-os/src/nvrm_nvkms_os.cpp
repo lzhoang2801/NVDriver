@@ -32,6 +32,7 @@ extern "C" {
 // os-interface.h and the RM API pull in distinct copies of rs_access.h.
 NvU64 NV_API_CALL os_get_monotonic_time_ns(void);
 NV_STATUS NV_API_CALL os_delay_us(NvU32);
+NvBool NV_API_CALL os_semaphore_may_sleep(void);
 NV_STATUS NV_API_CALL os_schedule(void);
 void NV_API_CALL os_dump_stack(void);
 #include <nvidia-modeset-os-interface.h>
@@ -1681,7 +1682,29 @@ int nvkms_copyin(void *kptr, NvU64 uaddr, size_t n) {
 
 int nvkms_copyout(NvU64 uaddr, const void *kptr, size_t n) { return copyout(kptr, static_cast<user_addr_t>(uaddr), n); }
 
-void nvkms_yield(void) { os_schedule(); }
+// kmsLock serializes flip dispatch. Only the submitting thread may use its first yield.
+static thread_t gFlipThread = nullptr;
+static bool gFlipYielded = false;
+
+struct NVKMSFlipScope {
+    NVKMSFlipScope() {
+        gFlipYielded = false;
+        __atomic_store_n(&gFlipThread, current_thread(), __ATOMIC_RELAXED);
+    }
+
+    ~NVKMSFlipScope() { __atomic_store_n(&gFlipThread, nullptr, __ATOMIC_RELAXED); }
+};
+
+void nvkms_yield(void) {
+    const thread_t owner = __atomic_load_n(&gFlipThread, __ATOMIC_RELAXED);
+    // Ring wrap yields before rechecking GET. Keep the timed wait for every retry.
+    if (owner && owner == current_thread() && os_semaphore_may_sleep() && !gFlipYielded) {
+        gFlipYielded = true;
+        thread_block(THREAD_CONTINUE_NULL);
+        return;
+    }
+    os_schedule();
+}
 
 void nvkms_dump_stack(void) { os_dump_stack(); }
 
@@ -2058,6 +2081,12 @@ NvBool nvkms_ioctl_from_kapi(struct nvkms_per_open *popen, NvU32 cmd, void *para
     auto submit = [&]() {
         return nvKmsIoctl(popen->nvkmsData, cmd, reinterpret_cast<NvU64>(params_address), params_size);
     };
+    if (cmd == NVKMS_IOCTL_FLIP &&
+        params_size == sizeof(NvKmsFlipParams) &&
+        static_cast<const NvKmsFlipParams *>(params_address)->request.commit) {
+        NVKMSFlipScope flip;
+        return submit();
+    }
     if (cmd == NVKMS_IOCTL_VALIDATE_MODE && params_size == sizeof(NvKmsValidateModeParams)) {
         auto &params = *static_cast<NvKmsValidateModeParams *>(params_address);
         auto &r = params.request;
