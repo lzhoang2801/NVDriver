@@ -126,8 +126,15 @@ struct OpenCLPointerFlow {
             if (recursive)
                 continue;
 
-            auto &sub = helpers.emplace_back(
-                *target.module, air.ep, *target.function, target.options, air.nir, air.b.impl, air.refl, air.err);
+            auto &sub = helpers.emplace_back(*target.module,
+                                             air.ep,
+                                             *target.function,
+                                             target.options,
+                                             air.nir,
+                                             air.b.impl,
+                                             air.refl,
+                                             air.err,
+                                             air.target_sm);
             sub.is_inlined = true;
             sub.inline_depth = air.inline_depth + 1u;
             sub.linked_units = air.linked_units;

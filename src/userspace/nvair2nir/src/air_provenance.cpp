@@ -1788,7 +1788,7 @@ bool AirToNirConverter::stage_call_result(const AirInst &inst, StageFields &fiel
     const auto target = resolve_module_call(callee->name);
     if (!target.function)
         return false;
-    AirToNirConverter sub(*target.module, ep, *target.function, target.options, nir, b.impl, refl, err);
+    AirToNirConverter sub(*target.module, ep, *target.function, target.options, nir, b.impl, refl, err, target_sm);
     bind_stage_arguments(inst, sub);
     sub.find_escaped_allocas();
     return sub.propagate_stage_inputs(&fields);
@@ -2233,8 +2233,15 @@ struct PointerFlow {
                 for (auto *caller = &frame; caller; caller = caller->parent)
                     if (&caller->ctx.fn == target.function)
                         return;
-                auto &sub = helpers.emplace_back(
-                    *target.module, ctx.ep, *target.function, target.options, ctx.nir, ctx.b.impl, ctx.refl, ctx.err);
+                auto &sub = helpers.emplace_back(*target.module,
+                                                 ctx.ep,
+                                                 *target.function,
+                                                 target.options,
+                                                 ctx.nir,
+                                                 ctx.b.impl,
+                                                 ctx.refl,
+                                                 ctx.err,
+                                                 ctx.target_sm);
                 ctx.bind_stage_arguments(call, sub);
                 auto &child =
                     frames.emplace_back(Frame {sub, frame.facts.calls[&call][target.function], &frame, &call});

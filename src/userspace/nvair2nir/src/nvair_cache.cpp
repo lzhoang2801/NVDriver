@@ -31,11 +31,7 @@ static constexpr uint32_t kCacheFormatVersion = 51u;
 static constexpr uint8_t kEarlyFragmentTests = 1u << 1;
 static constexpr uint32_t kDiskCacheVersion = NVAIR_CODEGEN_REVISION;
 
-using Sha256Ctx = CC_SHA256_CTX;
-
-static void sha256_init(Sha256Ctx &ctx) { CC_SHA256_Init(&ctx); }
-
-static void sha256_update(Sha256Ctx &ctx, const void *data, size_t len) {
+static void sha256_update(CC_SHA256_CTX &ctx, const void *data, size_t len) {
     const auto *p = static_cast<const uint8_t *>(data);
     while (len) {
         const auto chunk = static_cast<CC_LONG>(std::min<size_t>(len, UINT32_MAX));
@@ -44,8 +40,6 @@ static void sha256_update(Sha256Ctx &ctx, const void *data, size_t len) {
         len -= chunk;
     }
 }
-
-static void sha256_final(Sha256Ctx &ctx, uint8_t out[32]) { CC_SHA256_Final(out, &ctx); }
 
 static std::string hex_key(const uint8_t key[32]) {
     static const char kHex[] = "0123456789abcdef";
@@ -486,8 +480,8 @@ void compute_compile_cache_key(uint8_t sm,
                                size_t bitcode_size,
                                const NVAirCompileOptions *opts,
                                uint8_t out_key[32]) {
-    Sha256Ctx ctx;
-    sha256_init(ctx);
+    CC_SHA256_CTX ctx;
+    CC_SHA256_Init(&ctx);
     sha256_update(ctx, &kDiskCacheVersion, sizeof(kDiskCacheVersion));
     sha256_update(ctx, &sm, sizeof(sm));
     sha256_update(ctx, &chipset, sizeof(chipset));
@@ -580,7 +574,7 @@ void compute_compile_cache_key(uint8_t sm,
             sha256_update(ctx, &opts->gl_point_size_slot, sizeof(opts->gl_point_size_slot));
         }
     }
-    sha256_final(ctx, out_key);
+    CC_SHA256_Final(out_key, &ctx);
 }
 
 bool cache_load_record(const char *cache_dir, const uint8_t key[32], CacheRecord &out_rec) {
@@ -711,35 +705,27 @@ bool cache_deserialize_record(
     const uint8_t *code_ptr = src + sizeof(hdr);
     out_rec.code.assign(code_ptr, code_ptr + hdr.code_size);
     const uint8_t *rodata_ptr = code_ptr + hdr.code_size;
-    if (hdr.rodata_size > 0) {
-        out_rec.rodata.assign(rodata_ptr, rodata_ptr + hdr.rodata_size);
-    } else {
-        out_rec.rodata.clear();
-    }
     const uint8_t *asm_ptr = rodata_ptr + hdr.rodata_size;
-    if (hdr.asm_size > 0) {
-        out_rec.asm_str.assign(reinterpret_cast<const char *>(asm_ptr), hdr.asm_size);
-    } else {
-        out_rec.asm_str.clear();
-    }
+    out_rec.rodata.assign(rodata_ptr, asm_ptr);
+    out_rec.asm_str.assign(reinterpret_cast<const char *>(asm_ptr), hdr.asm_size);
     return true;
 }
 
 }
 
 extern "C" void nvair_sha256(const void *data, size_t size, uint8_t out_hash[32]) {
-    nvair::Sha256Ctx ctx;
-    nvair::sha256_init(ctx);
+    CC_SHA256_CTX ctx;
+    CC_SHA256_Init(&ctx);
     if (data && size > 0) {
         nvair::sha256_update(ctx, data, size);
     }
-    nvair::sha256_final(ctx, out_hash);
+    CC_SHA256_Final(out_hash, &ctx);
 }
 
 uint64_t nvair::hash_visible_function(
     const char *name, const uint8_t *bc, size_t bc_sz, const NVAirFunctionConstant *fconsts, uint32_t num_fconsts) {
-    nvair::Sha256Ctx ctx;
-    nvair::sha256_init(ctx);
+    CC_SHA256_CTX ctx;
+    CC_SHA256_Init(&ctx);
     const char *n = name ? name : "";
     nvair::sha256_update(ctx, n, std::strlen(n) + 1);
 
@@ -767,7 +753,7 @@ uint64_t nvair::hash_visible_function(
         }
     }
     uint8_t digest[32] {};
-    nvair::sha256_final(ctx, digest);
+    CC_SHA256_Final(digest, &ctx);
     uint32_t id32 = (static_cast<uint32_t>(digest[0])) |
                     (static_cast<uint32_t>(digest[1]) << 8) |
                     (static_cast<uint32_t>(digest[2]) << 16) |

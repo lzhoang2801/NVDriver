@@ -1997,7 +1997,7 @@ struct RowReads {
     nir_if *guard;
     nir_def *base;
     nir_def *pitch;
-    unsigned first;
+    size_t first;
     std::vector<nir_intrinsic_instr *> loads;
 };
 
@@ -2037,7 +2037,7 @@ static bool match_row(nir_loop *loop, RowReads &group, nir_def *address, std::ve
     auto *offset = extend->src[0].src.ssa;
     if (offset->bit_size != 32)
         return false;
-    const unsigned row = group.first + group.loads.size();
+    const size_t row = group.first + group.loads.size();
     if (row == 1) {
         if (nir_def_block(offset)->index > pre->index)
             return false;
@@ -2059,7 +2059,7 @@ static bool match_row(nir_loop *loop, RowReads &group, nir_def *address, std::ve
 // Share one byte-safe vector read across the rows, keeping the original arithmetic in SSA.
 static void roll_narrow_reads(const RowReads &group) {
     auto b = nir_builder_at(nir_before_cf_node(&group.guard->cf_node));
-    auto *first = nir_imm_int(&b, group.first);
+    auto *first = nir_imm_intN_t(&b, static_cast<uint32_t>(group.first), 32);
     auto *inner = nir_push_loop(&b);
     inner->control = nir_loop_control_dont_unroll;
     auto phi = [&](nir_def *seed) {
@@ -2073,14 +2073,14 @@ static void roll_narrow_reads(const RowReads &group) {
     auto *addr = nir_iadd(&b, group.base, nir_u2u64(&b, offset));
     auto *value = nir_load_global(&b, 4, 32, addr, gl_access_qualifier(0), 1);
     auto *next = nir_iadd_imm(&b, &row->def, 1);
-    nir_break_if(&b, nir_ieq_imm(&b, next, group.first + group.loads.size()));
+    nir_break_if(&b, nir_ieq_imm(&b, next, static_cast<uint32_t>(group.first + group.loads.size())));
     auto *tail = nir_loop_last_block(inner);
     nir_pop_loop(&b, inner);
     b.cursor = nir_before_block(nir_loop_first_block(inner));
     nir_phi_instr_add_src(row, tail, next);
     nir_builder_instr_insert(&b, &row->instr);
     // At the break the last row is live and each preceding row is one backedge older.
-    for (unsigned i = group.loads.size(); i-- > 0;) {
+    for (size_t i = group.loads.size(); i-- > 0;) {
         nir_def_replace(&group.loads[i]->def, value);
         if (i) {
             auto *carry = phi(nir_undef(&b, 4, 32));
@@ -2183,7 +2183,7 @@ static bool specialize_reads(nir_shader *shader, nir_loop *loop) {
             group.pitch = prev.pitch;
             group.first = prev.first + prev.loads.size();
         }
-        if (!match_row_reads(loop, group, terms))
+        if (!match_row_reads(loop, group, terms) || group.first + group.loads.size() > UINT32_MAX)
             return false;
         groups.push_back(std::move(group));
     }
@@ -2574,32 +2574,6 @@ void nvair_mark_dont_unroll_barrier_loops(nir_shader *nir) {
     scan(&impl->body, &top);
 }
 
-bool nir_has_loops(const nir_shader *nir) {
-    const nir_function_impl *impl = nir_shader_get_entrypoint(const_cast<nir_shader *>(nir));
-    if (!impl) {
-        return false;
-    }
-    bool found = false;
-    std::function<void(const struct exec_list *)> scan = [&](const struct exec_list *cf_list) {
-        foreach_list_typed(const nir_cf_node, node, node, cf_list) {
-            if (found) {
-                return;
-            }
-            if (node->type == nir_cf_node_loop) {
-                found = true;
-                return;
-            }
-            if (node->type == nir_cf_node_if) {
-                const nir_if *nif = nir_cf_node_as_if(node);
-                scan(&nif->then_list);
-                scan(&nif->else_list);
-            }
-        }
-    };
-    scan(&impl->body);
-    return found;
-}
-
 void split_64bit_phis_to_u32(nir_shader *nir) {
     nir_function_impl *impl = nir_shader_get_entrypoint(nir);
     if (!impl) {
@@ -2661,10 +2635,10 @@ void split_64bit_phis_to_u32(nir_shader *nir) {
 }
 
 // Fuse 4-way 8-bit integer dot-product-accumulate trees into native DP4A (IDP.4A) on SM75+.
-bool nvair_opt_fuse_dp4a(nir_shader *nir) {
+void nvair_opt_fuse_dp4a(nir_shader *nir) {
     nir_function_impl *impl = nir_shader_get_entrypoint(nir);
     if (!impl) {
-        return false;
+        return;
     }
 
     struct ByteOperand {
@@ -2854,7 +2828,6 @@ bool nvair_opt_fuse_dp4a(nir_shader *nir) {
                                      materialize_byte8(b, ops[3]));
     };
 
-    bool total_progress = false;
     nir_builder b = nir_builder_create(impl);
 
     for (int iter = 0; iter < 4; ++iter) {
@@ -3043,7 +3016,6 @@ bool nvair_opt_fuse_dp4a(nir_shader *nir) {
                     nir_def_replace(&root->def, dot);
                     fused = true;
                     progress = true;
-                    total_progress = true;
                 }
             }
         }
@@ -3053,7 +3025,6 @@ bool nvair_opt_fuse_dp4a(nir_shader *nir) {
         nir_opt_copy_prop(nir);
         nir_opt_dce(nir);
     }
-    return total_progress;
 }
 
 nir_def *match_disjoint_ior(nir_def *index, uint64_t &offset) {
@@ -3086,10 +3057,10 @@ nir_def *match_disjoint_ior(nir_def *index, uint64_t &offset) {
 }
 
 // Hoist disjoint bit-OR constants out of 32->64-bit address extensions so NIR can fold offsets and vectorize.
-bool nvair_opt_canonicalize_disjoint_ior_addr(nir_shader *nir) {
+void nvair_opt_canonicalize_disjoint_ior_addr(nir_shader *nir) {
     nir_function_impl *impl = nir_shader_get_entrypoint(nir);
     if (!impl) {
-        return false;
+        return;
     }
     bool progress = false;
     nir_builder b = nir_builder_create(impl);
@@ -3122,14 +3093,13 @@ bool nvair_opt_canonicalize_disjoint_ior_addr(nir_shader *nir) {
         nir_opt_cse(nir);
         nir_opt_dce(nir);
     }
-    return progress;
 }
 
 // Fold cmat_mov_transpose_nv(cmat_load_shared_nv) into flipped-layout LDSM (M88 <-> MT88).
-bool nvair_opt_fold_ldsm_movm(nir_shader *nir) {
+void nvair_opt_fold_ldsm_movm(nir_shader *nir) {
     nir_function_impl *impl = nir_shader_get_entrypoint(nir);
     if (!impl) {
-        return false;
+        return;
     }
     std::vector<nir_intrinsic_instr *> ldsms;
     nir_foreach_block(block, impl) {
@@ -3187,7 +3157,6 @@ bool nvair_opt_fold_ldsm_movm(nir_shader *nir) {
         nir_opt_copy_prop(nir);
         nir_opt_dce(nir);
     }
-    return progress;
 }
 
 // Match a static 8x8 tile at offset + (lane & 7) * pitch, including its last 16-byte row.
@@ -3211,7 +3180,7 @@ static bool ldsm_tile(nir_intrinsic_instr *load, unsigned shared_size, unsigned 
         auto base = nir_scalar_chase_alu_src(row, c);
         if (!nir_scalar_is_const(base))
             return false;
-        offset = nir_scalar_as_uint(base);
+        offset = static_cast<uint32_t>(nir_scalar_as_uint(base));
         row = nir_scalar_chase_alu_src(row, 1 - c);
     }
     if (!nir_scalar_is_alu(row) || nir_scalar_alu_op(row) != nir_op_ishl)
@@ -3234,10 +3203,10 @@ static bool ldsm_tile(nir_intrinsic_instr *load, unsigned shared_size, unsigned 
            nir_scalar_intrinsic_op(lane) == nir_intrinsic_load_subgroup_invocation;
 }
 
-bool nvair_opt_fuse_ldsm(nir_shader *nir) {
+void nvair_opt_fuse_ldsm(nir_shader *nir) {
     auto *impl = nir_shader_get_entrypoint(nir);
     if (!impl)
-        return false;
+        return;
     bool progress = false;
     nir_foreach_block(block, impl) {
         nir_intrinsic_instr *loads[4];
@@ -3306,21 +3275,13 @@ bool nvair_opt_fuse_ldsm(nir_shader *nir) {
         nir_opt_copy_prop(nir);
         nir_opt_dce(nir);
     }
-    return progress;
-}
-
-static uint32_t hmma_flags(nak_cmat_type type) {
-    nak_nir_cmat_mul_add_flags flags {};
-    flags.cmat_type = type;
-    flags.a_type = flags.b_type = GLSL_TYPE_FLOAT16;
-    return std::bit_cast<uint32_t>(flags);
 }
 
 // Fuse pairs of half-tile FP16 M16N8K8 cmat_muladd_nv sharing B into one full M16N8K8 (SM75+).
-bool nvair_opt_fuse_hmma_m16(nir_shader *nir) {
+void nvair_opt_fuse_hmma_m16(nir_shader *nir) {
     nir_function_impl *impl = nir_shader_get_entrypoint(nir);
     if (!impl) {
-        return false;
+        return;
     }
 
     const uint32_t kExpectedFlags = hmma_flags(NAK_CMAT_TYPE_M16N8K8_FLOAT);
@@ -3388,7 +3349,6 @@ bool nvair_opt_fuse_hmma_m16(nir_shader *nir) {
         return nir_channel(&b, hc.ssa, hc.swiz);
     };
 
-    bool total_progress = false;
     nir_builder b = nir_builder_create(impl);
 
     for (unsigned round = 0; round < 64u; ++round) {
@@ -3564,23 +3524,13 @@ bool nvair_opt_fuse_hmma_m16(nir_shader *nir) {
                                                 materialize_half(b, c_bot0, dst_bits),
                                                 materialize_half(b, c_bot1, dst_bits));
 
-                    nir_intrinsic_instr *fused = nir_intrinsic_instr_create(nir, nir_intrinsic_cmat_muladd_nv);
-                    fused->num_components = 4;
-                    fused->src[0] = nir_src_for_ssa(fused_a);
-                    fused->src[1] = nir_src_for_ssa(shared_b);
-                    fused->src[2] = nir_src_for_ssa(fused_c);
-                    nir_intrinsic_set_flags(fused, kExpectedFlags);
-                    nir_def_init(&fused->instr, &fused->def, 4, dst_bits);
-                    nir_builder_instr_insert(&b, &fused->instr);
-
+                    auto *fused = nir_cmat_muladd_nv(&b, 4, fused_a, shared_b, fused_c, kExpectedFlags);
                     nir_def *zd = nir_imm_intN_t(&b, 0, dst_bits);
-                    nir_def *bot_view =
-                        nir_vec4(&b, nir_channel(&b, &fused->def, 2), nir_channel(&b, &fused->def, 3), zd, zd);
-                    nir_def_replace(&m_top->def, &fused->def);
+                    nir_def *bot_view = nir_vec4(&b, nir_channel(&b, fused, 2), nir_channel(&b, fused, 3), zd, zd);
+                    nir_def_replace(&m_top->def, fused);
                     nir_def_replace(&m_bot->def, bot_view);
                     fused_in_block = true;
                     round_progress = true;
-                    total_progress = true;
                     break;
                 }
             }
@@ -3591,14 +3541,13 @@ bool nvair_opt_fuse_hmma_m16(nir_shader *nir) {
         nir_opt_copy_prop(nir);
         nir_opt_dce(nir);
     }
-    return total_progress;
 }
 
 // Fuse chained FP16 M16N8K8 cmat_muladd_nv pairs into native M16N8K16 (HMMA.16816) on SM80+.
-bool nvair_opt_fuse_hmma_k16(nir_shader *nir) {
+void nvair_opt_fuse_hmma_k16(nir_shader *nir) {
     nir_function_impl *impl = nir_shader_get_entrypoint(nir);
     if (!impl) {
-        return false;
+        return;
     }
 
     const uint32_t kExpectedFlags = hmma_flags(NAK_CMAT_TYPE_M16N8K8_FLOAT);
@@ -3732,16 +3681,10 @@ bool nvair_opt_fuse_hmma_k16(nir_shader *nir) {
                 nir_channel(&b, b1, 1),
             };
 
-            nir_intrinsic_instr *fused = nir_intrinsic_instr_create(nir, nir_intrinsic_cmat_muladd_nv);
-            fused->num_components = 4;
-            fused->src[0] = nir_src_for_ssa(nir_vec(&b, a_elems, 8u));
-            fused->src[1] = nir_src_for_ssa(nir_vec(&b, b_elems, 4u));
-            fused->src[2] = nir_src_for_ssa(mma1->src[2].ssa);
-            nir_intrinsic_set_flags(fused, kFusedFlags);
-            nir_def_init(&fused->instr, &fused->def, 4, mma2->def.bit_size);
-            nir_builder_instr_insert(&b, &fused->instr);
-
-            nir_def_replace(&mma2->def, &fused->def);
+            auto *fused_a = nir_vec(&b, a_elems, 8u);
+            auto *fused_b = nir_vec(&b, b_elems, 4u);
+            auto *fused = nir_cmat_muladd_nv(&b, 4, fused_a, fused_b, mma1->src[2].ssa, kFusedFlags);
+            nir_def_replace(&mma2->def, fused);
             if (vec_wrap) {
                 nir_instr_remove(vec_wrap);
             }
@@ -3753,7 +3696,6 @@ bool nvair_opt_fuse_hmma_k16(nir_shader *nir) {
         nir_opt_copy_prop(nir);
         nir_opt_dce(nir);
     }
-    return progress;
 }
 
 }

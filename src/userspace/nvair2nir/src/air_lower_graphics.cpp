@@ -1458,7 +1458,7 @@ bool AirToNirConverter::lower_graphics_call(const AirInst &inst, const std::stri
 
     if (cname == "air.discard_fragment") {
         refl.uses_discard = true;
-        emit_demote(&b);
+        nir_demote(&b);
         return true;
     }
     if (cname == "air.quad_is_helper_thread" ||
@@ -1609,25 +1609,15 @@ bool AirToNirConverter::lower_graphics_call(const AirInst &inst, const std::stri
         auto *count = nir_umul_2x32_64(&b, x, nir_imul(&b, y, z));
         auto *valid = nir_iand(&b, axes, nir_uge(&b, nir_u2u64(&b, limit), count));
         g = nir_bcsel(&b, valid, g, nir_imm_zero(&b, 3, 32));
-        nir_intrinsic_instr *lm = nir_intrinsic_instr_create(nir, nir_intrinsic_launch_mesh_workgroups);
-        lm->src[0] = nir_src_for_ssa(g);
-        nir_builder_instr_insert(&b, &lm->instr);
+        nir_launch_mesh_workgroups(&b, g);
         return true;
     }
-    if (cname == "air.set_primitive_count_mesh" && inst.operands.size() >= 3) {
-        nir_intrinsic_instr *m = nir_intrinsic_instr_create(nir, nir_intrinsic_set_vertex_and_primitive_count);
-        m->src[0] = nir_src_for_ssa(nir_imm_int(&b, static_cast<int>(nir->info.mesh.max_vertices_out)));
-        m->src[1] = nir_src_for_ssa(coerce_bits(&b, arg(1), 32, false));
-        m->src[2] = nir_src_for_ssa(nir_imm_int(&b, 0));
-        nir_builder_instr_insert(&b, &m->instr);
-        return true;
-    }
-    if (cname.find("air.set_mesh_properties") == 0 && inst.operands.size() >= 3) {
-        nir_intrinsic_instr *m = nir_intrinsic_instr_create(nir, nir_intrinsic_set_vertex_and_primitive_count);
-        m->src[0] = nir_src_for_ssa(coerce_bits(&b, arg(0), 32, false));
-        m->src[1] = nir_src_for_ssa(coerce_bits(&b, arg(1), 32, false));
-        m->src[2] = nir_src_for_ssa(nir_imm_int(&b, 0));
-        nir_builder_instr_insert(&b, &m->instr);
+    const bool primitive_count_only = cname == "air.set_primitive_count_mesh";
+    if ((primitive_count_only || cname.starts_with("air.set_mesh_properties")) && inst.operands.size() >= 3) {
+        auto *vertices = primitive_count_only ? nir_imm_int(&b, static_cast<int>(nir->info.mesh.max_vertices_out))
+                                              : coerce_bits(&b, arg(0), 32, false);
+        auto *primitives = coerce_bits(&b, arg(1), 32, false);
+        nir_set_vertex_and_primitive_count(&b, vertices, primitives, nir_imm_int(&b, 0));
         return true;
     }
     if (cname == "air.set_position_mesh" && inst.operands.size() >= 4) {

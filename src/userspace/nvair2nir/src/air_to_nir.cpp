@@ -613,11 +613,6 @@ void emit_barrier(nir_builder *b,
     nir_builder_instr_insert(b, &intrin->instr);
 }
 
-void emit_demote(nir_builder *b) {
-    nir_intrinsic_instr *intrin = nir_intrinsic_instr_create(b->shader, nir_intrinsic_demote);
-    nir_builder_instr_insert(b, &intrin->instr);
-}
-
 nir_def *emit_shuffle(nir_builder *b, nir_intrinsic_op op, nir_def *val, nir_def *idx) {
     const unsigned orig_bits = val->bit_size;
     nir_def *i32 = (idx->bit_size != 32) ? nir_u2u32(b, idx) : idx;
@@ -1303,7 +1298,9 @@ bool evaluate_air_globals(const AirModule &mod,
         auto reflection = std::make_unique<NVAirReflection>();
         const AirEntryPoint entry {};
         std::string error;
-        AirToNirConverter folder(mod, entry, ctor, opts, shader.get(), builder.impl, *reflection, error);
+        // Global constructors fold without a device and cannot lower atomics.
+        constexpr uint8_t kNoTargetSM = 0;
+        AirToNirConverter folder(mod, entry, ctor, opts, shader.get(), builder.impl, *reflection, error, kNoTargetSM);
         folder.b.constant_fold_alu = true;
         if (!evaluate_constructor(
                 folder, const_global_bytes, defined_func_const_globals, unresolved ? &missing : nullptr))
@@ -1582,16 +1579,7 @@ nir_def *AirToNirConverter::materialize_const(const AirValue &v) {
         const unsigned n = std::min<unsigned>(comps, 16u);
         for (unsigned i = 0; i < n; ++i) {
             const uint64_t raw = (i < v.data_elems.size()) ? v.data_elems[i] : 0ULL;
-            if (bits == 1)
-                cv[i].b = (raw != 0);
-            else if (bits == 8)
-                cv[i].u8 = static_cast<uint8_t>(raw);
-            else if (bits == 16)
-                cv[i].u16 = static_cast<uint16_t>(raw);
-            else if (bits == 32)
-                cv[i].u32 = static_cast<uint32_t>(raw);
-            else
-                cv[i].u64 = raw;
+            cv[i] = nir_const_value_for_raw_uint(raw, bits);
         }
         return nir_build_imm(&b, n, bits, cv);
     }
@@ -1681,16 +1669,7 @@ nir_def *AirToNirConverter::lookup_function_constant(uint32_t fc_index, uint32_t
                     if ((c + 1) * elem_bytes <= sz && elem_bytes <= 8) {
                         std::memcpy(&raw, p + c * elem_bytes, elem_bytes);
                     }
-                    if (bits == 1)
-                        cv[c].b = (raw != 0);
-                    else if (bits == 8)
-                        cv[c].u8 = static_cast<uint8_t>(raw);
-                    else if (bits == 16)
-                        cv[c].u16 = static_cast<uint16_t>(raw);
-                    else if (bits == 32)
-                        cv[c].u32 = static_cast<uint32_t>(raw);
-                    else
-                        cv[c].u64 = raw;
+                    cv[c] = nir_const_value_for_raw_uint(raw, bits);
                 }
                 break;
             }
@@ -4137,8 +4116,7 @@ NVAirStatus translate_air_to_nir(const AirModule &mod,
 
     std::vector<uint8_t> local_rodata;
     ScratchLayoutInfo local_scratch_layout;
-    AirToNirConverter conv(mod, ep, fn, opts, nir, impl, out_reflection, out_err);
-    conv.target_sm = target_sm;
+    AirToNirConverter conv(mod, ep, fn, opts, nir, impl, out_reflection, out_err, target_sm);
     conv.linked_units = linked_units;
     conv.rodata_pool = out_rodata ? out_rodata : &local_rodata;
     conv.scratch_layout = out_scratch_layout ? out_scratch_layout : &local_scratch_layout;

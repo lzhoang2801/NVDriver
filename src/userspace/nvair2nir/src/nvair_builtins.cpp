@@ -7,6 +7,7 @@
 
 #include "air_nir_bridge.hpp"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -37,79 +38,40 @@ NVAirStatus nvair_compile_builtin_shader(NVAirCompiler *compiler,
     }
     *out_result = nullptr;
 
-    mesa_shader_stage stage = MESA_SHADER_COMPUTE;
-    NVAirStage air_stage = NVAIR_STAGE_COMPUTE;
-    const char *name = "nvmtl_builtin";
-    switch (kind) {
-    case NVAIR_BUILTIN_PATCH_VS:
-        stage = MESA_SHADER_VERTEX;
-        air_stage = NVAIR_STAGE_VERTEX;
-        name = "nvmtl_patch_vs";
-        break;
-    case NVAIR_BUILTIN_TRIANGLE_TCS:
-    case NVAIR_BUILTIN_QUAD_TCS:
-        stage = MESA_SHADER_TESS_CTRL;
-        air_stage = NVAIR_STAGE_VERTEX;
-        name = "nvmtl_patch_tcs";
-        break;
-    case NVAIR_BUILTIN_FULLSCREEN_VS:
-        stage = MESA_SHADER_VERTEX;
-        air_stage = NVAIR_STAGE_VERTEX;
-        name = "nvmtl_fullscreen_vs";
-        break;
-    case NVAIR_BUILTIN_MIPGEN_2D_FS:
-        stage = MESA_SHADER_FRAGMENT;
-        air_stage = NVAIR_STAGE_FRAGMENT;
-        name = "nvmtl_mipgen_2d_fs";
-        break;
-    case NVAIR_BUILTIN_MIPGEN_3D_FS:
-        stage = MESA_SHADER_FRAGMENT;
-        air_stage = NVAIR_STAGE_FRAGMENT;
-        name = "nvmtl_mipgen_3d_fs";
-        break;
-    case NVAIR_BUILTIN_MSAA_RESOLVE_FS:
-        stage = MESA_SHADER_FRAGMENT;
-        air_stage = NVAIR_STAGE_FRAGMENT;
-        name = "nvmtl_msaa_resolve_fs";
-        break;
-    case NVAIR_BUILTIN_MSAA_DEPTH_RESOLVE_FS:
-        stage = MESA_SHADER_FRAGMENT;
-        air_stage = NVAIR_STAGE_FRAGMENT;
-        name = "nvmtl_msaa_depth_resolve_fs";
-        break;
-    case NVAIR_BUILTIN_MSAA_STENCIL_RESOLVE_FS:
-        stage = MESA_SHADER_FRAGMENT;
-        air_stage = NVAIR_STAGE_FRAGMENT;
-        name = "nvmtl_msaa_stencil_resolve_fs";
-        break;
-    case NVAIR_BUILTIN_INDIRECT_DISPATCH_PREP_CS:
-        stage = MESA_SHADER_COMPUTE;
-        air_stage = NVAIR_STAGE_COMPUTE;
-        name = "nvmtl_indirect_dispatch_prep_cs";
-        break;
-    case NVAIR_BUILTIN_ICB_COMPUTE_PREP_CS:
-        stage = MESA_SHADER_COMPUTE;
-        air_stage = NVAIR_STAGE_COMPUTE;
-        name = "nvmtl_icb_compute_prep_cs";
-        break;
-    case NVAIR_BUILTIN_ICB_RENDER_PREP_CS:
-        stage = MESA_SHADER_COMPUTE;
-        air_stage = NVAIR_STAGE_COMPUTE;
-        name = "nvmtl_icb_render_prep_cs";
-        break;
-    case NVAIR_BUILTIN_BUFFER_COPY_CS:
-        stage = MESA_SHADER_COMPUTE;
-        air_stage = NVAIR_STAGE_COMPUTE;
-        name = "nvmtl_buffer_copy_cs";
-        break;
-    case NVAIR_BUILTIN_BUFFER_FILL_CS:
-        stage = MESA_SHADER_COMPUTE;
-        air_stage = NVAIR_STAGE_COMPUTE;
-        name = "nvmtl_buffer_fill_cs";
-        break;
-    default:
+    struct Builtin {
+        mesa_shader_stage stage;
+        NVAirStage air_stage;
+        const char *name;
+    };
+    static constexpr auto builtins = [] {
+        std::array<Builtin, NVAIR_BUILTIN_COUNT> table {};
+        table[NVAIR_BUILTIN_FULLSCREEN_VS] = Builtin {MESA_SHADER_VERTEX, NVAIR_STAGE_VERTEX, "nvmtl_fullscreen_vs"};
+        table[NVAIR_BUILTIN_MIPGEN_2D_FS] = Builtin {MESA_SHADER_FRAGMENT, NVAIR_STAGE_FRAGMENT, "nvmtl_mipgen_2d_fs"};
+        table[NVAIR_BUILTIN_MIPGEN_3D_FS] = Builtin {MESA_SHADER_FRAGMENT, NVAIR_STAGE_FRAGMENT, "nvmtl_mipgen_3d_fs"};
+        table[NVAIR_BUILTIN_MSAA_RESOLVE_FS] =
+            Builtin {MESA_SHADER_FRAGMENT, NVAIR_STAGE_FRAGMENT, "nvmtl_msaa_resolve_fs"};
+        table[NVAIR_BUILTIN_INDIRECT_DISPATCH_PREP_CS] =
+            Builtin {MESA_SHADER_COMPUTE, NVAIR_STAGE_COMPUTE, "nvmtl_indirect_dispatch_prep_cs"};
+        table[NVAIR_BUILTIN_ICB_COMPUTE_PREP_CS] =
+            Builtin {MESA_SHADER_COMPUTE, NVAIR_STAGE_COMPUTE, "nvmtl_icb_compute_prep_cs"};
+        table[NVAIR_BUILTIN_ICB_RENDER_PREP_CS] =
+            Builtin {MESA_SHADER_COMPUTE, NVAIR_STAGE_COMPUTE, "nvmtl_icb_render_prep_cs"};
+        table[NVAIR_BUILTIN_MSAA_DEPTH_RESOLVE_FS] =
+            Builtin {MESA_SHADER_FRAGMENT, NVAIR_STAGE_FRAGMENT, "nvmtl_msaa_depth_resolve_fs"};
+        table[NVAIR_BUILTIN_BUFFER_COPY_CS] =
+            Builtin {MESA_SHADER_COMPUTE, NVAIR_STAGE_COMPUTE, "nvmtl_buffer_copy_cs"};
+        table[NVAIR_BUILTIN_BUFFER_FILL_CS] =
+            Builtin {MESA_SHADER_COMPUTE, NVAIR_STAGE_COMPUTE, "nvmtl_buffer_fill_cs"};
+        table[NVAIR_BUILTIN_PATCH_VS] = Builtin {MESA_SHADER_VERTEX, NVAIR_STAGE_VERTEX, "nvmtl_patch_vs"};
+        table[NVAIR_BUILTIN_TRIANGLE_TCS] = Builtin {MESA_SHADER_TESS_CTRL, NVAIR_STAGE_VERTEX, "nvmtl_patch_tcs"};
+        table[NVAIR_BUILTIN_QUAD_TCS] = table[NVAIR_BUILTIN_TRIANGLE_TCS];
+        table[NVAIR_BUILTIN_MSAA_STENCIL_RESOLVE_FS] =
+            Builtin {MESA_SHADER_FRAGMENT, NVAIR_STAGE_FRAGMENT, "nvmtl_msaa_stencil_resolve_fs"};
+        return table;
+    }();
+    if (static_cast<unsigned>(kind) >= builtins.size() || !builtins[kind].name)
         return NVAIR_ERR_INVALID_ARG;
-    }
+    const auto &[stage, air_stage, name] = builtins[kind];
 
     nir_builder b = nir_builder_init_simple_shader(stage, nak_nir_options(compiler->nak), "%s", name);
     nir_shader *nir = b.shader;
@@ -1469,7 +1431,6 @@ NVAirStatus nvair_compile_builtin_shader(NVAirCompiler *compiler,
     }
 
     auto *h = new nvair::ResultHolder();
-    std::memset(&h->pub, 0, sizeof(h->pub));
     h->pub.status = NVAIR_OK;
     h->pub.sm = bin->info.sm;
     h->pub.stage = air_stage;

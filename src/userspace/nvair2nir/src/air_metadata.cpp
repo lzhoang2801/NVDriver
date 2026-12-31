@@ -95,8 +95,7 @@ static void parse_target(const AirModule &mod, const AirMetadata &tuple, size_t 
         global = value->value_id;
 }
 
-static void parse_mesh_io_tuple(const AirModule &mod, const AirMetadata &tup, uint32_t field_idx, AirOutDesc &desc) {
-    desc.field_index = field_idx;
+static void parse_mesh_io_tuple(const AirModule &mod, const AirMetadata &tup, AirOutDesc &desc) {
     size_t i = 0;
     while (i < tup.operands.size()) {
         std::string tag;
@@ -179,13 +178,13 @@ static void parse_mesh_type_info(const AirModule &mod, const AirMetadata &info, 
     uint32_t next_user_loc = 0;
     const AirMetadata *vtx_list = resolve_md_1based(mod, info.operands[1]);
     if (vtx_list && vtx_list->kind == MdKind::Tuple) {
-        for (uint32_t oi = 0; oi < vtx_list->operands.size(); ++oi) {
-            const AirMetadata *ot = resolve_md_1based(mod, vtx_list->operands[oi]);
+        for (uint32_t id : vtx_list->operands) {
+            const AirMetadata *ot = resolve_md_1based(mod, id);
             if (!ot || ot->kind != MdKind::Tuple) {
                 continue;
             }
             AirOutDesc od;
-            parse_mesh_io_tuple(mod, *ot, oi, od);
+            parse_mesh_io_tuple(mod, *ot, od);
             if (od.semantic == OutSemantic::UserOutput) {
                 od.user_loc = next_user_loc++;
             }
@@ -195,13 +194,13 @@ static void parse_mesh_type_info(const AirModule &mod, const AirMetadata &info, 
 
     const AirMetadata *prim_list = resolve_md_1based(mod, info.operands[2]);
     if (prim_list && prim_list->kind == MdKind::Tuple) {
-        for (uint32_t oi = 0; oi < prim_list->operands.size(); ++oi) {
-            const AirMetadata *ot = resolve_md_1based(mod, prim_list->operands[oi]);
+        for (uint32_t id : prim_list->operands) {
+            const AirMetadata *ot = resolve_md_1based(mod, id);
             if (!ot || ot->kind != MdKind::Tuple) {
                 continue;
             }
             AirOutDesc od;
-            parse_mesh_io_tuple(mod, *ot, oi, od);
+            parse_mesh_io_tuple(mod, *ot, od);
             if (od.semantic == OutSemantic::UserOutput) {
                 od.user_loc = next_user_loc++;
             }
@@ -627,8 +626,7 @@ static bool parse_arg_tuple(const AirModule &mod, const AirMetadata &tup, AirArg
     return true;
 }
 
-static bool parse_output_tuple(const AirModule &mod, const AirMetadata &tup, uint32_t field_idx, AirOutDesc &desc) {
-    desc.field_index = field_idx;
+static bool parse_output_tuple(const AirModule &mod, const AirMetadata &tup, AirOutDesc &desc) {
     size_t i = 0;
     while (i < tup.operands.size()) {
         std::string tag;
@@ -800,13 +798,13 @@ static NVAirStatus parse_stage_entries(const AirModule &mod,
         if (entry_md->operands.size() > 1) {
             const AirMetadata *out_list = resolve_md_1based(mod, entry_md->operands[1]);
             if (out_list && out_list->kind == MdKind::Tuple) {
-                for (uint32_t oi = 0; oi < out_list->operands.size(); ++oi) {
-                    const AirMetadata *ot = resolve_md_1based(mod, out_list->operands[oi]);
+                for (uint32_t id : out_list->operands) {
+                    const AirMetadata *ot = resolve_md_1based(mod, id);
                     if (!ot || ot->kind != MdKind::Tuple) {
                         continue;
                     }
                     AirOutDesc od;
-                    if (!parse_output_tuple(mod, *ot, oi, od)) {
+                    if (!parse_output_tuple(mod, *ot, od)) {
                         out_err = "Invalid output location or blend index";
                         return NVAIR_ERR_UNSUPPORTED_IR;
                     }

@@ -113,7 +113,7 @@ void emit_store_scratch(nir_builder *b, nir_def *val, nir_def *offset, uint32_t 
 nir_def *emit_atomic_cmpxchg_space(nir_builder *b, uint32_t aspace, nir_def *addr, nir_def *cmp, nir_def *newv);
 nir_def *emit_atomic_cas_loop(nir_builder *b, uint32_t aspace, nir_def *addr, nir_def *rhs, int op_kind);
 nir_def *emit_atomic_op_space(
-    nir_builder *b, uint32_t aspace, nir_atomic_op aop, nir_def *addr, nir_def *val, uint8_t target_sm = 75u);
+    nir_builder *b, uint32_t aspace, nir_atomic_op aop, nir_def *addr, nir_def *val, uint8_t target_sm);
 void emit_barrier(nir_builder *b,
                   mesa_scope exec_scope,
                   mesa_scope mem_scope,
@@ -121,7 +121,6 @@ void emit_barrier(nir_builder *b,
                   nir_memory_semantics sem = static_cast<nir_memory_semantics>(NIR_MEMORY_ACQ_REL |
                                                                                NIR_MEMORY_MAKE_AVAILABLE |
                                                                                NIR_MEMORY_MAKE_VISIBLE));
-void emit_demote(nir_builder *b);
 nir_def *emit_shuffle(nir_builder *b, nir_intrinsic_op op, nir_def *val, nir_def *idx);
 nir_def *resize_vec(nir_builder *b, nir_def *v, unsigned target_comps);
 nir_def *coerce_bits(nir_builder *b, nir_def *v, unsigned target_bits, bool is_signed);
@@ -275,6 +274,8 @@ struct AirToNirConverter {
 
     std::string &err;
 
+    const uint8_t target_sm;
+
     bool multi_block = false;
 
     std::unordered_map<uint32_t, nir_def *> ssa_map;
@@ -373,8 +374,6 @@ struct AirToNirConverter {
     std::unordered_map<uint32_t, StageFields> stage_aggregate_fields;
 
     NVAirStatus fatal_status = NVAIR_OK;
-
-    uint8_t target_sm = 75u;
 
     ScratchLayoutInfo *scratch_layout = nullptr;
 
@@ -546,8 +545,9 @@ struct AirToNirConverter {
                       nir_shader *s,
                       nir_function_impl *impl,
                       NVAirReflection &r,
-                      std::string &er)
-        : mod(m), ep(e), fn(f), opts(o), nir(s), b(nir_builder_create(impl)), refl(r), err(er) {
+                      std::string &er,
+                      uint8_t sm)
+        : mod(m), ep(e), fn(f), opts(o), nir(s), b(nir_builder_create(impl)), refl(r), err(er), target_sm(sm) {
         b.cursor = nir_after_block(nir_start_block(impl));
         multi_block = fn.blocks.size() > 1;
     }
@@ -562,16 +562,7 @@ struct AirToNirConverter {
             if (off < src_sz && ebytes <= 8u) {
                 std::memcpy(&raw, src + off, std::min<size_t>(ebytes, src_sz - off));
             }
-            if (bits == 1)
-                cv[c].b = (raw != 0);
-            else if (bits == 8)
-                cv[c].u8 = static_cast<uint8_t>(raw);
-            else if (bits == 16)
-                cv[c].u16 = static_cast<uint16_t>(raw);
-            else if (bits == 32)
-                cv[c].u32 = static_cast<uint32_t>(raw);
-            else
-                cv[c].u64 = raw;
+            cv[c] = nir_const_value_for_raw_uint(raw, bits);
         }
         return nir_build_imm(&b, n, bits, cv);
     }

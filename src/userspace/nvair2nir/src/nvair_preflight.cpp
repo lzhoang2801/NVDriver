@@ -133,14 +133,11 @@ static bool validate_atomic_intrinsic(const nir_intrinsic_instr *intrin,
     if (is_shared) {
         const mesa_shader_stage stage = nir->info.stage;
         if (is_nv_lowered) {
-            if (stage != MESA_SHADER_COMPUTE && stage != MESA_SHADER_KERNEL) {
-                out_err = "NAK pre-flight: lowered shared_atomic_nv requires compute/kernel stage";
+            if (stage != MESA_SHADER_COMPUTE) {
+                out_err = "NAK pre-flight: lowered shared_atomic_nv requires compute stage";
                 return false;
             }
-        } else if (stage != MESA_SHADER_COMPUTE &&
-                   stage != MESA_SHADER_KERNEL &&
-                   stage != MESA_SHADER_MESH &&
-                   stage != MESA_SHADER_TASK) {
+        } else if (stage != MESA_SHADER_COMPUTE && !mesa_shader_stage_is_mesh(stage)) {
             out_err = "NAK pre-flight: shared atomic unsupported in vertex/fragment/geometry stages";
             return false;
         }
@@ -175,13 +172,8 @@ static bool validate_atomic_intrinsic(const nir_intrinsic_instr *intrin,
     return true;
 }
 
-static bool validate_def_shape(const nir_def *def, std::string &out_err) {
-    if (!def) {
-        return true;
-    }
-    if (!is_valid_bit_size(def->bit_size) ||
-        def->num_components == 0u ||
-        def->num_components > NIR_MAX_VEC_COMPONENTS) {
+static bool validate_def_shape(const nir_def &def, std::string &out_err) {
+    if (!is_valid_bit_size(def.bit_size) || def.num_components == 0u || def.num_components > NIR_MAX_VEC_COMPONENTS) {
         out_err = "NAK pre-flight: invalid SSA def bit size or component count";
         return false;
     }
@@ -193,7 +185,7 @@ static bool validate_src_shape(const nir_src &src, std::string &out_err) {
         out_err = "NAK pre-flight: null SSA source";
         return false;
     }
-    return validate_def_shape(src.ssa, out_err);
+    return validate_def_shape(*src.ssa, out_err);
 }
 
 static bool validate_alu_instr(const nir_alu_instr *alu, std::string &out_err) {
@@ -201,7 +193,7 @@ static bool validate_alu_instr(const nir_alu_instr *alu, std::string &out_err) {
         out_err = "NAK pre-flight: invalid ALU opcode";
         return false;
     }
-    if (!validate_def_shape(&alu->def, out_err)) {
+    if (!validate_def_shape(alu->def, out_err)) {
         return false;
     }
     const nir_op_info &op_info = nir_op_infos[alu->op];
@@ -248,7 +240,7 @@ static bool validate_intrinsic_instr(const nir_intrinsic_instr *intrin,
                                      uint8_t matrix_k,
                                      bool *requires_matrix) {
     const nir_intrinsic_info &info = nir_intrinsic_infos[intrin->intrinsic];
-    if (info.has_dest && !validate_def_shape(&intrin->def, out_err)) {
+    if (info.has_dest && !validate_def_shape(intrin->def, out_err)) {
         return false;
     }
     for (unsigned i = 0u; i < info.num_srcs; ++i) {
@@ -586,7 +578,7 @@ static bool validate_intrinsic_instr(const nir_intrinsic_instr *intrin,
 }
 
 static bool validate_tex_instr(const nir_tex_instr *tex, const nir_shader *nir, std::string &out_err) {
-    if (!validate_def_shape(&tex->def, out_err)) {
+    if (!validate_def_shape(tex->def, out_err)) {
         return false;
     }
     if (tex->is_sparse) {
@@ -728,21 +720,21 @@ NVAirStatus nvair_validate_nir_for_nak(const nir_shader *nir,
                 break;
             case nir_instr_type_load_const: {
                 const nir_load_const_instr *lc = nir_instr_as_load_const(instr);
-                if (!validate_def_shape(&lc->def, out_err)) {
+                if (!validate_def_shape(lc->def, out_err)) {
                     return NVAIR_ERR_UNSUPPORTED_IR;
                 }
                 break;
             }
             case nir_instr_type_undef: {
                 const nir_undef_instr *u = nir_instr_as_undef(instr);
-                if (!validate_def_shape(&u->def, out_err)) {
+                if (!validate_def_shape(u->def, out_err)) {
                     return NVAIR_ERR_UNSUPPORTED_IR;
                 }
                 break;
             }
             case nir_instr_type_phi: {
                 const nir_phi_instr *phi = nir_instr_as_phi(instr);
-                if (!validate_def_shape(&phi->def, out_err)) {
+                if (!validate_def_shape(phi->def, out_err)) {
                     return NVAIR_ERR_UNSUPPORTED_IR;
                 }
                 nir_foreach_phi_src(psrc, const_cast<nir_phi_instr *>(phi)) {

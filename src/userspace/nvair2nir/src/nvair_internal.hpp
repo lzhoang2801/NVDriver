@@ -68,7 +68,6 @@ enum class ValueKind : uint8_t {
     ConstData,
     ConstExpr,
     Instruction,
-    BasicBlock,
 };
 
 struct AirValue {
@@ -84,13 +83,10 @@ struct AirValue {
     uint32_t func_index = kInvalidId;
     uint32_t arg_index = kInvalidId;
     uint32_t inst_index = kInvalidId;
-    uint32_t bb_index = kInvalidId;
     bool is_constant_global = false;
     std::vector<uint32_t> elements;
     std::vector<uint64_t> data_elems;
     uint32_t expr_op = 0;
-    uint32_t expr_subop = 0;
-    uint32_t expr_type_id = kInvalidId;
     std::vector<uint32_t> expr_operands;
 };
 
@@ -235,7 +231,6 @@ struct AirInst {
     uint32_t atomic_ordering = 0;
     bool is_volatile = false;
     bool is_fcmp = false;
-    bool is_inbounds = false;
     uint32_t true_bb = kInvalidId;
     uint32_t false_bb = kInvalidId;
     uint32_t switch_default_bb = kInvalidId;
@@ -247,14 +242,12 @@ struct AirInst {
 };
 
 struct AirBasicBlock {
-    uint32_t id = 0;
     std::vector<uint32_t> insts;
     std::vector<uint32_t> preds;
     std::vector<uint32_t> succs;
 };
 
 struct AirFunction {
-    uint32_t val_id = kInvalidId;
     uint32_t func_type_id = kInvalidId;
     uint32_t param_attr_id = 0;
     std::string name;
@@ -282,18 +275,15 @@ struct AirMetadata {
     MdKind kind = MdKind::Null;
     std::string str;
     uint32_t value_id = kInvalidId;
-    uint32_t value_type_id = kInvalidId;
     std::vector<uint32_t> operands;
 };
 
 struct AirParamAttr {
     uint32_t align = 0;
     uint32_t byval_type = kInvalidId;
-    uint64_t deref_bytes = 0;
     bool is_byval = false;
     bool is_readonly = false;
     bool is_readnone = false;
-    bool is_writeonly = false;
     bool is_noalias = false;
     bool is_nocapture = false;
 };
@@ -311,9 +301,6 @@ struct AirModule {
     bool is_raytracing_runtime = false;
     uint32_t query_data_size = 0;
     uint32_t query_stack_size = 0;
-    std::string target_triple;
-    std::string data_layout;
-    std::string source_filename;
     std::vector<AirType> types;
     std::vector<AirValue> values;
     std::vector<AirFunction> functions;
@@ -372,7 +359,6 @@ enum class ArgSemantic : uint8_t {
     Framebuffer,
     Layer,
     ViewportIndex,
-    BufferSize,
     ObjectPayload,
     Mesh,
     MeshGridProperties,
@@ -391,7 +377,6 @@ enum class ArgSemantic : uint8_t {
     InstanceTableOffset,
     UserInstanceId,
     PrimitiveData,
-    Unused,
 };
 
 enum class OutSemantic : uint8_t {
@@ -464,7 +449,6 @@ struct AirOutDesc {
     uint32_t predicate = kInvalidId;
     bool disabled = false;
     bool raster_order_group = false;
-    uint32_t field_index = 0;
     OutSemantic semantic = OutSemantic::Unknown;
     uint32_t index = 0;
     uint32_t blend_index = 0;

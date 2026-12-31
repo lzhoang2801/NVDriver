@@ -75,7 +75,7 @@ void AirToNirConverter::inline_resolved_callee(const AirInst &inst,
                                                const std::vector<AggValue> *pre_agg_args,
                                                IndirectReturn *merged) {
     const bool same_module = (&callee_mod == &mod);
-    AirToNirConverter sub(callee_mod, ep, callee, callee_opts, nir, b.impl, refl, err);
+    AirToNirConverter sub(callee_mod, ep, callee, callee_opts, nir, b.impl, refl, err, target_sm);
     bind_stage_arguments(inst, sub);
     sub.patch_ids = patch_ids;
     if (auto site = pointer_facts.calls.find(&inst); site != pointer_facts.calls.end()) {
@@ -87,7 +87,6 @@ void AirToNirConverter::inline_resolved_callee(const AirInst &inst,
         if (call != opencl_pointers->calls.end())
             sub.opencl_pointers = &call->second;
     }
-    sub.target_sm = target_sm;
     sub.scratch_layout = scratch_layout;
     sub.rodata_pool = rodata_pool;
     if (same_module) {
@@ -934,22 +933,8 @@ void AirToNirConverter::lower_simdgroup_matrix_call(const AirInst &inst, const s
             nir_def *zd = nir_imm_floatN_t(&b, 0.0, dst_bits);
             nir_def *hmma_c = nir_vec4(&b, nir_channel(&b, mat_c, 0), nir_channel(&b, mat_c, 1), zd, zd);
 
-            nak_nir_cmat_mul_add_flags flags {};
-            flags.cmat_type = NAK_CMAT_TYPE_M16N8K8_FLOAT;
-            flags.a_type = flags.b_type = GLSL_TYPE_FLOAT16;
-            uint32_t cmat_flags;
-            static_assert(sizeof(flags) == sizeof(cmat_flags));
-            std::memcpy(&cmat_flags, &flags, sizeof(flags));
-            nir_intrinsic_instr *mma = nir_intrinsic_instr_create(nir, nir_intrinsic_cmat_muladd_nv);
-            mma->num_components = 4;
-            mma->src[0] = nir_src_for_ssa(hmma_a);
-            mma->src[1] = nir_src_for_ssa(hmma_b);
-            mma->src[2] = nir_src_for_ssa(hmma_c);
-            nir_intrinsic_set_flags(mma, cmat_flags);
-            nir_def_init(&mma->instr, &mma->def, 4, dst_bits);
-            nir_builder_instr_insert(&b, &mma->instr);
-
-            bind_val(inst.result_val, nir_vec2(&b, nir_channel(&b, &mma->def, 0), nir_channel(&b, &mma->def, 1)));
+            auto *mma = nir_cmat_muladd_nv(&b, 4, hmma_a, hmma_b, hmma_c, hmma_flags(NAK_CMAT_TYPE_M16N8K8_FLOAT));
+            bind_val(inst.result_val, nir_vec2(&b, nir_channel(&b, mma, 0), nir_channel(&b, mma, 1)));
             return;
         }
 

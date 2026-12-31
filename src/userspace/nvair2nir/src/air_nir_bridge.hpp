@@ -9,10 +9,11 @@
 #define NVAIR2NIR_AIR_NIR_BRIDGE_HPP
 
 #include "nvair_internal.hpp"
+#include <bit>
 #include <memory>
 
 #include "compiler/nir/nir.h"
-#include "nouveau/compiler/nak.h"
+#include "nouveau/compiler/nak_private.h"
 #include "../../nv_device_profile.h"
 
 struct NVAirCompiler {
@@ -74,8 +75,8 @@ NVAirStatus translate_air_to_nir(const AirModule &mod,
                                  NVAirReflection &out_reflection,
                                  std::vector<uint8_t> *out_rodata,
                                  std::string &out_err,
-                                 ScratchLayoutInfo *out_scratch_layout = nullptr,
-                                 uint8_t target_sm = 75u);
+                                 ScratchLayoutInfo *out_scratch_layout,
+                                 uint8_t target_sm);
 
 NVAirStatus nvair_validate_nir_for_nak(const nir_shader *nir,
                                        const struct nv_device_info *dev,
@@ -139,15 +140,22 @@ unsigned nvair_opt_global_chunks(nir_shader *shader);
 bool nvair_opt_pipeline_tiles(nir_shader *shader);
 void nvair_opt_strip_mine_loops(nir_shader *nir);
 void nvair_mark_dont_unroll_barrier_loops(nir_shader *nir);
-bool nir_has_loops(const nir_shader *nir);
 void split_64bit_phis_to_u32(nir_shader *nir);
-bool nvair_opt_fuse_dp4a(nir_shader *nir);
+void nvair_opt_fuse_dp4a(nir_shader *nir);
 nir_def *match_disjoint_ior(nir_def *index, uint64_t &offset);
-bool nvair_opt_canonicalize_disjoint_ior_addr(nir_shader *nir);
-bool nvair_opt_fold_ldsm_movm(nir_shader *nir);
-bool nvair_opt_fuse_hmma_m16(nir_shader *nir);
-bool nvair_opt_fuse_hmma_k16(nir_shader *nir);
-bool nvair_opt_fuse_ldsm(nir_shader *nir);
+void nvair_opt_canonicalize_disjoint_ior_addr(nir_shader *nir);
+void nvair_opt_fold_ldsm_movm(nir_shader *nir);
+
+inline uint32_t hmma_flags(nak_cmat_type type) {
+    nak_nir_cmat_mul_add_flags flags {};
+    flags.cmat_type = type;
+    flags.a_type = flags.b_type = GLSL_TYPE_FLOAT16;
+    return std::bit_cast<uint32_t>(flags);
+}
+
+void nvair_opt_fuse_hmma_m16(nir_shader *nir);
+void nvair_opt_fuse_hmma_k16(nir_shader *nir);
+void nvair_opt_fuse_ldsm(nir_shader *nir);
 
 bool lower_nvair_sysval_intrin(nir_builder *b, nir_intrinsic_instr *intrin, void *cb_data);
 ResultHolder *alloc_error_result(NVAirStatus st, uint8_t sm, const std::string &err);
