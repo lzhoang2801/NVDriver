@@ -279,6 +279,46 @@ static void emit_graphics_slm(struct nv_push *p, uint32_t cls, uint64_t va, uint
     P_NV9097_SET_SHADER_LOCAL_MEMORY_E(p, per_warp);
 }
 
+static void emit_compute_channel_state(struct nv_push *p,
+                                       const NVMTLDeviceInfo *dev,
+                                       uint64_t tic_pool_va,
+                                       uint32_t tic_count,
+                                       uint64_t tsc_pool_va,
+                                       uint32_t tsc_count) {
+    P_MTHD(p, NV90C0, SET_OBJECT);
+    P_NV90C0_SET_OBJECT(p,
+                        {
+                            .class_id = dev->cls_compute,
+                            .engine_id = 0,
+                        });
+
+    if (dev->cls_copy != 0u) {
+        /* GRCE copy engine binds on hardware subchannel 4 via SET_OBJECT (method 0). */
+        __push_mthd_size(p, SUBC_NV90B5, NV906F_SET_OBJECT, 1u);
+        *p->end++ = (uint32_t)dev->cls_copy;
+    }
+
+    /* SM90+ requires a 4 GiB-aligned shared memory window. */
+    const uint64_t smem_win = (dev->cls_compute >= HOPPER_COMPUTE_A) ? (1ull << 32) : shared_window_base;
+    P_MTHD(p, NVC3C0, SET_SHADER_SHARED_MEMORY_WINDOW_A);
+    P_NVC3C0_SET_SHADER_SHARED_MEMORY_WINDOW_A(p, (uint32_t)(smem_win >> 32));
+    P_NVC3C0_SET_SHADER_SHARED_MEMORY_WINDOW_B(p, (uint32_t)smem_win);
+
+    P_MTHD(p, NVC3C0, SET_SHADER_LOCAL_MEMORY_WINDOW_A);
+    P_NVC3C0_SET_SHADER_LOCAL_MEMORY_WINDOW_A(p, (uint32_t)(local_window_base >> 32));
+    P_NVC3C0_SET_SHADER_LOCAL_MEMORY_WINDOW_B(p, (uint32_t)local_window_base);
+
+    P_MTHD(p, NVC3C0, SET_TEX_HEADER_POOL_A);
+    P_NVC3C0_SET_TEX_HEADER_POOL_A(p, (uint32_t)(tic_pool_va >> 32));
+    P_NVC3C0_SET_TEX_HEADER_POOL_B(p, (uint32_t)tic_pool_va);
+    P_NVC3C0_SET_TEX_HEADER_POOL_C(p, tic_count - 1u);
+
+    P_MTHD(p, NVC3C0, SET_TEX_SAMPLER_POOL_A);
+    P_NVC3C0_SET_TEX_SAMPLER_POOL_A(p, (uint32_t)(tsc_pool_va >> 32));
+    P_NVC3C0_SET_TEX_SAMPLER_POOL_B(p, (uint32_t)tsc_pool_va);
+    P_NVC3C0_SET_TEX_SAMPLER_POOL_C(p, tsc_count - 1u);
+}
+
 bool nvmtl_emit_channel_init(const NVMTLDeviceInfo *dev,
                              NVMTLPushBuf *pb,
                              uint64_t tic_pool_va,
@@ -286,14 +326,8 @@ bool nvmtl_emit_channel_init(const NVMTLDeviceInfo *dev,
                              uint64_t tsc_pool_va,
                              uint32_t tsc_count,
                              uint64_t zero_page_va,
-                             uint64_t draw_cb0_va,
-                             uint64_t slm_gpu_va,
-                             uint64_t slm_size_bytes) {
-    if (!dev ||
-        !pb ||
-        tic_count == 0u ||
-        tsc_count == 0u ||
-        (slm_gpu_va && !graphics_slm_size_fits(dev->cls_eng3d, slm_size_bytes))) {
+                             uint64_t draw_cb0_va) {
+    if (!dev || !pb || tic_count == 0u || tsc_count == 0u) {
         return false;
     }
 
@@ -310,63 +344,7 @@ bool nvmtl_emit_channel_init(const NVMTLDeviceInfo *dev,
                             .engine_id = 0,
                         });
 
-    P_MTHD(&p, NV90C0, SET_OBJECT);
-    P_NV90C0_SET_OBJECT(&p,
-                        {
-                            .class_id = dev->cls_compute,
-                            .engine_id = 0,
-                        });
-
-    if (dev->cls_copy != 0u) {
-        /* GRCE copy engine binds on hardware subchannel 4 via SET_OBJECT (method 0). */
-        __push_mthd_size(&p, SUBC_NV90B5, NV906F_SET_OBJECT, 1u);
-        *p.end++ = (uint32_t)dev->cls_copy;
-    }
-
-    /* Hopper+ requires 4 GiB aligned shared memory window. */
-    uint64_t smem_win = (dev->cls_compute >= HOPPER_COMPUTE_A) ? (1ull << 32) : shared_window_base;
-    P_MTHD(&p, NVC3C0, SET_SHADER_SHARED_MEMORY_WINDOW_A);
-    P_NVC3C0_SET_SHADER_SHARED_MEMORY_WINDOW_A(&p, (uint32_t)(smem_win >> 32));
-    P_NVC3C0_SET_SHADER_SHARED_MEMORY_WINDOW_B(&p, (uint32_t)smem_win);
-
-    uint64_t lmem_win = local_window_base;
-    P_MTHD(&p, NVC3C0, SET_SHADER_LOCAL_MEMORY_WINDOW_A);
-    P_NVC3C0_SET_SHADER_LOCAL_MEMORY_WINDOW_A(&p, (uint32_t)(lmem_win >> 32));
-    P_NVC3C0_SET_SHADER_LOCAL_MEMORY_WINDOW_B(&p, (uint32_t)lmem_win);
-
-    uint64_t init_per_warp = 0u;
-    uint64_t init_per_tpc = 0u;
-    uint64_t init_total = 0u;
-    if (slm_gpu_va != 0u &&
-        nvmtl_compute_slm_layout(dev, 0u, 0u, &init_per_warp, &init_per_tpc, &init_total) &&
-        slm_size_bytes >= init_total) {
-        if (dev->cls_compute >= BLACKWELL_COMPUTE_A) {
-            P_MTHD(&p, NVCDC0, SET_SHADER_LOCAL_MEMORY_A);
-            P_NVCDC0_SET_SHADER_LOCAL_MEMORY_A(&p, (uint32_t)(slm_gpu_va >> 32));
-            P_NVCDC0_SET_SHADER_LOCAL_MEMORY_B(&p, (uint32_t)slm_gpu_va);
-        } else {
-            P_MTHD(&p, NVC3C0, SET_SHADER_LOCAL_MEMORY_A);
-            P_NVC3C0_SET_SHADER_LOCAL_MEMORY_A(&p, (uint32_t)(slm_gpu_va >> 32));
-            P_NVC3C0_SET_SHADER_LOCAL_MEMORY_B(&p, (uint32_t)slm_gpu_va);
-        }
-
-        P_MTHD(&p, NVC3C0, SET_SHADER_LOCAL_MEMORY_NON_THROTTLED_A);
-        P_NVC3C0_SET_SHADER_LOCAL_MEMORY_NON_THROTTLED_A(&p, (uint32_t)(init_per_tpc >> 32));
-        P_NVC3C0_SET_SHADER_LOCAL_MEMORY_NON_THROTTLED_B(&p, (uint32_t)init_per_tpc);
-        P_NVC3C0_SET_SHADER_LOCAL_MEMORY_NON_THROTTLED_C(&p, UINT8_MAX);
-
-        emit_graphics_slm(&p, dev->cls_eng3d, slm_gpu_va, slm_size_bytes, (uint32_t)init_per_warp);
-    }
-
-    P_MTHD(&p, NVC3C0, SET_TEX_HEADER_POOL_A);
-    P_NVC3C0_SET_TEX_HEADER_POOL_A(&p, (uint32_t)(tic_pool_va >> 32));
-    P_NVC3C0_SET_TEX_HEADER_POOL_B(&p, (uint32_t)tic_pool_va);
-    P_NVC3C0_SET_TEX_HEADER_POOL_C(&p, tic_count - 1u);
-
-    P_MTHD(&p, NVC3C0, SET_TEX_SAMPLER_POOL_A);
-    P_NVC3C0_SET_TEX_SAMPLER_POOL_A(&p, (uint32_t)(tsc_pool_va >> 32));
-    P_NVC3C0_SET_TEX_SAMPLER_POOL_B(&p, (uint32_t)tsc_pool_va);
-    P_NVC3C0_SET_TEX_SAMPLER_POOL_C(&p, tsc_count - 1u);
+    emit_compute_channel_state(&p, dev, tic_pool_va, tic_count, tsc_pool_va, tsc_count);
 
     P_MTHD(&p, NV9097, SET_TEX_HEADER_POOL_A);
     P_NV9097_SET_TEX_HEADER_POOL_A(&p, (uint32_t)(tic_pool_va >> 32));
@@ -422,7 +400,7 @@ bool nvmtl_emit_channel_init(const NVMTLDeviceInfo *dev,
     for (uint32_t i = 0u; i < NVMTL_MAX_COLOR_TARGETS; ++i) {
         P_NV9097_SET_COLOR_COMPRESSION(&p, i, ENABLE_FALSE);
     }
-    P_IMMD(&p, NV9097, SET_SHADER_LOCAL_MEMORY_WINDOW, (uint32_t)lmem_win);
+    P_IMMD(&p, NV9097, SET_SHADER_LOCAL_MEMORY_WINDOW, (uint32_t)local_window_base);
     P_IMMD(&p, NV9097, SET_SHADER_CACHE_CONTROL, dev->cls_eng3d >= ADA_A);
     P_IMMD(&p, NV9097, SET_ALPHA_TEST, ENABLE_FALSE);
     P_IMMD(&p, NV9097, SET_TWO_SIDED_LIGHT, ENABLE_FALSE);
@@ -640,9 +618,7 @@ bool nvmtl_emit_compute_channel_init(const NVMTLDeviceInfo *dev,
                                      uint64_t tic_pool_va,
                                      uint32_t tic_count,
                                      uint64_t tsc_pool_va,
-                                     uint32_t tsc_count,
-                                     uint64_t slm_gpu_va,
-                                     uint64_t slm_size_bytes) {
+                                     uint32_t tsc_count) {
     if (!dev || !pb || tic_count == 0u || tsc_count == 0u) {
         return false;
     }
@@ -652,58 +628,7 @@ bool nvmtl_emit_compute_channel_init(const NVMTLDeviceInfo *dev,
         return false;
     }
 
-    P_MTHD(&p, NV90C0, SET_OBJECT);
-    P_NV90C0_SET_OBJECT(&p,
-                        {
-                            .class_id = dev->cls_compute,
-                            .engine_id = 0,
-                        });
-
-    if (dev->cls_copy != 0u) {
-        __push_mthd_size(&p, SUBC_NV90B5, NV906F_SET_OBJECT, 1u);
-        *p.end++ = (uint32_t)dev->cls_copy;
-    }
-
-    uint64_t smem_win = (dev->cls_compute >= HOPPER_COMPUTE_A) ? (1ull << 32) : shared_window_base;
-    P_MTHD(&p, NVC3C0, SET_SHADER_SHARED_MEMORY_WINDOW_A);
-    P_NVC3C0_SET_SHADER_SHARED_MEMORY_WINDOW_A(&p, (uint32_t)(smem_win >> 32));
-    P_NVC3C0_SET_SHADER_SHARED_MEMORY_WINDOW_B(&p, (uint32_t)smem_win);
-
-    uint64_t lmem_win = local_window_base;
-    P_MTHD(&p, NVC3C0, SET_SHADER_LOCAL_MEMORY_WINDOW_A);
-    P_NVC3C0_SET_SHADER_LOCAL_MEMORY_WINDOW_A(&p, (uint32_t)(lmem_win >> 32));
-    P_NVC3C0_SET_SHADER_LOCAL_MEMORY_WINDOW_B(&p, (uint32_t)lmem_win);
-
-    uint64_t init_per_warp = 0u;
-    uint64_t init_per_tpc = 0u;
-    uint64_t init_total = 0u;
-    if (slm_gpu_va != 0u &&
-        nvmtl_compute_slm_layout(dev, 0u, 0u, &init_per_warp, &init_per_tpc, &init_total) &&
-        slm_size_bytes >= init_total) {
-        if (dev->cls_compute >= BLACKWELL_COMPUTE_A) {
-            P_MTHD(&p, NVCDC0, SET_SHADER_LOCAL_MEMORY_A);
-            P_NVCDC0_SET_SHADER_LOCAL_MEMORY_A(&p, (uint32_t)(slm_gpu_va >> 32));
-            P_NVCDC0_SET_SHADER_LOCAL_MEMORY_B(&p, (uint32_t)slm_gpu_va);
-        } else {
-            P_MTHD(&p, NVC3C0, SET_SHADER_LOCAL_MEMORY_A);
-            P_NVC3C0_SET_SHADER_LOCAL_MEMORY_A(&p, (uint32_t)(slm_gpu_va >> 32));
-            P_NVC3C0_SET_SHADER_LOCAL_MEMORY_B(&p, (uint32_t)slm_gpu_va);
-        }
-        P_MTHD(&p, NVC3C0, SET_SHADER_LOCAL_MEMORY_NON_THROTTLED_A);
-        P_NVC3C0_SET_SHADER_LOCAL_MEMORY_NON_THROTTLED_A(&p, (uint32_t)(init_per_tpc >> 32));
-        P_NVC3C0_SET_SHADER_LOCAL_MEMORY_NON_THROTTLED_B(&p, (uint32_t)init_per_tpc);
-        P_NVC3C0_SET_SHADER_LOCAL_MEMORY_NON_THROTTLED_C(&p, UINT8_MAX);
-    }
-
-    P_MTHD(&p, NVC3C0, SET_TEX_HEADER_POOL_A);
-    P_NVC3C0_SET_TEX_HEADER_POOL_A(&p, (uint32_t)(tic_pool_va >> 32));
-    P_NVC3C0_SET_TEX_HEADER_POOL_B(&p, (uint32_t)tic_pool_va);
-    P_NVC3C0_SET_TEX_HEADER_POOL_C(&p, tic_count - 1u);
-
-    P_MTHD(&p, NVC3C0, SET_TEX_SAMPLER_POOL_A);
-    P_NVC3C0_SET_TEX_SAMPLER_POOL_A(&p, (uint32_t)(tsc_pool_va >> 32));
-    P_NVC3C0_SET_TEX_SAMPLER_POOL_B(&p, (uint32_t)tsc_pool_va);
-    P_NVC3C0_SET_TEX_SAMPLER_POOL_C(&p, tsc_count - 1u);
+    emit_compute_channel_state(&p, dev, tic_pool_va, tic_count, tsc_pool_va, tsc_count);
 
     if (dev->cls_compute >= HOPPER_COMPUTE_A) {
         P_IMMD(&p, NVCBC0, SET_TEXTURE_HEADER_VERSION, 1u);
@@ -751,6 +676,23 @@ bool nvmtl_emit_slm_state_graphics(
     return true;
 }
 
+static void emit_compute_slm(struct nv_push *p, uint32_t cls, uint64_t va, uint64_t per_tpc) {
+    if (cls >= BLACKWELL_COMPUTE_A) {
+        P_MTHD(p, NVCDC0, SET_SHADER_LOCAL_MEMORY_A);
+        P_NVCDC0_SET_SHADER_LOCAL_MEMORY_A(p, (uint32_t)(va >> 32));
+        P_NVCDC0_SET_SHADER_LOCAL_MEMORY_B(p, (uint32_t)va);
+    } else {
+        P_MTHD(p, NVC3C0, SET_SHADER_LOCAL_MEMORY_A);
+        P_NVC3C0_SET_SHADER_LOCAL_MEMORY_A(p, (uint32_t)(va >> 32));
+        P_NVC3C0_SET_SHADER_LOCAL_MEMORY_B(p, (uint32_t)va);
+    }
+
+    P_MTHD(p, NVC3C0, SET_SHADER_LOCAL_MEMORY_NON_THROTTLED_A);
+    P_NVC3C0_SET_SHADER_LOCAL_MEMORY_NON_THROTTLED_A(p, (uint32_t)(per_tpc >> 32));
+    P_NVC3C0_SET_SHADER_LOCAL_MEMORY_NON_THROTTLED_B(p, (uint32_t)per_tpc);
+    P_NVC3C0_SET_SHADER_LOCAL_MEMORY_NON_THROTTLED_C(p, UINT8_MAX);
+}
+
 bool nvmtl_emit_slm_state(const NVMTLDeviceInfo *dev,
                           NVMTLPushBuf *pb,
                           uint64_t slm_gpu_va,
@@ -764,21 +706,7 @@ bool nvmtl_emit_slm_state(const NVMTLDeviceInfo *dev,
         return false;
     }
 
-    if (dev->cls_compute >= BLACKWELL_COMPUTE_A) {
-        P_MTHD(&p, NVCDC0, SET_SHADER_LOCAL_MEMORY_A);
-        P_NVCDC0_SET_SHADER_LOCAL_MEMORY_A(&p, (uint32_t)(slm_gpu_va >> 32));
-        P_NVCDC0_SET_SHADER_LOCAL_MEMORY_B(&p, (uint32_t)slm_gpu_va);
-    } else {
-        P_MTHD(&p, NVC3C0, SET_SHADER_LOCAL_MEMORY_A);
-        P_NVC3C0_SET_SHADER_LOCAL_MEMORY_A(&p, (uint32_t)(slm_gpu_va >> 32));
-        P_NVC3C0_SET_SHADER_LOCAL_MEMORY_B(&p, (uint32_t)slm_gpu_va);
-    }
-
-    P_MTHD(&p, NVC3C0, SET_SHADER_LOCAL_MEMORY_NON_THROTTLED_A);
-    P_NVC3C0_SET_SHADER_LOCAL_MEMORY_NON_THROTTLED_A(&p, (uint32_t)(slm_per_tpc >> 32));
-    P_NVC3C0_SET_SHADER_LOCAL_MEMORY_NON_THROTTLED_B(&p, (uint32_t)slm_per_tpc);
-    P_NVC3C0_SET_SHADER_LOCAL_MEMORY_NON_THROTTLED_C(&p, UINT8_MAX);
-
+    emit_compute_slm(&p, dev->cls_compute, slm_gpu_va, slm_per_tpc);
     emit_graphics_slm(&p, dev->cls_eng3d, slm_gpu_va, slm_size_bytes, slm_per_warp);
 
     push_end(pb, &p);
@@ -805,21 +733,7 @@ bool nvmtl_emit_slm_state_compute(
     }
 
     P_IMMD(&p, NVA0C0, WAIT_FOR_IDLE, 0u);
-    if (dev->cls_compute >= BLACKWELL_COMPUTE_A) {
-        P_MTHD(&p, NVCDC0, SET_SHADER_LOCAL_MEMORY_A);
-        P_NVCDC0_SET_SHADER_LOCAL_MEMORY_A(&p, (uint32_t)(slm_gpu_va >> 32));
-        P_NVCDC0_SET_SHADER_LOCAL_MEMORY_B(&p, (uint32_t)slm_gpu_va);
-    } else {
-        P_MTHD(&p, NVC3C0, SET_SHADER_LOCAL_MEMORY_A);
-        P_NVC3C0_SET_SHADER_LOCAL_MEMORY_A(&p, (uint32_t)(slm_gpu_va >> 32));
-        P_NVC3C0_SET_SHADER_LOCAL_MEMORY_B(&p, (uint32_t)slm_gpu_va);
-    }
-
-    P_MTHD(&p, NVC3C0, SET_SHADER_LOCAL_MEMORY_NON_THROTTLED_A);
-    P_NVC3C0_SET_SHADER_LOCAL_MEMORY_NON_THROTTLED_A(&p, (uint32_t)(slm_per_tpc >> 32));
-    P_NVC3C0_SET_SHADER_LOCAL_MEMORY_NON_THROTTLED_B(&p, (uint32_t)slm_per_tpc);
-    P_NVC3C0_SET_SHADER_LOCAL_MEMORY_NON_THROTTLED_C(&p, UINT8_MAX);
-
+    emit_compute_slm(&p, dev->cls_compute, slm_gpu_va, slm_per_tpc);
     push_end(pb, &p);
     return true;
 }
@@ -2455,71 +2369,6 @@ bool nvmtl_emit_vertex_buffer(const NVMTLDeviceInfo *dev,
     return true;
 }
 
-bool nvmtl_emit_root_cbuf_graphics(const NVMTLDeviceInfo *dev,
-                                   NVMTLPushBuf *pb,
-                                   uint64_t cbuf_gpu_va,
-                                   const NVMTLRootCbuf *cbuf,
-                                   uint32_t stage_mask) {
-    (void)dev;
-    if (!pb || cbuf_gpu_va == 0u || !cbuf) {
-        return false;
-    }
-
-    const uint32_t dwords = NV_ROOT_CBUF_TOTAL_SIZE / sizeof(uint32_t);
-    struct nv_push p;
-    if (!push_begin(pb, 28u + dwords, &p)) {
-        return false;
-    }
-
-    P_MTHD(&p, NV9097, SET_CONSTANT_BUFFER_SELECTOR_A);
-    P_NV9097_SET_CONSTANT_BUFFER_SELECTOR_A(&p, NV_ROOT_CBUF_TOTAL_SIZE);
-    P_NV9097_SET_CONSTANT_BUFFER_SELECTOR_B(&p, (uint32_t)(cbuf_gpu_va >> 32));
-    P_NV9097_SET_CONSTANT_BUFFER_SELECTOR_C(&p, (uint32_t)cbuf_gpu_va);
-
-    P_1INC(&p, NV9097, LOAD_CONSTANT_BUFFER_OFFSET);
-    P_NV9097_LOAD_CONSTANT_BUFFER_OFFSET(&p, 0u);
-    P_INLINE_ARRAY(&p, (const uint32_t *)(const void *)cbuf, dwords);
-
-    if (stage_mask & (NVMTL_STAGE_BIT_VERTEX | NVMTL_STAGE_BIT_OBJECT)) {
-        P_IMMD(&p,
-               NV9097,
-               BIND_GROUP_CONSTANT_BUFFER(0),
-               {
-                   .valid = VALID_TRUE,
-                   .shader_slot = NV_ROOT_CBUF_INDEX,
-               });
-    }
-    if (stage_mask & NVMTL_STAGE_BIT_TESSELLATION)
-        P_IMMD(&p, NV9097, BIND_GROUP_CONSTANT_BUFFER(1), {.valid = VALID_TRUE, .shader_slot = NV_ROOT_CBUF_INDEX});
-    if (stage_mask & (NVMTL_STAGE_BIT_MESH | NVMTL_STAGE_BIT_TESSELLATION)) {
-        P_IMMD(&p,
-               NV9097,
-               BIND_GROUP_CONSTANT_BUFFER(2),
-               {
-                   .valid = VALID_TRUE,
-                   .shader_slot = NV_ROOT_CBUF_INDEX,
-               });
-    }
-    if (stage_mask & NVMTL_STAGE_BIT_FRAGMENT) {
-        P_IMMD(&p,
-               NV9097,
-               BIND_GROUP_CONSTANT_BUFFER(4),
-               {
-                   .valid = VALID_TRUE,
-                   .shader_slot = NV_ROOT_CBUF_INDEX,
-               });
-    }
-    P_IMMD(&p,
-           NVA097,
-           INVALIDATE_SHADER_CACHES_NO_WFI,
-           {
-               .constant = CONSTANT_TRUE,
-           });
-
-    push_end(pb, &p);
-    return true;
-}
-
 uint32_t nvmtl_cbuf_binding_size(const NVMTLDeviceInfo *dev, uint64_t gpu_va, uint32_t size) {
     const uint32_t alignment = dev && dev->cls_eng3d >= TURING_A ? 64u : 256u;
     if (!gpu_va || (gpu_va & (alignment - 1u)) != 0u) {
@@ -3607,15 +3456,14 @@ bool nvmtl_emit_copy_texture(const NVMTLDeviceInfo *dev,
                                    &map);
 }
 
-bool nvmtl_emit_cb_prologue(const NVMTLDeviceInfo *dev,
-                            NVMTLPushBuf *pb,
+bool nvmtl_emit_cb_prologue(NVMTLPushBuf *pb,
+                            bool compute_only,
                             bool inval_sked,
                             bool inval_data,
                             bool inval_const,
                             bool inval_icache,
                             bool inval_tic,
                             bool inval_tsc) {
-    (void)dev;
     if (!pb) {
         return false;
     }
@@ -3624,7 +3472,7 @@ bool nvmtl_emit_cb_prologue(const NVMTLDeviceInfo *dev,
     }
 
     struct nv_push p;
-    if (!push_begin(pb, 9u, &p)) {
+    if (!push_begin(pb, compute_only ? 6u : 9u, &p)) {
         return false;
     }
 
@@ -3637,7 +3485,7 @@ bool nvmtl_emit_cb_prologue(const NVMTLDeviceInfo *dev,
                     INVALIDATE_SHADER_CACHES_NO_WFI,
                     {
                         .global_data = inval_data ? GLOBAL_DATA_TRUE : GLOBAL_DATA_FALSE,
-                        .constant = (inval_data || inval_const) ? CONSTANT_TRUE : CONSTANT_FALSE,
+                        .constant = CONSTANT_TRUE,
                     });
     }
     if (inval_data) {
@@ -3645,120 +3493,23 @@ bool nvmtl_emit_cb_prologue(const NVMTLDeviceInfo *dev,
     }
 
     if (inval_tic) {
-        P_IMMD_WORD(&p, NV9097, INVALIDATE_TEXTURE_HEADER_CACHE_NO_WFI, {.lines = LINES_ALL});
+        if (!compute_only) {
+            P_IMMD_WORD(&p, NV9097, INVALIDATE_TEXTURE_HEADER_CACHE_NO_WFI, {.lines = LINES_ALL});
+        }
         P_IMMD_WORD(&p, NVA0C0, INVALIDATE_TEXTURE_HEADER_CACHE_NO_WFI, {.lines = LINES_ALL});
     }
     if (inval_tsc) {
-        P_IMMD_WORD(&p, NV9097, INVALIDATE_SAMPLER_CACHE_NO_WFI, {.lines = LINES_ALL});
+        if (!compute_only) {
+            P_IMMD_WORD(&p, NV9097, INVALIDATE_SAMPLER_CACHE_NO_WFI, {.lines = LINES_ALL});
+        }
         P_IMMD_WORD(&p, NVA0C0, INVALIDATE_SAMPLER_CACHE_NO_WFI, {.lines = LINES_ALL});
     }
     if (inval_icache) {
-        P_IMMD_WORD(&p, NV9097, INVALIDATE_SHADER_CACHES, {.instruction = INSTRUCTION_TRUE});
+        if (!compute_only) {
+            P_IMMD_WORD(&p, NV9097, INVALIDATE_SHADER_CACHES, {.instruction = INSTRUCTION_TRUE});
+        }
         P_IMMD_WORD(&p, NVA0C0, INVALIDATE_SHADER_CACHES, {.instruction = INSTRUCTION_TRUE});
     }
-
-    push_end(pb, &p);
-    return true;
-}
-
-bool nvmtl_emit_cb_prologue_compute(const NVMTLDeviceInfo *dev,
-                                    NVMTLPushBuf *pb,
-                                    bool inval_sked,
-                                    bool inval_data,
-                                    bool inval_const,
-                                    bool inval_icache,
-                                    bool inval_tic,
-                                    bool inval_tsc) {
-    (void)dev;
-    if (!pb) {
-        return false;
-    }
-    if (!inval_sked && !inval_data && !inval_const && !inval_icache && !inval_tic && !inval_tsc) {
-        return true;
-    }
-
-    struct nv_push p;
-    if (!push_begin(pb, 6u, &p)) {
-        return false;
-    }
-
-    if (inval_sked) {
-        P_IMMD_WORD(&p, NVB1C0, INVALIDATE_SKED_CACHES, 0u);
-    }
-    if (inval_data || inval_const) {
-        P_IMMD_WORD(&p,
-                    NVA0C0,
-                    INVALIDATE_SHADER_CACHES_NO_WFI,
-                    {
-                        .global_data = inval_data ? GLOBAL_DATA_TRUE : GLOBAL_DATA_FALSE,
-                        .constant = (inval_data || inval_const) ? CONSTANT_TRUE : CONSTANT_FALSE,
-                    });
-    }
-    if (inval_data) {
-        P_IMMD_WORD(&p, NVA0C0, INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI, {.lines = LINES_ALL});
-    }
-    if (inval_tic) {
-        P_IMMD_WORD(&p, NVA0C0, INVALIDATE_TEXTURE_HEADER_CACHE_NO_WFI, {.lines = LINES_ALL});
-    }
-    if (inval_tsc) {
-        P_IMMD_WORD(&p, NVA0C0, INVALIDATE_SAMPLER_CACHE_NO_WFI, {.lines = LINES_ALL});
-    }
-    if (inval_icache) {
-        P_IMMD_WORD(&p, NVA0C0, INVALIDATE_SHADER_CACHES, {.instruction = INSTRUCTION_TRUE});
-    }
-
-    push_end(pb, &p);
-    return true;
-}
-
-bool nvmtl_emit_invalidate_shader_caches(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb) {
-    (void)dev;
-    if (!pb) {
-        return false;
-    }
-
-    struct nv_push p;
-    if (!push_begin(pb, 6u, &p)) {
-        return false;
-    }
-
-    P_IMMD(&p,
-           NV9097,
-           INVALIDATE_SHADER_CACHES,
-           {
-               .instruction = INSTRUCTION_TRUE,
-           });
-    P_IMMD(&p,
-           NVA0C0,
-           INVALIDATE_SHADER_CACHES,
-           {
-               .instruction = INSTRUCTION_TRUE,
-           });
-
-    push_end(pb, &p);
-    return true;
-}
-
-bool nvmtl_emit_compute_cache_flush(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb) {
-    (void)dev;
-    if (!pb) {
-        return false;
-    }
-
-    struct nv_push p;
-    if (!push_begin(pb, 6u, &p)) {
-        return false;
-    }
-
-    P_IMMD(&p,
-           NVA0C0,
-           INVALIDATE_SHADER_CACHES,
-           {
-               .data = DATA_TRUE,
-               .constant = CONSTANT_TRUE,
-               .flush_data = FLUSH_DATA_TRUE,
-           });
-    P_IMMD(&p, NVB1C0, INVALIDATE_SKED_CACHES, 0u);
 
     push_end(pb, &p);
     return true;
@@ -4560,23 +4311,6 @@ size_t nvmtl_encode_gpfifo_kernel_cmd(void *dst,
                                       const NVMTLGpfifoWireEntry *entries,
                                       uint32_t entry_count) {
     return nvmtl_encode_gpfifo_kernel_cmd_flags(dst, dst_cap, entries, entry_count, 0u);
-}
-
-size_t nvmtl_encode_stamp_kernel_cmd(void *dst, size_t dst_cap, int32_t stamp_index, uint32_t stamp_value) {
-    const size_t total = 16u;
-    if (!dst || dst_cap < total) {
-        return 0u;
-    }
-
-    uint8_t *out = (uint8_t *)dst;
-    NVMTLKernelCmdHeader hdr = {
-        NVMTL_KERNEL_CMD_STAMP_RELEASE,
-        (uint32_t)total,
-    };
-    memcpy(out, &hdr, sizeof(hdr));
-    memcpy(out + 8u, &stamp_index, sizeof(stamp_index));
-    memcpy(out + 12u, &stamp_value, sizeof(stamp_value));
-    return total;
 }
 
 size_t nvmtl_encode_sync_resource_kernel_cmd(void *dst,

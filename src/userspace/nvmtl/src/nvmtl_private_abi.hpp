@@ -34,7 +34,6 @@ static inline bool nvmtl_optional_flag(id object, SEL selector) {
 
 typedef struct __IOAccelDevice *IOAccelDeviceRef;
 typedef struct __IOAccelShared *IOAccelSharedRef;
-typedef struct __IOAccelCommandQueue *IOAccelCommandQueueRef;
 typedef struct __IOAccelResource *IOAccelResourceRef;
 typedef struct MTLIOAccelCommandBufferStorage MTLIOAccelCommandBufferStorage;
 
@@ -196,7 +195,6 @@ typedef void (*NVMTLStorageEndSegFn)(MTLIOAccelCommandBufferStorage *);
 typedef void (*NVMTLStorageGrowKCmdFn)(MTLIOAccelCommandBufferStorage *, uint32_t);
 typedef int32_t (*NVIOAccelResListAddFn)(void *, const NVIOAccelResourceInfo *, uint32_t);
 typedef void (*NVIOAccelSharedSetupDirtyRingFn)(IOAccelSharedRef);
-typedef void (*NVIOAccelSharedFlushDirtyRingFn)(IOAccelSharedRef, uint32_t);
 typedef uint32_t (*NVIOAccelResDirtyBufFn)(IOAccelResourceRef, uint64_t, uint64_t);
 typedef uint32_t (*NVIOAccelResDirtyFaceLvlsFn)(IOAccelResourceRef, uint32_t, uint32_t);
 typedef uint32_t (*NVIOAccelResDirtyVendorFn)(IOAccelResourceRef, uint32_t, uint64_t);
@@ -210,7 +208,6 @@ struct NVMTLDynamicABI {
     NVIOAccelResListAddFn resourceListAddResource;
     NVIOAccelResListAddFn resourceListAddResourceNoThreshold;
     NVIOAccelSharedSetupDirtyRingFn sharedSetupDirtyRing;
-    NVIOAccelSharedFlushDirtyRingFn sharedFlushDirtyRing;
     NVIOAccelResDirtyBufFn resourceDirtyBufferRange;
     NVIOAccelResDirtyFaceLvlsFn resourceDirtyFaceLevels;
     NVIOAccelResDirtyVendorFn resourceDirtyVendorCommand;
@@ -323,8 +320,6 @@ static inline const NVMTLDynamicABI *nvmtl_get_abi(void) {
             reinterpret_cast<NVIOAccelResListAddFn>(dlsym(ioaScope, "IOAccelResourceListAddResourceNoThreshold"));
         gAbi.sharedSetupDirtyRing =
             reinterpret_cast<NVIOAccelSharedSetupDirtyRingFn>(dlsym(ioaScope, "IOAccelSharedSetupDirtyRing"));
-        gAbi.sharedFlushDirtyRing =
-            reinterpret_cast<NVIOAccelSharedFlushDirtyRingFn>(dlsym(ioaScope, "IOAccelSharedFlushDirtyRing"));
         gAbi.resourceDirtyBufferRange =
             reinterpret_cast<NVIOAccelResDirtyBufFn>(dlsym(ioaScope, "IOAccelResourceDirtyBufferRange"));
         gAbi.resourceDirtyFaceLevels =

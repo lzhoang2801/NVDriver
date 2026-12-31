@@ -453,12 +453,8 @@ static bool supportsRejectionCallbacks() {
     const bool invalSked = true;
     const bool invalData = true;
     const bool invalConst = true;
-    const bool proOk =
-        isComputeOnly
-            ? nvmtl_emit_cb_prologue_compute(
-                  _nvDevice.hwInfo, &prologue, invalSked, invalData, invalConst, needIcache, needTic, needTsc)
-            : nvmtl_emit_cb_prologue(
-                  _nvDevice.hwInfo, &prologue, invalSked, invalData, invalConst, needIcache, needTic, needTsc);
+    const bool proOk = nvmtl_emit_cb_prologue(
+        &prologue, isComputeOnly, invalSked, invalData, invalConst, needIcache, needTic, needTsc);
     const size_t dw = nvmtl_push_dwords(&prologue);
     if (!proOk || prologue.overflowed || !dw) {
         return NO;
@@ -1671,18 +1667,6 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
     }
 }
 
-- (void)trackRawResource:(nullable id)resource access:(uint32_t)access {
-    if (!resource) {
-        return;
-    }
-    if (_retainedRefs && _generation->retainedObjects) {
-        [_generation->retainedObjects addObject:resource];
-    }
-    if (![self ensureRecordingSegment])
-        return;
-    [self addResourceToActiveSegment:resource access:access];
-}
-
 - (void)trackResource:(nullable id)resource {
     [self trackResource:resource access:kNVMTLResAccessReadWrite];
 }
@@ -2068,34 +2052,6 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
         _generation->pbOverflowError = YES;
 }
 
-- (void)emitKernelSyncPacketForRawResource:(id)rawResource
-                                        op:(uint32_t)op
-                                     flags:(uint32_t)flags
-                                     slice:(uint32_t)slice
-                                     level:(uint32_t)level
-                                    offset:(uint64_t)offset
-                                    length:(uint64_t)length
-                                   storage:(MTLIOAccelCommandBufferStorage *)storage {
-    if (!rawResource || !storage) {
-        _generation->pbOverflowError = YES;
-        return;
-    }
-    if (_retainedRefs && _generation->retainedObjects) {
-        [_generation->retainedObjects addObject:rawResource];
-    }
-    const uint32_t access = (op == NVMTL_SYNC_OP_SYS_TO_VID) ? kNVMTLResAccessWrite : kNVMTLResAccessRead;
-    [self addResourceToActiveSegment:rawResource access:access];
-    const uint32_t resId = extractResourceId(rawResource);
-    if (resId == 0u) {
-        _generation->pbOverflowError = YES;
-        return;
-    }
-    uint8_t pkt[sizeof(NVMTLSyncPacket)] {};
-    const size_t pktSize =
-        nvmtl_encode_sync_resource_kernel_cmd(pkt, sizeof(pkt), resId, op, flags, slice, level, offset, length);
-    [self stagePacket:pkt size:pktSize storage:storage prologue:{}];
-}
-
 - (void)encodeKernelSyncResource:(id)rawResource
                               op:(uint32_t)op
                            flags:(uint32_t)flags
@@ -2113,14 +2069,20 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
         return;
     }
     [self ensureSegmentBegunWithStorage:storage];
-    [self emitKernelSyncPacketForRawResource:rawResource
-                                          op:op
-                                       flags:flags
-                                       slice:slice
-                                       level:level
-                                      offset:offset
-                                      length:length
-                                     storage:storage];
+    if (_retainedRefs && _generation->retainedObjects) {
+        [_generation->retainedObjects addObject:rawResource];
+    }
+    const uint32_t access = (op == NVMTL_SYNC_OP_SYS_TO_VID) ? kNVMTLResAccessWrite : kNVMTLResAccessRead;
+    [self addResourceToActiveSegment:rawResource access:access];
+    const uint32_t resId = extractResourceId(rawResource);
+    if (resId == 0u) {
+        _generation->pbOverflowError = YES;
+    } else {
+        uint8_t pkt[sizeof(NVMTLSyncPacket)] {};
+        const size_t pktSize =
+            nvmtl_encode_sync_resource_kernel_cmd(pkt, sizeof(pkt), resId, op, flags, slice, level, offset, length);
+        [self stagePacket:pkt size:pktSize storage:storage prologue:{}];
+    }
     _generation->hasEncodedWork = YES;
     _generation->computeHazardState.resetAll();
 }

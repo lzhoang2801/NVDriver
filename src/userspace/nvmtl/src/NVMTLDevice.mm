@@ -156,27 +156,7 @@ static BOOL readIORegBool(io_service_t port, CFStringRef key, BOOL fallback) {
 }
 
 static uint32_t readIORegU32(io_service_t port, CFStringRef key, uint32_t fallback) {
-    if (port == IO_OBJECT_NULL) {
-        return fallback;
-    }
-    CFTypeRef val = copyIORegProperty(port, key);
-    if (!val) {
-        return fallback;
-    }
-    uint32_t out = fallback;
-    if (CFGetTypeID(val) == CFNumberGetTypeID()) {
-        uint64_t num = 0;
-        if (CFNumberGetValue(static_cast<CFNumberRef>(val), kCFNumberSInt64Type, &num)) {
-            out = static_cast<uint32_t>(num);
-        }
-    } else if (CFGetTypeID(val) == CFDataGetTypeID()) {
-        CFDataRef data = static_cast<CFDataRef>(val);
-        if (CFDataGetLength(data) >= 4) {
-            memcpy(&out, CFDataGetBytePtr(data), sizeof(out));
-        }
-    }
-    CFRelease(val);
-    return out;
+    return static_cast<uint32_t>(readIORegU64(port, key, fallback));
 }
 
 static std::string shaderCacheDirectory() {
@@ -644,8 +624,6 @@ static NSError *shaderCopyError(NSString *reason, NSError *cause = nil) {
     _descriptorBuffer = nil;
     _descriptorCpu = nullptr;
     _descriptorGpu = 0u;
-    _nextTicSlot = 1u;
-    _nextTscSlot = 1u;
     _linearClampTscSlot = 0u;
 
     _shaderSlabs = [[NSMutableArray alloc] initWithCapacity:4];
@@ -855,7 +833,7 @@ static NSError *shaderCopyError(NSString *reason, NSError *cause = nil) {
     const uint64_t tic = _descriptorGpu + kTicPoolOffset;
     const uint64_t tsc = _descriptorGpu + kTscPoolOffset;
     if (computeOnly)
-        return nvmtl_emit_compute_channel_init(&_hwInfo, pb, tic, kTicPoolCapacity, tsc, kTscPoolCapacity, 0, 0);
+        return nvmtl_emit_compute_channel_init(&_hwInfo, pb, tic, kTicPoolCapacity, tsc, kTscPoolCapacity);
     return nvmtl_emit_channel_init(&_hwInfo,
                                    pb,
                                    tic,
@@ -863,9 +841,7 @@ static NSError *shaderCopyError(NSString *reason, NSError *cause = nil) {
                                    tsc,
                                    kTscPoolCapacity,
                                    _descriptorGpu + kZeroPageOffset,
-                                   _descriptorGpu + kDrawCb0Offset,
-                                   0,
-                                   0);
+                                   _descriptorGpu + kDrawCb0Offset);
 }
 
 - (uint64_t)zeroPageGpuVa {
@@ -3041,26 +3017,6 @@ static const NVMTLGLVMBridge &getGLVMBridge(void) {
     return sBridge;
 }
 
-static NSData *_Nullable copyInputsDescriptionData(id _Nullable inputsDescription) {
-    if (!inputsDescription) {
-        return nil;
-    }
-    if ([inputsDescription isKindOfClass:[NSData class]]) {
-        return [static_cast<NSData *>(inputsDescription) copy];
-    }
-    dispatch_data_t dd = static_cast<dispatch_data_t>(inputsDescription);
-    const size_t total = dispatch_data_get_size(dd);
-    if (total == 0u) {
-        return nil;
-    }
-    NSMutableData *buf = [NSMutableData dataWithCapacity:total];
-    dispatch_data_apply(dd, ^bool(dispatch_data_t, size_t, const void *ptr, size_t sz) {
-        [buf appendBytes:ptr length:sz];
-        return true;
-    });
-    return buf;
-}
-
 static NSData *_Nullable translateGLIRToAirBitcode(const void *glir) {
     if (!glir) {
         return nil;
@@ -3123,7 +3079,7 @@ static NVAirStage airStageFromMtlFunctionType(MTLFunctionType fnType) {
     if (!airData || airData.length < 4u) {
         return nil;
     }
-    NSData *inputsData = copyInputsDescriptionData(inputsDescription);
+    NSData *inputsData = extractNSDataFromBitcodeObj(inputsDescription);
     const NVAirStage stage = airStageFromMtlFunctionType(functionType);
     NSString *name = (stage == NVAIR_STAGE_VERTEX)
                          ? @"vertexShader"

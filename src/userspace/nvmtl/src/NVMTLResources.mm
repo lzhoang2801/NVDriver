@@ -816,13 +816,14 @@ static bool validLinearRegion(const NVMTLTextureLayout &layout,
     NVMTLTextureLayout _layout;
     NVMTLLinearShadowLayout _linearShadow;
     BOOL _usesLinearShadow;
+    bool _usesLockedSurfaceAccess;
     uint32_t _ticSlot;
     uint32_t _ticCount;
     uint64_t _baseGpuVa;
     void *_cpuBase;
     IOSurfaceRef _surfaceRef;
     uint32_t _surfaceBpp;
-    bool _usesLockedSurfaceAccess;
+    uint32_t _surfaceCpuPitch;
     NVMTLBuffer *_backingBuffer;
     NSUInteger _backingBufferOffset;
     NVMTLTexture *_parentTex;
@@ -1649,6 +1650,7 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
     _baseGpuVa = [super gpuAddress];
 
     _surfaceBpp = bpp;
+    _surfaceCpuPitch = td.explicit_row_stride_bytes;
 
     const NVMTLDynamicABI *abi = nvmtl_get_abi();
     IOAccelResourceRef resRef = nvmtl_resolve_resource_ref(self);
@@ -1995,7 +1997,7 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
         return;
     }
     if (_surfaceRef) {
-        if (_surfaceBpp && !validLinearRegion(_layout, region, level, slice, bytesPerRow, _surfaceBpp)) {
+        if (!validLinearRegion(_layout, region, level, slice, bytesPerRow, _surfaceBpp)) {
             return;
         }
         const bool needsStaging = !_usesLockedSurfaceAccess && _isVramBacked && _nvDevice;
@@ -2018,34 +2020,20 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
                                                          : IOSurfaceGetBaseAddress(_surfaceRef);
         const size_t dstPitch = IOSurfaceGetPlaneCount(_surfaceRef) ? IOSurfaceGetBytesPerRowOfPlane(_surfaceRef, plane)
                                                                     : IOSurfaceGetBytesPerRow(_surfaceRef);
-        if (base) {
-            if (_surfaceBpp > 0u && dstPitch > 0u) {
-                const size_t copyRowBytes = static_cast<size_t>(region.size.width) * _surfaceBpp;
-                const size_t srcPitch = bytesPerRow ? bytesPerRow : copyRowBytes;
-                uint8_t *dst = static_cast<uint8_t *>(base) +
-                               static_cast<size_t>(region.origin.y) * dstPitch +
-                               static_cast<size_t>(region.origin.x) * _surfaceBpp;
-                const uint8_t *src = static_cast<const uint8_t *>(pixelBytes);
-                for (NSUInteger y = 0u; y < region.size.height; ++y) {
-                    memcpy(dst + y * dstPitch, src + y * srcPitch, copyRowBytes);
-                }
-            } else if (_layout.is_linear) {
-                nvmtl_texture_cpu_upload(&_layout,
-                                         base,
-                                         static_cast<uint32_t>(level),
-                                         static_cast<uint32_t>(slice),
-                                         static_cast<uint32_t>(region.origin.x),
-                                         static_cast<uint32_t>(region.origin.y),
-                                         static_cast<uint32_t>(region.origin.z),
-                                         static_cast<uint32_t>(region.size.width),
-                                         static_cast<uint32_t>(region.size.height),
-                                         static_cast<uint32_t>(region.size.depth),
-                                         pixelBytes,
-                                         bytesPerRow,
-                                         bytesPerImage);
+        const bool validMapping = base && dstPitch == _surfaceCpuPitch;
+        if (validMapping) {
+            const size_t copyRowBytes = static_cast<size_t>(region.size.width) * _surfaceBpp;
+            const size_t srcPitch = bytesPerRow ? bytesPerRow : copyRowBytes;
+            uint8_t *dst = static_cast<uint8_t *>(base) +
+                           static_cast<size_t>(region.origin.y) * dstPitch +
+                           static_cast<size_t>(region.origin.x) * _surfaceBpp;
+            const uint8_t *src = static_cast<const uint8_t *>(pixelBytes);
+            for (NSUInteger y = 0u; y < region.size.height; ++y) {
+                memcpy(dst + y * dstPitch, src + y * srcPitch, copyRowBytes);
             }
         } else if (needsStaging) {
-            os_log_error(OS_LOG_DEFAULT, "NVMTL: replaceRegion missing base address for IOSurface plane %lu", plane);
+            os_log_error(
+                OS_LOG_DEFAULT, "NVMTL: replaceRegion invalid base address or pitch for IOSurface plane %lu", plane);
         }
         const auto unlockStatus = IOSurfaceUnlock(_surfaceRef, 0, nullptr);
         if (unlockStatus != kIOReturnSuccess) {
@@ -2056,7 +2044,7 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
                              unlockStatus);
             return;
         }
-        if (base && needsStaging && ![_nvDevice syncVramIOSurfaceTexture:self toSysmem:NO]) {
+        if (validMapping && needsStaging && ![_nvDevice syncVramIOSurfaceTexture:self toSysmem:NO]) {
             os_log_error(OS_LOG_DEFAULT, "NVMTL: replaceRegion failed to upload IOSurface plane %lu to VRAM", plane);
         }
         return;
@@ -2208,7 +2196,7 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
         return;
     }
     if (_surfaceRef) {
-        if (_surfaceBpp && !validLinearRegion(_layout, region, level, slice, bytesPerRow, _surfaceBpp)) {
+        if (!validLinearRegion(_layout, region, level, slice, bytesPerRow, _surfaceBpp)) {
             return;
         }
         const bool needsStaging = !_usesLockedSurfaceAccess && _isVramBacked && _nvDevice;
@@ -2223,31 +2211,15 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
                                                                : IOSurfaceGetBaseAddress(_surfaceRef);
         const size_t srcPitch = IOSurfaceGetPlaneCount(_surfaceRef) ? IOSurfaceGetBytesPerRowOfPlane(_surfaceRef, plane)
                                                                     : IOSurfaceGetBytesPerRow(_surfaceRef);
-        if (base) {
-            if (_surfaceBpp > 0u && srcPitch > 0u) {
-                const size_t copyRowBytes = static_cast<size_t>(region.size.width) * _surfaceBpp;
-                const size_t dstPitch = bytesPerRow ? bytesPerRow : copyRowBytes;
-                const uint8_t *src = static_cast<const uint8_t *>(base) +
-                                     static_cast<size_t>(region.origin.y) * srcPitch +
-                                     static_cast<size_t>(region.origin.x) * _surfaceBpp;
-                uint8_t *dst = static_cast<uint8_t *>(pixelBytes);
-                for (NSUInteger y = 0u; y < region.size.height; ++y) {
-                    memcpy(dst + y * dstPitch, src + y * srcPitch, copyRowBytes);
-                }
-            } else if (_layout.is_linear) {
-                nvmtl_texture_cpu_download(&_layout,
-                                           base,
-                                           static_cast<uint32_t>(level),
-                                           static_cast<uint32_t>(slice),
-                                           static_cast<uint32_t>(region.origin.x),
-                                           static_cast<uint32_t>(region.origin.y),
-                                           static_cast<uint32_t>(region.origin.z),
-                                           static_cast<uint32_t>(region.size.width),
-                                           static_cast<uint32_t>(region.size.height),
-                                           static_cast<uint32_t>(region.size.depth),
-                                           pixelBytes,
-                                           bytesPerRow,
-                                           bytesPerImage);
+        if (base && srcPitch == _surfaceCpuPitch) {
+            const size_t copyRowBytes = static_cast<size_t>(region.size.width) * _surfaceBpp;
+            const size_t dstPitch = bytesPerRow ? bytesPerRow : copyRowBytes;
+            const uint8_t *src = static_cast<const uint8_t *>(base) +
+                                 static_cast<size_t>(region.origin.y) * srcPitch +
+                                 static_cast<size_t>(region.origin.x) * _surfaceBpp;
+            uint8_t *dst = static_cast<uint8_t *>(pixelBytes);
+            for (NSUInteger y = 0u; y < region.size.height; ++y) {
+                memcpy(dst + y * dstPitch, src + y * srcPitch, copyRowBytes);
             }
         }
         (void)IOSurfaceUnlock(_surfaceRef, kIOSurfaceLockReadOnly, nullptr);
@@ -2845,14 +2817,6 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
                                                 descriptor:effDesc
                                               isVramBacked:_isVramBacked];
     return static_cast<id<MTLTexture>>(tex);
-}
-
-- (NSArray<id<MTLResource>> *)trackedResources {
-    NSMutableArray *arr = [NSMutableArray arrayWithCapacity:1];
-    if (_backingResource) {
-        [arr addObject:_backingResource];
-    }
-    return arr;
 }
 
 @end

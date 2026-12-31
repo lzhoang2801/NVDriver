@@ -1637,12 +1637,6 @@ static void readGLPipelineFlags(NVMTLRenderPipelineHW &hw, id descriptor) {
 - (const NVMTLStageHwCbufs *)fsHwCbufs {
     return &_fsHwCbufs;
 }
-- (const NVMTLStageHwCbufs *)objHwCbufs {
-    return &_meshBindings.object.cbufs;
-}
-- (const NVMTLStageHwCbufs *)meshHwCbufs {
-    return &_meshBindings.mesh.cbufs;
-}
 - (BOOL)isMeshPipeline {
     return _isMeshPipeline;
 }
@@ -1681,9 +1675,6 @@ static void readGLPipelineFlags(NVMTLRenderPipelineHW &hw, id descriptor) {
 - (nullable NVMTLRenderPipelineState *)existingIcbNoHwCbufVariant {
     std::lock_guard<std::mutex> lock(_icbNoHwCbufLock);
     return _icbNoHwCbufVariant;
-}
-- (uint64_t)icbNoHwCbufTemplateGpuVa {
-    return [self icbNoHwCbufPipeline].icbTemplateGpuVa;
 }
 - (MTLResourceID)gpuResourceID {
     MTLResourceID rid {_icbTemplateGpuVa};
@@ -1726,12 +1717,6 @@ static void readGLPipelineFlags(NVMTLRenderPipelineHW &hw, id descriptor) {
     };
     return (!_hasObjectShader || matches(_requiredThreadsPerObjectThreadgroup, objectThreads)) &&
            matches(_requiredThreadsPerMeshThreadgroup, meshThreads);
-}
-
-- (const NVMTLRenderPipelineHW *_Nullable)hwPipelineForObjectThreads:(MTLSize)objThreads
-                                                         meshThreads:(MTLSize)meshThreads
-                                                            bindings:(const NVMTLMeshBindings **)bindings {
-    return [self hwPipelineForObjectThreads:objThreads meshThreads:meshThreads partial:false bindings:bindings];
 }
 
 - (const NVMTLRenderPipelineHW *_Nullable)hwPipelineForObjectThreads:(MTLSize)objThreads

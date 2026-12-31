@@ -143,13 +143,6 @@ static uint32_t toResAccessFromUsage(MTLResourceUsage usage) {
     return access ? access : kNVMTLResAccessRead;
 }
 
-static void trackHeapResources(NVMTLCommandBuffer *cmdBuf, id<MTLHeap> heap) {
-    if (!cmdBuf || !heap) {
-        return;
-    }
-    [cmdBuf trackHeap:heap access:kNVMTLResAccessReadWrite];
-}
-
 static uint32_t allocateBlitTic(NVMTLDevice *dev,
                                 NVMTLCommandBuffer *cmdBuf,
                                 NVMTLTexture *source,
@@ -713,7 +706,6 @@ struct NVMTLRenderBuffers {
     NVMTLPushBuf _detPb;
     size_t _detFlushedDwords;
     std::vector<NVMTLGpfifoWireEntry> _detGpfifo;
-    std::vector<uint32_t> _detFreeTics;
     std::vector<uint32_t> _detFreeTscs;
     uint32_t _detReqSlm;
     uint32_t _detReqCrs;
@@ -998,7 +990,7 @@ struct NVMTLRenderBuffers {
     }
 }
 
-- (void)flushDetachedPushWithSync:(BOOL)sync {
+- (void)flushDetachedPush {
     if (_detPb.overflowed) {
         _detOverflowError = YES;
         [self allocateDetachedPushSlab];
@@ -1012,7 +1004,6 @@ struct NVMTLRenderBuffers {
     NVMTLGpfifoWireEntry entry {};
     entry.gpu_va = _detPb.gpu_va + static_cast<uint64_t>(_detFlushedDwords) * sizeof(uint32_t);
     entry.dword_count = static_cast<uint32_t>(pendingDw);
-    entry.flags = sync ? NVMTL_GPFIFO_FLAG_SYNC : 0u;
     if (!appendCommandRecord(_detGpfifo, entry)) {
         _detOverflowError = YES;
         return;
@@ -1032,7 +1023,7 @@ struct NVMTLRenderBuffers {
         return [_cmdBuf ensurePushSpaceDwords:needDwords];
     }
     if (!_detPb.base || _detPb.overflowed || static_cast<size_t>(_detPb.limit - _detPb.cur) < needDwords) {
-        [self flushDetachedPushWithSync:NO];
+        [self flushDetachedPush];
         if (!_detPb.base || _detPb.overflowed || static_cast<size_t>(_detPb.limit - _detPb.cur) < needDwords) {
             [self allocateDetachedPushSlab];
         }
@@ -1108,18 +1099,6 @@ struct NVMTLRenderBuffers {
     [self trackRes:heap];
 }
 
-- (void)deferFreeTic:(uint32_t)slot {
-    if (slot == 0u) {
-        return;
-    }
-    if (!_isDetached) {
-        [_cmdBuf deferFreeTicSlot:slot];
-    } else if (!appendCommandRecord(_detFreeTics, slot)) {
-        [_nvDevice freeTicSlots:slot count:1];
-        _detOverflowError = YES;
-    }
-}
-
 - (void)requireSlm:(uint32_t)slmBytesPerLane crs:(uint32_t)crsBytesPerWarp {
     if (!_isDetached) {
         [_cmdBuf recordSlmForBytesPerLane:slmBytesPerLane crsBytesPerWarp:crsBytesPerWarp];
@@ -1141,7 +1120,7 @@ struct NVMTLRenderBuffers {
         [_cmdBuf appendIndirectPushGpuVa:gpuVa dwordCount:dwords syncWait:syncWait];
         return;
     }
-    [self flushDetachedPushWithSync:NO];
+    [self flushDetachedPush];
     uint32_t rem = dwords;
     uint64_t curVa = gpuVa;
     BOOL first = YES;
@@ -1165,9 +1144,6 @@ struct NVMTLRenderBuffers {
     if (_isDetached && !_detachedMerged && _nvDevice) {
         if (_detachedSlabs.count > 0u) {
             [_nvDevice recycleTransientSlabs:_detachedSlabs];
-        }
-        for (uint32_t slot : _detFreeTics) {
-            [_nvDevice freeTicSlots:slot count:1];
         }
         for (uint32_t slot : _detFreeTscs)
             [_nvDevice freeTscSlot:slot];
@@ -1273,10 +1249,6 @@ struct NVMTLRenderBuffers {
         }
     }
     _detachedFenceOps.clear();
-    for (uint32_t slot : _detFreeTics) {
-        [commandBuffer deferFreeTicSlot:slot];
-    }
-    _detFreeTics.clear();
     for (auto *params : _detTemplateDemand)
         [commandBuffer recordRenderTemplateDemand:params];
     _detTemplateDemand.clear();
@@ -3173,7 +3145,8 @@ struct NVMTLRenderBuffers {
     }
     [self trackRes:csb];
     uint64_t reportVa = csb.backingGpuVa + static_cast<uint64_t>(sampleIndex) * 16ull;
-    nvmtl_emit_timestamp_3d(_nvDevice.hwInfo, [self pushBufEnsureDwords:16u], reportVa, barrier ? true : false);
+    if (!nvmtl_emit_timestamp_3d(_nvDevice.hwInfo, [self pushBufEnsureDwords:16u], reportVa, barrier))
+        [self markEncodingError];
 }
 
 - (void)setVertexAmplificationMode:(NSUInteger)mode value:(NSUInteger)value {
@@ -3817,13 +3790,7 @@ struct NVMTLRenderBuffers {
                usage:(MTLResourceUsage)usage
               stages:(MTLRenderStages)stages {
     (void)stages;
-    if (!resources) {
-        return;
-    }
-    const uint32_t acc = toResAccessFromUsage(usage);
-    for (NSUInteger i = 0u; i < count; ++i) {
-        [self trackRes:resources[i] access:acc];
-    }
+    [self useResources:resources count:count usage:usage];
 }
 
 - (void)useHeap:(id<MTLHeap>)heap {
@@ -3846,12 +3813,7 @@ struct NVMTLRenderBuffers {
 
 - (void)useHeaps:(const id<MTLHeap> _Nonnull *_Nonnull)heaps count:(NSUInteger)count stages:(MTLRenderStages)stages {
     (void)stages;
-    if (!heaps) {
-        return;
-    }
-    for (NSUInteger i = 0u; i < count; ++i) {
-        [self trackHeapRes:heaps[i]];
-    }
+    [self useHeaps:heaps count:count];
 }
 
 - (void)invalidateCopiedHwCbufs {
@@ -3979,7 +3941,7 @@ struct NVMTLRenderBuffers {
     _meshTableOwners.clear();
     if (_isDetached) {
         if (!_detachedEnded) {
-            [self flushDetachedPushWithSync:NO];
+            [self flushDetachedPush];
             __builtin_ia32_sfence();
             std::atomic_thread_fence(std::memory_order_release);
             _detachedShadows.clear();
@@ -5509,7 +5471,7 @@ static bool textureHasExternalBacking(NVMTLTexture *texture) {
     } else if (heap) {
         _explicitUnknownWrite = true;
     }
-    trackHeapResources(_cmdBuf, heap);
+    [_cmdBuf trackHeap:heap access:kNVMTLResAccessReadWrite];
 }
 
 - (void)useHeaps:(const id<MTLHeap> _Nonnull *_Nonnull)heaps count:(NSUInteger)count {

@@ -606,7 +606,6 @@ struct NVMTLLinearShadowLayout {
                                        offset:(NSUInteger)offset;
 - (nullable id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor;
 - (nullable id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor offset:(NSUInteger)offset;
-- (NSArray<id<MTLResource>> *)trackedResources;
 @end
 
 bool NVMTLVisitPipelineBuffers(id allocation, void(NS_NOESCAPE ^ visit)(NVMTLBuffer *));
@@ -648,7 +647,6 @@ struct NVMTLFenceProducer {
     uint64_t generation;
     NVMTLCommandQueue *pendingQueue;
     uint32_t value;
-    std::shared_ptr<NVMTLFenceProducer> rejectedPredecessor;
 };
 
 struct NVMTLFenceUse {
@@ -908,8 +906,6 @@ struct NVMTLMeshBindings {
 @property(nonatomic, readonly) const uint32_t *meshInlineSamplers;
 @property(nonatomic, readonly) const NVMTLStageHwCbufs *vsHwCbufs;
 @property(nonatomic, readonly) const NVMTLStageHwCbufs *fsHwCbufs;
-@property(nonatomic, readonly) const NVMTLStageHwCbufs *objHwCbufs;
-@property(nonatomic, readonly) const NVMTLStageHwCbufs *meshHwCbufs;
 @property(nonatomic, readonly) BOOL isMeshPipeline;
 @property(nonatomic, readonly) BOOL hasObjectShader;
 @property(nonatomic, readonly) MTLSize requiredThreadsPerObjectThreadgroup;
@@ -921,14 +917,10 @@ struct NVMTLMeshBindings {
 @property(nonatomic, readonly) uint64_t icbTemplateGpuVa;
 @property(nonatomic, readonly, nullable) MTLRenderPipelineReflection *synthesizedReflection;
 @property(nonatomic, readonly) uint64_t reflectionUsageFlags;
-- (uint64_t)icbNoHwCbufTemplateGpuVa;
 - (NVMTLRenderPipelineState *)icbNoHwCbufPipeline;
 - (nullable NVMTLRenderPipelineState *)existingIcbNoHwCbufVariant;
 - (MTLResourceID)gpuResourceID;
 - (uint64_t)uniqueIdentifier;
-- (const NVMTLRenderPipelineHW *_Nullable)hwPipelineForObjectThreads:(MTLSize)objThreads
-                                                         meshThreads:(MTLSize)meshThreads
-                                                            bindings:(const NVMTLMeshBindings **)bindings;
 - (MTLSize)defaultMeshGroup:(bool)object;
 - (bool)matchesObjectThreads:(MTLSize)objectThreads meshThreads:(MTLSize)meshThreads;
 - (const NVMTLRenderPipelineHW *_Nullable)hwPipelineForObjectThreads:(MTLSize)objThreads
@@ -1083,7 +1075,6 @@ template <class T> static bool appendCommandRecord(std::vector<T> &records, T va
 - (void)trackResource:(nullable id)resource;
 - (void)trackInternalResource:(id)resource;
 - (void)trackResource:(nullable __unsafe_unretained id)resource access:(uint32_t)access;
-- (void)trackRawResource:(nullable id)resource access:(uint32_t)access;
 - (void)trackHeap:(nullable id<MTLHeap>)heap access:(uint32_t)access;
 - (void)markNeedsSysmemWrite;
 - (void)markUsedComputeEngine;

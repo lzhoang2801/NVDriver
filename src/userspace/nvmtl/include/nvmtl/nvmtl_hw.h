@@ -45,7 +45,6 @@ enum {
 #define NVMTL_TSC_SIZE 32u
 
 #define NVMTL_KERNEL_CMD_GPFIFO_SUBMIT 0x00010000u
-#define NVMTL_KERNEL_CMD_STAMP_RELEASE 0x00010001u
 #define NVMTL_KERNEL_CMD_SYNC_RESOURCE 0x00010002u
 #define NVMTL_KERNEL_CMD_REQUIRE_PTE_KINDS 0x00010003u
 #define NVMTL_PTE_REQUIREMENTS_VERSION 1u
@@ -69,7 +68,6 @@ enum {
 #define NVMTL_STAGE_BIT_FRAGMENT (1u << 1)
 #define NVMTL_STAGE_BIT_MESH (1u << 2)
 #define NVMTL_STAGE_BIT_OBJECT (1u << 3)
-#define NVMTL_STAGE_BIT_COMPUTE (1u << 4)
 #define NVMTL_STAGE_BIT_TESSELLATION (1u << 5)
 
 typedef enum NVMTLTextureDim {
@@ -760,18 +758,14 @@ bool nvmtl_emit_channel_init(const NVMTLDeviceInfo *dev,
                              uint64_t tsc_pool_va,
                              uint32_t tsc_count,
                              uint64_t zero_page_va,
-                             uint64_t draw_cb0_va,
-                             uint64_t slm_gpu_va,
-                             uint64_t slm_size_bytes);
+                             uint64_t draw_cb0_va);
 
 bool nvmtl_emit_compute_channel_init(const NVMTLDeviceInfo *dev,
                                      NVMTLPushBuf *pb,
                                      uint64_t tic_pool_va,
                                      uint32_t tic_count,
                                      uint64_t tsc_pool_va,
-                                     uint32_t tsc_count,
-                                     uint64_t slm_gpu_va,
-                                     uint64_t slm_size_bytes);
+                                     uint32_t tsc_count);
 
 bool nvmtl_emit_slm_state(const NVMTLDeviceInfo *dev,
                           NVMTLPushBuf *pb,
@@ -786,27 +780,14 @@ bool nvmtl_emit_slm_state_compute(
 bool nvmtl_emit_slm_state_graphics(
     const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, uint64_t slm_gpu_va, uint64_t slm_size_bytes, uint32_t slm_per_warp);
 
-bool nvmtl_emit_cb_prologue(const NVMTLDeviceInfo *dev,
-                            NVMTLPushBuf *pb,
+bool nvmtl_emit_cb_prologue(NVMTLPushBuf *pb,
+                            bool compute_only,
                             bool inval_sked,
                             bool inval_data,
                             bool inval_const,
                             bool inval_icache,
                             bool inval_tic,
                             bool inval_tsc);
-
-bool nvmtl_emit_cb_prologue_compute(const NVMTLDeviceInfo *dev,
-                                    NVMTLPushBuf *pb,
-                                    bool inval_sked,
-                                    bool inval_data,
-                                    bool inval_const,
-                                    bool inval_icache,
-                                    bool inval_tic,
-                                    bool inval_tsc);
-
-bool nvmtl_emit_invalidate_shader_caches(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb);
-
-bool nvmtl_emit_compute_cache_flush(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb);
 
 bool nvmtl_emit_compute_barrier(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb);
 
@@ -857,9 +838,6 @@ bool nvmtl_emit_vertex_buffer(const NVMTLDeviceInfo *dev,
                               uint32_t stride,
                               bool per_instance,
                               uint32_t divisor);
-
-bool nvmtl_emit_root_cbuf_graphics(
-    const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, uint64_t cbuf_gpu_va, const NVMTLRootCbuf *cbuf, uint32_t stage_mask);
 
 bool nvmtl_emit_bind_root_cbuf_graphics(const NVMTLDeviceInfo *dev,
                                         NVMTLPushBuf *pb,
@@ -1017,8 +995,6 @@ size_t nvmtl_encode_gpfifo_kernel_cmd(void *dst,
 
 size_t nvmtl_encode_gpfifo_kernel_cmd_flags(
     void *dst, size_t dst_cap, const NVMTLGpfifoWireEntry *entries, uint32_t entry_count, uint32_t submit_flags);
-
-size_t nvmtl_encode_stamp_kernel_cmd(void *dst, size_t dst_cap, int32_t stamp_index, uint32_t stamp_value);
 
 size_t nvmtl_encode_sync_resource_kernel_cmd(void *dst,
                                              size_t dst_cap,
