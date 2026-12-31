@@ -279,6 +279,21 @@ private:
     uint32_t _capacity = InlineCount;
 };
 
+struct NVMultiPlaneIOSurfaceInfo {
+    static constexpr uint32_t planeCount = 2;
+    static constexpr uint32_t allPlanes = (1U << planeCount) - 1U;
+    struct Plane {
+        uint32_t width, height, pitch, bpp;
+        uint64_t offset, visibleBytes;
+        IOAccelEventEntry readback {-1, 0};
+    } planes[planeCount];
+    uint32_t base;
+    uint32_t pageoffMask = allPlanes;
+    uint32_t vramGeneration = 0;
+    uint32_t lostPlanes = 0;
+};
+
+bool nvClassifyMultiPlaneIOSurfaceForVram(const IOSurface *surface, NVMultiPlaneIOSurfaceInfo &info);
 bool nvClassifyIOSurfaceForVram(const IOSurface *surface,
                                 uint32_t *outBpp,
                                 uint32_t *outWidth,
@@ -304,6 +319,7 @@ private:
     NVVidMemory *_bar1PinnedVidMem = nullptr;
     IOMemoryMap *_statusUserMap = nullptr;
     NVTexLinearShadowInfo *_linearShadowInfo = nullptr;
+    NVMultiPlaneIOSurfaceInfo *_multiPlaneInfo = nullptr;
     NVVidMemory *_savedVidMem = nullptr;
     uint64_t _bar1UserVa = 0;
     uint64_t _statusUserVa = 0;
@@ -312,7 +328,10 @@ private:
     uint32_t _height = 0;
     uint32_t _pitch = 0;
     bool _migrationActive = false;
-    uint32_t _displayReaders = 0;
+    uint32_t _externalPins = 0;
+    uint64_t _videoGeneration = 0;
+    uint32_t _videoSeed = 0;
+    bool _videoFailed = false;
     uint32_t _framebufferFormat = NVRM_DISPLAY_FMT_A8R8G8B8;
     bool _framebuffer = false;
     bool _fallenBackToSysMem = false;
@@ -374,6 +393,21 @@ private:
         _fullPageonRequired = false;
     }
     friend class NVVidMemory;
+    bool getResourceInfoForPlane(uint32_t planeIndex, IOAccelGetResourceInfoReturnData *out, unsigned int *outSize);
+    friend class NVVideoResource;
+    friend struct NVVideoPlanes;
+    bool prepareForAccess(bool decodeOutput);
+    bool videoOutputFailed();
+    bool canReadVideoOutput();
+    bool reconcilePlanes(uint32_t mask = NVMultiPlaneIOSurfaceInfo::allPlanes);
+    uint32_t pendingPlanes(bool toVid) const;
+    bool copyPlanes(uint32_t mask,
+                    bool toVid,
+                    IOAccelMemory *gpu,
+                    NVRMMemoryHandle *rm,
+                    const IOAccelEvent *wait,
+                    IOAccelEvent *event,
+                    NVBlockFence *fence = nullptr);
     bool prepareForEviction();
     void markClientSharedSysDirty();
     void clearDirtyTracking();
@@ -395,7 +429,12 @@ public:
     bool matchesPreparedKind(NVRMVASpaceHandle *vas, uint32_t expectedKind) const;
     NVVidMemory *retainDisplayMemory();
     bool pinForDisplay(NVVidMemory *memory);
-    void unpinForDisplay(NVVidMemory *memory);
+    void unpinBacking(NVVidMemory *memory);
+    bool mapVideoBacking(NVVidMemory *memory, NVRMVASpaceHandle *vas, uint32_t flags, uint64_t &va);
+    void unmapVideoBacking(NVVidMemory *memory, NVRMVASpaceHandle *vas, uint64_t va);
+    IOAccelSysMemory *videoReadback();
+    uint64_t publishVideoOutput(bool fullFrame);
+    void retireVideoOutput(uint64_t generation, bool valid);
     bool isFramebuffer() const { return _framebuffer; }
     uint32_t framebufferFormat() const { return _framebufferFormat; }
     void setFramebufferGeometry(uint32_t width, uint32_t height, uint32_t pitch, uint32_t format) {
@@ -413,7 +452,8 @@ public:
     bool isFallenBackToSysMem() const { return _fallenBackToSysMem; }
     bool isGpuBackedBySysmem() const;
     enum class SyncResult : uint8_t { Failed, Shared, Submitted };
-    SyncResult syncResourceAsync(uint32_t op,
+    SyncResult syncResourceAsync(uint32_t planeIndex,
+                                 uint32_t op,
                                  uint32_t flags,
                                  uint32_t slice,
                                  uint32_t level,
@@ -530,10 +570,10 @@ private:
 
     bool isPrivateAllocation();
     bool readResetGeneration(uint32_t &generation) const;
-    uint32_t verifiedKindLocked(NVRMVASpaceHandle *vas) const;
+    uint32_t verifiedKindLocked(NVRMVASpaceHandle *vas, bool sharedPlanes = false) const;
     bool growBindingsLocked();
     bool bindTask(NVMemoryMap *map, NVRMVASpaceHandle *vas, uint64_t gpuVa, uint64_t length);
-    bool unbindTask(NVMemoryMap *map);
+    bool unbind(NVMemoryMap *map, NVRMVASpaceHandle *vas = nullptr, uint64_t va = 0);
     NVRMMemoryHandle *_rmMem = nullptr;
     NVRMMemoryDesc _rmMemDesc {};
     NVRMMemoryHandle *_pagingMappedRm = nullptr;
@@ -544,7 +584,7 @@ private:
     uint32_t _nvResFlags = 0;
     bool _subAllocZeroed = false;
     bool _freeing {false};
-    uint32_t _displayPinCount = 0;
+    uint32_t _externalPinCount = 0;
     bool _unwiring = false;
     NVRMDisplaySurfaceHandle *_displaySurf = nullptr;
     NVRMDisplaySurfaceDesc _displayDesc {};

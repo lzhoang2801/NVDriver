@@ -12,6 +12,7 @@
 #include "NVVideoABI.hpp"
 
 class NVTask;
+class NVResource;
 
 struct NVVideoPlaneGeometry {
     uint32_t surfaceWidth, surfaceHeight;
@@ -38,7 +39,7 @@ public:
     ~NVVideoResource();
 
     bool prepareBuffer(const IOAccelContext2 &context, NVTask *task, uint32_t id);
-    bool prepare(IOAccelResource2 *resource, NVTask *task);
+    bool prepare(IOAccelResource2 *resource, NVTask *task, bool decodeOutput = false);
     IOAccelMemory *memory() const;
     bool snapshot(const NVVideoRequest &request, void *header, size_t headerBytes, uint8_t *stream) const;
     bool plane(const IOSurface *surface, unsigned index, const NVVideoPlaneGeometry &g, NVPagingTexBlitDesc &d) const;
@@ -50,6 +51,7 @@ class NVVideoMapping {
 
 public:
     NVVideoMapping(const NVVideoResource &resource, uint64_t offset, uint64_t bytes, bool write);
+    NVVideoMapping(IOAccelMemory *memory, uint64_t offset, uint64_t bytes, bool write);
     NVVideoMapping(const NVVideoMapping &) = delete;
     NVVideoMapping &operator=(const NVVideoMapping &) = delete;
     ~NVVideoMapping();
@@ -58,13 +60,16 @@ public:
 
 struct NVVideoPlanes {
     NVVideoResource resources[2];
+    NVResource *storage = nullptr;
     const IOSurface *surface = nullptr;
     NVPagingTexBlitDesc blits[2] {};
+    bool fullFrame = false;
 
     bool prepare(const IOAccelContext2 &context,
                  NVTask *task,
                  const NVVideoRequest &request,
-                 const NVVideoResource &buffer);
+                 const NVVideoResource &buffer,
+                 bool decodeOutput = false);
     bool describe(const NVVideoPlaneGeometry &geometry);
     uint64_t length() const;
     bool matchesDepth(uint32_t depth) const;
@@ -77,6 +82,7 @@ static constexpr uint64_t kNVVideoVaSize = 1ULL << 40;
 class NVVideoBuffer {
     friend class NVVideoOutput;
     IOAccelMemory *backing = nullptr;
+    NVResource *external = nullptr;
     NVAccelerator *owner = nullptr;
     NVRMVASpaceHandle *space = nullptr;
     NVRMMemoryHandle *memory = nullptr;
@@ -84,6 +90,9 @@ class NVVideoBuffer {
     void *cpu = nullptr;
     bool vram = false;
 
+    bool validRange(uint64_t bytes) const {
+        return va && !(va & 255) && va < kNVVideoVaSize && size >= bytes && size <= kNVVideoVaSize - va;
+    }
     bool map(NVAccelerator *accel, NVRMVASpaceHandle *vas, uint64_t bytes, uint32_t flags);
 
 public:
@@ -97,7 +106,7 @@ public:
     void *bytes() const { return cpu; }
     bool inVram() const { return vram; }
     void reset();
-    bool pin(NVAccelerator *accel, NVRMVASpaceHandle *vas, IOAccelMemory *mem, uint64_t bytes, uint32_t flags);
+    bool pin(NVAccelerator *accel, NVRMVASpaceHandle *vas, const NVVideoPlanes &planes, uint32_t flags);
     bool allocate(NVAccelerator *accel, NVRMVASpaceHandle *vas, uint64_t bytes, bool videoMemory);
 };
 
@@ -118,8 +127,13 @@ public:
         used = serial;
         busy = true;
     }
-    void retire() { busy = false; }
-    bool pin(NVAccelerator *accel, NVRMVASpaceHandle *vas, IOAccelMemory *mem, uint64_t bytes);
+    bool inVram() const { return mapping.inVram(); }
+    void retire() {
+        if (mapping.inVram())
+            mapping.reset();
+        busy = false;
+    }
+    bool pin(NVAccelerator *accel, NVRMVASpaceHandle *vas, const NVVideoPlanes &planes);
 };
 
 #endif

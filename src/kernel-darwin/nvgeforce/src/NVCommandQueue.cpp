@@ -21,6 +21,7 @@
 #include "NVGeForce/NVAccelerator.hpp"
 #include "NVGeForce/NVDisplayAndMemory.hpp"
 #include "NVGeForce/NVEventMachine.hpp"
+#include "ioaccel_abi/ioaccel_video.hpp"
 #include "../../../NVGpuCapabilities.h"
 
 OSDefineMetaClassAndStructors(NVSegmentResourceList, super);
@@ -3023,7 +3024,10 @@ IOReturn NVCommandQueue::syncResource(IOAccelSegmentResourceList *resourceList,
     if (!resource) {
         return kIOReturnBadArgument;
     }
-    const auto result = resource->syncResourceAsync(pkt.op,
+    const auto planeIndex =
+        IOAccelVideoABI::resourceType(view) == 0x82U ? IOAccelVideoABI::planeIndex(view) : UINT32_MAX;
+    const auto result = resource->syncResourceAsync(planeIndex,
+                                                    pkt.op,
                                                     pkt.flags,
                                                     pkt.slice,
                                                     pkt.level,

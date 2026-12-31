@@ -304,29 +304,9 @@ bool NVVADevice::ensureRoom() {
     return wait(retired + 1) && retire(retired + 1);
 }
 
-class NVVAReadLock {
-    IOSurfaceRef surface = nullptr;
-
-public:
-    NVVAReadLock() = default;
-    NVVAReadLock(const NVVAReadLock &) = delete;
-    NVVAReadLock &operator=(const NVVAReadLock &) = delete;
-    ~NVVAReadLock() {
-        if (surface)
-            IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, nullptr);
-    }
-    bool acquire(IOSurfaceRef source) {
-        if (surface || IOSurfaceLock(source, kIOSurfaceLockReadOnly, nullptr) != kIOReturnSuccess)
-            return false;
-        surface = source;
-        return true;
-    }
-};
-
 bool NVVADevice::launch(uint16_t op, uint32_t codec, uint32_t bytes, IOSurfaceRef surface, uint64_t &ticket) {
     auto *output = bindSurface(surface);
-    NVVAReadLock source;
-    if (!output || (op == kNVVideoEncode && !source.acquire(surface)))
+    if (!output)
         return false;
     NVVAStream stream {{0x100, 2, 0}, {op, kNVVideoRequestDwords, 0}, {}, {0x200, 0, 0}};
     auto &req = stream.request;

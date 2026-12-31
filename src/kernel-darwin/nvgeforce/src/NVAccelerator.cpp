@@ -3325,7 +3325,9 @@ IOAccelStatistics2 *NVAccelerator::newStatistics() {
 IOAccelMemoryMap *NVAccelerator::newMemoryMap() { return NVMemoryMap::withAccelerator(this); }
 
 unsigned int NVAccelerator::resourceTypeForIOSurface(IOSurface *surface) {
-    if (_rmAdapter != nullptr && nvClassifyIOSurfaceForVram(surface, nullptr, nullptr, nullptr, nullptr, nullptr)) {
+    NVMultiPlaneIOSurfaceInfo info;
+    if (_rmAdapter && (nvClassifyIOSurfaceForVram(surface, nullptr, nullptr, nullptr, nullptr, nullptr) ||
+                       nvClassifyMultiPlaneIOSurfaceForVram(surface, info))) {
         return 0xC0U;
     }
     return 0x80U;

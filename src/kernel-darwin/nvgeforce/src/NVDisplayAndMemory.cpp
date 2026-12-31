@@ -20,6 +20,7 @@
 #include "NVGeForce/NVAccelerator.hpp"
 #include "NVGeForce/NVCommandQueue.hpp"
 #include "NVGeForce/NVEventMachine.hpp"
+#include "ioaccel_abi/ioaccel_video.hpp"
 
 static constexpr size_t kAccelMemMapFlagsOff = 0x10;
 static constexpr size_t kAccelMemMapFlagsHiOff = 0x11;
@@ -209,6 +210,59 @@ static uint32_t fourccColorBpp(uint32_t fourcc) {
     default:
         return 0U;
     }
+}
+
+extern "C" uint32_t surfaceUnlockSeed(const IOSurface *) asm("__ZNK9IOSurface13getUnlockSeedEv");
+extern "C" uint32_t surfacePlaneElementWidth(const IOSurface *,
+                                             unsigned) asm("__ZNK9IOSurface20getPlaneElementWidthEj");
+extern "C" uint32_t surfacePlaneElementHeight(const IOSurface *,
+                                              unsigned) asm("__ZNK9IOSurface21getPlaneElementHeightEj");
+
+bool nvClassifyMultiPlaneIOSurfaceForVram(const IOSurface *surface, NVMultiPlaneIOSurfaceInfo &info) {
+    if (!surface || surface->getPlaneCount() != info.planeCount || surface->isSysMemOnly())
+        return false;
+    const auto format = surface->getPixelFormat();
+    const bool wide = format == 'x420' || format == 'xf20';
+    if (!wide && format != '420v' && format != '420f')
+        return false;
+
+    const uint64_t allocation = surface->getAllocSize();
+    const uint64_t base = surface->getClientAlignedOffset();
+    if (base > UINT32_MAX || (base & 31U) || allocation > UINT64_MAX - kHugePageMask)
+        return false;
+    const uint64_t aligned = alignVramAllocSizeKernel(allocation);
+    info.base = static_cast<uint32_t>(base);
+    for (unsigned i = 0; i < info.planeCount; ++i) {
+        const uint32_t bpp = (wide ? 2U : 1U) << i;
+        const uint64_t width = surface->getPlaneWidth(i), height = surface->getPlaneHeight(i);
+        const uint64_t pitch = surface->getPlaneBytesPerRow(i), offset = surface->getPlaneOffset(i);
+        const uint32_t minimum = i ? 1U : 2U;
+        if (surfacePlaneElementWidth(surface, i) != 1 ||
+            surfacePlaneElementHeight(surface, i) != 1 ||
+            surface->getPlaneBytesPerElement(i) != bpp ||
+            width < minimum ||
+            height < minimum ||
+            width > 16384 ||
+            height > 16384 ||
+            pitch < width * bpp ||
+            pitch > 0x10000000ULL ||
+            ((pitch | offset) & 31U) ||
+            offset > UINT32_MAX - base ||
+            offset > allocation)
+            return false;
+        // The bounded dimensions and pitch fit in 42 bits. Extended pixels precede the visible origin.
+        const uint64_t span = (height - 1) * pitch + width * bpp;
+        if (span > allocation - offset || base > aligned - offset - span)
+            return false;
+        info.planes[i] = NVMultiPlaneIOSurfaceInfo::Plane {static_cast<uint32_t>(width),
+                                                           static_cast<uint32_t>(height),
+                                                           static_cast<uint32_t>(pitch),
+                                                           bpp,
+                                                           offset,
+                                                           span};
+    }
+    const auto &y = info.planes[0], &uv = info.planes[1];
+    return y.offset + y.visibleBytes <= uv.offset || uv.offset + uv.visibleBytes <= y.offset;
 }
 
 bool nvClassifyIOSurfaceForVram(const IOSurface *surface,
@@ -981,7 +1035,7 @@ __attribute__((noinline)) IOReturn NVDisplayPipe::prepareLayer(NVRMOpenAdapter *
     NVRMDisplaySurfaceHandle *surf = vidMem->acquireDisplaySurface(adapter, desc);
     if (surf == nullptr) {
         if (commit) {
-            nvRes->unpinForDisplay(vidMem);
+            nvRes->unpinBacking(vidMem);
         }
         return kIOReturnUnsupported;
     }
@@ -1076,7 +1130,7 @@ void NVDisplayPipe::releaseScanoutPin(NVDisplayScanoutPin &pin) {
     }
     if (pin.res != nullptr) {
         if (pin.prepared != nullptr) {
-            pin.res->unpinForDisplay(pin.prepared);
+            pin.res->unpinBacking(pin.prepared);
         }
         pin.res->release();
     }
@@ -1780,6 +1834,10 @@ void NVResource::free() {
         IOFree(_linearShadowInfo, sizeof(NVTexLinearShadowInfo));
         _linearShadowInfo = nullptr;
     }
+    if (_multiPlaneInfo) {
+        IOFree(_multiPlaneInfo, sizeof(*_multiPlaneInfo));
+        _multiPlaneInfo = nullptr;
+    }
     OSSafeReleaseNULL(_savedVidMem);
     _fallenBackToSysMem = false;
     if (_dirtyLock != nullptr) {
@@ -1901,6 +1959,10 @@ bool NVResource::initialize(IOAccelNewResourceArgs *args, unsigned long long arg
     const bool preserveIosurfaceCache = !args && accelResType(this) == 0xC0U;
     if (!preserveIosurfaceCache) {
         _nvResFlags = 0;
+        if (_multiPlaneInfo) {
+            IOFree(_multiPlaneInfo, sizeof(*_multiPlaneInfo));
+            _multiPlaneInfo = nullptr;
+        }
         if (_linearShadowInfo) {
             IOFree(_linearShadowInfo, sizeof(NVTexLinearShadowInfo));
             _linearShadowInfo = nullptr;
@@ -2563,7 +2625,7 @@ void NVResource::zeroVidMemory(IOAccelEvent *ev, unsigned long long ktraceId) {
     {
         IOAccelSysMemory *sysMem = accelResSysMemory(this);
         NVScopedLock dirtyGuard(_dirtyLock);
-        if (!_fullPageonRequired) {
+        if (!_fullPageonRequired && !_multiPlaneInfo) {
             if (!_linearShadowInfo) {
                 if (sysMem != nullptr &&
                     sysMem->getLength() >= len &&
@@ -2605,6 +2667,103 @@ void NVResource::zeroVidMemory(IOAccelEvent *ev, unsigned long long ktraceId) {
     nvrm_kpi_release_memory(_accel->getRmAdapter(), rmMem);
 }
 
+static bool waitForPagingCopy(NVAccelerator *accel, const IOAccelEventEntry &stamp) {
+    auto *paging = accel->getPagingChannel();
+    return paging &&
+           stamp.stampIndex >= 0 &&
+           paging->getStampIndex() == stamp.stampIndex &&
+           paging->waitForStampValue(stamp.targetStamp) == kIOReturnSuccess;
+}
+
+bool NVResource::videoOutputFailed() {
+    if (_videoFailed && _videoSeed != surfaceUnlockSeed(accelDevCacheSurface(this)))
+        _videoFailed = false;
+    return _videoFailed;
+}
+
+bool NVResource::canReadVideoOutput() {
+    return !videoOutputFailed() && (!_multiPlaneInfo || !_multiPlaneInfo->lostPlanes || reconcilePlanes());
+}
+
+bool NVResource::reconcilePlanes(uint32_t mask) {
+    if (!_multiPlaneInfo)
+        return true;
+    auto &info = *_multiPlaneInfo;
+    const auto generation = _accel->_vramLossGeneration;
+    if (!mask && generation == info.vramGeneration)
+        return true;
+    auto *rw = accelResSharedRw(this);
+    if (!rw)
+        return false;
+    const bool lost = info.vramGeneration != generation && !isGpuBackedBySysmem();
+    uint32_t failed = 0;
+    // IOAccel can publish sysValid before COPY completes. Check each plane before using that bit.
+    for (unsigned i = 0; i < info.planeCount; ++i) {
+        const auto bit = 1U << i;
+        auto &stamp = info.planes[i].readback;
+        if (stamp.stampIndex < 0 || (!lost && !(mask & bit)))
+            continue;
+        if (!waitForPagingCopy(_accel, stamp)) {
+            failed |= bit;
+            if ((rw[0] & bit) && !(rw[0x0c] & bit))
+                info.lostPlanes |= bit;
+            rw[0] &= static_cast<uint8_t>(~bit);
+        }
+        stamp.stampIndex = -1;
+    }
+    info.vramGeneration = generation;
+    if (lost) {
+        info.lostPlanes |= pendingPlanes(false);
+        rw[0x0c] &= static_cast<uint8_t>(~info.allPlanes);
+        rw[0x1c] |= 1U;
+        accelResFlags1(this) |= 0x08U;
+        markFullPageonRequired();
+    }
+    info.lostPlanes &= ~(rw[0] & mask);
+    return !((failed | info.lostPlanes) & mask);
+}
+
+uint32_t NVResource::pendingPlanes(bool toVid) const {
+    // IOSurface wrappers use their plane index as a level bit on face zero.
+    const auto *rw = accelResSharedRw(this);
+    if (!rw)
+        return 0;
+    const uint32_t sys = rw[0], vid = rw[0x0c];
+    return (toVid ? sys & ~vid : vid & ~sys) & NVMultiPlaneIOSurfaceInfo::allPlanes;
+}
+
+bool NVResource::copyPlanes(uint32_t mask,
+                            bool toVid,
+                            IOAccelMemory *gpu,
+                            NVRMMemoryHandle *rm,
+                            const IOAccelEvent *wait,
+                            IOAccelEvent *event,
+                            NVBlockFence *fence) {
+    auto *sys = accelResSysMemory(this);
+    NVPagingLinearCopyRange ranges[NVMultiPlaneIOSurfaceInfo::planeCount];
+    uint32_t count = 0;
+    for (unsigned i = 0; i < _multiPlaneInfo->planeCount; ++i) {
+        if (!(mask & (1U << i)))
+            continue;
+        const auto &plane = _multiPlaneInfo->planes[i];
+        const auto offset = _multiPlaneInfo->base + plane.offset;
+        ranges[count++] = NVPagingLinearCopyRange {offset, offset, plane.visibleBytes};
+    }
+    if (!sys || !rm || !count)
+        return false;
+    if (toVid)
+        return _accel->submitPagingCopyLinearMulti(sys, nullptr, gpu, rm, ranges, count, wait, event, fence);
+    if (!event ||
+        !_accel->submitPagingCopyLinearMulti(gpu, rm, sys, nullptr, ranges, count, wait, event, fence) ||
+        event->entries[0].stampIndex < 0)
+        return false;
+    for (unsigned i = 0; i < _multiPlaneInfo->planeCount; ++i) {
+        if (mask & (1U << i))
+            _multiPlaneInfo->planes[i].readback = event->entries[0];
+    }
+    return true;
+}
+
 void NVResource::pageoff(IOAccelEvent *ev, bool inLinear, bool *outLinear, unsigned long long ktraceId) {
     (void)inLinear;
     (void)ktraceId;
@@ -2616,7 +2775,11 @@ void NVResource::pageoff(IOAccelEvent *ev, bool inLinear, bool *outLinear, unsig
         return;
     }
     _pageoffFailed = true;
-    if (!_accel || _pageonFailed || _zeroFailed) {
+    if (!_accel ||
+        _pageonFailed ||
+        _zeroFailed ||
+        videoOutputFailed() ||
+        (_multiPlaneInfo && !reconcilePlanes(_multiPlaneInfo->pageoffMask))) {
         return;
     }
     IOAccelMemory *gpuMem = accelResMemory(this);
@@ -2635,7 +2798,9 @@ void NVResource::pageoff(IOAccelEvent *ev, bool inLinear, bool *outLinear, unsig
     gatherPriorEvents(&waitEv);
 
     bool ok = false;
-    if (_linearShadowInfo) {
+    if (_multiPlaneInfo) {
+        ok = copyPlanes(pendingPlanes(false) & _multiPlaneInfo->pageoffMask, false, gpuMem, vidRm, &waitEv, ev);
+    } else if (_linearShadowInfo) {
         NVPagingTexBlitDesc *blits = nullptr;
         uint32_t blitCount = 0;
         if (buildLinearShadowBlits(false, false, 0, 0, 0, 0, 0, 0, 0, &blits, &blitCount)) {
@@ -2653,7 +2818,7 @@ void NVResource::pageoff(IOAccelEvent *ev, bool inLinear, bool *outLinear, unsig
     }
     _pageoffFailed = !ok || (ev && ev->entries[0].stampIndex < 0);
     if (!_pageoffFailed && outLinear) {
-        *outLinear = _linearShadowInfo != nullptr;
+        *outLinear = _linearShadowInfo || _multiPlaneInfo;
     }
     if (!_pageoffFailed && ev) {
         recordPagingEventOnResource(ev);
@@ -2739,7 +2904,7 @@ void NVResource::pageon(IOAccelEvent *ev, bool fromLinear, unsigned long long kt
         return;
     }
     _pageonFailed = true;
-    if (!_accel || _zeroFailed) {
+    if (!_accel || _zeroFailed || videoOutputFailed() || !reconcilePlanes()) {
         return;
     }
     IOAccelMemory *gpuMem = accelResMemory(this);
@@ -2767,7 +2932,10 @@ void NVResource::pageon(IOAccelEvent *ev, bool fromLinear, unsigned long long kt
         generation = _dirtyGeneration;
     }
     bool ok = false;
-    if (_linearShadowInfo) {
+    if (_multiPlaneInfo) {
+        const auto mask = pendingPlanes(true);
+        ok = copyPlanes(mask, true, gpuMem, vidRm, &waitEv, ev);
+    } else if (_linearShadowInfo) {
         NVPagingTexBlitDesc *blits = nullptr;
         uint32_t blitCount = 0;
         if (snapshotAndBuildPageonTexBlits(&blits, &blitCount)) {
@@ -2803,6 +2971,14 @@ void NVResource::pageon(IOAccelEvent *ev, bool fromLinear, unsigned long long kt
 void NVResource::pageon(IOAccelEvent *ev, bool fromLinear) { pageon(ev, fromLinear, 0ULL); }
 
 void NVResource::pageonIfNeeded() {
+    if (videoOutputFailed())
+        return;
+    if (!reconcilePlanes()) {
+        // Lost planes already block readers. Only latch a skipped upload for a transient readback failure.
+        if (!_multiPlaneInfo->lostPlanes && pendingPlanes(true))
+            _pageonFailed = true;
+        return;
+    }
     uint8_t *rw = accelResSharedRw(this);
     uint16_t video[6] {};
     if (rw) {
@@ -2817,6 +2993,11 @@ void NVResource::pageonIfNeeded() {
 }
 
 void NVResource::pageoffIfNeeded(unsigned int faces, unsigned int levels) {
+    const uint32_t mask = (faces & 1U) ? levels & NVMultiPlaneIOSurfaceInfo::allPlanes : 0U;
+    if (!reconcilePlanes(mask) || videoOutputFailed()) {
+        _pageoffFailed = true;
+        return;
+    }
     uint8_t *rw = accelResSharedRw(this);
     uint16_t system[6] {};
     if (rw) {
@@ -2824,7 +3005,17 @@ void NVResource::pageoffIfNeeded(unsigned int faces, unsigned int levels) {
     }
     const uint8_t layout = accelField<uint8_t>(this, 0x0C) & 0x80U;
     _pageoffFailed = false;
-    super::pageoffIfNeeded(faces, levels);
+    if (_multiPlaneInfo)
+        _multiPlaneInfo->pageoffMask = mask;
+    super::pageoffIfNeeded(faces, _multiPlaneInfo ? mask : levels);
+    if (_multiPlaneInfo) {
+        _multiPlaneInfo->pageoffMask = _multiPlaneInfo->allPlanes;
+        if (!reconcilePlanes(mask))
+            _pageoffFailed = true;
+        // The family merges every video level after the callback, even for a partial readback.
+        if (rw)
+            rw[0] &= static_cast<uint8_t>(system[0] | mask | ~_multiPlaneInfo->allPlanes);
+    }
     if (_pageoffFailed) {
         // The pageoff output encodes the backing layout, not transfer success.
         auto &flags = accelField<uint8_t>(this, 0x0C);
@@ -2837,18 +3028,24 @@ void NVResource::pageoffIfNeeded(unsigned int faces, unsigned int levels) {
 
 bool NVResource::prepareForEviction() {
     // A live BAR1 CPU mapping pins the same VRAM until releaseBar1UserMapping().
-    if ((_nvResFlags & kNVResFlagBar1CpuVisible) || _pageonFailed || _zeroFailed) {
+    if ((_nvResFlags & kNVResFlagBar1CpuVisible) ||
+        _pageonFailed ||
+        _zeroFailed ||
+        !reconcilePlanes() ||
+        videoOutputFailed()) {
         return false;
     }
     {
         NVScopedLock guard(_dirtyLock);
+        if (_multiPlaneInfo && _externalPins)
+            return false;
         // A full readback would overwrite pending CPU edits in the shadow.
         if (_dirtyRangeCount || _dirtyTexRectCount || _dirtyFull || _dirtyCoverageLost) {
             return false;
         }
     }
     super::unload();
-    return !_pageoffFailed;
+    return !_pageoffFailed && reconcilePlanes();
 }
 
 void NVResource::unload() {
@@ -2996,7 +3193,7 @@ private:
 };
 
 bool NVResource::fallback() {
-    if (_nvResFlags & kNVResFlagBar1CpuVisible) {
+    if ((_nvResFlags & kNVResFlagBar1CpuVisible) || !reconcilePlanes() || videoOutputFailed()) {
         return false;
     }
     NVMappingSnapshot snapshot;
@@ -3058,7 +3255,7 @@ bool NVResource::fallback() {
     bool needUnwireVidMem = false;
     bool copiedFromLinearShadow = false;
     IOAccelEvent waitEv {};
-    IOAccelEvent copyEv {};
+    alignas(8) IOAccelEvent copyEv {};
     em->initEvent(&copyEv);
     if (vidRm) {
         needUnwireVidMem = true;
@@ -3069,7 +3266,9 @@ bool NVResource::fallback() {
         if (copyOk) {
             // Respect sysValid/vidValid and pending CPU dirty ranges so stale VRAM never clobbers CPU writes.
             bool hasValidVid = true;
-            if (!_linearShadowInfo) {
+            if (_multiPlaneInfo) {
+                hasValidVid = pendingPlanes(false) != 0;
+            } else if (!_linearShadowInfo) {
                 if (const uint8_t *rw = accelResSharedRw(this)) {
                     const uint16_t sysV = *reinterpret_cast<const uint16_t *>(rw + 0x00U);
                     const uint16_t vidV = *reinterpret_cast<const uint16_t *>(rw + 0x0CU);
@@ -3084,7 +3283,14 @@ bool NVResource::fallback() {
 
             if (hasValidVid) {
                 gatherPriorEvents(&waitEv);
-                if (!_linearShadowInfo) {
+                if (_multiPlaneInfo) {
+                    copyOk = copyPlanes(pendingPlanes(false), false, vidMem, vidRm, &waitEv, &copyEv) &&
+                             copyEv.entries[0].stampIndex >= 0;
+                    if (copyOk) {
+                        recordPagingEventOnResource(&copyEv);
+                        copyOk = _accel->drainPagingForAccelMem(fbSys) && reconcilePlanes();
+                    }
+                } else if (!_linearShadowInfo) {
                     copyOk = fallbackCopyLinearFromVram(vidMem, vidRm, fbSys, copyLen, &waitEv, &copyEv);
                 } else {
                     copyOk =
@@ -3101,6 +3307,9 @@ bool NVResource::fallback() {
             fbSys->release();
             return false;
         }
+    } else if (_multiPlaneInfo && pendingPlanes(false)) {
+        fbSys->release();
+        return false;
     } else if (_linearShadowInfo) {
         IOAccelSysMemory *linearSys = accelResSysMemory(this);
         NVPagingTexBlitDesc *blits = nullptr;
@@ -3138,10 +3347,13 @@ bool NVResource::fallback() {
     _fallenBackToSysMem = true;
 
     NVScopedLock guard(_dirtyLock);
-    if (copiedFromLinearShadow && generation == _dirtyGeneration) {
+    if ((copiedFromLinearShadow || _multiPlaneInfo) && generation == _dirtyGeneration) {
         clearDirtyStateLocked();
     }
     if (uint8_t *rw = accelResSharedRw(this)) {
+        if (_multiPlaneInfo) {
+            rw[0] |= rw[0x0c] & _multiPlaneInfo->allPlanes;
+        }
         if (_dirtyCoverageLost || hasPendingLinearShadowDirtyLocked()) {
             rw[0x1CU] |= 0x01U;
         } else {
@@ -3157,7 +3369,12 @@ bool NVResource::tryPromoteFallbackToVram() {
         return false;
     }
     auto *em = _accel->getEventMachine();
-    if (!em || accelResPrepCount(this) != 0 || _zeroFailed || _pageonFailed) {
+    if (!em ||
+        accelResPrepCount(this) != 0 ||
+        _zeroFailed ||
+        _pageonFailed ||
+        videoOutputFailed() ||
+        !reconcilePlanes()) {
         return false;
     }
     uint64_t generation;
@@ -3187,19 +3404,30 @@ bool NVResource::tryPromoteFallbackToVram() {
     const uint64_t sysLen = curSys->getLength();
     const uint64_t copyLen = (needBytes < sysLen) ? needBytes : sysLen;
     IOAccelEvent waitEv {};
-    IOAccelEvent promEv {};
+    alignas(8) IOAccelEvent promEv {};
     gatherPriorEvents(&waitEv);
     em->initEvent(&promEv);
-    bool copied = copyLen &&
-                  _accel->submitPagingCopyLinear(curSys, nullptr, 0, target, savedRm, 0, copyLen, &waitEv, &promEv) &&
-                  promEv.entries[0].stampIndex >= 0;
+    IOAccelEventEntry zeroStamp {};
+    bool copied;
+    if (_multiPlaneInfo) {
+        // A paging reset can force the gap clear even when the following COPY succeeds.
+        copied = _accel->submitPagingZero(target, savedRm, needBytes, &waitEv, &promEv);
+        zeroStamp = promEv.entries[0];
+        em->initEvent(&promEv);
+        copied = copied && copyPlanes(_multiPlaneInfo->allPlanes, true, target, savedRm, &waitEv, &promEv);
+    } else {
+        copied = copyLen &&
+                 _accel->submitPagingCopyLinear(curSys, nullptr, 0, target, savedRm, 0, copyLen, &waitEv, &promEv);
+    }
+    copied = copied && promEv.entries[0].stampIndex >= 0;
     nvrm_kpi_release_memory(_accel->getRmAdapter(), savedRm);
     if (copied) {
         recordPagingEventOnResource(&promEv);
-        // Finish reading a shared CPU shadow before publishing VRAM and allowing new edits.
-        if (curSys == accelResSysMemory(this)) {
-            copied = _accel->drainPagingForAccelMem(curSys);
-        }
+        // Staged uploads retain only the destination, so draining the source can miss this COPY.
+        if (_multiPlaneInfo || curSys == accelResSysMemory(this))
+            copied = waitForPagingCopy(_accel, promEv.entries[0]);
+        if (copied && _multiPlaneInfo)
+            copied = waitForPagingCopy(_accel, zeroStamp);
         NVScopedLock guard(_dirtyLock);
         copied = copied && generation == _dirtyGeneration;
     }
@@ -3243,9 +3471,58 @@ bool NVResource::tryPromoteFallbackToVram() {
     return true;
 }
 
-bool NVResource::prepare() {
+uint64_t NVResource::publishVideoOutput(bool fullFrame) {
+    const auto seed = surfaceUnlockSeed(accelDevCacheSurface(this));
+    // Partial writes still depend on every pending report since the last replacement.
+    if (fullFrame || seed != _videoSeed)
+        ++_videoGeneration;
+    _videoSeed = seed;
+    if (fullFrame) {
+        _videoFailed = false;
+        if (_multiPlaneInfo)
+            _multiPlaneInfo->lostPlanes = 0;
+    }
+    return _videoGeneration;
+}
+
+void NVResource::retireVideoOutput(uint64_t generation, bool valid) {
+    if (valid || generation != _videoGeneration || _videoSeed != surfaceUnlockSeed(accelDevCacheSurface(this)))
+        return;
+    // A forced stamp or an invalid decode report must not publish either copy as a fresh frame.
+    _videoFailed = true;
+    if (auto *rw = accelResSharedRw(this)) {
+        rw[0] &= static_cast<uint8_t>(~NVMultiPlaneIOSurfaceInfo::allPlanes);
+        rw[0x0c] &= static_cast<uint8_t>(~NVMultiPlaneIOSurfaceInfo::allPlanes);
+    }
+}
+
+IOAccelSysMemory *NVResource::videoReadback() {
+    auto *sys = accelResSysMemory(this);
+    if (!sys || videoOutputFailed())
+        return nullptr;
+    if (!isGpuBackedBySysmem()) {
+        if (!_multiPlaneInfo)
+            return nullptr;
+        pageoffIfNeeded(1U, _multiPlaneInfo->allPlanes);
+        auto *rw = accelResSharedRw(this);
+        if (_pageoffFailed || !rw || (rw[0] & _multiPlaneInfo->allPlanes) != _multiPlaneInfo->allPlanes)
+            return nullptr;
+    }
+    return sys;
+}
+
+bool NVResource::prepare() { return prepareForAccess(false); }
+
+bool NVResource::prepareForAccess(bool decodeOutput) {
     if ((_nvResFlags & kNVResFlagBar1CpuVisible) && !_bar1PinnedVidMem) {
         return false;
+    }
+    auto *cache = accelResType(this) == 0x82U ? OSDynamicCast(NVResource, accelResSurfaceStore(this)) : this;
+    if (cache) {
+        if (!cache->reconcilePlanes(0) || (cache->videoOutputFailed() && !decodeOutput))
+            return false;
+        if (cache != this && cache->_multiPlaneInfo && cache->_fallenBackToSysMem)
+            cache->tryPromoteFallbackToVram();
     }
     if (_fallenBackToSysMem) {
         bool needLinearPageon = false;
@@ -3273,7 +3550,7 @@ bool NVResource::prepare() {
     }
     auto *storage = resolveStorageResource(this);
     auto *owner = storage == this ? this : OSDynamicCast(NVResource, storage);
-    if (owner && (owner->_zeroFailed || owner->_pageonFailed)) {
+    if (owner && (owner->_zeroFailed || owner->_pageonFailed || (!decodeOutput && !owner->canReadVideoOutput()))) {
         if (owner->_zeroFailed) {
             accelResFlags1(owner) |= 0x08U;
         }
@@ -3284,7 +3561,8 @@ bool NVResource::prepare() {
     return true;
 }
 
-NVResource::SyncResult NVResource::syncResourceAsync(uint32_t op,
+NVResource::SyncResult NVResource::syncResourceAsync(uint32_t planeIndex,
+                                                     uint32_t op,
                                                      uint32_t flags,
                                                      uint32_t slice,
                                                      uint32_t level,
@@ -3297,6 +3575,9 @@ NVResource::SyncResult NVResource::syncResourceAsync(uint32_t op,
     if (!_accel || !outEv || (op != kNVSyncOpSysToVid && op != kNVSyncOpVidToSys) || (flags & ~kNVSyncFlagSliceLevel)) {
         return SyncResult::Failed;
     }
+    if (videoOutputFailed() ||
+        (_multiPlaneInfo && (planeIndex >= _multiPlaneInfo->planeCount || !reconcilePlanes(1U << planeIndex))))
+        return SyncResult::Failed;
     IOAccelSysMemory *sysMem = accelResSysMemory(this);
     IOAccelMemory *gpuMem = accelResMemory(this);
     if (!sysMem || !gpuMem) {
@@ -3321,7 +3602,13 @@ NVResource::SyncResult NVResource::syncResourceAsync(uint32_t op,
     bool isFullSync = false;
     uint64_t syncedEnd = 0;
     bool ok = false;
-    if (_linearShadowInfo != nullptr) {
+    if (_multiPlaneInfo) {
+        const auto *rw = accelResSharedRw(this);
+        if (rw &&
+            (rw[toVid ? 0 : 0x0c] & (1U << planeIndex)) &&
+            (!(flags & kNVSyncFlagSliceLevel) || (!slice && !level)))
+            ok = copyPlanes(1U << planeIndex, toVid, gpuMem, gpuVidRm, waitEv, outEv, fence);
+    } else if (_linearShadowInfo != nullptr) {
         const bool single = (flags & kNVSyncFlagSliceLevel) != 0;
         const uint32_t subX = single ? static_cast<uint32_t>(offset & 0xFFFFFFFFULL) : 0U;
         const uint32_t subY = single ? static_cast<uint32_t>(offset >> 32) : 0U;
@@ -3369,6 +3656,15 @@ NVResource::SyncResult NVResource::syncResourceAsync(uint32_t op,
     NVScopedLock dirtyGuard(_dirtyLock);
     if (generation != _dirtyGeneration) {
         return SyncResult::Failed;
+    }
+    if (_multiPlaneInfo) {
+        if (auto *rw = accelResSharedRw(this)) {
+            const uint8_t bit = static_cast<uint8_t>(1U << planeIndex);
+            if (toVid)
+                rw[0x0c] |= bit;
+            rw[0] |= toVid ? bit : rw[0x0c] & bit;
+        }
+        return SyncResult::Submitted;
     }
     if (toVid) {
         if (isFullSync) {
@@ -3463,13 +3759,20 @@ bool NVResource::getResourceInfo(IOAccelGetResourceInfoReturnData *out, unsigned
         return super::getResourceInfo(out, outSize);
     }
     if (resType == 0x82U) {
+        const auto planeIndex = IOAccelVideoABI::planeIndex(this);
         IOAccelResource2 *backing = resolveStorageResource(this);
         if (backing && backing != this) {
             if (auto *nvBacking = OSDynamicCast(NVResource, backing)) {
-                return nvBacking->getResourceInfo(out, outSize);
+                return nvBacking->getResourceInfoForPlane(planeIndex, out, outSize);
             }
         }
     }
+    return getResourceInfoForPlane(0, out, outSize);
+}
+
+bool NVResource::getResourceInfoForPlane(uint32_t planeIndex,
+                                         IOAccelGetResourceInfoReturnData *out,
+                                         unsigned int *outSize) {
     if (!out || !outSize || *outSize < sizeof(NVResourceInfoReturn)) {
         return false;
     }
@@ -3494,7 +3797,7 @@ bool NVResource::getResourceInfo(IOAccelGetResourceInfoReturnData *out, unsigned
         NVScopedLock guard(vidMem->_mapLock);
         info.flags |= kNVResInfoFlagVram;
         info.sizeBytes = vidMem->getRmMemory() ? vidMem->getLogicalSizeBytes() : vidMem->getLength();
-        const uint32_t kind = vidMem->verifiedKindLocked(nullptr);
+        const uint32_t kind = vidMem->verifiedKindLocked(nullptr, _multiPlaneInfo != nullptr);
         if (kind != NV_MMU_PTE_KIND_INVALID && !_fallenBackToSysMem) {
             info.pteKind = kind;
             info.flags |= kNVResInfoFlagPteVerified;
@@ -3502,7 +3805,18 @@ bool NVResource::getResourceInfo(IOAccelGetResourceInfoReturnData *out, unsigned
                 info.flags |= kNVResInfoFlagCompressed;
         }
     }
-    if (_linearShadowInfo != nullptr) {
+    if (_multiPlaneInfo) {
+        if (planeIndex >= _multiPlaneInfo->planeCount || (info.flags & kNVResInfoFlagCompressed))
+            return false;
+        const auto &plane = _multiPlaneInfo->planes[planeIndex];
+        info.flags |= kNVResInfoFlagVram | kNVResInfoFlagPitchLinear;
+        if (!vidMem)
+            info.sizeBytes = accelField<uint64_t>(this, kAccelResFbTotalBytesOff);
+        info.reserved[0] = info.reserved[4] = plane.pitch;
+        info.reserved[1] = plane.bpp << 24;
+        info.reserved[2] = plane.width;
+        info.reserved[3] = plane.height;
+    } else if (_linearShadowInfo != nullptr) {
         info.flags |= hasPitchLinearCache() ? kNVResInfoFlagPitchLinear : kNVResInfoFlagBlockLinear;
         const NVTexLinearLevelInfo &lv0 = _linearShadowInfo->levels[0];
         info.reserved[0] = lv0.tiledRowStrideBytes;
@@ -3523,6 +3837,12 @@ bool NVResource::getResourceInfo(IOAccelGetResourceInfoReturnData *out, unsigned
 void NVResource::rebuildPagingBuffer() {}
 
 uint64_t NVResource::getLevelOffset(unsigned char face, unsigned char level, int *outPitch) {
+    if (_multiPlaneInfo && !face && level < _multiPlaneInfo->planeCount) {
+        const auto &plane = _multiPlaneInfo->planes[level];
+        if (outPitch)
+            *outPitch = static_cast<int>(plane.pitch);
+        return _multiPlaneInfo->base + plane.offset;
+    }
     if (_linearShadowInfo != nullptr && face < _linearShadowInfo->arrayLen && level < _linearShadowInfo->mipLevels) {
         const NVTexLinearLevelInfo &lv = _linearShadowInfo->levels[level];
         if (outPitch != nullptr) {
@@ -3555,7 +3875,20 @@ void NVResource::calculateIOSurfaceDeviceCacheVRAMBytes(unsigned long long *outV
     uint32_t bpp = 0, w = 0, h = 0, linPitch = 0;
     uint64_t linOff = 0;
     const bool isBlackwellB = (_accel != nullptr && _accel->getGpuInfo().classes.clsCopy >= 0xCAB5U);
-    if (_accel != nullptr && nvClassifyIOSurfaceForVram(surf, &bpp, &w, &h, &linPitch, &linOff)) {
+    NVMultiPlaneIOSurfaceInfo info;
+    if (_accel && nvClassifyMultiPlaneIOSurfaceForVram(surf, info)) {
+        if (!_multiPlaneInfo)
+            _multiPlaneInfo = static_cast<NVMultiPlaneIOSurfaceInfo *>(IOMalloc(sizeof(info)));
+        if (_multiPlaneInfo) {
+            info.vramGeneration = _accel->_vramLossGeneration;
+            *_multiPlaneInfo = info;
+            _nvResFlags = 0;
+            _width = info.planes[0].width;
+            _height = info.planes[0].height;
+            pitchBytes = _pitch = info.planes[0].pitch;
+            vramBytes = alignVramAllocSizeKernel(surf->getAllocSize());
+        }
+    } else if (_accel != nullptr && nvClassifyIOSurfaceForVram(surf, &bpp, &w, &h, &linPitch, &linOff)) {
         uint8_t yLog2 = 0, bwGobKind = 0;
         uint32_t tiledRowStride = 0;
         uint64_t rawBytes = 0;
@@ -3793,14 +4126,14 @@ void NVVidMemory::unwire() {
     }
     {
         NVScopedLock guard(_mapLock);
-        if (_displayPinCount || _unwiring) {
+        if (_externalPinCount || _unwiring) {
             return;
         }
         _unwiring = true;
     }
     retain();
     auto *owner = OSDynamicCast(NVResource, accelVidMemOwnerRes(this));
-    bool canUnwire = !owner || (!owner->_pageonFailed && !owner->_zeroFailed);
+    bool canUnwire = !owner || (owner->reconcilePlanes() && !owner->_pageonFailed && !owner->_zeroFailed);
     if (canUnwire && requirePageoff()) {
         canUnwire = owner && owner->prepareForEviction() && !requirePageoff();
         if (canUnwire) {
@@ -3891,20 +4224,34 @@ bool NVVidMemory::readResetGeneration(uint32_t &generation) const {
     return true;
 }
 
-uint32_t NVVidMemory::verifiedKindLocked(NVRMVASpaceHandle *vas) const {
-    // A resource-wide answer is only unambiguous for one live, exclusive task mapping.
-    if (!_rmMem || _retiring || _unwiring || _purgeable || _bindingFault || _bindingActive || _bindingCount != 1)
+uint32_t NVVidMemory::verifiedKindLocked(NVRMVASpaceHandle *vas, bool sharedPlanes) const {
+    if (!_rmMem ||
+        _retiring ||
+        _unwiring ||
+        _purgeable ||
+        _bindingFault ||
+        _bindingActive ||
+        (!_bindingCount || (!sharedPlanes && _bindingCount != 1)))
         return NV_MMU_PTE_KIND_INVALID;
-    const Binding &binding = _bindings[0];
     uint32_t generation;
-    if (!binding.map ||
-        !binding.vas ||
-        (vas && (binding.vas != vas || !binding.map->getPrepareCount())) ||
-        binding.kind == NV_MMU_PTE_KIND_INVALID ||
-        !readResetGeneration(generation) ||
-        generation != binding.resetGeneration)
+    if (!readResetGeneration(generation))
         return NV_MMU_PTE_KIND_INVALID;
-    return binding.kind;
+    uint32_t kind = NV_MMU_PTE_KIND_INVALID;
+    for (uint32_t i = 0; i < _bindingCount; ++i) {
+        const Binding &binding = _bindings[i];
+        // Private video mappings do not supply a task PTE. All live task aliases must agree.
+        if (sharedPlanes && !binding.map)
+            continue;
+        if (!binding.map ||
+            !binding.vas ||
+            (vas && (binding.vas != vas || !binding.map->getPrepareCount())) ||
+            binding.kind == NV_MMU_PTE_KIND_INVALID ||
+            generation != binding.resetGeneration ||
+            (kind != NV_MMU_PTE_KIND_INVALID && kind != binding.kind))
+            return NV_MMU_PTE_KIND_INVALID;
+        kind = binding.kind;
+    }
+    return kind;
 }
 
 bool NVVidMemory::bindTask(NVMemoryMap *map, NVRMVASpaceHandle *vas, uint64_t gpuVa, uint64_t length) {
@@ -3928,9 +4275,10 @@ bool NVVidMemory::bindTask(NVMemoryMap *map, NVRMVASpaceHandle *vas, uint64_t gp
     const uint64_t offset = _rmSubOffset;
     constexpr uint32_t excluded = kNVResFlagBar1CpuVisible | kNVResFlagLinearShadow | kNVResFlagScanout;
     const uint32_t purgeGeneration = _purgeGeneration;
+    auto *owner = OSDynamicCast(NVResource, accelVidMemOwnerRes(this));
     const bool candidate = vas &&
                            !_purgeable &&
-                           (_nvResFlags & kNVResFlagCompressed) &&
+                           ((_nvResFlags & kNVResFlagCompressed) || (owner && owner->_multiPlaneInfo)) &&
                            !(_nvResFlags & excluded) &&
                            !isSubAllocated() &&
                            !offset &&
@@ -3979,18 +4327,20 @@ bool NVVidMemory::bindTask(NVMemoryMap *map, NVRMVASpaceHandle *vas, uint64_t gp
     return accepted;
 }
 
-bool NVVidMemory::unbindTask(NVMemoryMap *map) {
+bool NVVidMemory::unbind(NVMemoryMap *map, NVRMVASpaceHandle *vas, uint64_t va) {
     NVScopedLock bindingGuard(_bindingLock);
     lockMaps();
     for (uint32_t i = 0; i < _bindingCount; ++i) {
         const Binding binding = _bindings[i];
-        if (binding.map != map) {
+        if (binding.map != map || (!map && (binding.vas != vas || binding.gpuVa != va))) {
             continue;
         }
         _bindingActive = true;
         _bindings[i] = _bindings[--_bindingCount];
-        map->_mappedGpuVa = 0;
-        __atomic_store_n(&map->_boundVidObj, static_cast<NVVidMemory *>(nullptr), __ATOMIC_RELEASE);
+        if (map) {
+            map->_mappedGpuVa = 0;
+            __atomic_store_n(&map->_boundVidObj, static_cast<NVVidMemory *>(nullptr), __ATOMIC_RELEASE);
+        }
         auto *rm = _rmMem;
         auto *adapter = _accel->getRmAdapter();
         unlockMaps();
@@ -4008,7 +4358,7 @@ bool NVVidMemory::unbindTask(NVMemoryMap *map) {
         unlockMaps();
         return ok;
     }
-    const bool detached = __atomic_load_n(&map->_boundVidObj, __ATOMIC_ACQUIRE) != this;
+    const bool detached = map && __atomic_load_n(&map->_boundVidObj, __ATOMIC_ACQUIRE) != this;
     unlockMaps();
     return detached;
 }
@@ -4021,7 +4371,7 @@ bool NVVidMemory::matchForReuse(void *priv, unsigned long long size) {
     NVScopedLock guard(_mapLock);
     // A live pooled range must pass through retirement and scrub before changing owners.
     return !isSubAllocated() &&
-           !_displayPinCount &&
+           !_externalPinCount &&
            !_unwiring &&
            !_retiring &&
            !_bindingFault &&
@@ -4035,11 +4385,18 @@ IOReturn NVVidMemory::setPurgeable(unsigned int state, unsigned int *outPrev) {
         }
         return kIOReturnSuccess;
     }
+    auto *owner = OSDynamicCast(NVResource, accelVidMemOwnerRes(this));
+    const bool multiPlane = owner && owner->_multiPlaneInfo;
+    if (multiPlane && state != kIOMemoryPurgeableKeepCurrent && state != kIOMemoryPurgeableNonVolatile) {
+        NVScopedLock guard(_mapLock);
+        if (_externalPinCount)
+            return kIOReturnBusy;
+    }
     const IOReturn rc = super::setPurgeable(state, outPrev);
     if (rc != kIOReturnSuccess) {
         return rc;
     }
-    if ((_nvResFlags & kNVResFlagCompressed) && state != kIOMemoryPurgeableKeepCurrent) {
+    if (((_nvResFlags & kNVResFlagCompressed) || multiPlane) && state != kIOMemoryPurgeableKeepCurrent) {
         NVScopedLock guard(_mapLock);
         _purgeable = state != kIOMemoryPurgeableNonVolatile;
         if (_purgeable) {
@@ -4178,14 +4535,14 @@ NVRMMemoryHandle *NVVidMemory::retainRmMemory() {
 
 NVVidMemory *NVResource::retainDisplayMemory() {
     NVScopedLock guard(_dirtyLock);
-    if (!_displayReaders && __atomic_test_and_set(&_migrationActive, __ATOMIC_ACQUIRE)) {
+    if (!_externalPins && __atomic_test_and_set(&_migrationActive, __ATOMIC_ACQUIRE)) {
         return nullptr;
     }
     auto *memory = OSDynamicCast(NVVidMemory, accelResMemory(this));
     if (memory) {
         memory->retain();
     }
-    if (!_displayReaders) {
+    if (!_externalPins) {
         __atomic_clear(&_migrationActive, __ATOMIC_RELEASE);
     }
     return memory;
@@ -4202,14 +4559,14 @@ bool NVResource::pinForDisplay(NVVidMemory *memory) {
         !memory->isScanout() ||
         memory->isSubAllocated() ||
         memory->getRmSubOffset() ||
-        memory->_displayPinCount == UINT32_MAX) {
+        memory->_externalPinCount == UINT32_MAX) {
 #ifdef DEBUG
         const unsigned flags = memory->_unwiring |
                                (!memory->_rmMem << 1) |
                                (!memory->isScanout() << 2) |
                                (memory->isSubAllocated() << 3) |
                                ((memory->getRmSubOffset() != 0) << 4) |
-                               ((memory->_displayPinCount == UINT32_MAX) << 5);
+                               ((memory->_externalPinCount == UINT32_MAX) << 5);
         mapGuard.unlock();
         if (displayDebugEnabled()) {
             NVGFX_LOG("display pin failed unwiring/noRM/nonScanout/slab/offset/overflow=0x%x", flags);
@@ -4218,7 +4575,7 @@ bool NVResource::pinForDisplay(NVVidMemory *memory) {
         return false;
     }
     NVScopedLock dirtyGuard(_dirtyLock);
-    if (!_displayReaders && __atomic_test_and_set(&_migrationActive, __ATOMIC_ACQUIRE)) {
+    if (!_externalPins && __atomic_test_and_set(&_migrationActive, __ATOMIC_ACQUIRE)) {
 #ifdef DEBUG
         dirtyGuard.unlock();
         mapGuard.unlock();
@@ -4250,7 +4607,7 @@ bool NVResource::pinForDisplay(NVVidMemory *memory) {
                                ((_dirtyRangeCount != 0) << 9) |
                                ((_dirtyTexRectCount != 0) << 10);
 #endif
-        if (_displayReaders == 0U) {
+        if (_externalPins == 0U) {
             __atomic_clear(&_migrationActive, __ATOMIC_RELEASE);
         }
 #ifdef DEBUG
@@ -4264,18 +4621,64 @@ bool NVResource::pinForDisplay(NVVidMemory *memory) {
 #endif
         return false;
     }
-    ++_displayReaders;
-    ++memory->_displayPinCount;
+    ++_externalPins;
+    ++memory->_externalPinCount;
     memory->retain();
     return true;
 }
 
-void NVResource::unpinForDisplay(NVVidMemory *memory) {
+bool NVResource::mapVideoBacking(NVVidMemory *memory, NVRMVASpaceHandle *vas, uint32_t flags, uint64_t &va) {
+    if (!_multiPlaneInfo || !memory || !vas || (_videoFailed && (flags & NVRM_MEM_FLAG_READ_ONLY)))
+        return false;
+    NVScopedLock bindingGuard(memory->_bindingLock);
+    NVScopedLock mapGuard(memory->_mapLock);
+    if (!memory->_rmMem ||
+        memory->_unwiring ||
+        memory->_retiring ||
+        memory->_bindingFault ||
+        memory->_purgeable ||
+        memory->_externalPinCount == UINT32_MAX ||
+        !memory->growBindingsLocked())
+        return false;
+    {
+        NVScopedLock dirtyGuard(_dirtyLock);
+        if (accelResMemory(this) != memory ||
+            _fallenBackToSysMem ||
+            (!_externalPins && __atomic_test_and_set(&_migrationActive, __ATOMIC_ACQUIRE)))
+            return false;
+        ++_externalPins;
+        ++memory->_externalPinCount;
+        memory->retain();
+    }
+    const uint64_t offset = memory->getRmSubOffset(), size = memory->getLogicalSizeBytes();
+    auto *rm = memory->getRmMemory();
+    mapGuard.unlock();
+    if (!size ||
+        nvrm_kpi_map_gpu_va(_accel->getRmAdapter(), vas, rm, 0, offset, size, flags, &va) != kIOReturnSuccess ||
+        !va) {
+        bindingGuard.unlock();
+        unpinBacking(memory);
+        return false;
+    }
+    // Failed unmaps stay in the physical retirement list with their address space retained.
+    nvrm_kpi_vaspace_retain(vas);
+    mapGuard.lock();
+    memory->_bindings[memory->_bindingCount++] = NVVidMemory::Binding {nullptr, vas, va, NV_MMU_PTE_KIND_INVALID, 0};
+    return true;
+}
+
+void NVResource::unmapVideoBacking(NVVidMemory *memory, NVRMVASpaceHandle *vas, uint64_t va) {
+    if (!memory->unbind(nullptr, vas, va))
+        NVGFX_LOG("Video VA detach failed, quarantining backing until retirement");
+    unpinBacking(memory);
+}
+
+void NVResource::unpinBacking(NVVidMemory *memory) {
     {
         NVScopedLock mapGuard(memory->_mapLock);
         NVScopedLock dirtyGuard(_dirtyLock);
-        --memory->_displayPinCount;
-        if (--_displayReaders == 0U) {
+        --memory->_externalPinCount;
+        if (--_externalPins == 0U) {
             __atomic_clear(&_migrationActive, __ATOMIC_RELEASE);
         }
     }
@@ -4480,7 +4883,7 @@ bool NVAccelerator::retryVramRetirements() {
 void NVVidMemory::deallocPhysical() {
     NVAccelerator::GpuUse use(_accel);
     lockMaps();
-    if (_displayPinCount || _retiring) {
+    if (_externalPinCount || _retiring) {
         unlockMaps();
         return;
     }
@@ -4765,7 +5168,7 @@ bool NVMemoryMap::commitIntoGPUPageTable() {
 void NVMemoryMap::releaseFromGPUPageTable() {
     NVExternalMapOperation guard(_accel);
     if (NVVidMemory *vm = __atomic_load_n(&_boundVidObj, __ATOMIC_ACQUIRE)) {
-        _detachFailed = !vm->unbindTask(this);
+        _detachFailed = !vm->unbind(this);
     }
     if (_rmMem && _accel && _accel->getRmAdapter()) {
         auto *adapter = _accel->getRmAdapter();

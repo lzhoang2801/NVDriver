@@ -28,11 +28,13 @@ bool NVVideoResource::prepareBuffer(const IOAccelContext2 &context, NVTask *task
 
 IOAccelMemory *NVVideoResource::memory() const { return IOAccelVideoABI::memory(_map); }
 
-bool NVVideoResource::prepare(IOAccelResource2 *res, NVTask *task) {
+bool NVVideoResource::prepare(IOAccelResource2 *res, NVTask *task, bool decodeOutput) {
     if (_resource)
         return false;
     res->retain();
-    if (!res->prepare()) {
+    auto *plane = decodeOutput ? OSDynamicCast(NVResource, res) : nullptr;
+    const bool prepared = decodeOutput ? plane && plane->prepareForAccess(true) : res->prepare();
+    if (!prepared) {
         res->release();
         return false;
     }
@@ -41,14 +43,19 @@ bool NVVideoResource::prepare(IOAccelResource2 *res, NVTask *task) {
     return _map && IOAccelVideoABI::owner(_map) == task && _map->getGPUVirtualAddress() && memory();
 }
 
-NVVideoMapping::NVVideoMapping(const NVVideoResource &resource, uint64_t offset, uint64_t bytes, bool write) {
-    if (!resource._map || !bytes)
-        return;
-    auto *memory = resource.memory();
+NVVideoMapping::NVVideoMapping(const NVVideoResource &resource, uint64_t offset, uint64_t bytes, bool write)
+    : NVVideoMapping(
+          resource._map && offset <= resource._map->getLength() && bytes <= resource._map->getLength() - offset
+              ? resource.memory()
+              : nullptr,
+          offset,
+          bytes,
+          write) {}
+
+NVVideoMapping::NVVideoMapping(IOAccelMemory *memory, uint64_t offset, uint64_t bytes, bool write) {
     auto *md = nvGetSysMemoryDescriptor(memory);
     if (!md ||
-        offset > resource._map->getLength() ||
-        bytes > resource._map->getLength() - offset ||
+        !bytes ||
         offset > md->getLength() ||
         bytes > md->getLength() - offset ||
         offset > memory->getLength() ||
@@ -139,32 +146,36 @@ IOAccelResource2 *NVVideoResource::bind(NVChannel *channel, IOAccelEvent *depend
 bool NVVideoPlanes::prepare(const IOAccelContext2 &context,
                             NVTask *task,
                             const NVVideoRequest &request,
-                            const NVVideoResource &buffer) {
+                            const NVVideoResource &buffer,
+                            bool decodeOutput) {
     void *object = nullptr;
-    IOAccelResource2 *store = nullptr;
     for (unsigned i = 0; i < 2; i++) {
         if (!context.lookupResource(i ? request.chromaResource : request.lumaResource, &object) || !object)
             return false;
         auto *res = static_cast<IOAccelResource2 *>(object);
         if (IOAccelVideoABI::resourceType(res) != 0x82U || IOAccelVideoABI::planeIndex(res) != i)
             return false;
-        auto *backing = NVResource::resolveStorageResource(res);
+        auto *backing = OSDynamicCast(NVResource, NVResource::resolveStorageResource(res));
         if (!backing ||
-            (store && store != backing) ||
-            IOAccelVideoABI::resourceType(backing) != 0x80U ||
-            !resources[i].prepare(res, task))
+            (storage && storage != backing) ||
+            (IOAccelVideoABI::resourceType(backing) != 0x80U && IOAccelVideoABI::resourceType(backing) != 0xc0U) ||
+            !resources[i].prepare(res, task, decodeOutput))
             return false;
-        store = backing;
+        storage = backing;
     }
-    auto *cache = IOAccelVideoABI::surfaceCache(store);
+    auto *cache = IOAccelVideoABI::surfaceCache(storage);
     surface = cache ? IOAccelVideoABI::surface(cache) : nullptr;
     return surface &&
            surface->getPlaneCount() == 2 &&
+           resources[0].memory() == storage->preparedMemory() &&
            resources[0].memory() == resources[1].memory() &&
            resources[0].memory() != buffer.memory();
 }
 
 bool NVVideoPlanes::describe(const NVVideoPlaneGeometry &geometry) {
+    fullFrame = geometry.copyWidth == geometry.surfaceWidth && geometry.copyHeight == geometry.surfaceHeight;
+    if (!fullFrame && !storage->canReadVideoOutput())
+        return false;
     return geometry.copyWidth &&
            geometry.copyHeight &&
            geometry.copyWidth <= geometry.surfaceWidth &&
@@ -196,6 +207,11 @@ bool NVVideoPlanes::matchesDepth(uint32_t depth) const {
 }
 
 void NVVideoBuffer::reset() {
+    if (external) {
+        external->unmapVideoBacking(static_cast<NVVidMemory *>(backing), space, va);
+        OSSafeReleaseNULL(external);
+        backing = nullptr;
+    }
     if (memory) {
         auto *rm = owner->getRmAdapter();
         if (va && backing)
@@ -223,10 +239,7 @@ bool NVVideoBuffer::map(NVAccelerator *accel, NVRMVASpaceHandle *vas, uint64_t b
     space = vas;
     if (size < bytes ||
         nvrm_kpi_map_gpu_va(owner->getRmAdapter(), space, memory, 0, 0, size, flags, &va) != kIOReturnSuccess ||
-        !va ||
-        (va & 255) ||
-        va >= kNVVideoVaSize ||
-        size > kNVVideoVaSize - va) {
+        !validRange(bytes)) {
         reset();
         return false;
     }
@@ -263,21 +276,40 @@ bool NVVideoOutput::matches(uint64_t bytes) const {
            descriptor == nvGetSysMemoryDescriptor(mapping.backing);
 }
 
-bool NVVideoOutput::pin(NVAccelerator *accel, NVRMVASpaceHandle *vas, IOAccelMemory *mem, uint64_t bytes) {
+bool NVVideoOutput::pin(NVAccelerator *accel, NVRMVASpaceHandle *vas, const NVVideoPlanes &planes) {
     if (busy)
         return false;
-    const bool pinned = mapping.pin(accel, vas, mem, bytes, 0);
-    descriptor = pinned ? nvGetSysMemoryDescriptor(mem) : nullptr;
-    length = pinned ? bytes : 0;
+    const bool pinned = mapping.pin(accel, vas, planes, 0);
+    descriptor = pinned && !mapping.inVram() ? nvGetSysMemoryDescriptor(mapping.backing) : nullptr;
+    length = pinned ? planes.length() : 0;
     used = 0;
     return pinned;
 }
 
-bool NVVideoBuffer::pin(
-    NVAccelerator *accel, NVRMVASpaceHandle *vas, IOAccelMemory *mem, uint64_t bytes, uint32_t flags) {
+bool NVVideoBuffer::pin(NVAccelerator *accel, NVRMVASpaceHandle *vas, const NVVideoPlanes &planes, uint32_t flags) {
     reset();
+    const uint64_t bytes = planes.length();
+    auto *mem = planes.resources[0].memory();
+    if (!mem || !bytes || bytes > mem->getLength() || mem != planes.storage->preparedMemory())
+        return false;
+    if (!planes.storage->isGpuBackedBySysmem()) {
+        auto *vid = OSDynamicCast(NVVidMemory, mem);
+        if (!vid || !planes.storage->mapVideoBacking(vid, vas, flags, va))
+            return false;
+        external = planes.storage;
+        external->retain();
+        backing = vid;
+        space = vas;
+        size = vid->getLogicalSizeBytes();
+        vram = true;
+        if (!validRange(bytes)) {
+            reset();
+            return false;
+        }
+        return true;
+    }
     // Keep the backing wired until after the private VA has been unmapped.
-    if (!bytes || bytes > mem->getLength() || !mem->prepare())
+    if (!mem->prepare())
         return false;
     mem->retain();
     backing = mem;

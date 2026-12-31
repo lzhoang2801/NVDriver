@@ -15,21 +15,29 @@
 
 struct NVVideoFlight {
     NVVideoBuffer upload;
-    NVVideoOutput *output;
-    IOAccelResource2 *planes[2];
+    NVVideoOutput *output = nullptr;
+    IOAccelResource2 *planes[2] {};
+    NVResource *storage = nullptr;
+    uint64_t generation = 0;
+    alignas(8) IOAccelEvent producers;
     uint32_t stamp;
     uint8_t slot;
 
-    void retire(NVChannel *channel) {
+    void finishOutput(bool valid) {
+        if (storage)
+            storage->retireVideoOutput(generation, valid);
+        storage = nullptr;
+    }
+
+    void retire() {
+        if (output)
+            output->retire();
         for (auto *&plane : planes) {
             if (plane) {
-                plane->removeFromChannel(channel);
                 plane->complete();
                 OSSafeReleaseNULL(plane);
             }
         }
-        if (output)
-            output->retire();
         output = nullptr;
     }
 };
@@ -41,8 +49,10 @@ class NVVideoDecoder final : public NVVideoSession {
     NVVideoDecodeState *state = nullptr;
 
     void retireJobs() override;
+    void invalidateOutputs();
     ~NVVideoDecoder() override;
-    NVVideoOutput *outputFor(IOAccelMemory *mem, uint64_t bytes);
+    NVVideoOutput *outputFor(const NVVideoPlanes &planes);
+    void abortDecode();
     bool load(const NVVideoRequest &request, size_t header, const NVVideoResource &input, NVVideoBuffer &upload);
     IOReturn launch(NVVideoBuffer &upload);
     IOReturn transfer(NVVideoPlanes &planes, NVVideoFlight &job);
@@ -51,18 +61,34 @@ class NVVideoDecoder final : public NVVideoSession {
 
 void NVVideoDecoder::retireJobs() {
     for (auto &job : queue)
-        job.retire(copy);
+        job.retire();
+}
+
+void NVVideoDecoder::invalidateOutputs() {
+    for (auto &job : queue)
+        job.finishOutput(false);
+}
+
+void NVVideoDecoder::abortDecode() {
+    invalidateOutputs();
+    if (shutdown())
+        retireJobs();
 }
 
 NVVideoDecoder::~NVVideoDecoder() { delete state; }
 
 void NVVideoContext::releaseDecoder() {
-    if (_decoder)
+    if (_decoder) {
+        // Deferred channel teardown can run outside the serialized video context.
+        _decoder->invalidateOutputs();
         _decoder->close();
+    }
     _decoder = nullptr;
 }
 
-NVVideoOutput *NVVideoDecoder::outputFor(IOAccelMemory *mem, uint64_t bytes) {
+NVVideoOutput *NVVideoDecoder::outputFor(const NVVideoPlanes &planes) {
+    auto *mem = planes.resources[0].memory();
+    const uint64_t bytes = planes.length();
     if (!bytes || bytes > mem->getLength() || mem->getLength() > (128U << 20))
         return nullptr;
     NVVideoOutput *victim = nullptr;
@@ -80,7 +106,7 @@ NVVideoOutput *NVVideoDecoder::outputFor(IOAccelMemory *mem, uint64_t bytes) {
     }
     if (!victim)
         return nullptr;
-    if (!victim->pin(accel, vas, mem, bytes))
+    if (!victim->pin(accel, vas, planes))
         return nullptr;
     return victim;
 }
@@ -127,7 +153,7 @@ IOReturn NVVideoDecoder::launch(NVVideoBuffer &upload) {
 }
 
 IOReturn NVVideoDecoder::transfer(NVVideoPlanes &planes, NVVideoFlight &job) {
-    IOAccelEvent deps {};
+    auto &deps = job.producers;
     accel->getEventMachine()->initEvent(&deps);
     for (unsigned i = 0; i < 2; i++)
         job.planes[i] = planes.resources[i].bind(copy, &deps);
@@ -138,11 +164,18 @@ IOReturn NVVideoDecoder::transfer(NVVideoPlanes &planes, NVVideoFlight &job) {
     vendevtCommandRec stamp {};
     copy->writeStampCommand(nullptr, &stamp);
     IOReturn rc = copy->emitPagingCopyTexture(
-        job.output->address(), dpb.address(), planes.blits, 2, !dpb.inVram(), true, &barrier, &stamp);
-    if (rc != kIOReturnSuccess) {
+        job.output->address(), dpb.address(), planes.blits, 2, !dpb.inVram(), !job.output->inVram(), &barrier, &stamp);
+    if (rc != kIOReturnSuccess)
         copy->abortUnsentStamp(stamp.value);
+    for (auto *plane : job.planes)
+        plane->removeFromChannel(copy);
+    if (rc != kIOReturnSuccess)
         return rc;
-    }
+    // Both writer stamps must be visible before either wrapper makes the device cache current.
+    for (auto *plane : job.planes)
+        plane->dirtyLevel(0, 0);
+    job.storage = planes.storage;
+    job.generation = job.storage->publishVideoOutput(planes.fullFrame);
     job.stamp = stamp.value;
     job.slot = state->slot();
     job.output->submit(frame + 1);
@@ -159,7 +192,7 @@ IOReturn NVVideoDecoder::retire(uint32_t index, IOAccelEvent *slots) {
     if (end >= frame)
         return kIOReturnBadArgument;
     if (generation != resetGeneration()) {
-        shutdown();
+        abortDecode();
         return kIOReturnAborted;
     }
     const uint32_t completed = copy->getCompletedStamp();
@@ -168,14 +201,23 @@ IOReturn NVVideoDecoder::retire(uint32_t index, IOAccelEvent *slots) {
     for (; retired <= end; ++retired) {
         const unsigned current = retired % kNVVideoDepth;
         auto &job = queue[current];
-        if (generation != resetGeneration() ||
-            !copy->stampCompletedByHardware(job.stamp) ||
-            !state->validReport(job.upload)) {
-            shutdown();
+        if (!copy->stampCompletedByHardware(job.stamp) ||
+            !accel->getEventMachine()->isEventHardwareComplete(&job.producers)) {
+            NVGFX_LOG("NVDEC codec %u failed dependency or forced COPY stamp %u", codec, job.stamp);
+            abortDecode();
+            return kIOReturnAborted;
+        }
+        if (generation != resetGeneration()) {
+            abortDecode();
+            return kIOReturnAborted;
+        }
+        if (!state->validReport(job.upload)) {
+            abortDecode();
             return kIOReturnIOError;
         }
         state->finish(dpb, accel->getGpuInfo().classes.clsCopy >= kClsCopyBlackwellB);
-        job.retire(copy);
+        job.finishOutput(true);
+        job.retire();
         accel->getEventMachine()->initEvent(&slots[current]);
     }
     return kIOReturnSuccess;
@@ -207,7 +249,7 @@ IOReturn NVVideoContext::decode(const NVVideoRequest &request) {
     NVVideoResource input;
     NVVideoPlanes planes;
     if (!input.prepareBuffer(*this, task, request.inputResource) ||
-        !planes.prepare(*this, task, request, input) ||
+        !planes.prepare(*this, task, request, input, true) ||
         (request.codec == kNVVideoCodecH264 && !planes.matchesDepth(8)))
         return kIOReturnBadArgument;
     if (!_decoder) {
@@ -222,7 +264,7 @@ IOReturn NVVideoContext::decode(const NVVideoRequest &request) {
     }
     auto &s = *_decoder;
     if (s.generation != s.resetGeneration()) {
-        s.shutdown();
+        s.abortDecode();
         return kIOReturnAborted;
     }
     if (request.fenceIndex != s.frame % kNVVideoDepth || s.frame - s.retired >= kNVVideoDepth)
@@ -230,13 +272,13 @@ IOReturn NVVideoContext::decode(const NVVideoRequest &request) {
     auto &job = s.queue[request.fenceIndex];
     if (!s.load(request, header, input, job.upload) || !s.state->describe(planes))
         return kIOReturnBadArgument;
-    job.output = s.outputFor(planes.resources[0].memory(), planes.length());
+    job.output = s.outputFor(planes);
     IOReturn rc = job.output ? s.launch(job.upload) : kIOReturnNoResources;
     if (rc == kIOReturnSuccess)
         rc = s.transfer(planes, job);
     if (rc == kIOReturnSuccess)
         publish(s.copy, &slots[request.fenceIndex]);
     else
-        s.shutdown();
+        s.abortDecode();
     return rc;
 }

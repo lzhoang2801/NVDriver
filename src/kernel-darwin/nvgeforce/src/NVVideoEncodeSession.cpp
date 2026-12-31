@@ -23,9 +23,17 @@ class NVVideoEncodeSession final : public NVVideoSession {
     uint32_t number, idrID, encodeStamp, baseOffset, copyStamp;
 
     void retireJobs() override;
+    void abortEncode() {
+        if (shutdown())
+            retireJobs();
+    }
     uint64_t tiledAddress() const { return (tiled.address() + 65535) & ~65535ULL; }
     IOReturn tileOnCpu(NVVideoPlanes &source);
-    IOReturn transfer(uint64_t src, const NVPagingTexBlitDesc *blits, uint32_t count, const vendevtBarrierRec *wait);
+    IOReturn transfer(const NVVideoBuffer &src,
+                      uint64_t offset,
+                      const NVPagingTexBlitDesc *blits,
+                      uint32_t count,
+                      const vendevtBarrierRec *wait);
     IOReturn padInput(const NVVideoPlanes &source);
     IOReturn copyInput(NVVideoPlanes &source, vendevtBarrierRec &barrier);
 
@@ -54,7 +62,10 @@ IOReturn NVVideoEncodeSession::tileOnCpu(NVVideoPlanes &source) {
     const auto &l = layout;
     if (!source.waitForRead(engine, accel->getEventMachine()) || generation != resetGeneration())
         return kIOReturnAborted;
-    NVVideoMapping input(source.resources[0], 0, source.length(), false);
+    auto *shadow = source.storage->videoReadback();
+    if (!shadow || generation != resetGeneration())
+        return kIOReturnAborted;
+    NVVideoMapping input(shadow, 0, source.length(), false);
     const auto *src = input.bytes();
     if (!src)
         return kIOReturnBadArgument;
@@ -73,14 +84,16 @@ IOReturn NVVideoEncodeSession::tileOnCpu(NVVideoPlanes &source) {
     return kIOReturnSuccess;
 }
 
-IOReturn NVVideoEncodeSession::transfer(uint64_t src,
+IOReturn NVVideoEncodeSession::transfer(const NVVideoBuffer &src,
+                                        uint64_t offset,
                                         const NVPagingTexBlitDesc *blits,
                                         uint32_t count,
                                         const vendevtBarrierRec *wait) {
     copy->incrementStamp();
     vendevtCommandRec stamp {};
     copy->writeStampCommand(nullptr, &stamp);
-    const auto rc = copy->emitPagingCopyTexture(src, tiledAddress(), blits, count, true, false, wait, &stamp);
+    const auto rc = copy->emitPagingCopyTexture(
+        src.address() + offset, tiledAddress(), blits, count, !src.inVram(), false, wait, &stamp);
     if (rc != kIOReturnSuccess)
         copy->abortUnsentStamp(stamp.value);
     else
@@ -119,11 +132,11 @@ IOReturn NVVideoEncodeSession::padInput(const NVVideoPlanes &source) {
         } else
             memset(fill, i ? 0x80 : 0, bytes);
     }
-    return count ? transfer(upload.address() + baseOffset + layout.input, edges, count, nullptr) : kIOReturnSuccess;
+    return count ? transfer(upload, baseOffset + layout.input, edges, count, nullptr) : kIOReturnSuccess;
 }
 
 IOReturn NVVideoEncodeSession::copyInput(NVVideoPlanes &source, vendevtBarrierRec &barrier) {
-    if (!linear.pin(accel, vas, source.resources[0].memory(), source.length(), NVRM_MEM_FLAG_READ_ONLY))
+    if (!linear.pin(accel, vas, source, NVRM_MEM_FLAG_READ_ONLY))
         return tileOnCpu(source);
     const bool first = !tiled.address();
     if (first && !tiled.allocate(accel, vas, layout.output - layout.input + 65536, true)) {
@@ -147,7 +160,7 @@ IOReturn NVVideoEncodeSession::copyInput(NVVideoPlanes &source, vendevtBarrierRe
         readers[i] = source.resources[i].bind(copy, &producers, false);
     vendevtBarrierRec wait {};
     copy->writeEventBarrierCommand(nullptr, &producers, &wait);
-    const auto rc = transfer(linear.address(), source.blits, 2, &wait);
+    const auto rc = transfer(linear, 0, source.blits, 2, &wait);
     // Publish the COPY reader stamp now. Keep both prepares and the private import until hardware completion.
     for (auto *plane : readers)
         plane->removeFromChannel(copy);
@@ -281,7 +294,7 @@ IOReturn NVVideoContext::encode(const NVVideoRequest &request, bool retire) {
                           retire))
         return kIOReturnBadArgument;
     if (_encoder && _encoder->generation != _encoder->resetGeneration()) {
-        _encoder->shutdown();
+        _encoder->abortEncode();
         return kIOReturnAborted;
     }
     NVVideoResource buffer;
@@ -294,7 +307,7 @@ IOReturn NVVideoContext::encode(const NVVideoRequest &request, bool retire) {
         if (rc == kIOReturnSuccess)
             events->initEvent(&slots[request.fenceIndex]);
         else if (rc == kIOReturnIOError || rc == kIOReturnAborted)
-            _encoder->shutdown();
+            _encoder->abortEncode();
         return rc;
     }
     if (_encoder && _encoder->frame != _encoder->retired)
@@ -326,7 +339,7 @@ IOReturn NVVideoContext::encode(const NVVideoRequest &request, bool retire) {
         if (!_encoder)
             return kIOReturnNoMemory;
         if (!_encoder->init(_accel, NVRM_ENGINE_NVENC, request.codec)) {
-            _encoder->shutdown();
+            _encoder->abortEncode();
             return kIOReturnNoResources;
         }
     }
@@ -335,6 +348,6 @@ IOReturn NVVideoContext::encode(const NVVideoRequest &request, bool retire) {
     if (rc == kIOReturnSuccess)
         publish(_encoder->engine, &slots[request.fenceIndex]);
     else
-        _encoder->shutdown();
+        _encoder->abortEncode();
     return rc;
 }
