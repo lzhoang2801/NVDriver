@@ -714,17 +714,13 @@ static bool resolveSurfaceLayout(const NVMTLDeviceInfo *dev,
                                  uint32_t bpp,
                                  const NVResourceInfoReturn *info,
                                  NVMTLTextureLayout &layout) {
-    // Multi-plane surfaces are excluded from the kernel's device cache.
-    if (!info)
-        return planeCount > 1u;
-    if (info->magic != kNVResInfoMagic)
+    if (!info || info->magic != kNVResInfoMagic)
         return false;
     const bool pitched = info->flags & kNVResInfoFlagPitchLinear;
     const bool tiled = info->flags & kNVResInfoFlagBlockLinear;
     if (!pitched && !tiled)
         return !(info->flags & (kNVResInfoFlagVram | kNVResInfoFlagCompressed));
-    if (planeCount > 1u ||
-        !(info->flags & kNVResInfoFlagVram) ||
+    if (!(info->flags & kNVResInfoFlagVram) ||
         (info->flags & kNVResInfoFlagCompressed) ||
         (pitched && tiled) ||
         !bpp ||
@@ -736,9 +732,26 @@ static bool resolveSurfaceLayout(const NVMTLDeviceInfo *dev,
         td.explicit_row_stride_bytes != info->reserved[kNVSurfaceLinearPitch])
         return false;
 
+    const uint32_t pitch = info->reserved[kNVSurfaceTilePitch];
+    NVSurfaceGeometry geometry {};
+    memcpy(&geometry, &info->reserved[kNVSurfaceGeometry], sizeof(geometry));
+    if (planeCount > 1u) {
+        // Only the visible part of the last row must fit after the plane offset.
+        const uint64_t rows = info->reserved[kNVSurfaceHeight] - 1u;
+        const uint64_t rowBytes = uint64_t {info->reserved[kNVSurfaceWidth]} * bpp;
+        return pitched &&
+               pitch == td.explicit_row_stride_bytes &&
+               layout.is_linear &&
+               layout.levels[0].row_stride_bytes == pitch &&
+               !layout.levels[0].offset_bytes &&
+               !geometry.yLog2 &&
+               !geometry.zLog2 &&
+               !geometry.gobKind &&
+               geometry.bytesPerPixel == bpp &&
+               rows * pitch + rowBytes <= info->sizeBytes;
+    }
     if (tiled && (td.width != info->reserved[kNVSurfaceWidth] || td.height != info->reserved[kNVSurfaceHeight]))
         return false;
-    const uint32_t pitch = info->reserved[kNVSurfaceTilePitch];
     if (pitched && (!pitch ||
                     info->reserved[kNVSurfaceWidth] > pitch / bpp ||
                     info->reserved[kNVSurfaceHeight] > info->sizeBytes / pitch))
@@ -748,8 +761,6 @@ static bool resolveSurfaceLayout(const NVMTLDeviceInfo *dev,
     if (!nvmtl_texture_layout_init(dev, &td, &layout) || layout.is_linear != pitched)
         return false;
     const auto &level = layout.levels[0];
-    NVSurfaceGeometry geometry {};
-    memcpy(&geometry, &info->reserved[kNVSurfaceGeometry], sizeof(geometry));
     return info->reserved[kNVSurfaceTilePitch] == level.row_stride_bytes &&
            geometry.yLog2 == level.y_log2 &&
            geometry.zLog2 == level.z_log2 &&
@@ -1647,6 +1658,7 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
     _layout = layout;
     CFRetain(iosurface);
     _surfaceRef = iosurface;
+    // IOAccel already includes the visible plane offset in the wrapper address.
     _baseGpuVa = [super gpuAddress];
 
     _surfaceBpp = bpp;
@@ -1655,12 +1667,21 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
     const NVMTLDynamicABI *abi = nvmtl_get_abi();
     IOAccelResourceRef resRef = nvmtl_resolve_resource_ref(self);
     NVResourceInfoReturn info {};
-    const bool identified = resRef && abi && abi->resourceGetInfo && abi->resourceGetInfo(resRef, &info, sizeof(info));
-    if (!resolveSurfaceLayout(
-            device.hwInfo, td, IOSurfaceGetPlaneCount(iosurface), bpp, identified ? &info : nullptr, _layout))
+    if (!resRef || !abi || !abi->resourceGetInfo || !abi->resourceGetInfo(resRef, &info, sizeof(info)))
+        return nil;
+    const size_t planes = IOSurfaceGetPlaneCount(iosurface);
+    if (planes > 1 && (info.flags & kNVResInfoFlagVram)) {
+        const size_t offset = IOSurfaceGetOffsetOfPlane(iosurface, plane);
+        if (offset > info.sizeBytes ||
+            info.reserved[kNVSurfaceWidth] != IOSurfaceGetWidthOfPlane(iosurface, plane) ||
+            info.reserved[kNVSurfaceHeight] != IOSurfaceGetHeightOfPlane(iosurface, plane))
+            return nil;
+        info.sizeBytes -= offset;
+    }
+    if (!resolveSurfaceLayout(device.hwInfo, td, planes, bpp, &info, _layout))
         return nil;
     if (info.flags & kNVResInfoFlagVram) {
-        _usesLockedSurfaceAccess = supportsLockedSurfaceAccess(iosurface, plane, descriptor);
+        _usesLockedSurfaceAccess = planes > 1 || supportsLockedSurfaceAccess(iosurface, plane, descriptor);
         _isVramBacked = YES;
     }
     if (!_baseGpuVa)
@@ -2016,10 +2037,8 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
                              lockStatus);
             return;
         }
-        void *base = IOSurfaceGetPlaneCount(_surfaceRef) ? IOSurfaceGetBaseAddressOfPlane(_surfaceRef, plane)
-                                                         : IOSurfaceGetBaseAddress(_surfaceRef);
-        const size_t dstPitch = IOSurfaceGetPlaneCount(_surfaceRef) ? IOSurfaceGetBytesPerRowOfPlane(_surfaceRef, plane)
-                                                                    : IOSurfaceGetBytesPerRow(_surfaceRef);
+        void *base = IOSurfaceGetBaseAddressOfPlane(_surfaceRef, plane);
+        const size_t dstPitch = IOSurfaceGetBytesPerRowOfPlane(_surfaceRef, plane);
         const bool validMapping = base && dstPitch == _surfaceCpuPitch;
         if (validMapping) {
             const size_t copyRowBytes = static_cast<size_t>(region.size.width) * _surfaceBpp;
@@ -2207,10 +2226,8 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
         if (IOSurfaceLock(_surfaceRef, kIOSurfaceLockReadOnly, nullptr) != kIOReturnSuccess) {
             return;
         }
-        const void *base = IOSurfaceGetPlaneCount(_surfaceRef) ? IOSurfaceGetBaseAddressOfPlane(_surfaceRef, plane)
-                                                               : IOSurfaceGetBaseAddress(_surfaceRef);
-        const size_t srcPitch = IOSurfaceGetPlaneCount(_surfaceRef) ? IOSurfaceGetBytesPerRowOfPlane(_surfaceRef, plane)
-                                                                    : IOSurfaceGetBytesPerRow(_surfaceRef);
+        const void *base = IOSurfaceGetBaseAddressOfPlane(_surfaceRef, plane);
+        const size_t srcPitch = IOSurfaceGetBytesPerRowOfPlane(_surfaceRef, plane);
         if (base && srcPitch == _surfaceCpuPitch) {
             const size_t copyRowBytes = static_cast<size_t>(region.size.width) * _surfaceBpp;
             const size_t dstPitch = bytesPerRow ? bytesPerRow : copyRowBytes;
