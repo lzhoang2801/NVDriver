@@ -31,6 +31,12 @@ extern "C" {
 #include <nv.h>
 #include <nv_common_utils.h>
 #include <class/cl2080_notification.h>
+#include <class/clc570.h>
+#include <class/clc670.h>
+#include <class/clc770.h>
+#include <class/clc970.h>
+#include <class/clca70.h>
+#include <class/clcb70.h>
 #include <nvkms.h>
 #include <nvkms-kapi.h>
 #pragma clang diagnostic push

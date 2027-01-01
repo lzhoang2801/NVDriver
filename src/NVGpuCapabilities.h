@@ -34,8 +34,8 @@ static inline const NVGpuProfile *nv_gpu_profile(uint8_t sm) {
         {80, 0x170, "Ampere", {0xc56f, 0xc561, 0xc697, 0xc6c0, 0xc6b5, 0xc670}, {64, 32, 8, 164, 64, 64, 16}},
         {86, 0x172, "Ampere", {0xc56f, 0xc561, 0xc797, 0xc7c0, 0xc7b5, 0xc670}, {48, 16, 6, 100, 64, 42, 16}},
         {89, 0x192, "Ada Lovelace", {0xc56f, 0xc561, 0xc997, 0xc9c0, 0xc7b5, 0xc770}, {48, 24, 6, 100, 64, 72, 16}},
-        {100, 0x1a0, "Blackwell", {0xc96f, 0xc661, 0xcd97, 0xcdc0, 0xc9b5, 0xcb70}, {64, 32, 10, 228, 64, 128, 16}},
-        {120, 0x1b2, "Blackwell", {0xca6f, 0xc761, 0xce97, 0xcec0, 0xcab5, 0xcb70}, {48, 24, 6, 99, 64, 96, 16}},
+        {100, 0x1a0, "Blackwell", {0xc96f, 0xc661, 0xcd97, 0xcdc0, 0xc9b5, 0xc970}, {64, 32, 10, 228, 64, 128, 16}},
+        {120, 0x1b2, "Blackwell", {0xca6f, 0xc761, 0xce97, 0xcec0, 0xcab5, 0xca70}, {48, 24, 6, 99, 64, 96, 16}},
     };
     for (unsigned i = 0; i < sizeof(profiles) / sizeof(profiles[0]); ++i) {
         if (profiles[i].sm == sm)
