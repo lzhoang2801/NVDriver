@@ -382,6 +382,7 @@ static NSError *shaderCopyError(NSString *reason, NSError *cause = nil) {
     BOOL _metalAssertionsEnabled;
     BOOL _policyPreferRemovable;
     bool _staticBar1;
+    BOOL _runtimePower;
     uint64_t _bar1WcRingCap;
     std::atomic<uint64_t> _internalBar1Bytes;
     std::atomic<uint64_t> _managedBar1Bytes;
@@ -422,7 +423,7 @@ static NSError *shaderCopyError(NSString *reason, NSError *cause = nil) {
     size_t _shaderCursor;
     BOOL _activeShaderIsPrivate;
     std::mutex _shaderUploadLock;
-    NVMTLCommandQueue *_shaderUploadQueue;
+    __weak NVMTLCommandQueue *_shaderUploadQueue;
     std::atomic<uint64_t> _shaderSlabGeneration;
     uint32_t _linearClampTscSlot;
     std::mutex _transientPoolLock;
@@ -497,6 +498,7 @@ static NSError *shaderCopyError(NSString *reason, NSError *cause = nil) {
         _staticBar1 = readIORegU64(acceleratorPort, CFSTR("NVBar1StaticBytes"), 0u) != 0u;
     }
     _bar1WcRingCap = readIORegU64(_acceleratorPort, CFSTR("NVBar1WcRingCap"), 0u);
+    _runtimePower = readIORegBool(_acceleratorPort, CFSTR("NVRuntimePower"), NO);
     _internalBar1Bytes.store(0u, std::memory_order_relaxed);
     _managedBar1Bytes.store(0u, std::memory_order_relaxed);
     _compressionSupported = readIORegBool(_acceleratorPort, CFSTR("NVCompressionSupported"), NO);
@@ -634,7 +636,6 @@ static NSError *shaderCopyError(NSString *reason, NSError *cause = nil) {
     _activeShaderCap = 0u;
     _shaderCursor = 0u;
     _activeShaderIsPrivate = NO;
-    _shaderUploadQueue = nil;
     _inFlightCommandBuffers.store(0u, std::memory_order_relaxed);
     _fenceSemBuffer = nil;
     _fenceSemCpu = nullptr;
@@ -732,7 +733,6 @@ static NSError *shaderCopyError(NSString *reason, NSError *cause = nil) {
 - (void)dealloc {
     _statusPage = nullptr;
     _statusPageBuffer = nil;
-    _shaderUploadQueue = nil;
     for (const auto &shader : _builtins)
         nvair_result_destroy(shader.result);
     if (_airCompiler) {
@@ -750,11 +750,14 @@ static NSError *shaderCopyError(NSString *reason, NSError *cause = nil) {
         return YES;
     }
 
-    // The table is read by every shader queue. Charge it to the same bounded aperture as transient uploads.
-    NVMTLBuffer *buffer = [[NVMTLBuffer alloc] initBar1VramWithDevice:self
-                                                               length:kDescPoolBytes
-                                                              options:MTLResourceStorageModePrivate
-                                                                bytes:nullptr];
+    // A persistent BAR1 mapping would veto runtime suspend for the lifetime of the device.
+    NVMTLBuffer *buffer = nil;
+    if (!_runtimePower) {
+        buffer = [[NVMTLBuffer alloc] initBar1VramWithDevice:self
+                                                      length:kDescPoolBytes
+                                                     options:MTLResourceStorageModePrivate
+                                                       bytes:nullptr];
+    }
     if (!buffer) {
         buffer = [[NVMTLBuffer alloc] initWithDevice:self
                                               length:kDescPoolBytes
@@ -1209,10 +1212,12 @@ static bool copySurfaceRows(IOSurfaceRef surface,
 
 - (nullable NVMTLCommandQueue *)uploadQueueWithCapacity:(NSUInteger)capacity NS_RETURNS_RETAINED {
     std::lock_guard<std::mutex> lock(_shaderUploadLock);
-    if (!_shaderUploadQueue)
-        _shaderUploadQueue = [[NVMTLCommandQueue alloc] initAsyncCopyQueueWithDevice:self
-                                                               maxCommandBufferCount:capacity];
-    return _shaderUploadQueue;
+    NVMTLCommandQueue *queue = _shaderUploadQueue;
+    if (!queue) {
+        queue = [[NVMTLCommandQueue alloc] initAsyncCopyQueueWithDevice:self maxCommandBufferCount:capacity];
+        _shaderUploadQueue = queue;
+    }
+    return queue;
 }
 
 - (BOOL)syncVramIOSurfaceTexture:(NVMTLTexture *)tex toSysmem:(BOOL)toSysmem {
@@ -1657,7 +1662,7 @@ static bool copySurfaceRows(IOSurfaceRef surface,
     NVMTLBuffer *slab = slabs.lastObject;
     if (!slab || cursor > NV_ICB_TEMPLATE_SLAB_BYTES - stride) {
         slab = nil;
-        if (_staticBar1) {
+        if (_staticBar1 && !_runtimePower) {
             slab = [[NVMTLBuffer alloc] initBar1VramWithDevice:self
                                                         length:NV_ICB_TEMPLATE_SLAB_BYTES
                                                        options:MTLResourceStorageModePrivate
@@ -1833,10 +1838,14 @@ static bool copySurfaceRows(IOSurfaceRef surface,
     return [slab contents] && [slab gpuAddress] ? slab : nil;
 }
 
+- (size_t)idleBar1Limit {
+    if (_runtimePower)
+        return 0u;
+    return _staticBar1 ? kTransientPoolMaxBytes : kIdleBar1Bytes;
+}
+
 - (void)scheduleIdleBar1TrimLocked {
-    if (_staticBar1 ||
-        _freeBar1TransientBytes <= kIdleBar1Bytes ||
-        _inFlightCommandBuffers.load(std::memory_order_acquire))
+    if (_freeBar1TransientBytes <= [self idleBar1Limit] || _inFlightCommandBuffers.load(std::memory_order_acquire))
         return;
     _bar1TrimDeadline = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + NSEC_PER_SEC;
     if (!_bar1TrimScheduled)
@@ -1856,9 +1865,8 @@ static bool copySurfaceRows(IOSurfaceRef surface,
     {
         std::lock_guard<std::mutex> lock(_transientPoolLock);
         _bar1TrimScheduled = false;
-        if (_staticBar1 ||
-            _freeBar1TransientBytes <= kIdleBar1Bytes ||
-            _inFlightCommandBuffers.load(std::memory_order_acquire) != 0u) {
+        const size_t limit = [self idleBar1Limit];
+        if (_freeBar1TransientBytes <= limit || _inFlightCommandBuffers.load(std::memory_order_acquire) != 0u) {
             return;
         }
         const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
@@ -1870,7 +1878,7 @@ static bool copySurfaceRows(IOSurfaceRef surface,
         for (NSUInteger i = _freeTransientSlabs.count; i > 0u; --i) {
             NVMTLBuffer *slab = _freeTransientSlabs[i - 1u];
             if (slab.isBar1Vram) {
-                if (slab.length <= kIdleBar1Bytes - kept) {
+                if (slab.length <= limit - kept) {
                     kept += slab.length;
                     continue;
                 }
@@ -1935,7 +1943,7 @@ static bool copySurfaceRows(IOSurfaceRef surface,
 
 - (void)commandBufferDidComplete {
     const uint32_t prev = _inFlightCommandBuffers.fetch_sub(1u, std::memory_order_acq_rel);
-    if (prev != 1u || _staticBar1) {
+    if (prev != 1u || (_staticBar1 && !_runtimePower)) {
         return;
     }
     std::lock_guard<std::mutex> lock(_transientPoolLock);
