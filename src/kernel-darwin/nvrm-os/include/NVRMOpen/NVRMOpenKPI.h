@@ -21,11 +21,12 @@ extern "C" {
 #define NVRM_EXPORT __attribute__((visibility("default")))
 #endif
 
-#define NVRM_OPEN_KPI_VERSION 19U
+#define NVRM_OPEN_KPI_VERSION 20U
 
 #define NVRM_MSG_ACCELERATOR_START_FAILED iokit_vendor_specific_msg(0x1601U)
 
 #define NVRM_EVENT_MASK_FIFO_COMPLETE (1U << 0)
+#define NVRM_EVENT_MASK_RUNTIME_DISABLED (1U << 1)
 #define NVRM_EVENT_MASK_RC_ERROR (1U << 31)
 
 typedef enum NVRMGpuArch {
@@ -100,6 +101,7 @@ typedef struct NVRMGpuInfo {
     char chipName[64];
     uint16_t chipset;
     uint8_t rtCoreCountValid;
+    uint8_t runtimePower;
     NVRMZcullInfo zcull;
     uint32_t rtCoreCount;
 } NVRMGpuInfo;
@@ -447,15 +449,25 @@ NVRM_EXPORT IOReturn nvrm_kpi_get_live_telemetry(NVRMOpenAdapter *adapter, NVRMG
 
 typedef void (*NVRMPmHookFn)(void *context);
 typedef void (*NVRMResumeHookFn)(void *context, bool vramPreserved);
+typedef bool (*NVRMRuntimeIdleHookFn)(void *context, bool allowDrain);
 
 NVRM_EXPORT IOReturn nvrm_kpi_register_pm_hooks(NVRMOpenAdapter *adapter,
                                                 NVRMPmHookFn preSuspend,
                                                 NVRMResumeHookFn postResume,
+                                                NVRMRuntimeIdleHookFn runtimeIdle,
                                                 void *context);
 
 NVRM_EXPORT void nvrm_kpi_unregister_pm_hooks(NVRMOpenAdapter *adapter, void *context);
 
 NVRM_EXPORT IOReturn nvrm_kpi_power_resume(NVRMOpenAdapter *adapter);
+
+NVRM_EXPORT bool nvrm_kpi_runtime_get(NVRMOpenAdapter *adapter, bool wake);
+
+NVRM_EXPORT void nvrm_kpi_runtime_put(NVRMOpenAdapter *adapter, bool wake);
+
+NVRM_EXPORT void nvrm_kpi_runtime_poke_idle(NVRMOpenAdapter *adapter);
+
+NVRM_EXPORT bool nvrm_kpi_runtime_is_enabled(NVRMOpenAdapter *adapter);
 
 NVRM_EXPORT IOReturn nvrm_kpi_register_event_cb(NVRMOpenAdapter *adapter, NVRMEventCallbackFn callback, void *context);
 

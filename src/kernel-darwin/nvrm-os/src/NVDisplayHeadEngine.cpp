@@ -48,6 +48,7 @@ struct NVFramebufferMapping {
     struct NvKmsKapiMemory *memory;
     void *cpu;
     NVRMMemoryHandle *offline;
+    IOBufferMemoryDescriptor *wired;
     IOMemoryMap *firmwareMap;
 };
 
@@ -56,7 +57,7 @@ uint32_t NVRMOpenRegistry::retiredScanoutsLocked(NVRMOpenAdapter *adapter) {
     NVScopedLock guard(getKernelMapLock());
     uint32_t retired = 0;
     for (auto *entry = adapter->scanoutBackings; entry; entry = entry->next) {
-        if (entry->offline)
+        if (entry->offline || entry->wired)
             continue;
         bool active = false;
         for (const auto &head : adapter->heads)
@@ -73,7 +74,8 @@ static NVFramebufferMapping *createFramebufferMapping(NVRMOpenAdapter *adapter,
                                                       uint64_t bytes,
                                                       struct NvKmsKapiMemory *mem,
                                                       void *cpu,
-                                                      NVRMMemoryHandle *offline) {
+                                                      NVRMMemoryHandle *offline,
+                                                      IOBufferMemoryDescriptor *wired = nullptr) {
     auto *entry = static_cast<NVFramebufferMapping *>(IOMallocZero(sizeof(NVFramebufferMapping)));
     if (!entry) {
         return nullptr;
@@ -87,6 +89,7 @@ static NVFramebufferMapping *createFramebufferMapping(NVRMOpenAdapter *adapter,
     entry->memory = mem;
     entry->cpu = cpu;
     entry->offline = offline;
+    entry->wired = wired;
     range->retain();
     NVScopedLock guard(NVRMOpenRegistry::getKernelMapLock());
     entry->next = adapter->scanoutBackings;
@@ -118,7 +121,9 @@ static bool releaseConsoleWindow(NVRMOpenAdapter *adapter, NvKmsKapiDevice *dev)
 
 static void freeScanoutBacking(NVRMOpenAdapter *adapter, NvKmsKapiDevice *dev, NVFramebufferMapping *entry) {
     entry->range->release();
-    if (entry->offline) {
+    if (entry->wired) {
+        entry->wired->release();
+    } else if (entry->offline) {
         NVRMOpenRegistry::rmMemoryRelease(adapter, entry->offline);
     } else {
         const auto &kapi = adapter->nvkmsKapiTable;
@@ -142,7 +147,7 @@ bool NVRMOpenRegistry::drainScanoutBackings(NVRMOpenAdapter *adapter, struct NvK
         for (auto **link = &adapter->scanoutBackings; *link;) {
             auto *entry = *link;
             // The list owns a reference. A published head, an in-flight caller or any map owns another.
-            if ((!entry->offline && !dev) || entry->range->getRetainCount() != 1) {
+            if ((!entry->offline && !entry->wired && !dev) || entry->range->getRetainCount() != 1) {
                 link = &entry->next;
                 continue;
             }
@@ -561,6 +566,28 @@ static __attribute__((noinline)) IOReturn prepareScanout(NVRMOpenAdapter *adapte
 
 void NVDisplayHeadController::prepareOfflineRange() {
     using NVRMOpenRegistry::kOfflineRangeBytes;
+    if (_adapter->info.runtimePower) {
+        auto *wired = IOBufferMemoryDescriptor::inTaskWithOptions(
+            kernel_task,
+            kIODirectionInOut | kIOMemoryPhysicallyContiguous | kIOMemoryMapperNone,
+            kOfflineRangeBytes,
+            PAGE_SIZE);
+        if (!wired)
+            return;
+        IOByteCount length = 0;
+        const auto base = wired->getPhysicalSegment(0, &length, kIOMemoryMapperNone);
+        if (base && length >= kOfflineRangeBytes) {
+            memset(wired->getBytesNoCopy(), 0, kOfflineRangeBytes);
+            // A retained IODeviceMemory can outlive the head that published it.
+            if (auto *entry =
+                    createFramebufferMapping(_adapter, base, kOfflineRangeBytes, nullptr, nullptr, nullptr, wired)) {
+                _offlineRange = entry->range;
+                return;
+            }
+        }
+        wired->release();
+        return;
+    }
     constexpr uint32_t flags = NVRM_MEM_FLAG_VIDMEM | NVRM_MEM_FLAG_CPU_VISIBLE | NVRM_MEM_FLAG_CONTIGUOUS;
     NVRMMemoryDesc desc {};
     NVRMMemoryHandle *mem = nullptr;

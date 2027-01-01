@@ -10,6 +10,7 @@
 
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
+#include <kern/sched_prim.h>
 
 #include "NVRMOpen/NVRMOpenKPI.h"
 #include "NVRMOpen/NVRMOpenInternal.hpp"
@@ -170,29 +171,42 @@ NVRM_EXPORT IOReturn nvrm_kpi_get_live_telemetry(NVRMOpenAdapter *adapter, NVRMG
 NVRM_EXPORT IOReturn nvrm_kpi_register_pm_hooks(NVRMOpenAdapter *adapter,
                                                 NVRMPmHookFn preSuspend,
                                                 NVRMResumeHookFn postResume,
+                                                NVRMRuntimeIdleHookFn runtimeIdle,
                                                 void *context) {
-    if (adapter == nullptr || adapter->pmHookLock == nullptr) {
+    NVRMOpenRegistry::RuntimeAdapterPin pin(adapter, false);
+    if (!pin || adapter->pmHookLock == nullptr) {
         return kIOReturnBadArgument;
     }
-    IOLockLock(adapter->pmHookLock);
+    if (adapter->info.runtimePower && !nvrm_kpi_runtime_get(adapter, true))
+        return kIOReturnNotReady;
+    NVScopedLock guard(adapter->pmHookLock);
     adapter->preSuspendHook = preSuspend;
     adapter->postResumeHook = postResume;
+    adapter->runtimeIdleHook = runtimeIdle;
     adapter->pmHookContext = context;
-    IOLockUnlock(adapter->pmHookLock);
+    guard.unlock();
+    if (adapter->info.runtimePower)
+        nvrm_kpi_runtime_put(adapter, true);
     return kIOReturnSuccess;
 }
 
 NVRM_EXPORT void nvrm_kpi_unregister_pm_hooks(NVRMOpenAdapter *adapter, void *context) {
-    if (adapter == nullptr || adapter->pmHookLock == nullptr) {
+    NVRMOpenRegistry::RuntimeAdapterPin pin(adapter, true);
+    if (!pin || adapter->pmHookLock == nullptr) {
         return;
     }
-    IOLockLock(adapter->pmHookLock);
+    // Join an entry that already passed the idle hook before the accelerator starts tearing down.
+    const bool held = adapter->info.runtimePower && nvrm_kpi_runtime_get(adapter, true);
+    NVScopedLock guard(adapter->pmHookLock);
     if (adapter->pmHookContext == context || context == nullptr) {
         adapter->preSuspendHook = nullptr;
         adapter->postResumeHook = nullptr;
+        adapter->runtimeIdleHook = nullptr;
         adapter->pmHookContext = nullptr;
     }
-    IOLockUnlock(adapter->pmHookLock);
+    guard.unlock();
+    if (held)
+        nvrm_kpi_runtime_put(adapter, true);
 }
 
 NVRM_EXPORT IOReturn nvrm_kpi_power_resume(NVRMOpenAdapter *adapter) {
@@ -200,12 +214,13 @@ NVRM_EXPORT IOReturn nvrm_kpi_power_resume(NVRMOpenAdapter *adapter) {
 }
 
 NVRM_EXPORT IOReturn nvrm_kpi_register_event_cb(NVRMOpenAdapter *adapter, NVRMEventCallbackFn callback, void *context) {
-    if (adapter == nullptr || adapter->eventLock == nullptr || callback == nullptr) {
+    NVRMOpenRegistry::RuntimeAdapterPin pin(adapter, false);
+    if (!pin || adapter->eventLock == nullptr || callback == nullptr) {
         return kIOReturnBadArgument;
     }
     const IOInterruptState state = IOSimpleLockLockDisableInterrupt(adapter->eventLock);
     for (uint32_t i = 0; i < kNVRMMaxEventCallbacks; ++i) {
-        if (adapter->eventSlots[i].callback == nullptr) {
+        if (!adapter->eventSlots[i].callback && !adapter->eventSlots[i].draining) {
             adapter->eventSlots[i].callback = callback;
             adapter->eventSlots[i].context = context;
             IOSimpleLockUnlockEnableInterrupt(adapter->eventLock, state);
@@ -217,16 +232,24 @@ NVRM_EXPORT IOReturn nvrm_kpi_register_event_cb(NVRMOpenAdapter *adapter, NVRMEv
 }
 
 NVRM_EXPORT void nvrm_kpi_unregister_event_cb(NVRMOpenAdapter *adapter, NVRMEventCallbackFn callback, void *context) {
-    if (adapter == nullptr || adapter->eventLock == nullptr || callback == nullptr) {
+    NVRMOpenRegistry::RuntimeAdapterPin pin(adapter, true);
+    if (!pin || adapter->eventLock == nullptr || callback == nullptr) {
         return;
     }
-    const IOInterruptState state = IOSimpleLockLockDisableInterrupt(adapter->eventLock);
-    for (uint32_t i = 0; i < kNVRMMaxEventCallbacks; ++i) {
-        if (adapter->eventSlots[i].callback == callback && adapter->eventSlots[i].context == context) {
-            adapter->eventSlots[i].callback = nullptr;
-            adapter->eventSlots[i].context = nullptr;
-            break;
+    auto state = IOSimpleLockLockDisableInterrupt(adapter->eventLock);
+    for (auto &slot : adapter->eventSlots) {
+        if (slot.callback != callback || slot.context != context)
+            continue;
+        ++slot.draining;
+        while (slot.dispatches) {
+            assert_wait(&slot.dispatches, THREAD_UNINT);
+            IOSimpleLockUnlockEnableInterrupt(adapter->eventLock, state);
+            thread_block(THREAD_CONTINUE_NULL);
+            state = IOSimpleLockLockDisableInterrupt(adapter->eventLock);
         }
+        if (!--slot.draining)
+            slot = NVRMEventSlot {};
+        break;
     }
     IOSimpleLockUnlockEnableInterrupt(adapter->eventLock, state);
 }

@@ -8,6 +8,7 @@
 #include <IOKit/IOCommandGate.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMapper.h>
+#include <IOKit/IOMessage.h>
 #include <kern/clock.h>
 #include "NVRMOpen/NVRMOpenInternal.hpp"
 #include "NVRMOpen/NVHDASink.hpp"
@@ -193,6 +194,7 @@ class NVHDADevice : public IOAudioDevice {
     Pin pins[NVKMS_KAPI_MAX_CONNECTORS] {};
     unsigned pinCount = 0;
     bool online = false;
+    bool shuttingDown = false;
     enum class Recovery { Idle, Pending, Wake, AwaitingDMA, Retire };
     Recovery recovery = Recovery::Idle;
     bool memoryEnabled = false;
@@ -204,6 +206,7 @@ class NVHDADevice : public IOAudioDevice {
     bool waitBit(unsigned offset, uint8_t bit, bool set);
     bool initialize();
     void shutdown();
+    void shutdownController();
     void controllerTimedOut();
     void cleanup();
     bool response(uint32_t &value);
@@ -221,6 +224,7 @@ public:
     static IOReturn displayAudio(OSObject *owner, void *display, void *, void *, void *);
     bool initHardware(IOService *provider) override;
     void stop(IOService *provider) override;
+    void systemWillShutdown(IOOptionBits specifier) override;
     IOReturn performPowerStateChange(IOAudioDevicePowerState oldState,
                                      IOAudioDevicePowerState newState,
                                      UInt32 *delay) override;
@@ -562,10 +566,13 @@ void NVHDADevice::cleanup() {
     pci = nullptr;
 }
 
-void NVHDADevice::stop(IOService *provider) {
+void NVHDADevice::shutdownController() {
     getWorkLoop()->runAction(
         [](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
             auto *self = static_cast<NVHDADevice *>(owner);
+            if (self->shuttingDown)
+                return kIOReturnSuccess;
+            self->shuttingDown = true;
             if (self->online || self->recovery != Recovery::Idle)
                 self->shutdown();
             for (unsigned i = 0; self->audioEngines && i < self->audioEngines->getCount(); ++i)
@@ -573,6 +580,16 @@ void NVHDADevice::stop(IOService *provider) {
             return kIOReturnSuccess;
         },
         this);
+}
+
+void NVHDADevice::systemWillShutdown(IOOptionBits specifier) {
+    if (specifier == kIOMessageSystemWillRestart || specifier == kIOMessageSystemWillPowerOff)
+        shutdownController();
+    IOAudioDevice::systemWillShutdown(specifier);
+}
+
+void NVHDADevice::stop(IOService *provider) {
+    shutdownController();
     IOAudioDevice::stop(provider);
     cleanup();
 }
@@ -581,6 +598,8 @@ IOReturn NVHDADevice::performPowerStateChange(IOAudioDevicePowerState oldState,
                                               IOAudioDevicePowerState newState,
                                               UInt32 *delay) {
     *delay = 0;
+    if (shuttingDown)
+        return kIOReturnSuccess;
     if (newState == kIOAudioDeviceSleep) {
         for (unsigned i = 0; i < audioEngines->getCount(); ++i)
             static_cast<NVHDAEngine *>(audioEngines->getObject(i))->displayReady = false;

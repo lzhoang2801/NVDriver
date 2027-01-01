@@ -97,6 +97,7 @@ struct nv_nano_timer {
 };
 
 static constexpr uint32_t kWorkQueueCapacity = 256U;
+static constexpr uint32_t kPcieCrs = 0xFFFF0001U;
 
 struct os_work_queue {
     IOSimpleLock *lock;
@@ -109,9 +110,21 @@ struct os_work_queue {
     bool draining;
     SInt32 unloadFlushes;
     bool closing;
+    bool paused;
 };
 
 static inline bool nvrmCanSleep() { return (!ml_at_interrupt_context() && ml_get_interrupts_enabled()); }
+
+static void nvrmNanoTimerFailed(nv_state_t *nv) {
+    auto *adapter = nv ? static_cast<NVRMOpenAdapter *>(nv->os_state) : nullptr;
+    if (!adapter || __atomic_exchange_n(&adapter->nanoTimerFailed, true, __ATOMIC_ACQ_REL))
+        return;
+    // A lost RM holdoff callback may leave Idle without another vote change.
+    auto &power = adapter->runtime;
+    NVScopedLock guard(power.lock);
+    if (power.enabled && !power.disabled && !power.stopping && !thread_call_enter(power.timer))
+        ++power.calls;
+}
 
 static void nvrmNanoTimerTrampoline(thread_call_param_t p0, thread_call_param_t p1) {
     auto *timer = static_cast<nv_nano_timer *>(p0);
@@ -120,12 +133,13 @@ static void nvrmNanoTimerTrampoline(thread_call_param_t p0, thread_call_param_t 
         auto *queue = timer->nv->queue;
         // RM reads adapter state before enqueueing. Keep it alive across that gap.
         auto state = IOSimpleLockLockDisableInterrupt(queue->lock);
-        const bool admitted = !queue->closing;
+        const bool admitted = !queue->closing && !queue->paused;
         if (admitted)
             ++queue->activeTimers;
         IOSimpleLockUnlockEnableInterrupt(queue->lock, state);
         if (admitted) {
-            rm_run_nano_timer_callback(nullptr, timer->nv, timer->pTmrEvent);
+            if (rm_run_nano_timer_callback(nullptr, timer->nv, timer->pTmrEvent) != NV_OK)
+                nvrmNanoTimerFailed(timer->nv);
             state = IOSimpleLockLockDisableInterrupt(queue->lock);
             --queue->activeTimers;
             IOSimpleLockUnlockEnableInterrupt(queue->lock, state);
@@ -162,6 +176,31 @@ static void nvrmWorkQueueDrain(thread_call_param_t p0, thread_call_param_t p1) {
 
 namespace NVRMOpenRegistry {
 
+bool waitPciIdentity(IOPCIDevice *pci, uint32_t expected) {
+    constexpr uint32_t kConfigTimeoutMs = 1000;
+    for (uint32_t elapsed = 0;; ++elapsed) {
+        const auto id = pci->configRead32(kIOPCIConfigVendorID);
+        if (id != 0 && id != UINT32_MAX && id != kPcieCrs)
+            return id == expected;
+        if (elapsed == kConfigTimeoutMs)
+            return false;
+        if (nvrmCanSleep())
+            IOSleep(1);
+        else
+            IODelay(kMillisecondScale / kMicrosecondScale);
+    }
+}
+
+bool pciInD0(IOPCIDevice *pci) {
+    UInt8 capability = 0;
+    if (!pci->findPCICapability(kIOPCIPowerManagementCapability, &capability) ||
+        !capability ||
+        capability > UINT8_MAX - sizeof(uint32_t))
+        return false;
+    const auto pmcsr = pci->configRead16(capability + sizeof(uint32_t));
+    return pmcsr != UINT16_MAX && (pmcsr & kPCIPMCSPowerStateMask) == kPCIPMCSPowerStateD0;
+}
+
 os_work_queue *allocWorkQueue() {
     auto *q = static_cast<os_work_queue *>(IOMallocZero(sizeof(os_work_queue)));
     if (q == nullptr) {
@@ -180,6 +219,12 @@ os_work_queue *allocWorkQueue() {
         return nullptr;
     }
     return q;
+}
+
+void pauseWorkQueue(os_work_queue *queue, bool pause) {
+    const auto state = IOSimpleLockLockDisableInterrupt(queue->lock);
+    queue->paused = pause;
+    IOSimpleLockUnlockEnableInterrupt(queue->lock, state);
 }
 
 void closeWorkQueue(os_work_queue *queue) {
@@ -786,6 +831,7 @@ void NV_API_CALL nv_create_nano_timer(nv_state_t *nv, void *pTmrEvent, nv_nano_t
     }
     auto *timer = static_cast<nv_nano_timer_t *>(IOMalloc(sizeof(nv_nano_timer_t)));
     if (timer == nullptr) {
+        nvrmNanoTimerFailed(nv);
         *ppTimer = nullptr;
         return;
     }
@@ -800,6 +846,7 @@ void NV_API_CALL nv_create_nano_timer(nv_state_t *nv, void *pTmrEvent, nv_nano_t
             IOLockFree(timer->lock);
         }
         IOFree(timer, sizeof(nv_nano_timer_t));
+        nvrmNanoTimerFailed(nv);
         *ppTimer = nullptr;
         return;
     }
@@ -847,12 +894,14 @@ void NV_API_CALL nv_destroy_nano_timer(nv_state_t *nv, nv_nano_timer_t *timer) {
 }
 
 NV_STATUS NV_API_CALL os_queue_work_item(struct os_work_queue *queue, void *pData) {
+    if (!queue)
+        queue = NVRMOpenRegistry::getControlState()->queue;
     if (!pData || queue == nullptr || queue->lock == nullptr || queue->drainCall == nullptr) {
         return NV_ERR_INVALID_ARGUMENT;
     }
     bool needKick = false;
     const IOInterruptState state = IOSimpleLockLockDisableInterrupt(queue->lock);
-    if (queue->closing || queue->count >= kWorkQueueCapacity) {
+    if (queue->closing || queue->paused || queue->count >= kWorkQueueCapacity) {
         IOSimpleLockUnlockEnableInterrupt(queue->lock, state);
         return NV_ERR_INSUFFICIENT_RESOURCES;
     }
@@ -872,6 +921,8 @@ NV_STATUS NV_API_CALL os_queue_work_item(struct os_work_queue *queue, void *pDat
 }
 
 NV_STATUS NV_API_CALL os_flush_work_queue(struct os_work_queue *queue, NvBool is_unload) {
+    if (!queue)
+        queue = NVRMOpenRegistry::getControlState()->queue;
     if (queue == nullptr || queue->lock == nullptr) {
         return NV_OK;
     }
@@ -909,6 +960,8 @@ NV_STATUS NV_API_CALL os_flush_work_queue(struct os_work_queue *queue, NvBool is
 }
 
 NvBool NV_API_CALL os_is_queue_flush_ongoing(struct os_work_queue *queue) {
+    if (!queue)
+        queue = NVRMOpenRegistry::getControlState()->queue;
     if (queue == nullptr) {
         return NV_FALSE;
     }
@@ -989,69 +1042,89 @@ NV_STATUS NV_API_CALL os_pci_write_dword(void *handle, NvU32 offset, NvU32 value
 NvBool NV_API_CALL os_pci_remove_supported(void) { return NV_FALSE; }
 void NV_API_CALL os_pci_remove(void *handle) { (void)handle; }
 
-void NV_API_CALL os_pci_trigger_flr(void *handle) {
-    auto *pci = static_cast<IOPCIDevice *>(handle);
-    if (pci == nullptr) {
-        return;
+static bool nvrmTriggerFlr(NVRMOpenAdapter *adapter) {
+    using namespace NVRMOpenRegistry;
+    auto *pci = adapter->pciDevice;
+    const uint32_t expected = (static_cast<uint32_t>(adapter->info.pciDeviceId) << 16) | adapter->info.pciVendorId;
+    if (!waitPciIdentity(pci, expected) || !pciInD0(pci)) {
+        NVRM_LOG("FLR refused, PCI identity or D0 unconfirmed");
+        return false;
     }
-
-    UInt8 pcieCap = 0;
-    if (pci->findPCICapability(kIOPCIPCIExpressCapability, &pcieCap) == 0 || pcieCap == 0) {
-        return;
-    }
-
-    // PCIe Device Capabilities (cap + 0x04) bit 28 advertises Function Level Reset support.
-    const UInt32 devCap = pci->configRead32(static_cast<UInt8>(pcieCap + 0x04U));
-    if ((devCap & (1U << 28)) == 0U) {
-        return;
-    }
-
-    if (pci->saveDeviceState() != kIOReturnSuccess) {
-        NVRM_LOG("os_pci_trigger_flr: saveDeviceState failed, skipping FLR");
-        return;
-    }
-
-    const bool canSleep = nvrmCanSleep();
+    // Leave DMA off even when the function cannot be reset.
     pci->setBusMasterEnable(false);
 
-    // Wait up to 100 ms for PCIe Device Status (cap + 0x0A) Transactions Pending (bit 5) to clear.
-    for (uint32_t ms = 0; ms < 100U; ++ms) {
-        const UInt16 devSts = pci->configRead16(static_cast<UInt8>(pcieCap + 0x0AU));
-        if ((devSts & 0x0020U) == 0U) {
-            break;
-        }
-        if (canSleep) {
-            IOSleep(1);
-        } else {
-            IODelay(1000);
-        }
+    constexpr UInt8 kDeviceCapabilities = 4, kDeviceControl = 8, kDeviceStatus = 10;
+    constexpr UInt32 kFlrSupported = 1U << 28;
+    constexpr UInt16 kTransactionsPending = 1U << 5, kInitiateFlr = 1U << 15;
+    UInt8 pcieCap = 0;
+    if (!pci->findPCICapability(kIOPCIPCIExpressCapability, &pcieCap) ||
+        !pcieCap ||
+        pcieCap > UINT8_MAX - kDeviceStatus) {
+        NVRM_LOG("FLR unavailable, missing PCIe capability");
+        return false;
+    }
+    const auto capabilities = pci->configRead32(pcieCap + kDeviceCapabilities);
+    if (capabilities == UINT32_MAX || !(capabilities & kFlrSupported)) {
+        NVRM_LOG("PCIe function does not advertise FLR");
+        return false;
     }
 
-    // Assert Initiate Function Level Reset (PCIe Device Control cap + 0x08 bit 15).
-    const UInt16 devCtl = pci->configRead16(static_cast<UInt8>(pcieCap + 0x08U));
-    pci->configWrite16(static_cast<UInt8>(pcieCap + 0x08U), static_cast<UInt16>(devCtl | 0x8000U));
-
-    if (canSleep) {
-        IOSleep(100);
+    const auto saved = pci->saveDeviceState();
+    if (!waitPciIdentity(pci, expected)) {
+        NVRM_LOG("PCI identity mismatch or timeout after FLR save");
+        return false;
+    }
+    bool triggered = false;
+    if (saved != kIOReturnSuccess) {
+        NVRM_LOG("PCI save before FLR failed (0x%x)", saved);
+    } else if (!pciInD0(pci)) {
+        NVRM_LOG("FLR skipped, PCI function left D0 during save");
     } else {
-        IODelay(100000);
-    }
-
-    // Poll Vendor ID until Configuration Request Retry Status clears (up to 1000 ms).
-    for (uint32_t ms = 0; ms < 1000U; ++ms) {
-        const UInt16 vid = pci->configRead16(kIOPCIConfigVendorID);
-        if (vid != 0xFFFFU && vid != 0x0000U) {
-            break;
-        }
-        if (canSleep) {
+        constexpr unsigned kDrainTimeoutMs = 100, kResetDelayMs = 100;
+        unsigned ms = 0;
+        while (ms < kDrainTimeoutMs && (pci->configRead16(pcieCap + kDeviceStatus) & kTransactionsPending)) {
             IOSleep(1);
+            ++ms;
+        }
+        if (!waitPciIdentity(pci, expected)) {
+            NVRM_LOG("PCI identity mismatch or timeout before FLR");
+            return false;
+        }
+        const auto control = pci->configRead16(pcieCap + kDeviceControl);
+        if (ms == kDrainTimeoutMs || control == UINT16_MAX) {
+            NVRM_LOG("FLR skipped, outstanding transactions or inaccessible device control");
         } else {
-            IODelay(1000);
+            pci->configWrite16(pcieCap + kDeviceControl, control | kInitiateFlr);
+            triggered = true;
+            IOSleep(kResetDelayMs);
         }
     }
 
-    (void)pci->restoreDeviceState();
-    NVRM_DBG("os_pci_trigger_flr: PCIe FLR completed");
+    // Pair even a failed Doze request, but never replay config on a different function.
+    if (!waitPciIdentity(pci, expected)) {
+        NVRM_LOG("PCI identity mismatch or timeout before FLR restore");
+        return false;
+    }
+    const auto result = pci->restoreDeviceState();
+    if (result != kIOReturnSuccess || !waitPciIdentity(pci, expected) || !pciInD0(pci)) {
+        NVRM_LOG("FLR restore failed or PCI identity/D0 unconfirmed (0x%x)", result);
+        return false;
+    }
+    return triggered;
+}
+
+void NV_API_CALL os_pci_trigger_flr(void *handle) {
+    auto *pci = static_cast<IOPCIDevice *>(handle);
+    if (!pci)
+        return;
+    auto *adapter =
+        NVRMOpenRegistry::findByBDF(0, pci->getBusNumber(), pci->getDeviceNumber(), pci->getFunctionNumber());
+    if (!adapter || adapter->pciDevice != pci) {
+        NVRM_LOG("FLR refused for unregistered PCI function");
+        return;
+    }
+    if (!adapter->flrFailed && !nvrmTriggerFlr(adapter))
+        adapter->flrFailed = true;
 }
 
 NV_STATUS NV_API_CALL os_enable_pci_req_atomics(void *handle, enum os_pci_req_atomics_type type) {
@@ -1091,8 +1164,10 @@ void *NV_API_CALL os_map_kernel_space(NvU64 start, NvU64 size_bytes, NvU32 mode)
         break;
     }
 
-    IOMemoryDescriptor *desc = IOMemoryDescriptor::withPhysicalAddress(
-        static_cast<IOPhysicalAddress>(start), static_cast<IOByteCount>(size_bytes), kIODirectionInOut);
+    IOMemoryDescriptor *desc = IOMemoryDescriptor::withAddressRange(static_cast<mach_vm_address_t>(start),
+                                                                    static_cast<mach_vm_size_t>(size_bytes),
+                                                                    kIODirectionInOut | kIOMemoryMapperNone,
+                                                                    TASK_NULL);
     if (desc == nullptr) {
         return nullptr;
     }
@@ -1244,7 +1319,17 @@ NV_STATUS NV_API_CALL os_registry_init(void) {
             (void)rm_write_registry_dword(nullptr, nullptr, nv_parms[i].name, *nv_parms[i].data);
         }
     }
-    return NV_OK;
+    using namespace NVRMOpenRegistry;
+    const auto policy = runtimePowerPolicy();
+    const NvU32 mode = policy == NVRMRuntimePowerPolicy::Disabled ? NV_REG_DYNAMIC_POWER_MANAGEMENT_NEVER
+                       : policy == NVRMRuntimePowerPolicy::Fine   ? NV_REG_DYNAMIC_POWER_MANAGEMENT_FINE
+                                                                  : NV_REG_DYNAMIC_POWER_MANAGEMENT_DEFAULT;
+    const auto status = rm_write_registry_dword(nullptr, nullptr, NV_REG_DYNAMIC_POWER_MANAGEMENT, mode);
+    if (status != NV_OK)
+        return status;
+    constexpr NvU32 kThresholdMiB = 200;
+    return rm_write_registry_dword(
+        nullptr, nullptr, NV_REG_DYNAMIC_POWER_MANAGEMENT_VIDEO_MEMORY_THRESHOLD, kThresholdMiB);
 }
 void NV_API_CALL os_disable_console_access(void) {
     if (NVRMOpenRegistry::disableBootConsoleForRm()) {

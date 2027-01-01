@@ -140,6 +140,8 @@ struct NVRMBacklightState {
 
 struct NVRMEventSlot {
     NVRMEventCallbackFn callback;
+    uint32_t dispatches;
+    uint32_t draining;
     void *context;
 };
 
@@ -920,8 +922,50 @@ struct BootConsole {
     bool owned() const { return kind != Kind::None && kind != Kind::Foreign; }
 };
 
+struct NVRMRuntimePower {
+    enum State : uint8_t { Active, Idle, Entering, Asleep, Waking, Quarantined };
+    State state;
+    IOLock *lock;
+    thread_call_t timer;
+    thread_t transitionOwner;
+    uint64_t deadline;
+    uint64_t generation;
+    uint32_t calls;
+    uint32_t joiners;
+    uint32_t demandRefs;
+    uint32_t passiveRefs;
+    uint32_t rmVotes;
+    bool allowed;
+    bool enabled;
+    bool disabled;
+    bool expired;
+    bool idleRetryPending;
+    bool idleRetryLatched = false;
+    bool rmRetryUsed;
+    bool idlePokeFromInterrupt;
+    bool systemTakeover;
+    bool stopping;
+    bool rmEntered;
+    bool pciDozeAttempted;
+    bool nvopPowerDownArmed;
+    bool gcoff;
+#ifdef DEBUG
+    const char *idleVeto;
+#endif
+};
+
 struct NVRMOpenAdapter {
     nv_state_t nv;
+    NVRMRuntimePower runtime;
+    thread_t optimusOwner;
+    bool runtimeCandidate;
+    bool nanoTimerFailed;
+    bool nvopCfgOwnerRequested;
+    bool nvopDriverCfgOwner;
+    bool nvopDynamicPowerCap;
+    bool flrFailed;
+    enum class Sleep : uint8_t { Awake, StopFailed, StandbyFailed, Standby, Restart };
+    Sleep sleep;
     nv_dma_device dmaDev;
     NVRMGpuInfo info;
     IOPCIDevice *pciDevice;
@@ -929,6 +973,7 @@ struct NVRMOpenAdapter {
     IOWorkLoop *workLoop;
     IOFilterInterruptEventSource *intrSources[kNVRMMaxMsixVectors];
     uint32_t intrCount;
+    bool rmBottomHalfPending;
     IOTimerEventSource *rcTimer;
     os_work_queue *workQueue;
     IOLock *pmHookLock;
@@ -942,6 +987,7 @@ struct NVRMOpenAdapter {
     IOLock *displayI2cLock;
     NVRMPmHookFn preSuspendHook;
     NVRMResumeHookFn postResumeHook;
+    NVRMRuntimeIdleHookFn runtimeIdleHook;
     void *pmHookContext;
     bool allMappingsRevoked;
     bool safeToMmap;
@@ -1008,6 +1054,7 @@ struct NVRMOpenAdapter {
     void *rmRusdMap;
     IOLock *rmTelemetryLock;
     uint32_t rmTelemetryReaders;
+    uint32_t runtimeApiActive = 0;
     NVRMGpuTelemetry rmLiveTelemetryCache;
     IOLock *backlightLock;
     bool backlightBusy;
@@ -1098,6 +1145,19 @@ public:
     explicit operator bool() const { return _adapter != nullptr; }
     TelemetryReader(const TelemetryReader &) = delete;
     TelemetryReader &operator=(const TelemetryReader &) = delete;
+    bool rearmIdle = false;
+
+private:
+    NVRMOpenAdapter *_adapter = nullptr;
+};
+
+class RuntimeAdapterPin {
+public:
+    RuntimeAdapterPin(NVRMOpenAdapter *adapter, bool allowStopping);
+    ~RuntimeAdapterPin();
+    explicit operator bool() const { return _adapter != nullptr; }
+    RuntimeAdapterPin(const RuntimeAdapterPin &) = delete;
+    RuntimeAdapterPin &operator=(const RuntimeAdapterPin &) = delete;
 
 private:
     NVRMOpenAdapter *_adapter = nullptr;
@@ -1129,7 +1189,19 @@ void rmProbeNvpcf(NVRMOpenAdapter *adapter);
 #endif
 
 bool rmClientInit(NVRMOpenAdapter *adapter);
-void rmClientShutdown(NVRMOpenAdapter *adapter);
+bool rmClientShutdown(NVRMOpenAdapter *adapter);
+NV_STATUS rmReadCurrentPstate(NVRMOpenAdapter *adapter, uint32_t *pstate = nullptr);
+bool rmRuntimeIdle(NVRMOpenAdapter *adapter);
+bool setReadbackMapped(NVRMOpenAdapter *adapter, bool mapped);
+enum class NVRMRuntimePowerPolicy : uint8_t { Disabled, Default, Fine };
+NVRMRuntimePowerPolicy runtimePowerPolicy();
+void runtimeIdle(NVRMOpenAdapter *adapter);
+NV_STATUS runtimeBusy(NVRMOpenAdapter *adapter, bool holdoff);
+void allowRuntimeSuspend(NVRMOpenAdapter *adapter, bool allow);
+bool setNvopPowerDown(NVRMOpenAdapter *adapter, bool arm);
+void pauseWorkQueue(os_work_queue *queue, bool pause);
+bool pciInD0(IOPCIDevice *pci);
+bool waitPciIdentity(IOPCIDevice *pci, uint32_t expected);
 
 // Channel destruction can recursively drop ZCULL, mappings and the last VAS reference.
 class RmReleaseGuard {
@@ -1273,7 +1345,7 @@ IOReturn rmRegisterVblankCallback(NVRMOpenAdapter *adapter,
 IOReturn rmSetVblankNotification(NVRMOpenAdapter *adapter, NvHandle handle, bool enable);
 void rmUnregisterVblankCallback(NVRMOpenAdapter *adapter, NvHandle handle);
 IOReturn rmQueryTelemetry(NVRMOpenAdapter *adapter, NVRMGpuTelemetry *outTelemetry, bool queryLive);
-IOReturn resumeAdapter(NVRMOpenAdapter *adapter);
+IOReturn resumeAdapter(NVRMOpenAdapter *adapter, bool providerOn = false);
 
 IOReturn nvkmsDisplayGetHeadForFramebuffer(NVRMOpenAdapter *adapter, const void *ioFramebuffer, uint32_t *outHeadIndex);
 IOReturn nvkmsDisplayGetHeadInfo(NVRMOpenAdapter *adapter, uint32_t headIndex, NVRMDisplayHeadInfo *outInfo);

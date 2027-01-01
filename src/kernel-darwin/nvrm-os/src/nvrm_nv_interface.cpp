@@ -25,6 +25,7 @@
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSString.h>
 #include <kern/clock.h>
+#include <kern/thread.h>
 #include <kern/thread_call.h>
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
@@ -117,6 +118,11 @@ struct NVRMDmaAllocation {
             if (adapter->pciDevice)
                 mapper = IOMapper::copyMapperForDevice(adapter->pciDevice);
         }
+        // AppleVTD can consume an alignment-sized page list even for a shorter descriptor.
+        if (mapper && alignment > length) {
+            mapper->release();
+            return NV_ERR_NO_MEMORY;
+        }
         command = IODMACommand::withSpecification(kIODMACommandOutputHost64,
                                                   dmaAddressBitsFromMask(mask),
                                                   segmentSize,
@@ -139,7 +145,7 @@ struct NVRMDmaAllocation {
         if (status != kIOReturnSuccess)
             return failure(status);
 
-        // RM indexes a compound run by OS page even when the last run is partial.
+        // RM indexes a compound run by OS page.
         UInt64 offset = 0;
         while (offset < length) {
             const uint64_t bytes = min(segmentSize, length - offset);
@@ -166,7 +172,7 @@ static IOMemoryDescriptor *allocateCompoundPages(IOOptionBits options,
                                                  uint64_t bytes,
                                                  uint32_t runSize,
                                                  uint64_t mask) {
-    const uint32_t count = static_cast<uint32_t>(1 + (bytes - 1) / runSize);
+    const uint32_t count = static_cast<uint32_t>(bytes / runSize);
     auto **runs = IONew(IOMemoryDescriptor *, count);
     if (!runs)
         return nullptr;
@@ -174,15 +180,13 @@ static IOMemoryDescriptor *allocateCompoundPages(IOOptionBits options,
     // Alignment above PAGE_SIZE forces a contiguous host allocation, so constrain one run at a time.
     uint32_t allocated = 0;
     while (allocated < count) {
-        const auto length = min(bytes, static_cast<uint64_t>(runSize));
         runs[allocated] =
             IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
                                                              options | kIOMemoryHostPhysicallyContiguous,
-                                                             length,
+                                                             runSize,
                                                              mask & ~(static_cast<uint64_t>(runSize) - 1));
         if (!runs[allocated])
             break;
-        bytes -= length;
         ++allocated;
     }
     auto *memory =
@@ -216,7 +220,11 @@ NV_STATUS NV_API_CALL nv_alloc_pages(nv_state_t *nv,
 
     const uint64_t bytes = static_cast<uint64_t>(page_count) * os_page_size;
     const uint32_t alignment = static_cast<uint32_t>(max(requestedPageSize, static_cast<NvU64>(os_page_size)));
-    const bool multipleRuns = !contiguous && alignment > os_page_size && bytes > alignment;
+    // RM retries incomplete compound runs with OS pages on NV_ERR_NO_MEMORY.
+    const bool compound = !contiguous && alignment > os_page_size;
+    if (alignment > bytes || (compound && bytes % alignment))
+        return NV_ERR_NO_MEMORY;
+    const bool multipleRuns = compound && bytes > alignment;
     constexpr uint64_t defaultMask = (1ULL << 48) - 1;
     constexpr uint64_t wideMask = (1ULL << 47) - 1;
     uint64_t mask = nv && nv->dma_mask ? nv->dma_mask : defaultMask;
@@ -367,7 +375,9 @@ NvS32 NV_API_CALL nv_start_rc_timer(nv_state_t *nv) {
     auto *adapter = static_cast<NVRMOpenAdapter *>(nv->os_state);
     if (adapter->rcTimer != nullptr) {
         nv->rc_timer_enabled = 1;
-        adapter->rcTimer->setTimeoutMS(1000);
+        if (__atomic_load_n(&adapter->rmAdapterInit, __ATOMIC_ACQUIRE) &&
+            !__atomic_load_n(&adapter->suspended, __ATOMIC_ACQUIRE))
+            adapter->rcTimer->setTimeout(1, kSecondScale);
     }
     return 0;
 }
@@ -920,16 +930,17 @@ static bool validPowerReply(OSObject *result, NvU16 minimum, bool prh, bool pcf,
     }
 }
 
-NV_STATUS NV_API_CALL nv_acpi_dsm_method(nv_state_t *nv,
-                                         NvU8 *pAcpiDsmGuid,
-                                         NvU32 acpiDsmRev,
-                                         NvBool acpiNvpcfDsmFunction,
-                                         NvU32 acpiDsmSubFunction,
-                                         void *pInParams,
-                                         NvU16 inParamSize,
-                                         NvU32 *outStatus,
-                                         void *pOutData,
-                                         NvU16 *pSize) {
+static NV_STATUS evaluateDsm(bool runtimeWrite,
+                             nv_state_t *nv,
+                             const NvU8 *pAcpiDsmGuid,
+                             NvU32 acpiDsmRev,
+                             NvBool acpiNvpcfDsmFunction,
+                             NvU32 acpiDsmSubFunction,
+                             void *pInParams,
+                             NvU16 inParamSize,
+                             NvU32 *outStatus,
+                             void *pOutData,
+                             NvU16 *pSize) {
     if (outStatus) {
         *outStatus = 0;
     }
@@ -946,19 +957,31 @@ NV_STATUS NV_API_CALL nv_acpi_dsm_method(nv_state_t *nv,
     const bool pcf = memcmp(pAcpiDsmGuid, &NVPCF_ACPI_DSM_GUID, sizeof(GUID)) == 0;
     if (pcf != bool(acpiNvpcfDsmFunction))
         return NV_ERR_NOT_SUPPORTED;
+    auto *adapter = static_cast<NVRMOpenAdapter *>(nv->os_state);
+    if (!adapter || !adapter->pciDevice)
+        return NV_ERR_NOT_SUPPORTED;
+    constexpr NvU32 ownerWrite = DRF_DEF(OP_FUNC, _OPTIMUSCAPS, _CFG_SPACE_OWNER_WR_EN, _TRUE);
+    constexpr NvU32 driver = ownerWrite | DRF_DEF(OP_FUNC, _OPTIMUSCAPS, _CFG_SPACE_OWNER_TARGET, _DRIVER);
+    static_assert(driver == 6U && ownerWrite == 4U);
+    NvU32 input = 0;
     NvU16 minimum = 0;
     if (optimus || jt) {
         if (!NVRMOpenRegistry::isNotebookChassis() ||
             acpiDsmRev != (jt ? JT_REVISION_ID : NVOP_REVISION_ID) ||
             inParamSize != sizeof(NvU32))
             return NV_ERR_NOT_SUPPORTED;
-        // NVOP OPTIMUSCAPS also writes configuration ownership and power flags with nonzero inputs.
         minimum = 1;
         if (acpiDsmSubFunction != 0) {
-            NvU32 input = 0;
             memcpy(&input, pInParams, sizeof(input));
-            if (input || acpiDsmSubFunction != (jt ? JT_FUNC_CAPS : NVOP_FUNC_OPTIMUSCAPS))
+            if (acpiDsmSubFunction != (jt ? JT_FUNC_CAPS : NVOP_FUNC_OPTIMUSCAPS))
                 return NV_ERR_NOT_SUPPORTED;
+            if (input && !runtimeWrite) {
+                if (jt || __atomic_load_n(&adapter->optimusOwner, __ATOMIC_ACQUIRE) != current_thread())
+                    return NV_ERR_NOT_SUPPORTED;
+                if (input == driver ? !adapter->runtimeCandidate
+                                    : input != ownerWrite || !adapter->nvopCfgOwnerRequested)
+                    return NV_ERR_NOT_SUPPORTED;
+            }
             minimum = sizeof(NvU32);
         }
     } else if (prh || pcf) {
@@ -994,9 +1017,6 @@ NV_STATUS NV_API_CALL nv_acpi_dsm_method(nv_state_t *nv,
         (minimum || acpiDsmSubFunction == NV_NBCI_FUNC_SUPPORT || acpiDsmSubFunction == NV_NBCI_FUNC_GETBACKLIGHT);
     const char *guid = pcf ? "NVPCF" : prh ? "PRH" : jt ? "JT" : optimus ? "NVOP" : nbci ? "NBCI" : "NVHG";
 #endif
-    auto *adapter = static_cast<NVRMOpenAdapter *>(nv->os_state);
-    if (!adapter || !adapter->pciDevice)
-        return NV_ERR_NOT_SUPPORTED;
     auto *acpiDev = pcf ? NVRMOpenRegistry::findPlatformBus() : NVRMOpenRegistry::findPciAcpiDevice(adapter->pciDevice);
     if (!acpiDev) {
 #ifdef DEBUG
@@ -1030,6 +1050,11 @@ NV_STATUS NV_API_CALL nv_acpi_dsm_method(nv_state_t *nv,
     }
     OSObject *params[4] {arg0, arg1, arg2, arg3};
     OSObject *result = nullptr;
+    // AML may commit the write even if it returns no usable reply.
+    if (optimus && input == driver)
+        adapter->nvopCfgOwnerRequested = true;
+    if (runtimeWrite && adapter->runtime.state == NVRMRuntimePower::Entering)
+        adapter->runtime.nvopPowerDownArmed = true;
     const IOReturn rc = acpiDev->evaluateObject(pcf ? "NPCF._DSM" : "_DSM", &result, params, 4);
     arg0->release();
     arg1->release();
@@ -1102,6 +1127,20 @@ NV_STATUS NV_API_CALL nv_acpi_dsm_method(nv_state_t *nv,
             status = nvrmExtractAcpiObject(result, static_cast<uint8_t *>(pOutData), extracted, written);
         }
     }
+    if (optimus && input && !runtimeWrite && status == NV_OK) {
+        NvU32 reply = 0;
+        if (*pSize == sizeof(reply))
+            memcpy(&reply, pOutData, sizeof(reply));
+        if (input == ownerWrite &&
+            *pSize == sizeof(reply) &&
+            FLD_TEST_DRF(OP_FUNC, _OPTIMUSCAPS, _CFG_SPACE_OWNER_ACTUAL, _SBIOS, reply))
+            adapter->nvopCfgOwnerRequested = false;
+        adapter->nvopDriverCfgOwner =
+            input == driver && FLD_TEST_DRF(OP_FUNC, _OPTIMUSCAPS, _CFG_SPACE_OWNER_ACTUAL, _DRIVER, reply);
+        adapter->nvopDynamicPowerCap =
+            input == driver &&
+            FLD_TEST_DRF(OP_FUNC, _OPTIMUSCAPS, _OPTIMUS_CAPABILITIES, _DYNAMIC_POWER_CONTROL, reply);
+    }
     result->release();
 #ifdef DEBUG
     if (trace) {
@@ -1142,6 +1181,63 @@ NV_STATUS NV_API_CALL nv_acpi_dsm_method(nv_state_t *nv,
 #endif
     return status;
 }
+
+NV_STATUS NV_API_CALL nv_acpi_dsm_method(nv_state_t *nv,
+                                         NvU8 *pAcpiDsmGuid,
+                                         NvU32 acpiDsmRev,
+                                         NvBool acpiNvpcfDsmFunction,
+                                         NvU32 acpiDsmSubFunction,
+                                         void *pInParams,
+                                         NvU16 inParamSize,
+                                         NvU32 *outStatus,
+                                         void *pOutData,
+                                         NvU16 *pSize) {
+    return evaluateDsm(false,
+                       nv,
+                       pAcpiDsmGuid,
+                       acpiDsmRev,
+                       acpiNvpcfDsmFunction,
+                       acpiDsmSubFunction,
+                       pInParams,
+                       inParamSize,
+                       outStatus,
+                       pOutData,
+                       pSize);
+}
+}
+
+bool NVRMOpenRegistry::setNvopPowerDown(NVRMOpenAdapter *adapter, bool arm) {
+    auto &power = adapter->runtime;
+    if (power.transitionOwner != current_thread() ||
+        !power.gcoff ||
+        !adapter->nvopDriverCfgOwner ||
+        !adapter->nvopDynamicPowerCap ||
+        power.state != (arm ? NVRMRuntimePower::Entering : NVRMRuntimePower::Waking))
+        return false;
+    constexpr NvU32 flags = DRF_DEF(OP_FUNC, _OPTIMUSCAPS, _FLAGS, _PRESENT);
+    constexpr NvU32 down = flags | DRF_DEF(OP_FUNC, _OPTIMUSCAPS, _POWER_CONTROL, _POWER_DOWN_DGPU);
+    constexpr NvU32 keep = flags | DRF_DEF(OP_FUNC, _OPTIMUSCAPS, _POWER_CONTROL, _DONOT_POWER_DOWN_DGPU);
+    static_assert(down == 0x03000001U && keep == 0x02000001U);
+    NvU32 input = arm ? down : keep;
+    NvU32 reply = 0;
+    NvU16 size = sizeof(reply);
+    return evaluateDsm(true,
+                       &adapter->nv,
+                       reinterpret_cast<const NvU8 *>(&NVOP_DSM_GUID),
+                       NVOP_REVISION_ID,
+                       NV_FALSE,
+                       NVOP_FUNC_OPTIMUSCAPS,
+                       &input,
+                       sizeof(input),
+                       nullptr,
+                       &reply,
+                       &size) == NV_OK &&
+           size == sizeof(reply) &&
+           FLD_TEST_DRF(OP_FUNC, _OPTIMUSCAPS, _CFG_SPACE_OWNER_ACTUAL, _DRIVER, reply) &&
+           FLD_TEST_DRF(OP_FUNC, _OPTIMUSCAPS, _OPTIMUS_CAPABILITIES, _DYNAMIC_POWER_CONTROL, reply);
+}
+
+extern "C" {
 
 NV_STATUS NV_API_CALL nv_acpi_ddc_method(nv_state_t *nv, void *pEdid, NvU32 *pLen, NvBool bRead) {
     (void)nv;
@@ -1272,11 +1368,16 @@ NV_STATUS NV_API_CALL nv_get_egm_info(nv_state_t *nv, NvU64 *a, NvU64 *b, NvS32 
 NV_STATUS NV_API_CALL nv_revoke_gpu_mappings(nv_state_t *nv) {
     auto *adapter = (nv != nullptr) ? static_cast<NVRMOpenAdapter *>(nv->os_state) : nullptr;
     if (adapter != nullptr && adapter->mmapLock != nullptr) {
-        IOLockLock(adapter->mmapLock);
+        NVScopedLock mappings(adapter->mmapLock);
+        NVScopedLock guard(adapter->runtime.lock);
+        // A queued idle revocation can arrive after demand has recovered the coarse reference.
+        if (adapter->runtime.timer &&
+            !adapter->runtime.systemTakeover &&
+            adapter->runtime.state == NVRMRuntimePower::Active)
+            return NV_OK;
         adapter->safeToMmap = false;
         adapter->allMappingsRevoked = true;
         __asm__ __volatile__("mfence" ::: "memory");
-        IOLockUnlock(adapter->mmapLock);
     }
     return NV_OK;
 }
@@ -1302,7 +1403,7 @@ NvBool NV_API_CALL nv_get_all_mappings_revoked_locked(nv_state_t *nv) {
 void NV_API_CALL nv_set_safe_to_mmap_locked(nv_state_t *nv, NvBool safe) {
     auto *adapter = (nv != nullptr) ? static_cast<NVRMOpenAdapter *>(nv->os_state) : nullptr;
     if (adapter != nullptr) {
-        adapter->safeToMmap = (safe != NV_FALSE);
+        adapter->safeToMmap = safe && !__atomic_load_n(&adapter->suspended, __ATOMIC_ACQUIRE);
         if (adapter->safeToMmap) {
             adapter->allMappingsRevoked = false;
         }
@@ -1318,17 +1419,18 @@ void NV_API_CALL nv_release_file_va(nv_file_private_t *nvfp, NvBool w) {
     (void)w;
 }
 NV_STATUS NV_API_CALL nv_indicate_idle(nv_state_t *nv) {
-    (void)nv;
+    NVRMOpenRegistry::runtimeIdle(static_cast<NVRMOpenAdapter *>(nv->os_state));
     return NV_OK;
 }
 NV_STATUS NV_API_CALL nv_indicate_not_idle(nv_state_t *nv) {
-    (void)nv;
-    return NV_OK;
+    return NVRMOpenRegistry::runtimeBusy(static_cast<NVRMOpenAdapter *>(nv->os_state), false);
 }
-void NV_API_CALL nv_idle_holdoff(nv_state_t *nv) { (void)nv; }
+void NV_API_CALL nv_idle_holdoff(nv_state_t *nv) {
+    NVRMOpenRegistry::runtimeBusy(static_cast<NVRMOpenAdapter *>(nv->os_state), true);
+}
 NvBool NV_API_CALL nv_dynamic_power_available(nv_state_t *nv) {
-    (void)nv;
-    return NV_FALSE;
+    auto *adapter = nv ? static_cast<NVRMOpenAdapter *>(nv->os_state) : nullptr;
+    return adapter && adapter->runtime.timer ? NV_TRUE : NV_FALSE;
 }
 void NV_API_CALL nv_audio_dynamic_power(nv_state_t *nv) { (void)nv; }
 void NV_API_CALL nv_control_soc_irqs(nv_state_t *nv, NvBool bEnable) {
@@ -1409,8 +1511,12 @@ NV_STATUS NV_API_CALL nv_pci_read_gpu_pdi_from_dvsec(nv_state_t *nv, NvU64 *pdi)
     return NV_ERR_NOT_SUPPORTED;
 }
 NvBool NV_API_CALL nv_is_chassis_notebook(void) { return NVRMOpenRegistry::isNotebookChassis() ? NV_TRUE : NV_FALSE; }
-void NV_API_CALL nv_allow_runtime_suspend(nv_state_t *nv) { (void)nv; }
-void NV_API_CALL nv_disallow_runtime_suspend(nv_state_t *nv) { (void)nv; }
+void NV_API_CALL nv_allow_runtime_suspend(nv_state_t *nv) {
+    NVRMOpenRegistry::allowRuntimeSuspend(static_cast<NVRMOpenAdapter *>(nv->os_state), true);
+}
+void NV_API_CALL nv_disallow_runtime_suspend(nv_state_t *nv) {
+    NVRMOpenRegistry::allowRuntimeSuspend(static_cast<NVRMOpenAdapter *>(nv->os_state), false);
+}
 NV_STATUS NV_API_CALL nv_get_num_phys_pages(void *p, NvU32 *n) {
     (void)p;
     (void)n;

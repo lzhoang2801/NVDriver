@@ -291,7 +291,7 @@ NV_STATUS rmSyncPowerSource(NVRMOpenAdapter *adapter, bool ac) {
         adapter->rmClient, adapter->rmSubDevice, NV2080_CTRL_CMD_PERF_SET_POWERSTATE, &request, sizeof(request));
 }
 
-static NV_STATUS rmReadCurrentPstate(NVRMOpenAdapter *adapter, uint32_t *pstate) {
+NV_STATUS rmReadCurrentPstate(NVRMOpenAdapter *adapter, uint32_t *pstate) {
     if (!__atomic_load_n(&adapter->rmClientReady, __ATOMIC_ACQUIRE))
         return NV_ERR_INVALID_STATE;
     NV2080_CTRL_PERF_GET_CURRENT_PSTATE_PARAMS params {};
@@ -621,8 +621,11 @@ IOReturn rmQueryTelemetry(NVRMOpenAdapter *adapter, NVRMGpuTelemetry *outTelemet
         readRusdNonPolling(rusd, outTelemetry);
         return kIOReturnSuccess;
     }
-    if (adapter->rusdDisablePending && !disableRusdPollingLocked(adapter))
-        return kIOReturnIOError;
+    if (adapter->rusdDisablePending) {
+        if (!disableRusdPollingLocked(adapter))
+            return kIOReturnIOError;
+        guard.rearmIdle = true;
+    }
 
     const uint64_t nowNs = os_get_monotonic_time_ns();
     // Coalesce back-to-back statistics reads within 100 ms to avoid duplicate on-demand RPCs.
@@ -1580,7 +1583,6 @@ bool rmClientInit(NVRMOpenAdapter *adapter) {
     st = rmControl(hClient, hClient, NV0000_CTRL_CMD_GPU_GET_ID_INFO, &idInfo, sizeof(idInfo));
     if (st != NV_OK || idInfo.deviceInstance == NV0000_CTRL_GPU_INVALID_ID) {
         NVRM_LOG("rmClientInit: GPU_GET_ID_INFO failed for gpuId=0x%x (0x%x)", adapter->nv.gpu_id, st);
-        rmClientShutdown(adapter);
         return false;
     }
 
@@ -1594,7 +1596,6 @@ bool rmClientInit(NVRMOpenAdapter *adapter) {
     st = rmAllocObj(hClient, hClient, hDevice, NV01_DEVICE_0, &devParams, sizeof(devParams));
     if (st != NV_OK) {
         NVRM_LOG("rmClientInit: NV01_DEVICE_0 alloc failed (0x%x)", st);
-        rmClientShutdown(adapter);
         return false;
     }
     adapter->rmDevice = hDevice;
@@ -1605,7 +1606,6 @@ bool rmClientInit(NVRMOpenAdapter *adapter) {
     st = rmAllocObj(hClient, hDevice, hSubDevice, NV20_SUBDEVICE_0, &subParams, sizeof(subParams));
     if (st != NV_OK) {
         NVRM_LOG("rmClientInit: NV20_SUBDEVICE_0 alloc failed (0x%x)", st);
-        rmClientShutdown(adapter);
         return false;
     }
     adapter->rmSubDevice = hSubDevice;
@@ -1617,7 +1617,6 @@ bool rmClientInit(NVRMOpenAdapter *adapter) {
     st = rmAllocObj(hClient, hDevice, hVirt, NV01_MEMORY_VIRTUAL, &virtParams, sizeof(virtParams));
     if (st != NV_OK) {
         NVRM_LOG("rmClientInit: NV01_MEMORY_VIRTUAL alloc failed (0x%x)", st);
-        rmClientShutdown(adapter);
         return false;
     }
     adapter->rmDefaultVirtMem = hVirt;
@@ -1644,9 +1643,9 @@ bool rmClientInit(NVRMOpenAdapter *adapter) {
     return true;
 }
 
-void rmClientShutdown(NVRMOpenAdapter *adapter) {
+bool rmClientShutdown(NVRMOpenAdapter *adapter) {
     if (!adapter || !adapter->rmClient)
-        return;
+        return true;
     RmReleaseGuard releases(adapter);
     rmMemoryRelease(adapter, __atomic_exchange_n(&adapter->bar1Readback, nullptr, __ATOMIC_ACQ_REL));
     __atomic_store_n(&adapter->rmClientReady, false, __ATOMIC_RELEASE);
@@ -1668,10 +1667,6 @@ void rmClientShutdown(NVRMOpenAdapter *adapter) {
         rmFreeObj(hClient, adapter->rmSubDevice, adapter->rmRcErrorEvent);
         adapter->rmRcErrorEvent = 0;
     }
-    if (adapter->rmRcErrorCb != nullptr) {
-        IOFree(adapter->rmRcErrorCb, sizeof(NVOS10_EVENT_KERNEL_CALLBACK_EX));
-        adapter->rmRcErrorCb = nullptr;
-    }
 
     if (adapter->rmNonStallEvent != 0 && adapter->rmSubDevice != 0) {
         NV2080_CTRL_EVENT_SET_NOTIFICATION_PARAMS notif {};
@@ -1680,10 +1675,6 @@ void rmClientShutdown(NVRMOpenAdapter *adapter) {
         rmControl(hClient, adapter->rmSubDevice, NV2080_CTRL_CMD_EVENT_SET_NOTIFICATION, &notif, sizeof(notif));
         rmFreeObj(hClient, adapter->rmSubDevice, adapter->rmNonStallEvent);
         adapter->rmNonStallEvent = 0;
-    }
-    if (adapter->rmNonStallCb != nullptr) {
-        IOFree(adapter->rmNonStallCb, sizeof(NVOS10_EVENT_KERNEL_CALLBACK_EX));
-        adapter->rmNonStallCb = nullptr;
     }
 
     if (rusdMap != nullptr && adapter->rmRusd != 0) {
@@ -1717,7 +1708,15 @@ void rmClientShutdown(NVRMOpenAdapter *adapter) {
     // RM orders the remaining children, including any mapper with an unconfirmed detach.
     if (rmFreeObj(hClient, hClient, hClient) != NV_OK) {
         NVRM_LOG("RM client teardown unconfirmed");
-        return;
+        return false;
+    }
+    if (adapter->rmRcErrorCb != nullptr) {
+        IOFree(adapter->rmRcErrorCb, sizeof(NVOS10_EVENT_KERNEL_CALLBACK_EX));
+        adapter->rmRcErrorCb = nullptr;
+    }
+    if (adapter->rmNonStallCb != nullptr) {
+        IOFree(adapter->rmNonStallCb, sizeof(NVOS10_EVENT_KERNEL_CALLBACK_EX));
+        adapter->rmNonStallCb = nullptr;
     }
     __atomic_store_n(&adapter->rmClient, 0, __ATOMIC_RELEASE);
     adapter->rmDevice = 0;
@@ -1725,6 +1724,7 @@ void rmClientShutdown(NVRMOpenAdapter *adapter) {
     adapter->rmDefaultVirtMem = 0;
     drainClientUnmaps(adapter);
     drainClientReleases(adapter);
+    return true;
 }
 
 IOReturn rmVaspaceAlloc(NVRMOpenAdapter *adapter, uint64_t vaBase, uint64_t vaSize, NVRMVASpaceHandle **outVaspace) {
@@ -1890,6 +1890,43 @@ static bool drainBar1ReleasesLocked(NVRMOpenAdapter *adapter) {
     return released && !adapter->pendingBar1Releases.head;
 }
 
+bool rmRuntimeIdle(NVRMOpenAdapter *adapter) {
+    {
+        NVScopedLock telemetry(adapter->rmTelemetryLock);
+        if (adapter->rusdDisablePending && (adapter->suspended || !disableRusdPollingLocked(adapter)))
+            return false;
+    }
+    NVScopedLock aperture(adapter->bar1MapLock);
+    if (!adapter->suspended && !drainBar1ReleasesLocked(adapter))
+        return false;
+    const auto *page = adapter->bar1Readback;
+    return (!adapter->suspended || !page || !page->kernelCpuAddr) &&
+           !adapter->pendingBar1Releases.head &&
+           __atomic_load_n(&adapter->bar1WcAllocatedBytes, __ATOMIC_ACQUIRE) == (page ? page->bar1AccountedBytes : 0);
+}
+
+bool setReadbackMapped(NVRMOpenAdapter *adapter, bool mapped) {
+    NVScopedLock aperture(adapter->bar1MapLock);
+    auto *page = adapter->bar1Readback;
+    if (!page || bool(page->kernelCpuAddr) == mapped)
+        return true;
+    if (!mapped) {
+        if (rmUnmapMem(adapter->rmClient, adapter->rmDevice, page->hMemory, page->kernelCpuAddr, 0) != NV_OK)
+            return false;
+        page->kernelCpuAddr = nullptr;
+        return true;
+    }
+    uint64_t base = 0, length = 0;
+    if (rmMapMem(adapter->rmClient, adapter->rmDevice, page->hMemory, 0, page->sizeBytes, &page->kernelCpuAddr, 0) !=
+            NV_OK ||
+        !lookupKernelMappingPhys(page->kernelCpuAddr, base, length) ||
+        length < page->sizeBytes ||
+        !coversBar1Mapping(adapter->info.bar1PhysAddr, adapter->info.bar1Length, base, page->sizeBytes))
+        return false;
+    page->bar1BusAddr = base;
+    return true;
+}
+
 static void retireBar1MemoryLocked(NVRMOpenAdapter *adapter, NVRMMemoryHandle *handle) {
     if (!releaseBar1MemoryLocked(adapter, handle)) {
         if (!adapter->pendingBar1Releases.head && !adapter->suspended)
@@ -2032,13 +2069,17 @@ IOReturn rmMemoryAlloc(NVRMOpenAdapter *adapter,
         const bool wantGpuCached = ((flags & NVRM_MEM_FLAG_GPU_CACHED) != 0);
         const uint32_t depthFlags = (wantBar1Cpu || wantScanout) ? 0U : (flags & NVRM_MEM_FLAG_DEPTH_MASK);
 
-        if (wantBar1Cpu && (__atomic_load_n(&adapter->suspended, __ATOMIC_ACQUIRE) || !adapter->safeToMmap)) {
-            IOFree(handle, sizeof(NVRMMemoryHandle));
-            return kIOReturnNotReady;
+        if (wantBar1Cpu) {
+            NVScopedLock mappings(adapter->mmapLock);
+            if (__atomic_load_n(&adapter->suspended, __ATOMIC_ACQUIRE) || !adapter->safeToMmap) {
+                IOFree(handle, sizeof(NVRMMemoryHandle));
+                return kIOReturnNotReady;
+            }
         }
 
         // Only the offline framebuffer needs a mapping before the upload budget exists.
-        const bool offline = sizeBytes == kOfflineRangeBytes &&
+        const bool offline = !adapter->info.runtimePower &&
+                             sizeBytes == kOfflineRangeBytes &&
                              flags == (NVRM_MEM_FLAG_VIDMEM | NVRM_MEM_FLAG_CPU_VISIBLE | NVRM_MEM_FLAG_CONTIGUOUS);
         const auto denyAperture = [&](uint64_t requested, void *mapping = nullptr) {
 #ifdef DEBUG
@@ -2352,8 +2393,15 @@ void rmMemoryRelease(NVRMOpenAdapter *adapter, NVRMMemoryHandle *handle) {
         retireBar1MemoryLocked(adapter, handle);
         return;
     }
-    if (adapter->rmClientReady && handle->hMemory)
-        rmFreeObj(adapter->rmClient, adapter->rmDevice, handle->hMemory);
+    if (adapter->rmClientReady &&
+        handle->hMemory &&
+        rmFreeObj(adapter->rmClient, adapter->rmDevice, handle->hMemory) != NV_OK) {
+        // Only confirmed client teardown can retire the remaining DMA backing.
+        rmMemoryRetain(handle);
+        adapter->clientReleases.quarantined.memory.push(handle);
+        NVRM_LOG("RM memory release unconfirmed, retaining backing");
+        return;
+    }
     if (handle->dma) {
         auto *descriptor = const_cast<IOMemoryDescriptor *>(handle->dma->getMemoryDescriptor());
         handle->dma->clearMemoryDescriptor(true);
