@@ -10,9 +10,11 @@
 
 #include <libkern/libkern.h>
 #include <libkern/OSAtomic.h>
+#include <kern/clock.h>
 #include <kern/thread.h>
 #include <kern/clock.h>
 #include <kern/sched_prim.h>
+#include <i386/proc_reg.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOMessage.h>
@@ -29,7 +31,9 @@
 
 extern "C" {
 #include <os-interface.h>
+#include <nvmisc.h>
 #include <pfmReqHndlr.h>
+#include <kernel/platform/nvpcf.h>
 }
 
 static constexpr uint32_t kBar1MiBShift = 20U;
@@ -73,6 +77,23 @@ struct NVRMPowerWatch {
     NVRMPowerWatch *next;
 };
 
+struct NVRMPpab {
+    uint32_t baseline;
+    uint32_t lowerBound;
+    uint32_t upperBound;
+    int64_t targetTPP;
+    uint32_t periodMs;
+    uint32_t energyMsr;
+    uint32_t energyShift;
+    uint32_t prevEnergy;
+    uint64_t prevTimeNs;
+    uint32_t filtered;
+    bool seeded;
+    bool msrFaultLogged;
+    uint32_t samples[8];
+    unsigned nextSample;
+};
+
 struct NVRMPlatformPower {
     IOLock *lock;
     thread_call_t call;
@@ -80,14 +101,20 @@ struct NVRMPlatformPower {
     IONotifier *gpuInterest;
     IOACPIPlatformDevice *gpu;
     NVRMPowerWatch *sources;
-#ifdef DEBUG
     IOACPIPlatformDevice *bus;
     IONotifier *busInterest;
     bool platformDirty;
-#endif
+    thread_call_t ppabCall;
+    unsigned ppabPending;
+    bool paused;
+    NVRMNvpcfState nvpcf;
+    NVRMPpab ppab;
+    uint32_t lastApplied;
+    bool appliedOnce;
     unsigned pending;
     bool stopping;
     bool sourceDirty;
+    bool sourceWatchFailed;
     bool statusDirty;
     uint32_t auxiliary;
     uint32_t delivered;
@@ -112,6 +139,7 @@ static uint32_t gNvkmsRefCount = 0;
 static bool gNvkmsStopping = false;
 static bool gRuntimeNvkmsPaused = false;
 static bool gInitialized = false;
+static bool gDisableNvpcf;
 enum : uint32_t { SourceAC = 1U, BatteryPresent = 2U, SourceValid = 4U };
 static uint32_t gPowerStateBits = SourceAC;
 static bool gNotebookChassis;
@@ -144,13 +172,9 @@ static void queuePowerEvent(NVRMPlatformPower *power, uint32_t event = 0, bool p
     if (power->stopping)
         return;
     if (platform) {
-#ifdef DEBUG
         if (event != PFM_REQ_HNDLR_EVENT_STATUS_CHANGE)
             return;
         power->platformDirty = true;
-#else
-        return;
-#endif
     } else if (!event)
         power->sourceDirty = true;
     else if (event == PFM_REQ_HNDLR_EVENT_STATUS_CHANGE)
@@ -177,17 +201,16 @@ static IOReturn powerSourceInterest(void *target, void *, UInt32 type, IOService
 
 static IOReturn acpiPowerInterest(void *target, void *, UInt32 type, IOService *provider, void *arg, vm_size_t size) {
     auto *power = static_cast<NVRMPlatformPower *>(target);
+    if (type == kIOMessageServiceIsTerminated && provider == power->bus)
+        queuePowerEvent(power, PFM_REQ_HNDLR_EVENT_STATUS_CHANGE, true);
     if (type == kIOACPIMessageDeviceNotification && arg && (!size || size == sizeof(UInt32))) {
         UInt32 event = 0;
         memcpy(&event, arg, sizeof(event));
         if (provider == power->gpu) {
             if (event)
                 queuePowerEvent(power, event);
-        }
-#ifdef DEBUG
-        else if (provider == power->bus)
+        } else if (provider == power->bus)
             queuePowerEvent(power, event, true);
-#endif
     }
     return kIOReturnSuccess;
 }
@@ -212,12 +235,14 @@ static void watchPowerSource(NVRMPlatformPower *power, IOService *source) {
             return;
     auto *watch = static_cast<NVRMPowerWatch *>(IOMallocZero(sizeof(NVRMPowerWatch)));
     if (!watch) {
+        power->sourceWatchFailed = true;
         NVRM_LOG("Cannot allocate battery status watch");
         return;
     }
     watch->notifier = source->registerInterest(gIOGeneralInterest, powerSourceInterest, power, nullptr);
     if (!watch->notifier) {
         IOFree(watch, sizeof(*watch));
+        power->sourceWatchFailed = true;
         NVRM_LOG("Cannot monitor battery status");
         return;
     }
@@ -334,6 +359,7 @@ bool initialize() {
     memset(gAdapters, 0, sizeof(gAdapters));
     memset(&gControlState, 0, sizeof(gControlState));
     gControlState.flags = NV_FLAG_CONTROL;
+    gDisableNvpcf = PE_parse_boot_argn("-nvrmnonvpcf", nullptr, 0);
 
 #ifdef DEBUG
     int dbgFlag = 0;
@@ -1130,7 +1156,59 @@ static void suspendClientReleases(NVRMOpenAdapter *adapter) {
     __atomic_store_n(&adapter->suspended, true, __ATOMIC_RELEASE);
 }
 
+IOACPIPlatformDevice *copyNpcfDevice(NVRMOpenAdapter *adapter) {
+    if (adapter->info.gpuIndex != 0)
+        return nullptr;
+    {
+        NVScopedLock guard(gRegistryLock);
+        auto *power = adapter->platformPower;
+        if (power && power->bus) {
+            power->bus->retain();
+            return power->bus;
+        }
+    }
+    return findNpcfDevice();
+}
+
+static void pausePpab(NVRMPlatformPower *power) {
+    NVScopedLock guard(power->lock);
+    power->paused = true;
+    if (power->ppabCall && thread_call_cancel(power->ppabCall))
+        --power->ppabPending;
+    while (power->ppabPending)
+        IOLockSleep(power->lock, &power->ppabPending, THREAD_UNINT);
+}
+
+static bool applyPowerLimit(NVRMOpenAdapter *adapter, uint32_t limitmW) {
+    auto *power = adapter->platformPower;
+    if (power->appliedOnce && power->lastApplied == limitmW)
+        return true;
+    const auto status = rmSetPowerPolicyLimit(adapter, limitmW);
+    if (status != NV_OK) {
+        NVRM_LOG("GPU %u NVPCF limit %u mW failed (0x%x)", adapter->info.gpuIndex, limitmW, status);
+        return false;
+    }
+    power->lastApplied = limitmW;
+    power->appliedOnce = true;
+    return true;
+}
+
+static void restorePowerLimit(NVRMOpenAdapter *adapter) {
+    auto *power = adapter->platformPower;
+    if (!power->appliedOnce)
+        return;
+    const auto status = rmSetPowerPolicyLimit(adapter, adapter->powerLimits.defaultmW);
+    if (status == NV_OK)
+        power->appliedOnce = false;
+    else
+        NVRM_LOG("GPU %u NVPCF default restore failed (0x%x)", adapter->info.gpuIndex, status);
+}
+
 static void quiesceAdapter(NVRMOpenAdapter *adapter, bool system = true) {
+    if (adapter->platformPower) {
+        pausePpab(adapter->platformPower);
+        restorePowerLimit(adapter);
+    }
     if (system) {
         NVScopedLock guard(adapter->pmHookLock);
         if (adapter->preSuspendHook) {
@@ -2654,11 +2732,257 @@ void NVRMOpen::systemWillShutdown(IOOptionBits specifier) {
     super::systemWillShutdown(specifier);
 }
 
+namespace NVRMOpenRegistry {
+
+static uint32_t roundedLimit(int64_t value, uint32_t lower, uint32_t upper) {
+    const int64_t rounded = ((value + 250) / 500) * 500;
+    return static_cast<uint32_t>(NV_MIN(NV_MAX(rounded, lower), upper));
+}
+
+static bool readPpabMsr(NVRMPpab &ppab, uint32_t msr, uint32_t &value) {
+    uint32_t hi;
+    if (!rdmsr_carefully(msr, &value, &hi))
+        return true;
+    if (!ppab.msrFaultLogged) {
+        NVRM_LOG("NVPCF CPU energy MSR 0x%x unavailable, using baseline", msr);
+        ppab.msrFaultLogged = true;
+    }
+    return false;
+}
+
+static bool seedPpab(NVRMPpab &ppab, const NVRMNvpcfState &state, const NVRMPowerPolicyLimits &limits) {
+    if (!state.bIsBoostController ||
+        !state.bEnableForAC ||
+        state.targetTppOffsetmW <= 0 ||
+        (!state.incRatio && !state.decRatio) ||
+        state.minOutputOffsetmW > state.maxOutputOffsetmW)
+        return false;
+
+    const int64_t baseline = ppab.baseline;
+    ppab.targetTPP = baseline + state.targetTppOffsetmW;
+    // acCeilingmW caps sustained cTGP, while PPAB transfers CPU headroom up to maxmW.
+    const int64_t lower = NV_MAX(int64_t(limits.minmW), baseline + state.minOutputOffsetmW);
+    const int64_t upper = NV_MIN(NV_MIN(ppab.targetTPP, int64_t(limits.maxmW)), baseline + state.maxOutputOffsetmW);
+    if (lower > upper)
+        return false;
+    ppab.lowerBound = uint32_t(lower);
+    ppab.upperBound = uint32_t(upper);
+
+    if (state.filterType == CONTROLLER_FILTER_TYPE_MOVING_MAX) {
+        constexpr unsigned capacity = sizeof(ppab.samples) / sizeof(ppab.samples[0]);
+        if (!state.filterParam.windowSize || state.filterParam.windowSize > capacity)
+            return false;
+    } else if (state.filterType != CONTROLLER_FILTER_TYPE_EMWA)
+        return false;
+
+    constexpr uint32_t amdPowerUnit = 0xc0010299U;
+    constexpr uint32_t amdPackageEnergy = 0xc001029bU;
+    uint32_t unitMsr;
+    switch (state.cpuType) {
+    case NVPCF_SYSDEV_STATIC_TABLE_COMMON_2X_PARAM0_CPU_TYPE_AMD:
+        unitMsr = amdPowerUnit;
+        ppab.energyMsr = amdPackageEnergy;
+        break;
+    case NVPCF_SYSDEV_STATIC_TABLE_COMMON_2X_PARAM0_CPU_TYPE_INTEL:
+        unitMsr = MSR_IA32_PKG_POWER_SKU_UNIT;
+        ppab.energyMsr = MSR_IA32_PKG_ENERGY_STATUS;
+        break;
+    default:
+        return false;
+    }
+    uint32_t unit;
+    if (!readPpabMsr(ppab, unitMsr, unit))
+        return false;
+    ppab.energyShift = (unit >> 8) & 0x1fU;
+    if (!ppab.energyShift || ppab.energyShift > 24 || !readPpabMsr(ppab, ppab.energyMsr, ppab.prevEnergy))
+        return false;
+    ppab.prevTimeNs = os_get_monotonic_time_ns();
+
+    const uint32_t period = uint32_t(state.samplingPeriodmS) * NV_MAX(state.samplingMulti, 1U);
+    // Limit package energy sampling to five wakeups per second.
+    ppab.periodMs = NV_MIN(NV_MAX(period, 200U), 1000U);
+    return true;
+}
+
+static uint32_t filterCpuPower(NVRMPpab &ppab, const NVRMNvpcfState &state, uint32_t sample) {
+    if (state.filterType == CONTROLLER_FILTER_TYPE_EMWA) {
+        const uint32_t weight = state.filterParam.weight;
+        if (ppab.seeded && weight > 0)
+            sample = (ppab.filtered * weight + sample * (256U - weight)) >> 8;
+        ppab.filtered = sample;
+        ppab.seeded = true;
+    } else if (state.filterType == CONTROLLER_FILTER_TYPE_MOVING_MAX) {
+        const unsigned window = state.filterParam.windowSize;
+        ppab.samples[ppab.nextSample] = sample;
+        ppab.nextSample = (ppab.nextSample + 1) % window;
+        for (unsigned i = 0; i < window; ++i)
+            if (ppab.samples[i] > sample)
+                sample = ppab.samples[i];
+    }
+    return sample;
+}
+
+enum class CpuSample { Valid, Retry, Fault };
+
+static CpuSample sampleCpuPower(NVRMPpab &ppab, uint32_t &sample) {
+    uint32_t energy;
+    if (!readPpabMsr(ppab, ppab.energyMsr, energy))
+        return CpuSample::Fault;
+    const uint64_t now = os_get_monotonic_time_ns();
+    const uint64_t dtUs = (now - ppab.prevTimeNs) / 1000ULL;
+    if (dtUs < 50000)
+        return CpuSample::Retry;
+    const uint32_t deltaEnergy = energy - ppab.prevEnergy;
+    ppab.prevEnergy = energy;
+    ppab.prevTimeNs = now;
+    if (dtUs > 10000000)
+        return CpuSample::Retry;
+    static_assert(UINT32_MAX <= UINT64_MAX / 1000000000ULL);
+    const uint64_t energyMicroJ = (uint64_t(deltaEnergy) * 1000000ULL) >> ppab.energyShift;
+    const uint64_t milliWatts = (energyMicroJ * 1000ULL) / dtUs;
+    sample = static_cast<uint32_t>(NV_MIN(milliWatts, 500000ULL));
+    return CpuSample::Valid;
+}
+
+static uint32_t ppabTarget(const NVRMPlatformPower &power, uint32_t cpuPower) {
+    const auto &ppab = power.ppab;
+    const int64_t error = ppab.targetTPP - (int64_t(power.lastApplied) + cpuPower);
+    const auto ratio = error >= 0 ? power.nvpcf.incRatio : power.nvpcf.decRatio;
+    const uint64_t product = uint64_t(error >= 0 ? error : -error) * ratio;
+    const int64_t delta = int64_t((product >> 12) + ((product >> 11) & 1ULL));
+    return roundedLimit(int64_t(power.lastApplied) + (error >= 0 ? delta : -delta), ppab.lowerBound, ppab.upperBound);
+}
+
+static void schedulePpabLocked(NVRMPlatformPower *power) {
+    if (power->stopping || power->paused)
+        return;
+    uint64_t deadline;
+    clock_interval_to_deadline(power->ppab.periodMs, kMillisecondScale, &deadline);
+    if (!thread_call_enter_delayed(power->ppabCall, deadline))
+        ++power->ppabPending;
+}
+
+static bool updatePpab(NVRMOpenAdapter *adapter) {
+    auto *power = adapter->platformPower;
+    bool ac;
+    if (!queryPowerSource(&ac, nullptr) || !ac) {
+        restorePowerLimit(adapter);
+        power->delivered = 0;
+        return false;
+    }
+    auto &ppab = power->ppab;
+    uint32_t sample;
+    const auto result = sampleCpuPower(ppab, sample);
+    if (result == CpuSample::Retry)
+        return true;
+    const bool valid = result == CpuSample::Valid;
+    const auto target = valid ? ppabTarget(*power, filterCpuPower(ppab, power->nvpcf, sample)) : ppab.baseline;
+    const int64_t change = int64_t(target) - power->lastApplied;
+    const bool endpoint = target != power->lastApplied &&
+                          (target == ppab.upperBound || target == ppab.lowerBound || target == ppab.baseline);
+    const bool write = !valid || !power->appliedOnce || endpoint || change >= 1000 || change <= -1000;
+    if (write && !applyPowerLimit(adapter, target)) {
+        restorePowerLimit(adapter);
+        return false;
+    }
+    return valid;
+}
+
+static void ppabWorker(thread_call_param_t context, thread_call_param_t) {
+    auto *adapter = static_cast<NVRMOpenAdapter *>(context);
+    auto *power = adapter->platformPower;
+    // A transition can be draining this callback while holding pmTransitionLock.
+    const bool pmLocked = IOLockTryLock(pmTransitionLock);
+    NVScopedLock guard(power->lock);
+    if (!pmLocked) {
+        schedulePpabLocked(power);
+    } else if (!power->stopping &&
+               !power->paused &&
+               !adapter->stopping &&
+               !adapter->suspended &&
+               adapter->runtime.state == NVRMRuntimePower::Active &&
+               !adapter->nv.is_shutdown &&
+               adapter->rmClientReady) {
+        guard.unlock();
+        const bool reschedule = updatePpab(adapter);
+        guard.lock();
+        if (reschedule)
+            schedulePpabLocked(power);
+    }
+    if (!--power->ppabPending)
+        IOLockWakeup(power->lock, &power->ppabPending, false);
+    guard.unlock();
+    if (pmLocked)
+        IOLockUnlock(pmTransitionLock);
+}
+
+static void reconcileNvpcf(NVRMOpenAdapter *adapter) {
+    auto *power = adapter->platformPower;
+    const bool ac = (power->delivered & SourceAC) &&
+                    power->busInterest &&
+                    !power->bus->isInactive() &&
+                    power->published &&
+                    !power->sourceWatchFailed &&
+                    !gDisableNvpcf;
+    if (!ac) {
+        restorePowerLimit(adapter);
+        if (!gDebugLogging)
+            return;
+    }
+    auto &state = power->nvpcf;
+    auto status = rmQueryNvpcfState(adapter, state);
+    auto &limits = adapter->powerLimits;
+    if ((ac && status == NV_OK) || gDebugLogging) {
+        const auto policyStatus = limits.valid ? NV_OK : rmQueryPowerPolicyLimits(adapter, limits);
+        if (policyStatus != NV_OK) {
+            NVRM_DBG("GPU %u GSP power policy status=0x%x", adapter->info.gpuIndex, policyStatus);
+        } else
+            NVRM_DBG("GPU %u GSP power policy status=0x%x mainIdx=%u min=%u def=%u max=%u acCeiling=%u (mW)",
+                     adapter->info.gpuIndex,
+                     policyStatus,
+                     limits.mainPolicyIndex,
+                     limits.minmW,
+                     limits.defaultmW,
+                     limits.maxmW,
+                     limits.acCeilingmW);
+        if (status == NV_OK)
+            status = policyStatus;
+    }
+    if (!ac)
+        return;
+    if (status != NV_OK) {
+        if (power->appliedOnce || status != NV_ERR_NOT_SUPPORTED)
+            NVRM_LOG("GPU %u NVPCF policy unavailable (0x%x)", adapter->info.gpuIndex, status);
+        restorePowerLimit(adapter);
+        return;
+    }
+
+    auto &ppab = power->ppab;
+    const bool faultLogged = ppab.msrFaultLogged;
+    ppab = NVRMPpab {};
+    ppab.msrFaultLogged = faultLogged;
+    const auto ceiling = limits.acCeilingmW ? NV_MIN(limits.acCeilingmW, limits.maxmW) : limits.maxmW;
+    ppab.baseline = roundedLimit(int64_t(limits.defaultmW) + state.ctgpOffsetmW, limits.minmW, ceiling);
+    if (!applyPowerLimit(adapter, ppab.baseline)) {
+        restorePowerLimit(adapter);
+        return;
+    }
+    const bool boost = power->ppabCall && seedPpab(ppab, state, limits);
+    NVRM_DBG("GPU %u NVPCF baseline %u mW, PPAB interval %u ms", adapter->info.gpuIndex, ppab.baseline, ppab.periodMs);
+    if (boost) {
+        NVScopedLock guard(power->lock);
+        power->paused = false;
+        schedulePpabLocked(power);
+    }
+}
+
+}
+
 static void platformPowerWorker(thread_call_param_t context, thread_call_param_t) {
     using namespace NVRMOpenRegistry;
     auto *adapter = static_cast<NVRMOpenAdapter *>(context);
-    auto *power = adapter->platformPower;
     NVScopedLock pmGuard(pmTransitionLock);
+    auto *power = adapter->platformPower;
     NVScopedLock guard(power->lock);
     if (!power->stopping && !adapter->stopping && !adapter->nv.is_shutdown && adapter->rmClientReady) {
         const bool deliver = !adapter->suspended && adapter->runtime.state == NVRMRuntimePower::Active;
@@ -2666,11 +2990,9 @@ static void platformPowerWorker(thread_call_param_t context, thread_call_param_t
         const bool refresh = power->sourceDirty;
         const bool status = globalReady && power->statusDirty;
         const auto auxiliary = deliver ? power->auxiliary : 0;
-#ifdef DEBUG
-        bool probe = globalReady && power->platformDirty;
-        if (probe)
+        bool profile = globalReady && power->platformDirty;
+        if (profile)
             power->platformDirty = false;
-#endif
         power->sourceDirty = false;
         if (status)
             power->statusDirty = false;
@@ -2678,8 +3000,16 @@ static void platformPowerWorker(thread_call_param_t context, thread_call_param_t
             power->auxiliary = 0;
         guard.unlock();
 
-        if (refresh) {
+        if (refresh || profile) {
+            const bool watchFailed = power->sourceWatchFailed;
+            power->sourceWatchFailed = false;
             const auto bits = refreshPowerSource(power);
+            profile = power->bus && (profile || bits != power->delivered || watchFailed != power->sourceWatchFailed);
+            const bool onAC = (bits & (SourceValid | SourceAC)) == (SourceValid | SourceAC);
+            if (profile)
+                pausePpab(power);
+            if (deliver && !onAC)
+                restorePowerLimit(adapter);
             if (!deliver || !(bits & SourceValid)) {
                 power->delivered = 0;
             } else if (adapter->mobileConfig && bits != power->delivered) {
@@ -2696,9 +3026,13 @@ static void platformPowerWorker(thread_call_param_t context, thread_call_param_t
                 } else if (rc != NV_ERR_NOT_SUPPORTED) {
                     NVRM_LOG("GPU %u power source reconciliation failed (0x%x)", adapter->info.gpuIndex, rc);
                 }
-#ifdef DEBUG
-                probe = globalReady;
-#endif
+            }
+            if (profile && globalReady)
+                reconcileNvpcf(adapter);
+            else if (profile) {
+                guard.lock();
+                power->platformDirty = true;
+                guard.unlock();
             }
         }
         if (auxiliary || status)
@@ -2707,10 +3041,6 @@ static void platformPowerWorker(thread_call_param_t context, thread_call_param_t
             rm_acpi_notify(nullptr, &adapter->nv, auxiliary);
         if (status)
             rm_acpi_notify(nullptr, &adapter->nv, PFM_REQ_HNDLR_EVENT_STATUS_CHANGE);
-#ifdef DEBUG
-        if (probe && power->bus)
-            rmProbeNvpcf(adapter);
-#endif
         guard.lock();
     }
     if (!--power->pending)
@@ -2733,7 +3063,6 @@ void NVRMOpen::setupPowerSourceMonitoring() {
         return;
     }
     NVScopedLock pmGuard(pmTransitionLock);
-    _adapter->platformPower = power;
     if (auto *matching = IOService::serviceMatching("IOPMPowerSource")) {
         power->published = IOService::addMatchingNotification(
             gIOPublishNotification, matching, powerSourcePublished, power, nullptr, 0);
@@ -2741,7 +3070,8 @@ void NVRMOpen::setupPowerSourceMonitoring() {
     }
     if (!power->published)
         NVRM_LOG("Cannot monitor power source publication");
-    if (_adapter->mobileConfig && isNotebookChassis()) {
+    const bool notebook = _adapter->mobileConfig && isNotebookChassis();
+    if (notebook) {
         power->gpu = findPciAcpiDevice(_pciDevice);
         if (power->gpu) {
             power->gpuInterest = power->gpu->registerInterest(gIOGeneralInterest, acpiPowerInterest, power, nullptr);
@@ -2750,20 +3080,30 @@ void NVRMOpen::setupPowerSourceMonitoring() {
             else
                 NVRM_LOG("Cannot monitor GPU power notifications");
         }
-#ifdef DEBUG
-        if (gDebugLogging) {
-            power->bus = findPlatformBus();
-            if (power->bus && power->bus->validateObject("NPCF._DSM") != kIOReturnSuccess)
-                OSSafeReleaseNULL(power->bus);
-            if (power->bus) {
-                power->busInterest =
-                    power->bus->registerInterest(gIOGeneralInterest, acpiPowerInterest, power, nullptr);
-                if (!power->busInterest)
-                    NVRM_DBG("Cannot monitor NVPCF status");
-                queuePowerEvent(power, PFM_REQ_HNDLR_EVENT_STATUS_CHANGE, true);
+    }
+    if (_adapter->info.gpuIndex == 0 && (!gDisableNvpcf || gDebugLogging) && notebook) {
+        power->bus = findNpcfDevice();
+        if (!power->bus) {
+            NVRM_DBG("NVPCF: no active NPCF device");
+        } else if (power->bus->validateObject("_DSM") != kIOReturnSuccess) {
+            NVRM_DBG("NVPCF: NPCF device lacks _DSM");
+            OSSafeReleaseNULL(power->bus);
+        } else {
+            power->busInterest = power->bus->registerInterest(gIOGeneralInterest, acpiPowerInterest, power, nullptr);
+            if (!power->busInterest) {
+                NVRM_LOG("Cannot monitor NVPCF status");
+            } else if (!gDisableNvpcf) {
+                power->ppabCall = thread_call_allocate_with_options(
+                    ppabWorker, _adapter, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
+                if (!power->ppabCall)
+                    NVRM_LOG("Cannot allocate Dynamic Boost timer");
             }
+            queuePowerEvent(power, PFM_REQ_HNDLR_EVENT_STATUS_CHANGE, true);
         }
-#endif
+    }
+    {
+        NVScopedLock guard(gRegistryLock);
+        _adapter->platformPower = power;
     }
     queuePowerEvent(power);
 }
@@ -2779,10 +3119,9 @@ void NVRMOpen::teardownPowerSourceMonitoring() {
         power->published->remove();
     if (power->gpuInterest)
         power->gpuInterest->remove();
-#ifdef DEBUG
     if (power->busInterest)
         power->busInterest->remove();
-#endif
+    NVRMOpenRegistry::pausePpab(power);
     guard.lock();
     if (thread_call_cancel(power->call))
         --power->pending;
@@ -2791,13 +3130,16 @@ void NVRMOpen::teardownPowerSourceMonitoring() {
     guard.unlock();
     NVRMOpenRegistry::removeSourceWatches(power, true);
     OSSafeReleaseNULL(power->gpu);
-#ifdef DEBUG
-    OSSafeReleaseNULL(power->bus);
-#endif
     {
         NVScopedLock pmGuard(NVRMOpenRegistry::pmTransitionLock);
+        if (!_adapter->suspended && !_adapter->nv.is_shutdown && _adapter->rmClientReady)
+            NVRMOpenRegistry::restorePowerLimit(_adapter);
+        NVScopedLock registryGuard(NVRMOpenRegistry::gRegistryLock);
         _adapter->platformPower = nullptr;
     }
+    OSSafeReleaseNULL(power->bus);
+    if (power->ppabCall)
+        thread_call_free(power->ppabCall);
     thread_call_free(power->call);
     IOLockFree(power->lock);
     IOFree(power, sizeof(*power));

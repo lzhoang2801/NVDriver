@@ -757,6 +757,35 @@ IOACPIPlatformDevice *findPlatformBus() {
     return static_cast<IOACPIPlatformDevice *>(entry);
 }
 
+IOACPIPlatformDevice *findNpcfDevice() {
+    const auto activeDevice = [](OSObject *object) -> IOACPIPlatformDevice * {
+        if (!object || !object->metaCast("IOACPIPlatformDevice"))
+            return nullptr;
+        auto *device = static_cast<IOACPIPlatformDevice *>(object);
+        return device->isInactive() ? nullptr : device;
+    };
+    auto *entry = IORegistryEntry::fromPath("IOACPIPlane:/_SB/NPCF");
+    if (auto *device = activeDevice(entry))
+        return device;
+    OSSafeReleaseNULL(entry);
+
+    auto *match = IOService::nameMatching("NVDA0820");
+    auto *services = match ? IOService::getMatchingServices(match) : nullptr;
+    OSSafeReleaseNULL(match);
+    if (!services)
+        return nullptr;
+    IOACPIPlatformDevice *device = nullptr;
+    while (auto *object = services->getNextObject()) {
+        device = activeDevice(object);
+        if (device) {
+            device->retain();
+            break;
+        }
+    }
+    services->release();
+    return device;
+}
+
 IOACPIPlatformDevice *findPciAcpiDevice(IOPCIDevice *pci) {
     if (!pci) {
         return nullptr;
@@ -918,11 +947,13 @@ static bool validPowerReply(OSObject *result, NvU16 minimum, bool prh, bool pcf,
     case NVPCF0100_CTRL_CONFIG_DSM_2X_FUNC_GET_SUPPORTED:
         return number || length == sizeof(NvU32);
     case NVPCF0100_CTRL_CONFIG_DSM_1X_FUNC_GET_DYNAMIC_PARAMS:
-        // RM validates the 2.x header but reads the 1.x entries unconditionally.
-        return rev != NVPCF_ACPI_DSM_REVISION_ID || (bytes &&
-                                                     bytes[0] == NVPCF0100_CTRL_DYNAMIC_TABLE_1X_VERSION &&
-                                                     bytes[1] == sizeof(NVPCF0100_CTRL_DYNAMIC_TABLE_1X_HEADER) &&
-                                                     bytes[2] == NVPCF0100_CTRL_DYNAMIC_TABLE_1X_ENTRY_MAX);
+        // RM only populates the 2.x cTGP offset while decoding a controller entry.
+        if (rev == NVPCF_2X_ACPI_DSM_REVISION_ID)
+            return bytes && bytes[offsetof(DYNAMIC_PARAMS_HEADER_2X_PACKED, entryCount)] != 0;
+        return bytes &&
+               bytes[0] == NVPCF0100_CTRL_DYNAMIC_TABLE_1X_VERSION &&
+               bytes[1] == sizeof(NVPCF0100_CTRL_DYNAMIC_TABLE_1X_HEADER) &&
+               bytes[2] == NVPCF0100_CTRL_DYNAMIC_TABLE_1X_ENTRY_MAX;
     case NVPCF0100_CTRL_CONFIG_DSM_2X_FUNC_GET_DC_SYSTEM_POWER_LIMITS_TABLE:
         return bytes && bytes[1] == minimum && bytes[3] && minimum + bytes[2] * bytes[3] <= length;
     default:
@@ -1017,7 +1048,8 @@ static NV_STATUS evaluateDsm(bool runtimeWrite,
         (minimum || acpiDsmSubFunction == NV_NBCI_FUNC_SUPPORT || acpiDsmSubFunction == NV_NBCI_FUNC_GETBACKLIGHT);
     const char *guid = pcf ? "NVPCF" : prh ? "PRH" : jt ? "JT" : optimus ? "NVOP" : nbci ? "NBCI" : "NVHG";
 #endif
-    auto *acpiDev = pcf ? NVRMOpenRegistry::findPlatformBus() : NVRMOpenRegistry::findPciAcpiDevice(adapter->pciDevice);
+    auto *acpiDev =
+        pcf ? NVRMOpenRegistry::copyNpcfDevice(adapter) : NVRMOpenRegistry::findPciAcpiDevice(adapter->pciDevice);
     if (!acpiDev) {
 #ifdef DEBUG
         if (trace) {
@@ -1025,7 +1057,7 @@ static NV_STATUS evaluateDsm(bool runtimeWrite,
                      guid,
                      acpiDsmRev,
                      acpiDsmSubFunction,
-                     pcf ? "no platform ACPI device" : "no PCI ACPI device");
+                     pcf ? "no active NPCF device" : "no PCI ACPI device");
         }
 #endif
         return NV_ERR_NOT_SUPPORTED;
@@ -1055,7 +1087,7 @@ static NV_STATUS evaluateDsm(bool runtimeWrite,
         adapter->nvopCfgOwnerRequested = true;
     if (runtimeWrite && adapter->runtime.state == NVRMRuntimePower::Entering)
         adapter->runtime.nvopPowerDownArmed = true;
-    const IOReturn rc = acpiDev->evaluateObject(pcf ? "NPCF._DSM" : "_DSM", &result, params, 4);
+    const IOReturn rc = acpiDev->evaluateObject("_DSM", &result, params, 4);
     arg0->release();
     arg1->release();
     arg2->release();

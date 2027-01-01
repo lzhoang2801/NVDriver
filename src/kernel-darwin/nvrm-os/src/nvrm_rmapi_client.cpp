@@ -72,6 +72,8 @@ extern "C" {
 #include <ctrl/ctrl2080/ctrl2080gpumon.h>
 #include <ctrl/ctrl2080/ctrl2080clk.h>
 #include <ctrl/ctrl2080/ctrl2080thermal.h>
+#include <ctrl/ctrl2080/ctrl2080unix.h>
+#include <kernel/platform/nvpcf.h>
 #include <ctrl/ctrl402c.h>
 #include <ctrl/ctrl9010.h>
 #include <ctrl/ctrl906f.h>
@@ -302,69 +304,220 @@ NV_STATUS rmReadCurrentPstate(NVRMOpenAdapter *adapter, uint32_t *pstate) {
     return rc;
 }
 
+NV_STATUS rmQueryPowerPolicyLimits(NVRMOpenAdapter *adapter, NVRMPowerPolicyLimits &out) {
+    constexpr uint32_t getPolicies = 0x2080a630U;
+    constexpr uint32_t policiesSize = 0x924U;
+    constexpr uint32_t getVbiosLimits = 0x2080a618U;
+    constexpr uint32_t limitsSize = 0x5020U;
+    constexpr size_t maskOffset = 0x04U;
+    constexpr uint8_t policyCount = 32U;
+    constexpr uint8_t mainType = 0U;
+    constexpr size_t policyTypeOffset = 0x26U;
+    constexpr size_t policyStride = 36U;
+    constexpr size_t preferredIndexOffset = 0x98U;
+    constexpr size_t fallbackIndexOffset = 0x9aU;
+    constexpr size_t limitStride = 260U;
+    constexpr size_t limitTypeOffset = 0xd2U;
+    constexpr size_t minOffset = 0xd4U;
+    constexpr size_t defaultOffset = 0xd8U;
+    constexpr size_t maxOffset = 0xdcU;
+    constexpr size_t acCeilingOffset = 0x180U;
+    constexpr size_t limitEnd = acCeilingOffset + sizeof(uint32_t);
+    static_assert(policyTypeOffset + policyStride * (policyCount - 1U) < policiesSize);
+    static_assert(limitStride * (policyCount - 1U) + limitEnd <= limitsSize);
+
+    out = NVRMPowerPolicyLimits {};
+    out.mainPolicyIndex = UINT8_MAX;
+    auto *policies = static_cast<uint8_t *>(IOMallocZero(policiesSize));
+    if (!policies)
+        return NV_ERR_NO_MEMORY;
+    auto status = rmControl(adapter->rmClient, adapter->rmSubDevice, getPolicies, policies, policiesSize);
+    uint32_t mask;
+    if (status == NV_OK) {
+        memcpy(&mask, policies + maskOffset, sizeof(mask));
+        for (uint8_t i = 0; i < policyCount; ++i) {
+            if (!(mask & (1U << i)))
+                continue;
+            const auto type = policies[policyTypeOffset + policyStride * i];
+            if (type == mainType) {
+                out.mainPolicyIndex = i;
+                break;
+            }
+        }
+    }
+    IOFree(policies, policiesSize);
+    if (status != NV_OK)
+        return status;
+    if (out.mainPolicyIndex == UINT8_MAX)
+        return NV_ERR_INVALID_DATA;
+
+    auto *limits = static_cast<uint8_t *>(IOMallocZero(limitsSize));
+    if (!limits)
+        return NV_ERR_NO_MEMORY;
+    status = rmControl(adapter->rmClient, adapter->rmSubDevice, getVbiosLimits, limits, limitsSize);
+    if (status == NV_OK) {
+        memcpy(&mask, limits + maskOffset, sizeof(mask));
+        auto idx = limits[preferredIndexOffset];
+        if (idx == UINT8_MAX)
+            idx = limits[fallbackIndexOffset];
+        const size_t base = limitStride * idx;
+        if (idx < policyCount &&
+            (mask & (1U << idx)) &&
+            base + limitEnd <= limitsSize &&
+            limits[base + limitTypeOffset] == mainType) {
+            memcpy(&out.minmW, limits + base + minOffset, sizeof(out.minmW));
+            memcpy(&out.defaultmW, limits + base + defaultOffset, sizeof(out.defaultmW));
+            memcpy(&out.maxmW, limits + base + maxOffset, sizeof(out.maxmW));
+            memcpy(&out.acCeilingmW, limits + base + acCeilingOffset, sizeof(out.acCeilingmW));
+            out.valid = out.minmW > 0 &&
+                        out.minmW <= out.defaultmW &&
+                        out.defaultmW <= out.maxmW &&
+                        (!out.acCeilingmW || out.acCeilingmW >= out.minmW);
+        }
+        if (!out.valid)
+            status = NV_ERR_INVALID_DATA;
+    }
+    IOFree(limits, limitsSize);
+    return status;
+}
+
+NV_STATUS rmSetPowerPolicyLimit(NVRMOpenAdapter *adapter, uint32_t limitmW) {
+    const auto &limits = adapter->powerLimits;
+    if (!limits.valid || limits.mainPolicyIndex >= 32 || limitmW < limits.minmW || limitmW > limits.maxmW)
+        return NV_ERR_INVALID_ARGUMENT;
+
+    if (!adapter->dynamicBoostTeardownArmed) {
+        NV2080_CTRL_OS_UNIX_UPDATE_TGP_STATUS_PARAMS params {};
+        params.bUpdateTGP = NV_TRUE;
+        const auto status = rmControl(adapter->rmClient,
+                                      adapter->rmSubDevice,
+                                      NV2080_CTRL_CMD_OS_UNIX_UPDATE_TGP_STATUS,
+                                      &params,
+                                      sizeof(params));
+        if (status != NV_OK)
+            return status;
+        adapter->dynamicBoostTeardownArmed = true;
+    }
+    constexpr uint32_t setPolicy = 0x2080e634U;
+    constexpr uint32_t size = 0x328U;
+    auto *buf = static_cast<uint8_t *>(IOMallocZero(size));
+    if (!buf)
+        return NV_ERR_NO_MEMORY;
+    const uint32_t mask = 1U << limits.mainPolicyIndex;
+    memcpy(buf + 0x04, &mask, sizeof(mask));
+    memcpy(buf + 0x2c, &limitmW, sizeof(limitmW));
+    buf[0x30] = 0xf7;
+    const auto status = rmControl(adapter->rmClient, adapter->rmSubDevice, setPolicy, buf, size);
+    IOFree(buf, size);
+    return status;
+}
+
+static NV_STATUS rmNvpcfControl(NVRMOpenAdapter *adapter, NVRMNvpcfState &info, NvU32 function) {
+    info.gpuId = adapter->nv.gpu_id;
+    info.subFunc = function;
+    return rmControl(
+        adapter->rmClient, adapter->rmClient, NV0000_CTRL_CMD_SYSTEM_NVPCF_GET_POWER_MODE_INFO, &info, sizeof(info));
+}
+
 #ifdef DEBUG
-void rmProbeNvpcf(NVRMOpenAdapter *adapter) {
-    using Params = NV0000_CTRL_SYSTEM_NVPCF_GET_POWER_MODE_INFO_PARAMS;
-    auto *info = static_cast<Params *>(IOMallocZero(sizeof(Params)));
-    if (!info)
-        return;
-    const auto query = [&](NvU32 function) {
-        info->gpuId = adapter->nv.gpu_id;
-        info->subFunc = function;
-        return rmControl(adapter->rmClient,
-                         adapter->rmClient,
-                         NV0000_CTRL_CMD_SYSTEM_NVPCF_GET_POWER_MODE_INFO,
-                         info,
-                         sizeof(*info));
-    };
+static void rmProbeNvpcf(NVRMOpenAdapter *adapter, NVRMNvpcfState *info, bool v2, uint32_t supported) {
+    if (v2 && info->version >= NVPCF_CONTROLLER_STATIC_TABLE_VERSION_20)
+        NVRM_DBG("GPU %u NVPCF table=0x%x period=%u ms multiplier=%u filter=%u param=%u inc=%u dec=%u",
+                 adapter->info.gpuIndex,
+                 info->version,
+                 info->samplingPeriodmS,
+                 info->samplingMulti,
+                 info->filterType,
+                 info->filterParam.weight,
+                 info->incRatio,
+                 info->decRatio);
+    if (v2 && (supported & NVBIT(NVPCF0100_CTRL_CONFIG_DSM_2X_FUNC_GET_DC_SYSTEM_POWER_LIMITS_TABLE))) {
+        const auto status =
+            rmNvpcfControl(adapter, *info, NVPCF0100_CTRL_CONFIG_DSM_2X_FUNC_GET_DC_SYSTEM_POWER_LIMITS_CASE);
+        if (status == NV_OK)
+            NVRM_DBG("GPU %u NVPCF battery limits=0x%x table=0x%x",
+                     adapter->info.gpuIndex,
+                     status,
+                     info->sysPwrLimitsTableVersion);
+        else
+            NVRM_DBG("GPU %u NVPCF battery limits=0x%x", adapter->info.gpuIndex, status);
+    }
+}
+#endif
+
+NV_STATUS rmQueryNvpcfState(NVRMOpenAdapter *adapter, NVRMNvpcfState &out) {
+    // The dynamic request consumes the version returned by the static query.
+    memset(&out, 0, sizeof(out));
+    const auto query = [&](NvU32 function) { return rmNvpcfControl(adapter, out, function); };
     auto status = query(NVPCF0100_CTRL_CONFIG_DSM_2X_FUNC_GET_SUPPORTED_CASE);
     const bool v2 = status != NV_ERR_NOT_SUPPORTED;
-    if (!v2) {
-        memset(info, 0, sizeof(*info));
+#ifdef DEBUG
+    if (!v2 && gDebugLogging) {
+        memset(&out, 0, sizeof(out));
         status = query(NVPCF0100_CTRL_CONFIG_DSM_1X_FUNC_GET_SUPPORTED_CASE);
     }
-    const auto supported = status == NV_OK ? info->supportedFuncs : 0U;
-    NVRM_DBG("GPU %u NVPCF %ux discovery=0x%x functions=0x%x", adapter->info.gpuIndex, v2 ? 2U : 1U, status, supported);
-    if (status == NV_OK && (supported & NVBIT(NVPCF0100_CTRL_CONFIG_DSM_2X_FUNC_GET_STATIC_CONFIG_TABLES))) {
+#endif
+    const auto supported = status == NV_OK ? out.supportedFuncs : 0U;
+    if (status == NV_OK)
+        NVRM_DBG(
+            "GPU %u NVPCF %ux discovery=0x%x functions=0x%x", adapter->info.gpuIndex, v2 ? 2U : 1U, status, supported);
+    else
+        NVRM_DBG("GPU %u NVPCF %ux discovery=0x%x", adapter->info.gpuIndex, v2 ? 2U : 1U, status);
+    constexpr uint32_t staticBit = NVBIT(NVPCF0100_CTRL_CONFIG_DSM_2X_FUNC_GET_STATIC_CONFIG_TABLES);
+    constexpr uint32_t dynamicBit = NVBIT(NVPCF0100_CTRL_CONFIG_DSM_2X_FUNC_GET_DYNAMIC_PARAMS);
+    if (status == NV_OK && (!(supported & staticBit) || (v2 && !(supported & dynamicBit))))
+        status = NV_ERR_NOT_SUPPORTED;
+    if (status == NV_OK) {
         status = query(v2 ? NVPCF0100_CTRL_CONFIG_DSM_2X_FUNC_GET_STATIC_CASE
                           : NVPCF0100_CTRL_CONFIG_DSM_1X_FUNC_GET_STATIC_CASE);
-        NVRM_DBG("GPU %u NVPCF static=0x%x table=0x%x boostController=%u cpuTdpControl=%u mode=%u",
-                 adapter->info.gpuIndex,
-                 status,
-                 info->version,
-                 info->bIsBoostController,
-                 v2 && (supported & NVBIT(NVPCF0100_CTRL_CONFIG_DSM_2X_FUNC_CPU_TDP_LIMIT_CONTROL)),
-                 info->cpuTdpControlType);
-        if (status == NV_OK && (supported & NVBIT(NVPCF0100_CTRL_CONFIG_DSM_2X_FUNC_GET_DYNAMIC_PARAMS))) {
+        if (status == NV_OK)
+            NVRM_DBG("GPU %u NVPCF static=0x%x table=0x%x boostController=%u cpuTdpControl=%u mode=%u",
+                     adapter->info.gpuIndex,
+                     status,
+                     out.version,
+                     out.bIsBoostController,
+                     v2 && (supported & NVBIT(NVPCF0100_CTRL_CONFIG_DSM_2X_FUNC_CPU_TDP_LIMIT_CONTROL)),
+                     out.cpuTdpControlType);
+        else
+            NVRM_DBG("GPU %u NVPCF static=0x%x", adapter->info.gpuIndex, status);
+        if (status == NV_OK &&
+            v2 &&
+            (out.version < NVPCF_CONTROLLER_STATIC_TABLE_VERSION_20 ||
+             out.gpuType != NVPCF_SYSDEV_STATIC_TABLE_COMMON_2X_PARAM0_GPU_TYPE_NVIDIA ||
+             (!out.bIsBoostController && !out.samplingMulti)))
+            status = NV_ERR_NOT_SUPPORTED;
+        if (status == NV_OK && (supported & dynamicBit)) {
             status = query(v2 ? NVPCF0100_CTRL_CONFIG_DSM_2X_FUNC_GET_DYNAMIC_CASE
                               : NVPCF0100_CTRL_CONFIG_DSM_1X_FUNC_GET_DYNAMIC_CASE);
-            if (v2) {
-                NVRM_DBG("GPU %u NVPCF dynamic=0x%x AC=%u DC=%u cTGP offsets(mW)=%d/%d",
+            if (status != NV_OK) {
+                NVRM_DBG("GPU %u NVPCF dynamic=0x%x", adapter->info.gpuIndex, status);
+            } else if (v2) {
+                NVRM_DBG("GPU %u NVPCF dynamic=0x%x AC=%u DC=%u cTGP offsets(mW)=%d/%d "
+                         "targetTppOffsetmW=%d maxOutputOffsetmW=%d minOutputOffsetmW=%d",
                          adapter->info.gpuIndex,
                          status,
-                         info->bEnableForAC,
-                         info->bEnableForDC,
-                         info->ctgpOffsetmW,
-                         info->ctgpBattOffsetmW);
+                         out.bEnableForAC,
+                         out.bEnableForDC,
+                         out.ctgpOffsetmW,
+                         out.ctgpBattOffsetmW,
+                         out.targetTppOffsetmW,
+                         out.maxOutputOffsetmW,
+                         out.minOutputOffsetmW);
             } else {
                 NVRM_DBG("GPU %u NVPCF dynamic=0x%x TPP=%u ratedTGP=%u",
                          adapter->info.gpuIndex,
                          status,
-                         info->tpp,
-                         info->ratedTgp);
+                         out.tpp,
+                         out.ratedTgp);
             }
         }
     }
-    if (v2 && (supported & NVBIT(NVPCF0100_CTRL_CONFIG_DSM_2X_FUNC_GET_DC_SYSTEM_POWER_LIMITS_TABLE))) {
-        status = query(NVPCF0100_CTRL_CONFIG_DSM_2X_FUNC_GET_DC_SYSTEM_POWER_LIMITS_CASE);
-        NVRM_DBG("GPU %u NVPCF battery limits=0x%x table=0x%x",
-                 adapter->info.gpuIndex,
-                 status,
-                 info->sysPwrLimitsTableVersion);
-    }
-    IOFree(info, sizeof(*info));
-}
+#ifdef DEBUG
+    if (gDebugLogging)
+        rmProbeNvpcf(adapter, &out, v2, supported);
 #endif
+    return v2 ? status : NV_ERR_NOT_SUPPORTED;
+}
 
 static NV_STATUS rmFreeObj(NvHandle hRoot, NvHandle hParent, NvHandle hObject) {
     if (hObject == 0) {
@@ -562,7 +715,7 @@ static void readRusdClockPower(NV00DE_SHARED_DATA *rusd, NVRMGpuTelemetry *outTe
         outTelemetry->policyTgpMilliW = policy.info.tgpmW;
     if (RUSD_READ_DATA(rusd, powerLimitGpu, &limits)) {
         outTelemetry->enforcedLimitMilliW = limits.info.enforcedmW;
-        outTelemetry->requestedLimitMilliW = limits.info.requestedmW;
+        outTelemetry->requestedLimitMilliW = limits.info.requestedmW != NV_U32_MAX ? limits.info.requestedmW : 0;
     }
     if (outTelemetry->avgPowerMilliW ||
         outTelemetry->instPowerMilliW ||

@@ -954,6 +954,18 @@ struct NVRMRuntimePower {
 #endif
 };
 
+struct NVRMPowerPolicyLimits {
+    uint32_t minmW;
+    uint32_t defaultmW;
+    uint32_t maxmW;
+    uint32_t acCeilingmW;
+    uint8_t mainPolicyIndex;
+    bool valid;
+};
+
+struct NV0000_CTRL_SYSTEM_NVPCF_GET_POWER_MODE_INFO_PARAMS;
+using NVRMNvpcfState = NV0000_CTRL_SYSTEM_NVPCF_GET_POWER_MODE_INFO_PARAMS;
+
 struct NVRMOpenAdapter {
     nv_state_t nv;
     NVRMRuntimePower runtime;
@@ -1066,6 +1078,8 @@ struct NVRMOpenAdapter {
     uint32_t rmDeviceInstance;
     uint32_t rmSubDeviceInstance;
     NVRMPlatformPower *platformPower;
+    NVRMPowerPolicyLimits powerLimits;
+    bool dynamicBoostTeardownArmed;
     bool mobileConfig;
     bool rmClientReady;
     bool pmumonClkUnsupported;
@@ -1184,9 +1198,9 @@ void notifyAdapterEvents(NVRMOpenAdapter *adapter, uint32_t engineMask);
 bool queryPowerSource(bool *outAcPlugged, bool *outBatteryPresent);
 bool isNotebookChassis();
 NV_STATUS rmSyncPowerSource(NVRMOpenAdapter *adapter, bool ac);
-#ifdef DEBUG
-void rmProbeNvpcf(NVRMOpenAdapter *adapter);
-#endif
+NV_STATUS rmQueryPowerPolicyLimits(NVRMOpenAdapter *adapter, NVRMPowerPolicyLimits &out);
+NV_STATUS rmQueryNvpcfState(NVRMOpenAdapter *adapter, NVRMNvpcfState &out);
+NV_STATUS rmSetPowerPolicyLimit(NVRMOpenAdapter *adapter, uint32_t limitmW);
 
 bool rmClientInit(NVRMOpenAdapter *adapter);
 bool rmClientShutdown(NVRMOpenAdapter *adapter);
@@ -1242,6 +1256,8 @@ bool nvkmsProbeBacklight(
     NVRMOpenAdapter *adapter, NvKmsKapiDisplay display, uint32_t head, bool isDp, uint32_t *percent);
 bool nvkmsSetBacklight(NVRMOpenAdapter *adapter, NvKmsKapiDisplay display, uint32_t percent, bool restore);
 IOACPIPlatformDevice *findPlatformBus();
+IOACPIPlatformDevice *findNpcfDevice();
+IOACPIPlatformDevice *copyNpcfDevice(NVRMOpenAdapter *adapter);
 IOACPIPlatformDevice *findPciAcpiDevice(IOPCIDevice *pci);
 bool nvkmsReadOutput(NVRMOpenAdapter *adapter,
                      NvKmsKapiDevice *device,
