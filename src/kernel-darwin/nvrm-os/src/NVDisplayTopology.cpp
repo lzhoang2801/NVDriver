@@ -162,13 +162,14 @@ struct NVProbeTopologyScratch {
                 NvU32 bootDisplays);
 };
 
-enum class DisplayQuery { List, Static, Dynamic, Output, Connector, Snapshot, Panel, Count };
+enum class DisplayQuery { List, Static, Dynamic, Output, Modes, Connector, Snapshot, Panel, Count };
 
 static void reportDisplayFailure(DisplayQuery stage, NvU32 handle) {
     static constexpr const char *names[] {"getDisplays",
                                           "getStaticDisplayInfo",
                                           "getDynamicDisplayInfo",
                                           "nvkmsReadOutput",
+                                          "getDisplayMode",
                                           "DP detection",
                                           "snapshot allocation",
                                           "panel route"};
@@ -320,6 +321,16 @@ ProbeState NVProbeTopologyScratch::inspect(Candidate &c, NVDisplayTopologySnapsh
         failed = true;
     }
 
+    if (!NVDisplayModeCatalog::collectStandard(kapi, device, c.display, snap.modes, snap.modeCount)) {
+        NVRMOpenRegistry::nvkmsFinalizeOutput(device, c.display, false);
+        reportDisplayFailure(DisplayQuery::Modes, c.display);
+        snap.output = NVRMOutputCaps {};
+        return ProbeState::QueryFailed;
+    }
+    if (NVRMOpenRegistry::nvkmsHasValidated420(device, c.display)) {
+        snap.output.yuv420 = true;
+    }
+    // The framebuffer accepts the staged profile only after checking the panel route.
     snap.displayHandle = c.display;
     snap.connectorHandle = c.info.connectorHandle;
     snap.internal = c.panel;
@@ -333,7 +344,6 @@ ProbeState NVProbeTopologyScratch::inspect(Candidate &c, NVDisplayTopologySnapsh
     snap.edidLength =
         dyn.edid.bufferSize <= NVKMS_KAPI_EDID_BUFFER_SIZE ? dyn.edid.bufferSize : NVKMS_KAPI_EDID_BUFFER_SIZE;
     memcpy(snap.edidData, dyn.edid.buffer, snap.edidLength);
-    snap.modeCount = NVDisplayModeCatalog::collectStandard(kapi, device, c.display, snap.modes);
     return ProbeState::Connected;
 }
 
@@ -341,7 +351,7 @@ void NVProbeTopologyScratch::select(NVDisplayTopologySnapshot *(&snapshots)[NVKM
                                     NvKmsKapiDisplay filter,
                                     NvU32 bootDisplays) {
     const auto *changed = filter ? find(filter) : nullptr;
-    bool released = false;
+    uint32_t released = 0;
     // Keep unprobed and uncertain routes reserved. Release only confirmed losses in the private plan.
     for (uint32_t h = 0; h < NVKMS_KAPI_MAX_HEADS; ++h) {
         auto *snap = snapshots[h];
@@ -370,7 +380,7 @@ void NVProbeTopologyScratch::select(NVDisplayTopologySnapshot *(&snapshots)[NVKM
             }
         }
         binding = NVRMDisplayBinding {};
-        released = true;
+        released |= 1U << h;
     }
 
     // A stream that arrived while all heads were taken may have no further event of its own.
@@ -397,6 +407,9 @@ void NVProbeTopologyScratch::select(NVDisplayTopologySnapshot *(&snapshots)[NVKM
                 if (priority != rank || !available(c, h))
                     continue;
                 c.state = inspect(c, *snap, false);
+                // An uncertain replacement cannot undo a confirmed loss of the previous route.
+                if (c.state == ProbeState::QueryFailed && !(released & (1U << h)))
+                    snap->state = c.state;
                 if (c.state == ProbeState::Connected) {
                     snap->state = c.state;
                     reserved[h] = snap->binding();
@@ -465,8 +478,9 @@ NVDisplayTopologyController::Delta NVDisplayTopologyController::applySnapshot(co
     const auto length =
         snap.edidLength <= sizeof(_edidData) ? snap.edidLength : static_cast<uint32_t>(sizeof(_edidData));
     const bool connected = snap.state == NVDisplayTopologySnapshot::State::Connected;
-    const bool newSink = !sameSink(snap) || (hotplug && connected && !_connected);
-    const bool changed = newSink || _connected != connected;
+    Delta delta {false, false, false};
+    delta.newSink = !sameSink(snap) || (hotplug && connected && !_connected);
+    delta.changed = delta.newSink || _connected != connected;
     _connected = connected;
     _displayHandle = snap.displayHandle;
     _connectorHandle = snap.connectorHandle;
@@ -478,7 +492,7 @@ NVDisplayTopologyController::Delta NVDisplayTopologyController::applySnapshot(co
         memcpy(_edidData, snap.edidData, _edidLength);
     }
 
-    return {newSink, changed};
+    return delta;
 }
 
 // IODisplay keys preferences by seed-zero XXH64 over whole EDID blocks, including extensions.
@@ -512,7 +526,12 @@ static uint64_t edidHash(const uint8_t *edid, uint32_t length) {
 }
 
 const OSSymbol *NVDisplayTopologyController::copyPreferenceKey(IOPCIDevice *pci) const {
-    if (!_connected || !pci || _edidLength < 128 || _edidLength != 128U * (1U + _edidData[126])) {
+    if (!_connected || !pci || _edidLength < 128U) {
+        return nullptr;
+    }
+    // IODisplay reads only the base block's extension count, even when HF-EEODB adds blocks.
+    const uint32_t visibleLength = 128U * (1U + _edidData[126]);
+    if (visibleLength > _edidLength) {
         return nullptr;
     }
     constexpr int capacity = 1024;
@@ -530,7 +549,7 @@ const OSSymbol *NVDisplayTopologyController::copyPreferenceKey(IOPCIDevice *pci)
                                   "-%x-%x-%llx",
                                   vendor,
                                   product,
-                                  edidHash(_edidData, _edidLength));
+                                  edidHash(_edidData, visibleLength));
         if (used > 0 && used < capacity - length) {
             key = OSSymbol::withCString(path);
         }

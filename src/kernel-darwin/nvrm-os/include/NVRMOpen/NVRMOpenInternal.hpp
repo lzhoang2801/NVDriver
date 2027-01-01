@@ -148,6 +148,39 @@ struct NVRMDisplayFlipScratch {
     struct NvKmsKapiModeSetReplyConfig reply;
 };
 
+struct NVDisplayClassLimits {
+    uint32_t maxRasterTotal;
+    uint32_t maxSyncBlankEnd;
+    uint32_t maxViewport;
+    bool supportsHdmi10;
+    bool supportsFrl;
+    bool supportsFrl422;
+
+    static constexpr NVDisplayClassLimits forClass(uint32_t displayClass) {
+        switch (displayClass) {
+        case NVC570_DISPLAY:
+        case NVC670_DISPLAY:
+        case NVC770_DISPLAY:
+            return {INT16_MAX, INT16_MAX, 8192, displayClass != NVC570_DISPLAY, displayClass != NVC570_DISPLAY, false};
+        case NVC970_DISPLAY:
+        case NVCA70_DISPLAY:
+        case NVCB70_DISPLAY:
+            // Only raster totals widen on EVO4. Sync end and both blank boundaries remain 15-bit.
+            return {UINT16_MAX, INT16_MAX, 16384, true, true, true};
+        default:
+            return {};
+        }
+    }
+};
+
+struct NVRMReadbackLinkState {
+    NvKmsDpyAttributeCurrentColorFormatValue format;
+    NvKmsDpyAttributeColorBpcValue bpc;
+    NvKmsDpyAttributeColorRangeValue range;
+    NvKmsDpyAttributeDigitalSignalValue digitalSignal;
+    bool valid;
+};
+
 struct NVRMVrrRange {
     struct Rate {
         uint16_t nominal;
@@ -157,6 +190,14 @@ struct NVRMVrrRange {
     uint16_t minimum;
     uint16_t maximum;
     bool hdmi;
+
+    bool operator==(const NVRMVrrRange &other) const {
+        static_assert(__has_unique_object_representations(Rate));
+        return minimum == other.minimum &&
+               maximum == other.maximum &&
+               hdmi == other.hdmi &&
+               !memcmp(rates, other.rates, sizeof(rates));
+    }
 };
 
 struct NVRMOutputCaps {
@@ -177,6 +218,21 @@ struct NVRMOutputCaps {
     uint32_t hdrDepths;
     NvKmsHDRStaticMetadata hdrMetadata;
     NVRMVrrRange vrr;
+
+    bool sameVisualCaps(const NVRMOutputCaps &other) const {
+        static_assert(__has_unique_object_representations(NvKmsHDRStaticMetadata));
+        return depths == other.depths &&
+               hdrDepths == other.hdrDepths &&
+               tmdsKHz == other.tmdsKHz &&
+               tmds422KHz == other.tmds422KHz &&
+               hdmi == other.hdmi &&
+               yuv420 == other.yuv420 &&
+               selectableRange == other.selectableRange &&
+               vrr == other.vrr &&
+               !memcmp(&hdrMetadata, &other.hdrMetadata, sizeof(hdrMetadata));
+    }
+
+    bool operator==(const NVRMOutputCaps &other) const { return sameVisualCaps(other) && audio == other.audio; }
 };
 
 static inline uint32_t alignPitch256(uint32_t width, uint32_t bytesPerPixel) {
@@ -1120,18 +1176,28 @@ bool nvkmsReadOutput(NVRMOpenAdapter *adapter,
                      NvKmsKapiDynamicDisplayParams &display,
                      const NVRMConnectorEntry *connector,
                      NVRMOutputCaps &caps);
+void nvkmsFinalizeOutput(NvKmsKapiDevice *device, NvKmsKapiDisplay display, bool commit);
 bool nvkmsApplyHead(NVRMOpenAdapter *adapter,
                     NvKmsKapiDevice *device,
                     uint32_t head,
                     bool limited,
                     const NVRMDisplayViewport &viewport,
                     bool validate);
-bool nvkmsValidateHdr(NvKmsKapiDevice *device,
-                      NvKmsKapiDisplay display,
-                      const NvKmsKapiDisplayModeTimings &timing,
-                      uint32_t format,
-                      uint32_t bpc);
-bool nvkmsNeeds420(NvKmsKapiDevice *device, NvKmsKapiDisplay display, const NvKmsKapiDisplayModeTimings &timing);
+// During enumeration only. Zero means no unambiguous EDID CTA match for this wire timing.
+uint8_t nvkmsLookupCtaVic(NvKmsKapiDevice *device, NvKmsKapiDisplay display, const NvKmsKapiDisplayModeTimings &timing);
+bool nvkmsNeedsLimitedRgb(NvKmsKapiDevice *device, NvKmsKapiDisplay display, const NvKmsKapiDisplayModeTimings &timing);
+NVRMReadbackLinkState nvkmsReadLinkState(NVRMOpenAdapter *adapter, NvKmsKapiDisplay display);
+bool nvkmsValidateWire(NvKmsKapiDevice *device,
+                       NvKmsKapiDisplay display,
+                       const NvKmsKapiDisplayModeTimings &timing,
+                       uint32_t format,
+                       uint32_t bpc,
+                       bool yuv420);
+bool nvkmsNeeds420(NvKmsKapiDevice *device,
+                   NvKmsKapiDisplay display,
+                   const NvKmsKapiDisplayModeTimings &timing,
+                   bool staged = false);
+bool nvkmsHasValidated420(NvKmsKapiDevice *device, NvKmsKapiDisplay display);
 bool nvkmsQueryDpyAttribute(NVRMOpenAdapter *adapter,
                             NvKmsKapiDisplay displayHandle,
                             enum NvKmsDpyAttribute attribute,

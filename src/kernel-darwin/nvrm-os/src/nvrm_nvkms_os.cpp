@@ -40,9 +40,7 @@ NV_STATUS NV_API_CALL os_schedule(void);
 #include <nvmisc.h>
 #include <displayport/dpcd.h>
 #include <../modeset/timing/nvtiming.h>
-#include <class/clc570.h>
-#include <class/clc670.h>
-#include <class/clc770.h>
+#include <nvkms-modetimings.h>
 void NVT_TIMINGtoNvModeTimings(const NVT_TIMING *, NvModeTimingsPtr);
 nvkms_timer_proc_t nvKmsServiceNonStallInterrupt;
 nvkms_timer_proc_t nvHandleHotplugEventDeferredWork;
@@ -90,41 +88,64 @@ struct NVKMSFlipQueue {
 
 struct NVOutputMode {
     NvModeTimings timing;
+    uint8_t ctaVic;
     bool standard;
     bool preferRgb;
     bool needs420;
     bool limited;
 };
 
-struct NVOutputProfile {
+struct NVOutputQuery {
     NvKmsDpyOutputColorFormatInfo formats;
     uint32_t maxPixelClockKHz;
     bool supportsHDR;
     NvKmsDeviceHandle device;
     NvKmsDispHandle disp;
+};
+
+struct NVOutputState {
+    NVOutputQuery query;
+    bool preferCta;
+    bool cacheable;
     NVOutputMode *modes;
     uint32_t count;
+    bool validated420;
 
     void clear() {
         if (modes) {
             IOFree(modes, count * sizeof(*modes));
-            modes = nullptr;
-            count = 0;
         }
+        *this = NVOutputState {};
     }
-    const NVOutputMode *find(const NvModeTimings &wire) const {
-        // NVKMS prefers CTA entries, then an unpacked sibling within the same class.
+    const NVOutputMode *find(NvModeTimings wire) const {
+        const bool ctaFirst = preferCta || wire.hdmi3D;
+        nvKmsUpdateNvModeTimingsForHdmi3D(&wire, NV_FALSE);
         const NVOutputMode *best = nullptr;
         for (uint32_t i = 0; i < count; ++i) {
             const auto &mode = modes[i];
             if (!NvModeTimingsMatch(&mode.timing, &wire, NV_TRUE, NV_TRUE)) {
                 continue;
             }
-            if (!best || (mode.standard != best->standard ? mode.standard : best->needs420 && !mode.needs420)) {
+            if (!best ||
+                (ctaFirst && mode.standard != best->standard ? mode.standard : best->needs420 && !mode.needs420)) {
                 best = &mode;
             }
         }
         return best;
+    }
+};
+
+struct NVOutputProfile {
+    NVOutputQuery probe;
+    NVOutputState active;
+    NVOutputState pending;
+
+    NVOutputState &enumerating() { return pending.query.device ? pending : active; }
+    const NVOutputState &enumerating() const { return pending.query.device ? pending : active; }
+
+    void clear() {
+        pending.clear();
+        active.clear();
     }
 };
 
@@ -138,6 +159,7 @@ struct NVModePreflight {
     uint32_t count;
     uint32_t next;
 #ifdef DEBUG
+    char infoString[256];
     uint32_t hits;
     uint32_t checks;
     uint64_t elapsed;
@@ -145,15 +167,21 @@ struct NVModePreflight {
 
     void invalidate() { count = 0; }
 
-    template <typename Submit> NvBool validate(NvKmsValidateModeParams &params, bool reusable, Submit submit) {
+    template <typename Submit>
+    NvBool validate(NvKmsValidateModeParams &params, bool reusable, Submit submit, const bool *yuv420 = nullptr) {
+        // The validation ioctl reports packing in its reply only.
+        const auto matches = [&](const NvKmsValidateModeReply &reply) {
+            return !yuv420 || (reply.valid && (reply.yuv420Mode != NV_YUV420_MODE_NONE) == *yuv420);
+        };
         const auto now = nvkms_get_usec();
-        if (count && now - started >= kMaxBatchUsec) {
-            invalidate();
-        }
         if (reusable) {
+            if (count && now - started >= kMaxBatchUsec) {
+                invalidate();
+            }
             // KAPI zero-initializes the request, including the sink, validation overrides and output policy.
             for (uint32_t i = 0; i < count; ++i) {
-                if (!memcmp(&entries[i].request, &params.request, sizeof(params.request))) {
+                if (!memcmp(&entries[i].request, &params.request, sizeof(params.request)) &&
+                    matches(entries[i].reply)) {
                     params.reply = entries[i].reply;
 #ifdef DEBUG
                     ++hits;
@@ -162,7 +190,7 @@ struct NVModePreflight {
                 }
             }
         }
-        const NvBool ok = submit();
+        const NvBool ok = submit() && matches(params.reply);
 #ifdef DEBUG
         ++checks;
         elapsed += nvkms_get_usec() - now;
@@ -820,60 +848,64 @@ static bool hasAudio(const NVT_EDID_CEA861_INFO &cea) {
 
 // KAPI validates only the timing. Require the selected encoding, depth and packing as well.
 static bool validateOutput(nvkms_per_open *open,
-                           const NVOutputProfile &output,
+                           const NVOutputState &output,
                            NvKmsKapiDisplay display,
                            const NvModeTimings &wire,
                            uint32_t format,
                            uint32_t bpc,
+                           bool yuv420,
                            bool allowLegacyRgb) {
     auto &params = open->preflight.scratch;
     memset(&params, 0, sizeof(params));
     auto &request = params.request;
-    request.deviceHandle = output.device;
-    request.dispHandle = output.disp;
+    request.deviceHandle = output.query.device;
+    request.dispHandle = output.query.disp;
     request.dpyId = nvNvU32ToDpyId(display);
     request.mode.timings = wire;
     request.modeValidation.overrides = NVKMS_MODE_VALIDATION_NO_RRX1K_CHECK;
     if (allowLegacyRgb) {
         request.modeValidation.overrides |= NVKMS_MODE_VALIDATION_NO_HDMI2_CHECK;
     }
-    request.dpyOutputColor.formatSpecified = NV_TRUE;
-    request.dpyOutputColor.format = static_cast<NvKmsDpyAttributeRequestedColorFormatValue>(format);
+    request.dpyOutputColor.formatSpecified = yuv420 ? NV_FALSE : NV_TRUE;
+    request.dpyOutputColor.format = yuv420 ? NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_UNKNOWN
+                                           : static_cast<NvKmsDpyAttributeRequestedColorFormatValue>(format);
     request.dpyOutputColor.bpcSpecified = NV_TRUE;
     request.dpyOutputColor.bpc = static_cast<NvKmsDpyAttributeColorBpcValue>(bpc);
     auto submit = [&]() {
         return nvKmsIoctl(open->nvkmsData, NVKMS_IOCTL_VALIDATE_MODE, reinterpret_cast<NvU64>(&params), sizeof(params));
     };
-    const bool reusable = bpc >= 10 && output.modes && open->flips.queued == open->flips.dequeued;
-    return open->preflight.validate(params, reusable, submit) &&
-           params.reply.valid &&
-           params.reply.yuv420Mode == NV_YUV420_MODE_NONE;
+    const bool reusable = output.cacheable && open->flips.queued == open->flips.dequeued;
+    const bool valid = open->preflight.validate(params, reusable, submit, &yuv420);
+#ifdef DEBUG
+    if (!valid && gDebugLogging) {
+        auto &reason = open->preflight.infoString;
+        reason[0] = '\0';
+        request.pInfoString = nvKmsPointerToNvU64(reason);
+        request.infoStringSize = sizeof(reason);
+        submit();
+        reason[sizeof(reason) - 1] = '\0';
+        NVRM_DBG("Display 0x%x rejected format=%u bpc=%u 420=%u: %s", display, format, bpc, yuv420, reason);
+    }
+#endif
+    return valid;
 }
 
-static bool configureHdmi(nvkms_per_open *open,
-                          NVOutputProfile &output,
-                          NvKmsKapiDisplay display,
-                          const NVT_EDID_INFO &info,
-                          uint32_t displayClass,
+static void configureHdmi(const NVT_EDID_INFO &info,
+                          const NVDisplayClassLimits &limits,
                           bool nativeHdmi,
                           NVRMOutputCaps &caps) {
     const auto &cea = info.ext861;
     const auto &cea2 = info.ext861_2;
-    caps.selectableRange = (cea.valid.VCDB && (cea.video_capability & NVT_CEA861_VCDB_QS_MASK)) ||
-                           (cea2.valid.VCDB && (cea2.video_capability & NVT_CEA861_VCDB_QS_MASK));
+    caps.selectableRange = cea.valid.VCDB && (cea.video_capability & NVT_CEA861_VCDB_QS_MASK);
     static constexpr uint32_t kMaxTmdsKHz = 600000U;
     static constexpr uint32_t kHdmi20MinTmdsKHz = 340000U;
     static constexpr uint32_t kEdidClockUnitKHz = 5000U;
     const auto sinkKHz = info.hdmiLlcInfo.effective_tmds_clock * kEdidClockUnitKHz;
     // NVKMS raises the reported clock above TMDS only after assessing the FRL link.
-    const bool frl = nativeHdmi &&
-                     displayClass != NVC570_DISPLAY &&
-                     info.hdmiForumInfo.max_FRL_Rate &&
-                     output.maxPixelClockKHz > kMaxTmdsKHz;
+    const bool frl = nativeHdmi && limits.supportsFrl && info.hdmiForumInfo.max_FRL_Rate && caps.tmdsKHz > kMaxTmdsKHz;
     if (frl) {
         caps.tmdsKHz = 0;
-        // C6 and C7 share the EVO3 restriction on 4:2:2 over FRL.
-        if (displayClass == NVC670_DISPLAY || displayClass == NVC770_DISPLAY) {
+        if (!limits.supportsFrl422) {
             caps.tmds422KHz = NV_MIN(kMaxTmdsKHz, NV_MAX(sinkKHz, kHdmi20MinTmdsKHz));
         }
     } else {
@@ -899,8 +931,18 @@ static bool configureHdmi(nvkms_per_open *open,
     if (!(flags & NVT_CEA861_CAP_YCbCr_422)) {
         caps.depths &= ~(NVRMOutputCaps::kLaneMask << NVRMOutputCaps::k422);
     }
-    if (!info.total_timings || info.total_timings > NVT_EDID_MAX_TOTAL_TIMING) {
+}
+
+static bool buildOutputModes(nvkms_per_open *open,
+                             NVOutputState &output,
+                             NvKmsKapiDisplay display,
+                             const NVT_EDID_INFO &info,
+                             NVRMOutputCaps &caps) {
+    if (!info.total_timings) {
         return true;
+    }
+    if (info.total_timings > NVT_EDID_MAX_TOTAL_TIMING) {
+        return false;
     }
     auto *modes = static_cast<NVOutputMode *>(IOMallocZero(sizeof(NVOutputMode) * info.total_timings));
     if (!modes) {
@@ -908,11 +950,23 @@ static bool configureHdmi(nvkms_per_open *open,
     }
     output.modes = modes;
     output.count = info.total_timings;
+    output.preferCta = caps.hdmi && info.hdmiForumInfo.uhd_vic;
     for (uint32_t i = 0; i < output.count; ++i) {
         const auto &timing = info.timing[i];
         auto &mode = modes[i];
-        mode.standard = NVT_IS_CTA861(timing.etc.status);
+        const auto status = timing.etc.status;
+        mode.standard = NVT_IS_CTA861(status);
+        if (mode.standard && !NVT_TIMING_IS_OVT(timing.etc.flag) && !NVT_FRR_TIMING_IS_OVT(timing.etc.flag)) {
+            auto vic = static_cast<uint8_t>(NVT_GET_CEA_FORMAT(status));
+            if (!vic && NVT_GET_TIMING_STATUS_SEQ(status) == NVT_CEA861_640X480P_59940HZ_4X3) {
+                vic = NVT_CEA861_640X480P_59940HZ_4X3;
+            }
+            mode.ctaVic = vic;
+        }
         NVT_TIMINGtoNvModeTimings(&timing, &mode.timing);
+        if (!caps.hdmi) {
+            continue;
+        }
         // Without selectable quantization the sink interprets the AVI default by CTA video code.
         mode.limited = !caps.selectableRange && NVT_GET_CEA_FORMAT(timing.etc.status) > 1;
         if (!IS_BPC_SUPPORTED_COLORFORMAT(timing.etc.yuv420.bpcs) ||
@@ -925,13 +979,15 @@ static bool configureHdmi(nvkms_per_open *open,
         }
         const bool fits = !caps.tmdsKHz || mode.timing.pixelClockHz <= 1000ULL * caps.tmdsKHz;
         mode.preferRgb =
-            !(cea.valid.SCDB || cea2.valid.SCDB) &&
+            !(info.ext861.valid.SCDB || info.ext861_2.valid.SCDB) &&
             timing.etc.rgb444.bpc.bpc8 &&
             fits &&
             validateOutput(
-                open, output, display, mode.timing, NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_RGB, 8U, true);
+                open, output, display, mode.timing, NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_RGB, 8U, false, true);
         mode.needs420 = !mode.preferRgb;
     }
+    // Keep EDID probes and dynamic DP bandwidth checks live.
+    output.cacheable = caps.hdmi;
     return true;
 }
 
@@ -977,58 +1033,73 @@ bool nvkmsReadOutput(NVRMOpenAdapter *adapter,
                      NvKmsKapiDevice *device,
                      NvKmsKapiDynamicDisplayParams &display,
                      const NVRMConnectorEntry *connector,
-                     NVRMOutputCaps &caps) {
+                     NVRMOutputCaps &result) {
     NVScopedLock guard(getNvkmsLock());
     auto *open = findKapiOpenLocked(device);
     auto *output = open ? open->output(display.handle) : nullptr;
     if (!output) {
         return false;
     }
-    open->preflight.invalidate();
-    const auto &formats = output->formats;
+    output->pending.clear();
+    const auto &query = output->probe;
+    if (!display.connected || !query.device || display.edid.bufferSize > sizeof(display.edid.buffer)) {
+        return false;
+    }
+    const auto &formats = query.formats;
     const auto signal = connector ? connector->signalFormat : NVKMS_CONNECTOR_SIGNAL_FORMAT_UNKNOWN;
-    caps = NVRMOutputCaps {};
+    NVRMOutputCaps caps {};
     caps.depths = depthBits(formats.rgb444.minBpc, formats.rgb444.maxBpc) |
                   (depthBits(formats.yuv444.minBpc, formats.yuv444.maxBpc) << NVRMOutputCaps::k444) |
                   (depthBits(formats.yuv422.minBpc, formats.yuv422.maxBpc) << NVRMOutputCaps::k422);
     caps.hdmi = signal == NVKMS_CONNECTOR_SIGNAL_FORMAT_TMDS && formats.yuv444.maxBpc;
-    const auto displayClass = adapter->info.classes.clsDisplay;
+    const auto limits = NVDisplayClassLimits::forClass(adapter->info.classes.clsDisplay);
     if (caps.hdmi) {
-        caps.tmdsKHz = output->maxPixelClockKHz;
+        caps.tmdsKHz = query.maxPixelClockKHz;
         if (!caps.tmdsKHz) {
             return false;
         }
-        if (displayClass == NVC570_DISPLAY) {
+        if (!limits.supportsHdmi10) {
             caps.depths &= ~NVRMOutputCaps::allDepths(kIOBitsPerColorComponent10);
         }
     }
-    if (display.edid.bufferSize > sizeof(display.edid.buffer)) {
-        return false;
-    }
-    if (!display.edid.bufferSize || (!caps.hdmi && signal != NVKMS_CONNECTOR_SIGNAL_FORMAT_DP)) {
-        output->clear();
+    NVOutputState replacement {};
+    replacement.query = query;
+    auto stage = [&] {
+        output->pending = replacement;
+        result = caps;
         return true;
+    };
+    if (!display.edid.bufferSize || (!caps.hdmi && signal != NVKMS_CONNECTOR_SIGNAL_FORMAT_DP)) {
+        return stage();
     }
     auto *edid = static_cast<NVT_EDID_INFO *>(IOMallocZero(sizeof(NVT_EDID_INFO)));
     if (!edid) {
         return false;
     }
-    const bool parsed =
-        NvTiming_ParseEDIDInfo(display.edid.buffer, display.edid.bufferSize, edid) == NVT_STATUS_SUCCESS;
-    if (parsed && display.vrrSupported) {
+    if (NvTiming_ParseEDIDInfo(display.edid.buffer, display.edid.bufferSize, edid) != NVT_STATUS_SUCCESS) {
+        IOFree(edid, sizeof(*edid));
+        return stage();
+    }
+    if (caps.hdmi) {
+        configureHdmi(*edid, limits, connector->type == NVKMS_CONNECTOR_TYPE_HDMI, caps);
+    } else {
+        // DP format limits describe the link. The sink may only accept RGB.
+        const auto flags = edid->ext861.basic_caps | edid->ext861_2.basic_caps;
+        const bool digital14 = edid->version == NVT_EDID_VER_1_4 && edid->input.isDigital;
+        const auto &base = edid->u.feature_ver_1_4_digital;
+        if (!(flags & NVT_CEA861_CAP_YCbCr_444) && !(digital14 && base.support_ycrcb_444)) {
+            caps.depths &= ~(NVRMOutputCaps::kLaneMask << NVRMOutputCaps::k444);
+        }
+        if (!(flags & NVT_CEA861_CAP_YCbCr_422) && !(digital14 && base.support_ycrcb_422)) {
+            caps.depths &= ~(NVRMOutputCaps::kLaneMask << NVRMOutputCaps::k422);
+        }
+    }
+    if (display.vrrSupported) {
         readVrrRange(*edid, caps.hdmi, caps.vrr);
     }
     const auto &hdr = edid->hdr_static_metadata_info;
-    caps.audio = parsed && (hasAudio(edid->ext861) || hasAudio(edid->ext861_2));
-    NVOutputProfile replacement = *output;
-    replacement.modes = nullptr;
-    replacement.count = 0;
-    const bool ready =
-        !parsed ||
-        !caps.hdmi ||
-        configureHdmi(
-            open, replacement, display.handle, *edid, displayClass, connector->type == NVKMS_CONNECTOR_TYPE_HDMI, caps);
-    if (parsed && output->supportsHDR && hdr.supported_eotf.smpte_st_2084_eotf && hdr.static_metadata_type == 1) {
+    caps.audio = hasAudio(edid->ext861) || hasAudio(edid->ext861_2);
+    if (query.supportsHDR && hdr.supported_eotf.smpte_st_2084_eotf && hdr.static_metadata_type == 1) {
         caps.hdrDepths = caps.depths & NVRMOutputCaps::allDepths(kDeepColor);
         if (caps.hdmi) {
             const auto colors = edid->ext861.colorimetry.byte1 | edid->ext861_2.colorimetry.byte1;
@@ -1041,12 +1112,30 @@ bool nvkmsReadOutput(NVRMOpenAdapter *adapter,
         }
         caps.hdrMetadata = desktopHdrMetadata(hdr);
     }
+    const bool ready = buildOutputModes(open, replacement, display.handle, *edid, caps);
     IOFree(edid, sizeof(*edid));
-    if (ready) {
-        output->clear();
-        *output = replacement;
+    if (!ready) {
+        replacement.clear();
+        return false;
     }
-    return ready;
+    return stage();
+}
+
+void nvkmsFinalizeOutput(NvKmsKapiDevice *device, NvKmsKapiDisplay display, bool commit) {
+    NVScopedLock guard(getNvkmsLock());
+    auto *open = findKapiOpenLocked(device);
+    auto *output = open ? open->output(display) : nullptr;
+    if (!output || !output->pending.query.device) {
+        return;
+    }
+    if (!commit) {
+        output->pending.clear();
+        return;
+    }
+    output->active.clear();
+    output->active = output->pending;
+    output->pending = NVOutputState {};
+    open->preflight.invalidate();
 }
 
 bool nvkmsApplyHead(NVRMOpenAdapter *adapter,
@@ -1107,31 +1196,75 @@ static NvModeTimings outputTimings(const NvKmsKapiDisplayModeTimings &timing) {
     return wire;
 }
 
-bool nvkmsValidateHdr(NvKmsKapiDevice *device,
-                      NvKmsKapiDisplay display,
-                      const NvKmsKapiDisplayModeTimings &timing,
-                      uint32_t format,
-                      uint32_t bpc) {
+uint8_t nvkmsLookupCtaVic(NvKmsKapiDevice *device,
+                          NvKmsKapiDisplay display,
+                          const NvKmsKapiDisplayModeTimings &timing) {
+    NVScopedLock guard(getNvkmsLock());
+    auto *open = findKapiOpenLocked(device);
+    const auto *output = open ? open->output(display) : nullptr;
+    if (!output) {
+        return 0;
+    }
+    const auto &profile = output->enumerating();
+    const auto wire = outputTimings(timing);
+    uint8_t vic = 0;
+    // Aspect-ratio variants can share one wire timing. Prefer the lowest advertised code.
+    for (uint32_t i = 0; i < profile.count; ++i) {
+        const auto &mode = profile.modes[i];
+        if (mode.ctaVic && (!vic || mode.ctaVic < vic) && NvModeTimingsMatch(&mode.timing, &wire, NV_TRUE, NV_TRUE)) {
+            vic = mode.ctaVic;
+        }
+    }
+    return vic;
+}
+
+bool nvkmsValidateWire(NvKmsKapiDevice *device,
+                       NvKmsKapiDisplay display,
+                       const NvKmsKapiDisplayModeTimings &timing,
+                       uint32_t format,
+                       uint32_t bpc,
+                       bool yuv420) {
+    NVScopedLock guard(getNvkmsLock());
+    auto *open = findKapiOpenLocked(device);
+    auto *output = open ? open->output(display) : nullptr;
+    if (!output || !output->active.query.device) {
+        return false;
+    }
+    const auto wire = outputTimings(timing);
+    const auto *mode = output->active.find(wire);
+    return validateOutput(open, output->active, display, wire, format, bpc, yuv420, mode && mode->preferRgb);
+}
+
+bool nvkmsNeeds420(NvKmsKapiDevice *device,
+                   NvKmsKapiDisplay display,
+                   const NvKmsKapiDisplayModeTimings &timing,
+                   bool staged) {
     NVScopedLock guard(getNvkmsLock());
     auto *open = findKapiOpenLocked(device);
     auto *output = open ? open->output(display) : nullptr;
     if (!output) {
         return false;
     }
-    const auto wire = outputTimings(timing);
-    const auto *mode = output->find(wire);
-    return validateOutput(open, *output, display, wire, format, bpc, mode && mode->preferRgb);
+    const auto &profile = staged ? output->enumerating() : output->active;
+    const auto *mode = profile.find(outputTimings(timing));
+    return mode && mode->needs420;
 }
 
-bool nvkmsNeeds420(NvKmsKapiDevice *device, NvKmsKapiDisplay display, const NvKmsKapiDisplayModeTimings &timing) {
+bool nvkmsHasValidated420(NvKmsKapiDevice *device, NvKmsKapiDisplay display) {
+    NVScopedLock guard(getNvkmsLock());
+    auto *open = findKapiOpenLocked(device);
+    const auto *output = open ? open->output(display) : nullptr;
+    return output && output->enumerating().validated420;
+}
+
+bool nvkmsNeedsLimitedRgb(NvKmsKapiDevice *device,
+                          NvKmsKapiDisplay display,
+                          const NvKmsKapiDisplayModeTimings &timing) {
     NVScopedLock guard(getNvkmsLock());
     auto *open = findKapiOpenLocked(device);
     auto *output = open ? open->output(display) : nullptr;
-    if (!output || !output->count) {
-        return false;
-    }
-    const auto *mode = output->find(outputTimings(timing));
-    return mode && mode->needs420;
+    const auto *mode = output ? output->active.find(outputTimings(timing)) : nullptr;
+    return mode && mode->limited;
 }
 
 static NvMuxState panelRouteLocked(NVRMOpenAdapter *adapter, NvKmsKapiDisplay display) {
@@ -1170,6 +1303,41 @@ static bool getDpyAttributeLocked(NVRMOpenAdapter *adapter,
     }
     *outValue = params.reply.value;
     return true;
+}
+
+NVRMReadbackLinkState nvkmsReadLinkState(NVRMOpenAdapter *adapter, NvKmsKapiDisplay display) {
+    NVRMReadbackLinkState state {};
+    // NVKMS has no unknown signal enumerator. Zero denotes LVDS.
+    constexpr auto unknown = NV_KMS_DPY_ATTRIBUTE_DIGITAL_SIGNAL_DSI + 1;
+    state.digitalSignal = static_cast<NvKmsDpyAttributeDigitalSignalValue>(unknown);
+    auto *lock = getNvkmsLock();
+    if (!adapter || !display || !lock) {
+        return state;
+    }
+    NVScopedLock guard(lock);
+    int64_t format, bpc, range, signal;
+    if (!getDpyAttributeLocked(adapter, display, NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT, &format) ||
+        !getDpyAttributeLocked(adapter, display, NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC, &bpc) ||
+        !getDpyAttributeLocked(adapter, display, NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_RANGE, &range) ||
+        format < NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_RGB ||
+        format > NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_YCbCr420 ||
+        bpc < NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_6 ||
+        bpc > NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_MAX ||
+        (bpc & 1) ||
+        range < NV_KMS_DPY_ATTRIBUTE_COLOR_RANGE_FULL ||
+        range > NV_KMS_DPY_ATTRIBUTE_COLOR_RANGE_LIMITED) {
+        return state;
+    }
+    state.format = static_cast<NvKmsDpyAttributeCurrentColorFormatValue>(format);
+    state.bpc = static_cast<NvKmsDpyAttributeColorBpcValue>(bpc);
+    state.range = static_cast<NvKmsDpyAttributeColorRangeValue>(range);
+    if (getDpyAttributeLocked(adapter, display, NV_KMS_DPY_ATTRIBUTE_DIGITAL_SIGNAL, &signal) &&
+        signal >= 0 &&
+        signal < unknown) {
+        state.digitalSignal = static_cast<NvKmsDpyAttributeDigitalSignalValue>(signal);
+    }
+    state.valid = true;
+    return state;
 }
 
 bool nvkmsQueryDpyAttribute(NVRMOpenAdapter *adapter,
@@ -1997,15 +2165,17 @@ void nvkms_close_from_kapi(struct nvkms_per_open *popen) {
 
 static void recordNvkmsOutput(nvkms_per_open *popen, const NvKmsQueryDpyDynamicDataParams &query) {
     auto *output = popen->output(nvDpyIdToNvU32(query.request.dpyId));
-    if (output) {
-        output->device = query.request.deviceHandle;
-        output->disp = query.request.dispHandle;
-        output->formats = query.reply.supportedOutputColorFormats;
-        output->maxPixelClockKHz = query.reply.maxPixelClockKHz;
-        output->supportsHDR = query.reply.connected && query.reply.supportsHDR;
-        if (!query.reply.connected) {
-            output->clear();
-        }
+    if (!output) {
+        return;
+    }
+    output->pending.clear();
+    output->probe = NVOutputQuery {};
+    if (query.reply.connected) {
+        output->probe = NVOutputQuery {query.reply.supportedOutputColorFormats,
+                                       query.reply.maxPixelClockKHz,
+                                       query.reply.supportsHDR != NV_FALSE,
+                                       query.request.deviceHandle,
+                                       query.request.dispHandle};
     }
 }
 
@@ -2033,7 +2203,7 @@ static void recordNvkmsHeadRouting(nvkms_per_open *popen, const NvKmsSetModePara
 
 static const NVOutputMode *outputMode(nvkms_per_open *open, NvU32 display, const NvModeTimings &wire) {
     auto *profile = open->output(display);
-    return profile ? profile->find(wire) : nullptr;
+    return profile ? profile->active.find(wire) : nullptr;
 }
 
 static void configureOutputModes(nvkms_per_open *open, NvKmsSetModeRequest &request) {
@@ -2091,16 +2261,17 @@ NvBool nvkms_ioctl_from_kapi(struct nvkms_per_open *popen, NvU32 cmd, void *para
         if (mode && mode->preferRgb) {
             r.modeValidation.overrides |= NVKMS_MODE_VALIDATION_NO_HDMI2_CHECK;
         }
-        // Only parsed HDMI profiles have a mode table. DP bandwidth can change between queries.
         const auto *output = popen->output(display);
         const bool reusable = output &&
-                              output->modes &&
+                              output->active.cacheable &&
                               !r.pInfoString &&
                               !r.infoStringSize &&
                               popen->flips.queued == popen->flips.dequeued;
         return popen->preflight.validate(params, reusable, submit);
     }
-    const bool keepPreflight = cmd == NVKMS_IOCTL_FLIP ||
+    const bool keepPreflight = cmd == NVKMS_IOCTL_QUERY_DPY_DYNAMIC_DATA ||
+                               cmd == NVKMS_IOCTL_VALIDATE_MODE_INDEX ||
+                               cmd == NVKMS_IOCTL_FLIP ||
                                cmd == NVKMS_IOCTL_REGISTER_SURFACE ||
                                cmd == NVKMS_IOCTL_UNREGISTER_SURFACE ||
                                cmd == NVKMS_IOCTL_GET_NEXT_EVENT;
@@ -2119,10 +2290,24 @@ NvBool nvkms_ioctl_from_kapi(struct nvkms_per_open *popen, NvU32 cmd, void *para
     if (ok && cmd == NVKMS_IOCTL_VALIDATE_MODE_INDEX && params_size == sizeof(NvKmsValidateModeIndexParams)) {
         auto &p = *static_cast<NvKmsValidateModeIndexParams *>(params_address);
         if (!p.reply.end && p.reply.yuv420Mode != NV_YUV420_MODE_NONE) {
-            const auto *mode = outputMode(popen, nvDpyIdToNvU32(p.request.dpyId), p.reply.mode.timings);
+            const auto *output = popen->output(nvDpyIdToNvU32(p.request.dpyId));
+            const auto *mode = output ? output->enumerating().find(p.reply.mode.timings) : nullptr;
             if (mode && mode->preferRgb) {
                 p.request.modeValidation.overrides |= NVKMS_MODE_VALIDATION_NO_HDMI2_CHECK;
                 ok = submit();
+            }
+        }
+        if (ok && !p.reply.end && p.reply.mode.timings.pixelClockHz > UINT32_MAX) {
+            p.reply.valid = NV_FALSE;
+#ifdef DEBUG
+            NVRM_DBG("Mode index %u exceeds KAPI clock width: %llu Hz",
+                     p.request.modeIndex,
+                     static_cast<unsigned long long>(p.reply.mode.timings.pixelClockHz));
+#endif
+        }
+        if (ok && !p.reply.end && p.reply.valid && p.reply.yuv420Mode != NV_YUV420_MODE_NONE) {
+            if (auto *output = popen->output(nvDpyIdToNvU32(p.request.dpyId))) {
+                output->enumerating().validated420 = true;
             }
         }
     }

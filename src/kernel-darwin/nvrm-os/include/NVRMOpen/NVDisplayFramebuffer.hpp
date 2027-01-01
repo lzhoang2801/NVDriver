@@ -15,6 +15,9 @@
 #include "NVRMOpenInternal.hpp"
 
 static inline uint16_t colorBpcToMask(uint32_t bpc) {
+    if (bpc == 0U) {
+        return 0U;
+    }
     if (bpc == 6U) {
         return static_cast<uint16_t>(kIOBitsPerColorComponent6);
     }
@@ -33,6 +36,9 @@ static inline uint16_t linkColorimetry(uint16_t encoding, uint32_t height, bool 
     if (hdr) {
         return kIOColorimetryBT2100;
     }
+    if (encoding == kIOPixelEncodingNotSupported) {
+        return kIOColorimetryNotSupported;
+    }
     return encoding == kIOPixelEncodingRGB444 ? kIOColorimetryNativeRGB
                                               : (height > 576U ? kIOColorimetryBT709 : kIOColorimetryBT601);
 }
@@ -47,7 +53,9 @@ struct NVDisplayModeEntry {
     bool preferred;
     uint16_t vrrMaxStretch;
     bool hdr10;
+    bool needs420;
     uint8_t rotation;
+    uint8_t ctaVic; // Zero unless the sink advertised this wire timing as a CTA mode.
     NVRMDisplayViewport viewport;
     struct NvKmsKapiDisplayMode kapiMode;
 
@@ -79,25 +87,52 @@ struct NVDisplayModeRef {
     const IODetailedTimingInformationV2 *timing;
 };
 
+class NVDisplayOutput;
+
 class NVDisplayModeCatalog {
 public:
     static constexpr IODisplayModeID kOfflineModeId = 0x3000;
     static constexpr uint32_t kMaxDisplayModes = 256;
     using StandardModes = NVDisplayModeEntry[kMaxDisplayModes];
-    static uint32_t collectStandard(const NvKmsKapiFunctionsTable &kapi,
-                                    NvKmsKapiDevice *dev,
-                                    NvKmsKapiDisplay display,
-                                    StandardModes &modes);
+    static bool collectStandard(const NvKmsKapiFunctionsTable &kapi,
+                                NvKmsKapiDevice *dev,
+                                NvKmsKapiDisplay display,
+                                StandardModes &modes,
+                                uint32_t &outCount);
     bool init(const NVRMOpenAdapter &adapter);
     bool disableAcceleration();
     void destroy();
-    void replaceStandard(const NVDisplayModeEntry *modes, uint32_t count);
-    IOReturn replaceDetailed(OSArray *array, const NvKmsKapiDeviceResourcesInfo *resources, const NVRMOutputCaps &caps);
+    // Preserve IDs by signal. Report changes to the signal set or preferred status.
+    bool replaceStandard(const NVDisplayModeEntry *modes, uint32_t count);
+    struct DetailedStage {
+        DetailedStage() = default;
+        DetailedStage(const DetailedStage &) = delete;
+        DetailedStage &operator=(const DetailedStage &) = delete;
+        ~DetailedStage();
+        NVDetailedModeEntry *entries = nullptr;
+        uint32_t count = 0;
+        uint32_t capacity = 0;
+        OSArray *accepted = nullptr;
+    };
+    // Serialize refresh across both phases. Drop the framebuffer gate for preparation and hold it for commit.
+    IOReturn prepareDetailed(NVRMOpenAdapter *adapter,
+                             NvKmsKapiDevice *dev,
+                             NvKmsKapiDisplay display,
+                             OSArray *array,
+                             const NVDisplayOutput &output,
+                             uint32_t displayClass,
+                             bool hdrOverride,
+                             DetailedStage &stage) const;
+    void commitDetailed(DetailedStage &stage);
     void clearDetailed() { _detailedCount = 0; }
     uint32_t count() const { return _count; }
-    IOReturn copyModeIds(IODisplayModeID *ids) const;
+    uint32_t modeIdCount(bool internal) const { return _count + (!_count || internal); }
+    uint32_t snapshotModeIds(bool internal);
+    IOReturn copyAdvertisedModeIds(IODisplayModeID *ids);
+    IOReturn copyModeIds(IODisplayModeID *ids, uint32_t capacity, bool internal) const;
     const NVDisplayModeEntry *preferredMode() const;
     const NVDisplayModeEntry *smallestMode(IODisplayModeID failedMode) const;
+    const NVDisplayModeEntry *findStandardBySignal(const NvKmsKapiDisplayModeTimings &timings) const;
     const NVDisplayModeEntry *startupMode(const IOTimingInformation &timing, const NVDisplayModeEntry *initial) const;
     static bool sameSignalTimings(const NvKmsKapiDisplayModeTimings &a, const NvKmsKapiDisplayModeTimings &b);
     NVDisplayModeRef find(IODisplayModeID id) const;
@@ -105,12 +140,19 @@ public:
                       NVDisplayModeEntry &mode,
                       const NvKmsKapiDeviceResourcesInfo *resources,
                       const NVRMOutputCaps &caps = NVRMOutputCaps()) const;
+    bool resolveTiming(const IODetailedTimingInformationV2 &dt,
+                       NVDisplayModeEntry &mode,
+                       const NvKmsKapiDeviceResourcesInfo *resources,
+                       const NVRMOutputCaps &caps,
+                       uint32_t displayClass) const;
     IOReturn validateTiming(NVRMOpenAdapter *adapter,
                             NvKmsKapiDevice *dev,
                             NvKmsKapiDisplay display,
                             void *description,
                             IOByteCount size,
-                            const NVRMOutputCaps &caps) const;
+                            const NVDisplayOutput &output,
+                            uint32_t displayClass,
+                            bool hdrOverride) const;
     IOIndex maxDepthIndex() const { return _accelerated ? kFloat16Depth : 0; }
     IOReturn describeMode(IODisplayModeID id, const NVDisplayModeEntry *mode, IODisplayModeInformation *info) const;
     IOReturn pixelInfo(IODisplayModeID id,
@@ -120,16 +162,30 @@ public:
                        IOPixelInformation *info) const;
     static IOReturn buildTimingInfo(
         IODisplayModeID id, NVDisplayModeRef mode, uint16_t encoding, uint32_t bpc, IOTimingInformation *info);
-    void publishLimits(IOService *provider, const NvKmsKapiDeviceResourcesInfo *resources, bool vrr, bool hdr) const;
+    void publishLimits(IOService *provider,
+                       const NvKmsKapiDeviceResourcesInfo *resources,
+                       const NVRMOutputCaps &caps,
+                       uint32_t displayClass,
+                       bool vrr) const;
 
 private:
     static constexpr uint32_t kMaxDetailedModes = 1024;
+    static constexpr uint32_t kMaxAdvertisedSnapshots = 4;
     static constexpr IOIndex kFloat16Depth = 2;
+    struct AdvertisedSnapshot {
+        const void *owner;
+        uint32_t count;
+        uint32_t generation;
+        IODisplayModeID ids[kMaxDisplayModes + 1];
+    };
     void describeDisplayMode(const NVDisplayModeEntry &mode, IODisplayModeInformation *info) const;
     void filterCpuModes();
     bool _accelerated = false;
     uint64_t _cpuFrameLimit = 0;
     NVDisplayModeEntry *_standard = nullptr;
+    AdvertisedSnapshot *_advertised = nullptr;
+    uint32_t _advertisedSeq = 0;
+    IODisplayModeID _nextStandardModeId = 1;
     uint32_t _count = 0;
     NVDetailedModeEntry *_detailed = nullptr;
     uint32_t _detailedCount = 0;
@@ -244,6 +300,7 @@ public:
     struct Delta {
         bool newSink;
         bool changed;
+        bool capsChanged;
     };
     static void probe(NVRMOpenAdapter *adapter,
                       NvKmsKapiDisplay filterDisplay,
@@ -289,6 +346,8 @@ struct NVDisplayLinkState {
     uint32_t depths;
     uint32_t colorBpc;
     uint16_t encoding;
+    bool linkReadbackValid;
+    NvKmsDpyAttributeDigitalSignalValue digitalSignal;
     bool isDp;
     bool online;
     bool active;
@@ -304,14 +363,22 @@ public:
         uint32_t format;
         uint32_t bpc;
         bool limited;
+        uint16_t colorimetry;
+        bool yuv420;
+        bool valid;
     };
     enum : uint32_t { RGB = 1, YCbCr422 = 0x10, YCbCr444 = 0x100, RGBLimited = 0x1000, Auto = 0x10000000 };
-    void update(const NVRMOutputCaps &caps);
+    void update(const NVRMOutputCaps &caps, bool sameSink = false);
+    bool samePolicy(const NVDisplayOutput &other) const {
+        return _mode == other._mode &&
+               _depths == other._depths &&
+               _controllerLimits == other._controllerLimits &&
+               _caps == other._caps;
+    }
     uint32_t depths() const { return _caps.depths; }
     uint32_t modes() const;
     bool audio() const { return _caps.audio; }
     const NVRMOutputCaps &caps() const { return _caps; }
-    bool hdmi() const { return _caps.hdmi; }
     IOReturn request(IOSelect attribute, uintptr_t value);
     Choice choose(NvKmsKapiDevice *dev,
                   NvKmsKapiDisplay display,
@@ -352,7 +419,12 @@ public:
     const NvKmsHDRStaticMetadata &hdrMetadata() const {
         return _hdr.enabled ? _hdr.metadata : _output.caps().hdrMetadata;
     }
-    void updateOutput(const NVRMOutputCaps &caps) { _output.update(caps); }
+    void updateOutput(const NVRMOutputCaps &caps, bool sameSink = false) { _output.update(caps, sameSink); }
+    void onCapsChanged();
+    void copyOutputPolicy(NVDisplayOutput &out, bool &hdrOverride) const {
+        out = _output;
+        hdrOverride = _hdr.enabled;
+    }
     const NVDisplayOutput &output() const { return _output; }
     IOReturn requestColor(IOSelect attribute, uintptr_t value) { return _output.request(attribute, value); }
     bool limitedRange() const { return _limitedRange; }
@@ -418,7 +490,8 @@ private:
                        const NVDisplayModeEntry &entry,
                        IOIndex depth,
                        NVHeadTeardownHandles &td,
-                       HeadChange change = HeadChange::Mode);
+                       HeadChange change = HeadChange::Mode,
+                       const IODetailedTimingInformationV2 *detailedTiming = nullptr);
     IOReturn commitCursor(NvKmsKapiDevice *dev, const NVRMHeadDisplayState::Cursor &next);
     IOReturn commitOlutUpdate();
     void refreshLinkColor(NvKmsKapiDisplay display);
@@ -449,6 +522,8 @@ private:
     NVFramebufferMapping *_boot = nullptr;
     IODeviceMemory *_offlineRange = nullptr;
     NVDisplayOutput _output {};
+    bool _linkReadbackValid = false;
+    NvKmsDpyAttributeDigitalSignalValue _digitalSignal {};
     bool _limitedRange = false;
     uint32_t _colorBpc = 8U;
     uint16_t _pixelEncoding = kIOPixelEncodingRGB444;

@@ -106,7 +106,9 @@ static void fillAgdcDpLinkConfig(NVRMOpenAdapter *adapter, const NVDisplayLinkSt
     }
     outCfg->active = link.active;
     outCfg->maxBpcMask = agdcDepthMask(link.depths);
-    if (link.isDp) {
+    // A dual-mode port can drive TMDS. Use the connector when NVKMS has no signal readback.
+    const bool hasSignal = link.linkReadbackValid && link.digitalSignal <= NV_KMS_DPY_ATTRIBUTE_DIGITAL_SIGNAL_DSI;
+    if (link.isDp && (!hasSignal || link.digitalSignal == NV_KMS_DPY_ATTRIBUTE_DIGITAL_SIGNAL_DISPLAYPORT)) {
         int64_t rate = 0;
         if (NVRMOpenRegistry::nvkmsQueryDpyAttribute(
                 adapter, link.display, NV_KMS_DPY_ATTRIBUTE_DISPLAYPORT_LINK_RATE, &rate) &&
@@ -234,9 +236,12 @@ IOReturn NVDC::handleLinkConfig(void *outBuf, unsigned long *outSize) {
         lc->verticalBlankingExtension = link.verticalBlankingExtension;
         lc->vrrMaxStretch = link.vrrMaxStretch;
         lc->vrrMaxShrink = link.vrrMaxShrink;
-        lc->pixelEncoding = link.encoding;
-        lc->bitsPerColorComponent = colorBpcToMask(link.colorBpc);
-        lc->colorimetry = linkColorimetry(link.encoding, t.vVisible, link.hdrEnabled);
+        // The ABI reports transfer range independently of RGB quantization and transport.
+        if (link.linkReadbackValid) {
+            lc->pixelEncoding = link.encoding;
+            lc->bitsPerColorComponent = colorBpcToMask(link.colorBpc);
+            lc->colorimetry = linkColorimetry(link.encoding, t.vVisible, link.hdrEnabled);
+        }
         lc->dynamicRange = link.hdrEnabled ? kIODynamicRangeHDR10 : kIODynamicRangeSDR;
         lc->streamAddr.port = link.portId;
         lc->streamAddr.stream = link.stream;

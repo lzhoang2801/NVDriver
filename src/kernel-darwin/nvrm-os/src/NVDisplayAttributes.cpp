@@ -31,7 +31,10 @@ uint32_t NVDisplayOutput::modes() const {
     return _caps.selectableRange ? mask | RGBLimited : mask;
 }
 
-void NVDisplayOutput::update(const NVRMOutputCaps &caps) {
+void NVDisplayOutput::update(const NVRMOutputCaps &caps, bool sameSink) {
+    if (sameSink && _caps == caps) {
+        return;
+    }
     _caps = caps;
     if (!(modes() & _mode)) {
         _mode = Auto;
@@ -85,21 +88,39 @@ NVDisplayOutput::Choice NVDisplayOutput::choose(NvKmsKapiDevice *dev,
                                                 NvKmsKapiDisplay display,
                                                 const NvKmsKapiDisplayModeTimings &wire,
                                                 bool hdr) const {
-    const Choice unsupported {NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_RGB, 0U, false};
+    const Choice unsupported {
+        NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_RGB, 0U, false, kIOColorimetryNativeRGB, false, false};
     if (hdr && !_caps.hdrDepths) {
         return unsupported;
     }
-    if (_caps.hdmi && NVRMOpenRegistry::nvkmsNeeds420(dev, display, wire)) {
+    // A catalog description has no live display and can only report an unambiguous choice.
+    const bool describe = !dev && !display;
+    if (!describe && _caps.hdmi && NVRMOpenRegistry::nvkmsNeeds420(dev, display, wire)) {
         // NVKMS rejects BT.2100 with 4:2:0 even when timing validation accepts deep color.
-        return hdr ? unsupported : Choice {NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_UNKNOWN, 8U, false};
+        if (hdr || _mode != Auto) {
+            return unsupported;
+        }
+        return {NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_UNKNOWN,
+                8U,
+                false,
+                linkColorimetry(kIOPixelEncodingYCbCr420, wire.vVisible, false),
+                true,
+                true};
     }
-    if (!hdr && !_caps.hdmi && !NVRMOutputCaps::lane(_depths, 0) && _mode == Auto) {
+    if (!describe && !hdr && !_caps.hdmi && !NVRMOutputCaps::lane(_depths, 0) && _mode == Auto) {
         const auto rgb = NVRMOutputCaps::lane(_caps.depths, 0);
         // NVKMS can step down to 6 bpc on a constrained link only with automatic depth.
         const bool only8 = rgb == kIOBitsPerColorComponent8;
-        return {NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_UNKNOWN, only8 ? 8U : 0U, false};
+        return {NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_UNKNOWN,
+                only8 ? 8U : 0U,
+                false,
+                kIOColorimetryNativeRGB,
+                false,
+                true};
     }
     const auto depths = hdr ? _caps.hdrDepths : _caps.depths;
+    if (describe && _mode == Auto && (depths & (depths - 1U)))
+        return unsupported;
     auto select = [&](uint32_t mode) -> Choice {
         const bool y422 = mode == YCbCr422;
         const bool y444 = mode == YCbCr444;
@@ -109,6 +130,8 @@ NVDisplayOutput::Choice NVDisplayOutput::choose(NvKmsKapiDevice *dev,
                                    : NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_RGB;
         const uint32_t requested = NVRMOutputCaps::lane(_depths, shift);
         auto available = NVRMOutputCaps::lane(depths, shift);
+        if (describe && (available & (available - 1U)))
+            return unsupported;
         if (_caps.tmdsKHz) {
             static constexpr uint64_t kMaxTmds10Hz = 324000000ULL;
             const auto limit = _caps.tmdsKHz * 1000ULL;
@@ -126,20 +149,30 @@ NVDisplayOutput::Choice NVDisplayOutput::choose(NvKmsKapiDevice *dev,
         } else if (y422 && _caps.tmds422KHz && wire.pixelClockHz > _caps.tmds422KHz * 1000ULL) {
             return unsupported;
         }
-        const auto hdrBpc = (available & kIOBitsPerColorComponent10) ? 10U : 12U;
-        const auto ceiling = requested ? requested : colorBpcToMask(hdr ? hdrBpc : 8U);
-        for (uint32_t bpc = 12; bpc >= 6; bpc -= 2) {
+        const auto ceiling = requested ? requested : colorBpcToMask(hdr ? 12U : 8U);
+        // HDR tries 10 before 12. SDR steps down from the requested ceiling.
+        for (uint32_t i = 0; i < (hdr ? 2U : 4U); ++i) {
+            const auto bpc = hdr ? 10U + 2U * i : 12U - 2U * i;
             const auto bit = colorBpcToMask(bpc);
             if (bit <= ceiling &&
                 (available & bit) &&
-                (!hdr || NVRMOpenRegistry::nvkmsValidateHdr(dev, display, wire, format, bpc))) {
-                return {format, bpc, mode == RGBLimited};
+                (describe || NVRMOpenRegistry::nvkmsValidateWire(dev, display, wire, format, bpc, false))) {
+                const auto encoding = y422   ? kIOPixelEncodingYCbCr422
+                                      : y444 ? kIOPixelEncodingYCbCr444
+                                             : kIOPixelEncodingRGB444;
+                return {format, bpc, mode == RGBLimited, linkColorimetry(encoding, wire.vVisible, hdr), false, true};
             }
         }
         return unsupported;
     };
-    const auto choice = select(_mode);
-    return !choice.bpc && hdr && _mode == Auto ? select(YCbCr422) : choice;
+    auto choice = select(_mode);
+    if (!choice.valid && hdr && _mode == Auto) {
+        choice = select(YCbCr444);
+        if (!choice.valid) {
+            choice = select(YCbCr422);
+        }
+    }
+    return choice;
 }
 
 IOReturn NVDADisplayFramebuffer::changePower(bool off) {
@@ -585,18 +618,21 @@ IOReturn NVDADisplayFramebuffer::getAttributeForConnection(IOIndex connectIndex,
     case kConnectionColorMode:
     case kConnectionControllerColorDepth: {
         NVScopedLock fbGuard(_fbLock);
+        const auto link = _head.copyLinkState(_topology.displayHandle());
         // The legacy connection selectors have no representation for 4:2:0.
-        if (_head.pixelEncoding() == kIOPixelEncodingYCbCr420) {
+        if (!link.linkReadbackValid || (link.encoding != kIOPixelEncodingRGB444 &&
+                                        link.encoding != kIOPixelEncodingYCbCr422 &&
+                                        link.encoding != kIOPixelEncodingYCbCr444)) {
             return kIOReturnUnsupported;
         }
         if (value) {
             if (attribute == kConnectionColorMode) {
-                *value = _head.pixelEncoding() == kIOPixelEncodingYCbCr422   ? NVDisplayOutput::YCbCr422
-                         : _head.pixelEncoding() == kIOPixelEncodingYCbCr444 ? NVDisplayOutput::YCbCr444
-                         : _head.limitedRange()                              ? NVDisplayOutput::RGBLimited
-                                                                             : NVDisplayOutput::RGB;
+                *value = link.encoding == kIOPixelEncodingYCbCr422   ? NVDisplayOutput::YCbCr422
+                         : link.encoding == kIOPixelEncodingYCbCr444 ? NVDisplayOutput::YCbCr444
+                         : _head.limitedRange()                      ? NVDisplayOutput::RGBLimited
+                                                                     : NVDisplayOutput::RGB;
             } else {
-                *value = connectionDepthMask(_head.pixelEncoding(), _head.colorBpc());
+                *value = connectionDepthMask(link.encoding, link.colorBpc);
             }
         }
         return kIOReturnSuccess;
