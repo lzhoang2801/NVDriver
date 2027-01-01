@@ -91,6 +91,7 @@ void NVVideoSession::close() {
         delete this;
         return;
     }
+    NVAccelerator::AccelLock accelLock(owner);
     NVAccelerator::GpuUse use(owner);
     if (!use || !dispose()) {
         owner->deferVideoSession(this);

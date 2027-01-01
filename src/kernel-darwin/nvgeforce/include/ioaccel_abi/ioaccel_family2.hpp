@@ -10,6 +10,14 @@
 
 #include "ioaccel_types.hpp"
 
+template <typename T> static inline T &accelField(void *obj, size_t off) {
+    return *reinterpret_cast<T *>(static_cast<uint8_t *>(obj) + off);
+}
+
+template <typename T> static inline const T &accelField(const void *obj, size_t off) {
+    return *reinterpret_cast<const T *>(static_cast<const uint8_t *>(obj) + off);
+}
+
 class IOGraphicsAccelerator2 : public IOAccelerator {
     OSDeclareAbstractStructors(IOGraphicsAccelerator2);
 
@@ -135,6 +143,8 @@ public:
     virtual IOAccelCommandQueue *newCommandQueue();
     virtual void ktraceStateChanged();
 
+    void lock_busy();
+    void unlock_busy();
     void signalStampsUpdated();
     void enableAccelerator();
     void disableAccelerator();

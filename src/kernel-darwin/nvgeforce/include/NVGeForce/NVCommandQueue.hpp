@@ -264,6 +264,7 @@ private:
     bool _interlockInitialized = false;
     bool _interlockBound = false;
     bool _metalReady[2] {};
+    // Only DMA fences and targets awaiting reset need a drain. Forced history belongs to the event machine.
     bool _hasSubmittedStamp = false;
     uint32_t _lastSubmittedStamp = 0;
     uint32_t _resetGeneration = 0;
@@ -273,7 +274,7 @@ private:
     bool _offline = false;
     bool resetLocked(uint32_t error);
     void restartLocked(NVScopedLock &guard, uint32_t error);
-    void finishShutdown();
+    void finishShutdown(bool confirmed);
     enum Shutdown : uint32_t { Active, Draining, Deferred, Stopped };
     uint32_t _shutdownState = Shutdown::Active;
     IOAccelEvent _pendingEvent {};
@@ -327,6 +328,8 @@ public:
                                       uint64_t tsPoolBaseGpuVa = 0);
 
     bool shutdown();
+    bool stopped() const { return __atomic_load_n(&_shutdownState, __ATOMIC_ACQUIRE) == Shutdown::Stopped; }
+    bool runtimeIdle();
     void lockSharedSubmit();
     void unlockSharedSubmit();
 

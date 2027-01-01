@@ -15,6 +15,7 @@
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOInterruptEventSource.h>
 #include <IOKit/pci/IOPCIDevice.h>
+#include <kern/thread_call.h>
 
 #include "ioaccel_abi/ioaccel_family2.hpp"
 #include "NVRMOpen/NVRMOpenKPI.h"
@@ -36,6 +37,7 @@ struct NVPagingTexBlitDesc;
 
 static constexpr uint32_t kNVStatusPageMagic = 0x4E565350U;
 static constexpr uint32_t kNVStatusPageVersion = 1U;
+static constexpr uint32_t kNVMaxImportPages = 16U * 1024U * 1024U;
 
 class NVScopedLock {
 public:
@@ -134,12 +136,21 @@ private:
     IOLock *_propertyLock = nullptr;
     IOLock *_mappingLock = nullptr;
     thread_t _acceleratorLockOwner = THREAD_NULL;
+    void lockAccelerator();
+    void unlockAccelerator();
     unsigned _externalMapOperations = 0;
     NVEventMachine *_eventMachine = nullptr;
     IOLock *_stampAllocLock = nullptr;
     uint64_t _stampBitmap[2] {};
     uint32_t _stampSlotGen[kNVNumStamps] {};
     NVChannel *_stampChannels[kNVNumStamps] {};
+    NVChannel *_idleChannel = nullptr;
+    friend class NVChannel;
+    uint32_t _drainingChannels = 0;
+    bool _stopChannelShutdowns = false;
+    bool beginChannelShutdownDrain();
+    void endChannelShutdownDrain();
+    void joinChannelShutdownDrains();
     IOWorkLoop *_rcWorkLoop = nullptr;
     IOInterruptEventSource *_rcEventSource = nullptr;
     NVChannel *_pagingChannel = nullptr;
@@ -196,9 +207,20 @@ private:
     };
 
 public:
+    class AccelLock {
+    public:
+        explicit AccelLock(NVAccelerator *accel);
+        ~AccelLock();
+        AccelLock(const AccelLock &) = delete;
+        AccelLock &operator=(const AccelLock &) = delete;
+
+    private:
+        NVAccelerator *_accel = nullptr;
+    };
+
     class GpuUse {
     public:
-        explicit GpuUse(NVAccelerator *accel);
+        explicit GpuUse(NVAccelerator *accel, bool wake = true);
         ~GpuUse();
         explicit operator bool() const { return _accel != nullptr; }
         GpuUse(const GpuUse &) = delete;
@@ -206,12 +228,26 @@ public:
 
     private:
         NVAccelerator *_accel = nullptr;
+        bool _wake;
+        bool _runtimeHeld = false;
     };
 
 private:
     // stop owns one use until the last callback has been detached.
     uint32_t _gpuUsers = 1;
+    uint32_t _runtimeUsers = 0;
+    bool _stopping = false;
+    bool _recoveryPending = false;
     void endGpuUse();
+    void endRuntimeUse();
+    void closeAdmissionAndJoin(bool stopping);
+    static bool runtimeIdle(void *context, bool allowDrain);
+    thread_call_t _idleDrainCall = nullptr;
+    uint32_t _idleDrainCalls = 0;
+    bool _resumeCleanupPending = false;
+    void scheduleIdleDrain();
+    static void idleDrainAction(thread_call_param_t context, thread_call_param_t);
+    void idleDrainWorker();
     struct NVPagingSlot {
         NVRMMemoryHandle *rmMem;
         uint64_t gpuVa;
@@ -231,6 +267,7 @@ private:
     NVPagingRetireOp _pagingRetireRing[kPagingRetireRingSize] {};
     uint64_t _pagingRetireHead = 0;
     uint64_t _pagingRetireTail = 0;
+    uint32_t _pagingRetireBatches = 0;
     uint64_t _lastPagingTag = 0;
     struct PendingImport {
         PendingImport *next;
@@ -245,6 +282,7 @@ private:
     NVSysMemory *_sysPagingCacheHead = nullptr;
     NVSysMemory *_sysPagingCacheTail = nullptr;
     uint32_t _sysPagingCacheCount = 0;
+    uint32_t _sysPagingPins = 0;
     uint32_t _sysPagingPressureMisses = 0;
     uint64_t _sysPagingCacheBytes = 0;
 #ifdef DEBUG
@@ -278,13 +316,12 @@ private:
     void setPtimerActive(bool active);
     void calibratePtimerLocked();
     void publishPtimerLocked(uint64_t hostNs, uint64_t gpuNs);
-    NVRMMemoryHandle *importDmaMemory(IOBufferMemoryDescriptor *mem, uint32_t cache);
     IOBufferMemoryDescriptor *allocateDmaBuffer(uint32_t bytes,
                                                 uint32_t cache,
                                                 NVRMMemoryHandle *&handle,
                                                 uint64_t &gpuVa);
-    void destroyStampMemory();
-    void destroyTsPoolMemory();
+    void destroyStampMemory(NVRMOpenAdapter *adapter);
+    void destroyTsPoolMemory(NVRMOpenAdapter *adapter);
     bool submitVramScrub(NVVramSlab &slab, const NVPagingZeroRange *ranges, uint32_t count, bool waitForSpace);
     enum class VramResult : uint8_t { Bypass, Ready, Failed };
     VramResult allocVram(uint64_t bytes, VramAllocation &out);
@@ -304,6 +341,7 @@ private:
     uint32_t collectRetiredPagingOpsLocked(NVPagingRetireOp *outOps, uint32_t maxOps);
     void releasePagingRetireEntries(NVPagingRetireOp *ops, uint32_t count);
     void flushCompletedPagingOpsLocked();
+    bool pagingIdleLocked() const;
     __attribute__((noinline)) bool waitForPagingRetireProgressLocked(const char *opLabel);
     enum class StagedUpload : uint8_t { Fallback, Submitted, Failed };
     bool waitForPendingPagingMemLocked(IOAccelMemory *mem);
@@ -373,7 +411,7 @@ private:
                            NVPagingSlot *outSlot);
     bool finishPagingCopy(NVPagingSlot &first, NVPagingSlot &second, bool submitted);
     void releasePagingSlot(NVPagingSlot &slot);
-    __attribute__((noinline)) void forEachActiveChannel(void (*fn)(NVChannel *));
+    template <typename Visit> __attribute__((noinline)) void forEachActiveChannel(Visit visit);
     __attribute__((noinline)) void drainStampChannelRegistry();
     void handleRcError();
     void handlePreSuspend();
@@ -466,11 +504,15 @@ public:
     void reopenSysPagingCacheEntry(NVSysMemory *sysMem);
 
     virtual void unwireAllVidMemory() APPLE_KEXT_OVERRIDE;
+    bool isAcceleratorLockedByCurrentThread() const;
     virtual void acceleratorDidLock(const char *caller, int line) APPLE_KEXT_OVERRIDE;
     virtual void acceleratorWillUnlock(const char *caller, int line) APPLE_KEXT_OVERRIDE;
+    NVRMMemoryHandle *importDmaMemory(IOMemoryDescriptor *mem, uint64_t bytes, uint32_t flags);
+    // True transfers the caller's prepared wire and reference to the pending unmap.
     bool unmapImport(IOAccelMemory *backing, NVRMMemoryHandle *memory, NVRMVASpaceHandle *vaspace, uint64_t va);
     bool beginExternalMapOperation();
     void endExternalMapOperation();
+    void pokeRuntimeIdle();
     bool redirectIdleMappings(IOAccelMemory *source,
                               IOAccelMemory *destination,
                               bool publish,

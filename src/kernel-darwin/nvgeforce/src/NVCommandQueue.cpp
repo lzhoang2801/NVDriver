@@ -491,11 +491,16 @@ enum NVCommandBufferCallbackError : uint32_t {
 };
 
 bool NVChannel::shutdown() {
+    // Reserve before claiming the channel so stop cannot miss a drain or its deferred recovery.
+    if (!_accel || !_accel->beginChannelShutdownDrain())
+        return stopped();
     uint32_t state = Shutdown::Active;
     if (!__atomic_compare_exchange_n(
-            &_shutdownState, &state, Shutdown::Draining, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            &_shutdownState, &state, Shutdown::Draining, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        _accel->endChannelShutdownDrain();
         return state == Shutdown::Stopped || state == Shutdown::Deferred;
-    if (_accel != nullptr && _stampIndex >= 0) {
+    }
+    if (_stampIndex >= 0) {
         // Drain in-flight work and retire allocated stamps before destroying the HW channel.
         if (_ringLock != nullptr) {
             IOLockLock(_ringLock);
@@ -517,10 +522,9 @@ bool NVChannel::shutdown() {
                 notify = true;
                 if (!resetLocked(kIOAccelCallbackInternal)) {
                     // The registry retains this channel and its stamp until a confirmed stop.
-                    __atomic_store_n(&_shutdownState, Shutdown::Active, __ATOMIC_RELEASE);
                     IOLockUnlock(_ringLock);
                     _accel->notifyChannelReset();
-                    _accel->wakeAllChannels();
+                    finishShutdown(false);
                     return false;
                 }
             }
@@ -545,18 +549,18 @@ bool NVChannel::shutdown() {
             _accel->signalStampsUpdated();
         }
     }
-    finishShutdown();
+    finishShutdown(true);
     return true;
 }
 
-void NVChannel::finishShutdown() {
-    if (_accel) {
-        if (_stampIndex >= 0) {
-            _accel->unregisterChannelForStamp(_stampIndex, this);
-        }
-        _accel->wakeAllChannels();
-    }
-    __atomic_store_n(&_shutdownState, Shutdown::Stopped, __ATOMIC_RELEASE);
+void NVChannel::finishShutdown(bool confirmed) {
+    if (confirmed && _stampIndex >= 0)
+        _accel->unregisterChannelForStamp(_stampIndex, this);
+    _accel->wakeAllChannels();
+    __atomic_store_n(&_shutdownState, confirmed ? Shutdown::Stopped : Shutdown::Active, __ATOMIC_RELEASE);
+    _accel->endChannelShutdownDrain();
+    if (confirmed)
+        _accel->pokeRuntimeIdle();
 }
 
 void NVChannel::free() {
@@ -2111,6 +2115,9 @@ IOAccelEvent *NVChannel::getFirstPendingEvent() {
 
 IOReturn NVChannel::submitCommands(IOAccelCommandDescriptor *desc) {
     (void)desc;
+    NVAccelerator::GpuUse use(_accel);
+    if (!use)
+        return kIOReturnNotReady;
     vendevtCommandRec stampRec {};
     stampRec.stampIndex = -1;
     writeStampCommand(nullptr, &stampRec);
@@ -2241,6 +2248,20 @@ void NVChannel::recoverIfFaulted(bool timedOut) {
     restartLocked(guard, mapRcErrorToCallbackError(errCode, timedOut));
 }
 
+bool NVChannel::runtimeIdle() {
+    NVScopedLock submit(_submitLock);
+    NVScopedLock ring(_ringLock);
+    return !_recovering &&
+           !_sleeping &&
+           !_offline &&
+           !_unfenced &&
+           !_stopUnconfirmed &&
+           __atomic_load_n(&_shutdownState, __ATOMIC_ACQUIRE) == Shutdown::Active &&
+           !_progressTarget &&
+           !_gpPutDirty &&
+           (!_hasSubmittedStamp || stampCompletedByHardware(_lastSubmittedStamp));
+}
+
 void NVChannel::quiesceForSleep() {
     NVScopedLock submit(_submitLock);
     NVScopedLock ring(_ringLock);
@@ -2290,17 +2311,20 @@ void NVChannel::abortUnsentStamp(uint32_t stampValue) {
         return;
     }
     const uint32_t startGen = _resetGeneration;
-    if (_hasSubmittedStamp && hasPendingStamp()) {
+    // Waiting drops the ring lock. Drain any intervening submission before forcing this stamp.
+    while (hasPendingStamp()) {
         const IOReturn drainRc = waitForLastStampLocked(true);
         if (_resetGeneration != startGen) {
             IOLockUnlock(_ringLock);
             return;
         }
         needRestart |= drainRc != kIOReturnSuccess;
+        if (needRestart || static_cast<int32_t>(stampValue - getCompletedStamp()) <= 0)
+            break;
     }
     if (!_hasSubmittedStamp || static_cast<int32_t>(stampValue - _lastSubmittedStamp) > 0) {
         _lastSubmittedStamp = stampValue;
-        _hasSubmittedStamp = true;
+        _hasSubmittedStamp = needRestart;
     }
     if (needRestart) {
         // Include the aborted stamp in the restart's single reset and notification.
@@ -2358,16 +2382,10 @@ void NVChannel::restartLocked(NVScopedLock &guard, uint32_t error) {
                   gpuTs);
     }
 #endif
-    if (!resetLocked(error)) {
-        guard.unlock();
-        if (_accel) {
-            _accel->notifyChannelReset();
-            _accel->wakeAllChannels();
-        }
-        return;
-    }
+    const bool confirmed = resetLocked(error);
+    const bool deferred = __atomic_load_n(&_shutdownState, __ATOMIC_ACQUIRE) == Shutdown::Deferred;
     // Advance the channel's stamp slot to cover all submitted and written stamps so waiters unwind cleanly.
-    if (_accel != nullptr && _stampIndex >= 0) {
+    if (confirmed && _accel != nullptr && _stampIndex >= 0) {
         uint32_t targetStamp = _lastSubmittedStamp;
         bool hasTarget = _hasSubmittedStamp;
         NVEventMachine *em = _accel->getEventMachine();
@@ -2379,21 +2397,20 @@ void NVChannel::restartLocked(NVScopedLock &guard, uint32_t error) {
                     hasTarget = true;
                 }
             }
-            if (hasTarget) {
-                _lastSubmittedStamp = targetStamp;
-                _hasSubmittedStamp = true;
+            if (hasTarget)
                 em->advanceStampSlotToAtLeast(_stampIndex, targetStamp, true);
-            }
         }
     }
-    const bool deferred = __atomic_load_n(&_shutdownState, __ATOMIC_ACQUIRE) == Shutdown::Deferred;
+    if (confirmed)
+        _hasSubmittedStamp = false;
     guard.unlock();
 
     if (_accel != nullptr) {
         _accel->notifyChannelReset();
-        _accel->signalStampsUpdated();
+        if (confirmed)
+            _accel->signalStampsUpdated();
         if (deferred) {
-            finishShutdown();
+            finishShutdown(confirmed);
         } else {
             _accel->wakeAllChannels();
         }

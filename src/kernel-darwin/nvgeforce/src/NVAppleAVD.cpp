@@ -595,6 +595,7 @@ IOReturn AppleAVDUserClient::decode(DecodeStage &failure, uint64_t &extent, NVAV
     }
     {
         failure = DecodeStage::GpuAdmission;
+        NVAccelerator::AccelLock accelLock(owner);
         NVAccelerator::GpuUse use(owner);
         if (!use)
             return kIOReturnNotReady;

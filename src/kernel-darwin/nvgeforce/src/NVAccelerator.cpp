@@ -13,6 +13,7 @@
 #include <IOKit/IOMessage.h>
 #include <kern/clock.h>
 #include <kern/sched_prim.h>
+#include <libkern/OSAtomic.h>
 
 #include "../../../NVGpuCapabilities.h"
 #include "NVGeForce/NVAccelerator.hpp"
@@ -43,6 +44,8 @@ void NVStatistics::writePerformanceStats(OSDictionary *dict, bool reset) {
 
 OSDefineMetaClassAndStructors(NVAccelerator, super);
 
+static constexpr size_t kAccelLockOffset = 0x88;
+static constexpr size_t kAccelLockWaitersOffset = 0x90;
 static constexpr uint32_t kNVStampMemorySize = 16384U;
 
 static void freeLock(IOLock *&lock) {
@@ -66,23 +69,25 @@ static void setDictNumber64(OSDictionary *dict, const char *key, uint64_t value)
     }
 }
 
-NVRMMemoryHandle *NVAccelerator::importDmaMemory(IOBufferMemoryDescriptor *mem, uint32_t cache) {
+NVRMMemoryHandle *NVAccelerator::importDmaMemory(IOMemoryDescriptor *mem, uint64_t bytes, uint32_t flags) {
     constexpr uint32_t kDmaAddressBits = 47;
-    const auto bytes = mem->getLength();
-    if (!bytes || (bytes & PAGE_MASK) || bytes / PAGE_SIZE > UINT32_MAX)
+    if (!mem || !bytes || (bytes & PAGE_MASK) || bytes > mem->getLength() || bytes / PAGE_SIZE > kNVMaxImportPages)
         return nullptr;
-    IOMapper *mapper = IOMapper::copyMapperForDevice(_pciDevice);
-    auto *dma = IODMACommand::withSpecification(
-        kIODMACommandOutputHost64, kDmaAddressBits, PAGE_SIZE, IODMACommand::kMapped, 0, PAGE_SIZE, mapper);
-    OSSafeReleaseNULL(mapper);
-    if (!dma || dma->setMemoryDescriptor(mem, true) != kIOReturnSuccess) {
-        OSSafeReleaseNULL(dma);
+    // RM owns both the descriptor wire and the command that produced the imported IOVAs.
+    mem->retain();
+    if (mem->prepare(kIODirectionInOut) != kIOReturnSuccess) {
+        mem->release();
         return nullptr;
     }
-
+    IOMapper *mapper = IOMapper::copyMapperForDevice(_pciDevice);
+    auto *dma = IODMACommand::withSpecification(
+        kIODMACommandOutputHost64, kDmaAddressBits, PAGE_SIZE, IODMACommand::kMapped, 0, 1, mapper);
+    OSSafeReleaseNULL(mapper);
     const auto count = static_cast<uint32_t>(bytes / PAGE_SIZE);
     uint64_t stampPages[kNVStampMemorySize / PAGE_SIZE];
-    auto *pages = bytes <= kNVStampMemorySize ? stampPages : IONew(uint64_t, count);
+    uint64_t *pages = nullptr;
+    if (dma && dma->setMemoryDescriptor(mem, true) == kIOReturnSuccess)
+        pages = bytes <= kNVStampMemorySize ? stampPages : IONew(uint64_t, count);
     NVRMMemoryHandle *handle = nullptr;
     if (pages) {
         UInt64 offset = 0;
@@ -92,19 +97,24 @@ NVRMMemoryHandle *NVAccelerator::importDmaMemory(IOBufferMemoryDescriptor *mem, 
             UInt32 n = 1;
             if (dma->gen64IOVMSegments(&offset, &segment, &n) != kIOReturnSuccess ||
                 n != 1 ||
-                segment.fLength != PAGE_SIZE)
+                segment.fLength != PAGE_SIZE ||
+                !segment.fIOVMAddr ||
+                (segment.fIOVMAddr & PAGE_MASK))
                 break;
             pages[i] = segment.fIOVMAddr;
         }
-        if (i == count && nvrm_kpi_import_dma_memory(
-                              _rmAdapter, dma, pages, count, NVRM_MEM_FLAG_SYSMEM | cache, &handle) != kIOReturnSuccess)
+        if (i == count && nvrm_kpi_import_dma_memory(_rmAdapter, dma, pages, count, flags, &handle) != kIOReturnSuccess)
             handle = nullptr;
         if (pages != stampPages)
             IODelete(pages, uint64_t, count);
     }
     if (!handle) {
-        dma->clearMemoryDescriptor(true);
-        dma->release();
+        if (dma) {
+            dma->clearMemoryDescriptor(true);
+            dma->release();
+        }
+        mem->complete(kIODirectionInOut);
+        mem->release();
     }
     return handle;
 }
@@ -117,16 +127,12 @@ IOBufferMemoryDescriptor *NVAccelerator::allocateDmaBuffer(uint32_t bytes,
     if (cache == NVRM_MEM_FLAG_WRITE_COMB)
         options |= kIOMapWriteCombineCache;
     auto *mem = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, options, bytes, PAGE_SIZE);
-    if (!mem || mem->prepare(kIODirectionInOut) != kIOReturnSuccess) {
-        OSSafeReleaseNULL(mem);
+    if (!mem)
         return nullptr;
-    }
-    auto *imported = importDmaMemory(mem, cache);
-    if (!imported) {
-        mem->complete(kIODirectionInOut);
-        mem->release();
+    auto *imported = importDmaMemory(mem, bytes, NVRM_MEM_FLAG_SYSMEM | cache);
+    mem->release();
+    if (!imported)
         return nullptr;
-    }
     uint64_t va = 0;
     if (nvrm_kpi_map_gpu_va(_rmAdapter, nullptr, imported, 0, 0, bytes, 0, &va) != kIOReturnSuccess || !va) {
         nvrm_kpi_free_memory(_rmAdapter, imported);
@@ -137,28 +143,25 @@ IOBufferMemoryDescriptor *NVAccelerator::allocateDmaBuffer(uint32_t bytes,
     return mem;
 }
 
-void NVAccelerator::destroyStampMemory() {
-    if (_rmAdapter != nullptr && _stampRmMem != nullptr) {
+void NVAccelerator::destroyStampMemory(NVRMOpenAdapter *adapter) {
+    if (adapter && _stampRmMem) {
         if (_stampGpuVa != 0) {
-            nvrm_kpi_unmap_gpu_va(_rmAdapter, nullptr, _stampRmMem, _stampGpuVa);
+            nvrm_kpi_unmap_gpu_va(adapter, nullptr, _stampRmMem, _stampGpuVa);
             _stampGpuVa = 0;
         }
-        nvrm_kpi_free_memory(_rmAdapter, _stampRmMem);
+        nvrm_kpi_free_memory(adapter, _stampRmMem);
         _stampRmMem = nullptr;
-    } else if (_stampMem) {
-        _stampMem->complete(kIODirectionInOut);
-        _stampMem->release();
     }
-    _stampMem = nullptr;
+    OSSafeReleaseNULL(_stampMem);
 }
 
-void NVAccelerator::destroyTsPoolMemory() {
-    if (_rmAdapter != nullptr && _tsPoolRmMem != nullptr) {
+void NVAccelerator::destroyTsPoolMemory(NVRMOpenAdapter *adapter) {
+    if (adapter && _tsPoolRmMem) {
         if (_tsPoolGpuVa != 0) {
-            nvrm_kpi_unmap_gpu_va(_rmAdapter, nullptr, _tsPoolRmMem, _tsPoolGpuVa);
+            nvrm_kpi_unmap_gpu_va(adapter, nullptr, _tsPoolRmMem, _tsPoolGpuVa);
             _tsPoolGpuVa = 0;
         }
-        nvrm_kpi_free_memory(_rmAdapter, _tsPoolRmMem);
+        nvrm_kpi_free_memory(adapter, _tsPoolRmMem);
         _tsPoolRmMem = nullptr;
     }
     _tsPoolMem = nullptr;
@@ -285,20 +288,19 @@ bool NVAccelerator::start(IOService *provider) {
         kIODirectionInOut | kIOMemoryKernelUserShared | kIOMemoryPhysicallyContiguous,
         kNVStampMemorySize,
         PAGE_SIZE);
-    if (_stampMem == nullptr || _stampMem->prepare(kIODirectionInOut) != kIOReturnSuccess) {
-        OSSafeReleaseNULL(_stampMem);
+    if (_stampMem == nullptr) {
         NVGFX_LOG("Failed to allocate lock-free stamp memory");
         return failStart();
     }
     memset(_stampMem->getBytesNoCopy(), 0, kNVStampMemorySize);
     _stampMemSize = kNVStampMemorySize;
-    _stampRmMem = importDmaMemory(_stampMem, NVRM_MEM_FLAG_CACHED);
+    _stampRmMem = importDmaMemory(_stampMem, _stampMemSize, NVRM_MEM_FLAG_SYSMEM | NVRM_MEM_FLAG_CACHED);
     if (!_stampRmMem ||
         nvrm_kpi_map_gpu_va(_rmAdapter, nullptr, _stampRmMem, 0, 0, _stampMemSize, 0, &_stampGpuVa) !=
             kIOReturnSuccess ||
         !_stampGpuVa) {
         _stampGpuVa = 0;
-        destroyStampMemory();
+        destroyStampMemory(_rmAdapter);
         NVGFX_LOG("Failed to map stamp memory into GMMU");
         return failStart();
     }
@@ -317,6 +319,8 @@ bool NVAccelerator::start(IOService *provider) {
         _statusPage = nullptr;
     }
 
+    _idleDrainCall =
+        thread_call_allocate_with_options(idleDrainAction, this, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
     _stampAllocLock = IOLockAlloc();
     _pagingLock = IOLockAlloc();
     _sysPagingCacheLock = IOLockAlloc();
@@ -342,10 +346,11 @@ bool NVAccelerator::start(IOService *provider) {
             OSSafeReleaseNULL(_statusPageMem);
             _statusPage = nullptr;
         }
-        destroyTsPoolMemory();
-        destroyStampMemory();
+        destroyTsPoolMemory(_rmAdapter);
+        destroyStampMemory(_rmAdapter);
     };
-    if (_stampAllocLock == nullptr ||
+    if (!_idleDrainCall ||
+        _stampAllocLock == nullptr ||
         _pagingLock == nullptr ||
         _sysPagingCacheLock == nullptr ||
         _pmLock == nullptr ||
@@ -362,7 +367,6 @@ bool NVAccelerator::start(IOService *provider) {
     _sysPagingCacheCount = 0;
     _sysPagingPressureMisses = 0;
     _sysPagingCacheBytes = 0;
-    _sysPagingCacheEnabled = true;
     _stampBitmap[0] = 0;
     _stampBitmap[1] = 0;
     memset(_stampSlotGen, 0, sizeof(_stampSlotGen));
@@ -371,17 +375,18 @@ bool NVAccelerator::start(IOService *provider) {
     _pagingRetireHead = 0;
     _pagingRetireTail = 0;
     _rcWorkLoop = IOWorkLoop::workLoop();
-    if (_rcWorkLoop != nullptr) {
+    if (_rcWorkLoop)
         _rcEventSource = IOInterruptEventSource::interruptEventSource(this, &NVAccelerator::rcRecoveryAction);
-        if (_rcEventSource != nullptr) {
-            if (_rcWorkLoop->addEventSource(_rcEventSource) == kIOReturnSuccess) {
-                _rcEventSource->enable();
-            } else {
-                OSSafeReleaseNULL(_rcEventSource);
-            }
-        }
+    if (!_rcEventSource || _rcWorkLoop->addEventSource(_rcEventSource) != kIOReturnSuccess) {
+        NVGFX_LOG("Failed to start RC recovery worker");
+        OSSafeReleaseNULL(_rcEventSource);
+        OSSafeReleaseNULL(_rcWorkLoop);
+        rollback();
+        return failStart();
     }
+    _rcEventSource->enable();
 
+    _sysPagingCacheEnabled = true;
     _tsPoolMem = allocateDmaBuffer(kNVTsPoolSize, NVRM_MEM_FLAG_CACHED, _tsPoolRmMem, _tsPoolGpuVa);
 
     const bool started = super::start(provider);
@@ -394,13 +399,9 @@ bool NVAccelerator::start(IOService *provider) {
     }
     if (!started || !_pagingChannel) {
         NVGFX_LOG("Failed to start %s", started ? "paging channel" : "IOGraphicsAccelerator2");
-        if (_rcEventSource != nullptr) {
-            _rcEventSource->disable();
-            if (_rcWorkLoop != nullptr) {
-                _rcWorkLoop->removeEventSource(_rcEventSource);
-            }
-            OSSafeReleaseNULL(_rcEventSource);
-        }
+        _rcEventSource->disable();
+        _rcWorkLoop->removeEventSource(_rcEventSource);
+        OSSafeReleaseNULL(_rcEventSource);
         OSSafeReleaseNULL(_rcWorkLoop);
         _sysPagingCacheEnabled = false;
         if (started)
@@ -418,8 +419,15 @@ bool NVAccelerator::start(IOService *provider) {
     setPtimerActive(true);
 
     applyAcceleratorProperties();
-    nvrm_kpi_register_pm_hooks(
-        _rmAdapter, &NVAccelerator::pmPreSuspendCallback, &NVAccelerator::pmPostResumeCallback, this);
+    if (nvrm_kpi_register_pm_hooks(_rmAdapter,
+                                   &NVAccelerator::pmPreSuspendCallback,
+                                   &NVAccelerator::pmPostResumeCallback,
+                                   &NVAccelerator::runtimeIdle,
+                                   this) != kIOReturnSuccess) {
+        NVGFX_LOG("Failed to register accelerator power hooks");
+        stop(provider);
+        return failStart();
+    }
     // Enable the accelerator before publishing so headless GPUs never block in acceleratorWaitEnabled().
     enableAccelerator();
     _appleAVD = NVAVD::publish(this);
@@ -437,11 +445,25 @@ void NVAccelerator::stop(IOService *provider) {
         nvrm_kpi_unregister_pm_hooks(_rmAdapter, this);
     }
     disableAccelerator();
-    __atomic_store_n(&_pmQuiesced, true, __ATOMIC_RELEASE);
-    if (!drainAllPagingOps()) {
-        NVGFX_LOG("NVAccelerator: paging stop unconfirmed, retaining outstanding DMA storage");
+    {
+        NVScopedLock pmGuard(_pmLock);
+        closeAdmissionAndJoin(true);
     }
-    flushSysPagingCache(true);
+    {
+        NVScopedLock guard(_stampAllocLock);
+        if (thread_call_cancel(_idleDrainCall))
+            --_idleDrainCalls;
+        while (_idleDrainCalls)
+            IOLockSleep(_stampAllocLock, &_idleDrainCalls, THREAD_UNINT);
+    }
+    {
+        AccelLock accelLock(this);
+        if (!drainAllPagingOps())
+            NVGFX_LOG("NVAccelerator: paging stop unconfirmed, retaining outstanding DMA storage");
+        flushSysPagingCache(true);
+        drainImports();
+        drainVideoSessions();
+    }
 
     if (_rmAdapter != nullptr) {
         nvrm_kpi_unregister_event_cb(_rmAdapter, &NVAccelerator::rmCompletionCallback, this);
@@ -457,17 +479,43 @@ void NVAccelerator::stop(IOService *provider) {
     }
     OSSafeReleaseNULL(_rcWorkLoop);
 
-    super::stop(provider);
+    // Shutdown signals IOAccel fences. Their final pass in stop() still reads stamp and timestamp buffers.
+    auto *stamps = _stampMem;
+    auto *tsPool = _tsPoolMem;
+    if (stamps)
+        stamps->retain();
+    if (tsPool)
+        tsPool->retain();
     endGpuUse();
+    super::stop(provider);
+    if (tsPool)
+        tsPool->release();
+    if (stamps)
+        stamps->release();
 }
 
-NVAccelerator::GpuUse::GpuUse(NVAccelerator *accel) {
-    if (!accel || !accel->_stampAllocLock)
+NVAccelerator::GpuUse::GpuUse(NVAccelerator *accel, bool wake) : _wake(wake) {
+    if (!accel || !accel->_stampAllocLock || __atomic_load_n(&accel->_pmQuiesced, __ATOMIC_ACQUIRE))
         return;
+    if (accel->_gpuInfo.runtimePower) {
+        // Stop must also join the intervals before local admission and after the last local use.
+        __atomic_fetch_add(&accel->_runtimeUsers, 1U, __ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&accel->_pmQuiesced, __ATOMIC_SEQ_CST) || !nvrm_kpi_runtime_get(accel->_rmAdapter, wake)) {
+            accel->endRuntimeUse();
+            return;
+        }
+        _runtimeHeld = true;
+    }
     NVScopedLock guard(accel->_stampAllocLock);
-    if (!accel->_gpuUsers || __atomic_load_n(&accel->_pmQuiesced, __ATOMIC_ACQUIRE))
+    if (!accel->_gpuUsers || accel->_stopping || __atomic_load_n(&accel->_pmQuiesced, __ATOMIC_ACQUIRE)) {
+        guard.unlock();
+        if (_runtimeHeld) {
+            nvrm_kpi_runtime_put(accel->_rmAdapter, wake);
+            accel->endRuntimeUse();
+            _runtimeHeld = false;
+        }
         return;
-    // PM must also join producers that have not published their last stamp yet.
+    }
     accel->retain();
     ++accel->_gpuUsers;
     _accel = accel;
@@ -476,8 +524,18 @@ NVAccelerator::GpuUse::GpuUse(NVAccelerator *accel) {
 NVAccelerator::GpuUse::~GpuUse() {
     if (_accel) {
         _accel->endGpuUse();
+        if (_runtimeHeld) {
+            nvrm_kpi_runtime_put(_accel->_rmAdapter, _wake);
+            _accel->endRuntimeUse();
+        }
         _accel->release();
     }
+}
+
+void NVAccelerator::endRuntimeUse() {
+    NVScopedLock guard(_stampAllocLock);
+    if (!__atomic_sub_fetch(&_runtimeUsers, 1U, __ATOMIC_SEQ_CST) && _stopping)
+        IOLockWakeup(_stampAllocLock, &_gpuUsers, false);
 }
 
 void NVAccelerator::endGpuUse() {
@@ -491,33 +549,96 @@ void NVAccelerator::endGpuUse() {
     releaseStoppedResources();
 }
 
+bool NVAccelerator::beginChannelShutdownDrain() {
+    NVScopedLock guard(_stampAllocLock);
+    if (_stopChannelShutdowns)
+        return false;
+    ++_drainingChannels;
+    return true;
+}
+
+void NVAccelerator::endChannelShutdownDrain() {
+    NVScopedLock guard(_stampAllocLock);
+    if (!--_drainingChannels && _stopChannelShutdowns)
+        IOLockWakeup(_stampAllocLock, &_drainingChannels, false);
+}
+
+void NVAccelerator::joinChannelShutdownDrains() {
+    NVScopedLock guard(_stampAllocLock);
+    _stopChannelShutdowns = true;
+    while (_drainingChannels)
+        IOLockSleep(_stampAllocLock, &_drainingChannels, THREAD_UNINT);
+}
+
 void NVAccelerator::releaseStoppedResources() {
-    if (!drainVideoSessions() || !drainAllPagingOps()) {
-        NVGFX_LOG("NVAccelerator: cannot dismantle live DMA mappings");
+    if (_pagingChannel)
+        _pagingChannel->shutdown();
+    forEachActiveChannel([&](NVChannel *ch) {
+        if (ch != _pagingChannel)
+            ch->shutdown();
+    });
+    // A concurrent shutdown may still be reporting fences, even after leaving the registry.
+    joinChannelShutdownDrains();
+    bool stopped = !_pagingChannel || _pagingChannel->stopped();
+    forEachActiveChannel([&](NVChannel *ch) {
+        if (!ch->stopped()) {
+            NVGFX_LOG("NVAccelerator: channel stop unconfirmed on stamp %d", ch->getStampIndex());
+            stopped = false;
+        }
+    });
+    if (!stopped) {
+        // The registry and its locks live in this object. Keep them reachable by the live channels.
+        retain();
+        NVGFX_LOG("NVAccelerator: channel stop unconfirmed, retaining registry and shared DMA storage until reboot");
         return;
     }
-    retryVramRetirements();
-    flushSysPagingCache(true);
-    if (!drainImports()) {
-        NVGFX_LOG("NVAccelerator: retaining wired imports with outstanding mappings");
-        return;
+    {
+        NVScopedLock guard(_mappingLock);
+        if (_bar1Resources) {
+            NVGFX_LOG("NVAccelerator: retaining backing until BAR1 aliases retire");
+            return;
+        }
     }
-    if (!destroyVramSlabPool()) {
-        NVGFX_LOG("NVAccelerator: retaining VRAM with outstanding mappings");
-        return;
+    {
+        AccelLock accelLock(this);
+        if (!drainVideoSessions() || !drainAllPagingOps()) {
+            NVGFX_LOG("NVAccelerator: cannot dismantle live DMA mappings");
+            return;
+        }
+        retryVramRetirements();
+        flushSysPagingCache(true);
+        if (!drainImports()) {
+            NVGFX_LOG("NVAccelerator: retaining wired imports with outstanding mappings");
+            return;
+        }
+        if (!destroyVramSlabPool()) {
+            NVGFX_LOG("NVAccelerator: retaining VRAM with outstanding mappings");
+            return;
+        }
     }
     destroyPagingStageRing();
-    if (_pagingChannel) {
-        _pagingChannel->shutdown();
-        OSSafeReleaseNULL(_pagingChannel);
-    }
-    destroyTsPoolMemory();
-    destroyStampMemory();
     drainStampChannelRegistry();
+    OSSafeReleaseNULL(_pagingChannel);
+    // Task teardown borrows both handles under either the accelerator mutex or an external map operation.
+    auto *adapter = _rmAdapter;
+    for (;;) {
+        {
+            NVScopedLock guard(_mappingLock);
+            while (_externalMapOperations)
+                IOLockSleep(_mappingLock, &_externalMapOperations, THREAD_UNINT);
+        }
+        AccelLock accelLock(this);
+        NVScopedLock guard(_mappingLock);
+        if (!_externalMapOperations) {
+            _rmAdapter = nullptr;
+            break;
+        }
+    }
+    destroyTsPoolMemory(adapter);
+    destroyStampMemory(adapter);
     freeLock(_sysPagingCacheLock);
     setPtimerActive(false);
     freeLock(_pmLock);
-    freeLock(_statusLock);
     _stampBitmap[0] = 0;
     _stampBitmap[1] = 0;
     memset(_stampSlotGen, 0, sizeof(_stampSlotGen));
@@ -528,11 +649,12 @@ void NVAccelerator::releaseStoppedResources() {
         _statusPage = nullptr;
     }
     _eventMachine = nullptr;
-    _rmAdapter = nullptr;
     _pciDevice = nullptr;
 }
 
 void NVAccelerator::free() {
+    if (_idleDrainCall)
+        thread_call_free(_idleDrainCall);
     if (_vramSlabs)
         releaseStoppedResources();
     freeLock(_stampAllocLock);
@@ -540,7 +662,39 @@ void NVAccelerator::free() {
     freeLock(_vramSlabLock);
     freeLock(_propertyLock);
     freeLock(_mappingLock);
+    freeLock(_statusLock);
     super::free();
+}
+
+NVAccelerator::AccelLock::AccelLock(NVAccelerator *accel) {
+    if (accel && !accel->isAcceleratorLockedByCurrentThread()) {
+        accel->lockAccelerator();
+        _accel = accel;
+    }
+}
+
+NVAccelerator::AccelLock::~AccelLock() {
+    if (_accel)
+        _accel->unlockAccelerator();
+}
+
+void NVAccelerator::lockAccelerator() {
+    auto *waiters = &accelField<SInt32>(this, kAccelLockWaitersOffset);
+    OSIncrementAtomic(waiters);
+    IOLockLock(accelField<IOLock *>(this, kAccelLockOffset));
+    OSDecrementAtomic(waiters);
+    lock_busy();
+    acceleratorDidLock("NVAccelerator", __LINE__);
+}
+
+void NVAccelerator::unlockAccelerator() {
+    acceleratorWillUnlock("NVAccelerator", __LINE__);
+    unlock_busy();
+    IOLockUnlock(accelField<IOLock *>(this, kAccelLockOffset));
+}
+
+bool NVAccelerator::isAcceleratorLockedByCurrentThread() const {
+    return __atomic_load_n(&_acceleratorLockOwner, __ATOMIC_ACQUIRE) == current_thread();
 }
 
 void NVAccelerator::acceleratorDidLock(const char *caller, int line) {
@@ -554,7 +708,7 @@ void NVAccelerator::acceleratorWillUnlock(const char *caller, int line) {
 }
 
 bool NVAccelerator::beginExternalMapOperation() {
-    if (!_mappingLock || __atomic_load_n(&_acceleratorLockOwner, __ATOMIC_ACQUIRE) == current_thread()) {
+    if (!_mappingLock || isAcceleratorLockedByCurrentThread()) {
         return false;
     }
     NVScopedLock guard(_mappingLock);
@@ -564,7 +718,22 @@ bool NVAccelerator::beginExternalMapOperation() {
 
 void NVAccelerator::endExternalMapOperation() {
     NVScopedLock guard(_mappingLock);
-    --_externalMapOperations;
+    if (--_externalMapOperations)
+        return;
+    if (__atomic_load_n(&_pmQuiesced, __ATOMIC_ACQUIRE))
+        IOLockWakeup(_mappingLock, &_externalMapOperations, false);
+    guard.unlock();
+    pokeRuntimeIdle();
+}
+
+void NVAccelerator::pokeRuntimeIdle() {
+    if (!_gpuInfo.runtimePower)
+        return;
+    // Stop must join notifications from owners outside GpuUse.
+    __atomic_fetch_add(&_runtimeUsers, 1U, __ATOMIC_SEQ_CST);
+    if (!__atomic_load_n(&_pmQuiesced, __ATOMIC_SEQ_CST))
+        nvrm_kpi_runtime_poke_idle(_rmAdapter);
+    endRuntimeUse();
 }
 
 void *NVAccelerator::getStampCpuPtr() const { return (_stampMem != nullptr) ? _stampMem->getBytesNoCopy() : nullptr; }
@@ -640,7 +809,10 @@ void NVAccelerator::unregisterChannelForStamp(int stampIndex, NVChannel *channel
     NVChannel *detached = nullptr;
     {
         NVScopedLock guard(_stampAllocLock);
-        if (_stampChannels[idx] == channel) {
+        while (_idleChannel == channel)
+            IOLockSleep(_stampAllocLock, &_idleChannel, THREAD_UNINT);
+        // Final shutdown keeps the registry intact until every channel has confirmed stop.
+        if (_gpuUsers && _stampChannels[idx] == channel) {
             detached = _stampChannels[idx];
             _stampChannels[idx] = nullptr;
         }
@@ -736,7 +908,7 @@ void NVAccelerator::notifyChannelReset() {
 }
 
 void NVAccelerator::writeTelemetryStats(OSDictionary *dict) {
-    GpuUse use(this);
+    GpuUse use(this, false);
     if (!use || dict == nullptr || _rmAdapter == nullptr) {
         return;
     }
@@ -863,6 +1035,7 @@ void NVAccelerator::rcRecoveryAction(OSObject *owner, IOInterruptEventSource *se
 }
 
 void NVAccelerator::scheduleRcRecovery() {
+    __atomic_store_n(&_recoveryPending, true, __ATOMIC_RELEASE);
     if (_rcEventSource != nullptr) {
         _rcEventSource->interruptOccurred(nullptr, this, 0);
     }
@@ -934,35 +1107,31 @@ bool NVAccelerator::unmapImport(IOAccelMemory *backing,
                                 uint64_t va) {
     const bool accepted = nvrm_kpi_unmap_gpu_va_checked(_rmAdapter, vaspace, memory, va) == kIOReturnSuccess;
     if (!backing || !nvrm_kpi_has_gpu_mappings(_rmAdapter, memory))
-        return accepted;
+        return false;
 
-    // An RM import describes pages but does not own their IOAccel wire or DMA command.
-    backing->retain();
-    const bool pinned = backing->prepare();
-    auto *entry = pinned ? static_cast<PendingImport *>(IOMalloc(sizeof(PendingImport))) : nullptr;
+    // Only the original IOAccel wire keeps these IOVAs mapped.
+    auto *sys = OSDynamicCast(NVSysMemory, backing);
+    auto *entry = static_cast<PendingImport *>(IOMalloc(sizeof(PendingImport)));
     NVScopedLock guard(_sysPagingCacheLock);
     if (!nvrm_kpi_has_gpu_mappings(_rmAdapter, memory)) {
         // Resume drained the translation while the caller still held its original wire.
         guard.unlock();
         if (entry)
             IOFree(entry, sizeof(*entry));
-        if (pinned)
-            backing->complete();
-        backing->release();
-        return accepted;
+        return false;
     }
-    if (auto *sys = OSDynamicCast(NVSysMemory, backing))
+    if (sys)
         ++sys->_pendingUnmaps;
     if (!entry) {
-        NVGFX_LOG("Cannot track pending GPU unmap, retaining imported memory until reboot");
-        return false;
+        NVGFX_LOG("Cannot track pending GPU unmap, retaining IOAccel wire until reboot");
+        return true;
     }
     nvrm_kpi_retain_memory(memory);
     if (vaspace)
         nvrm_kpi_vaspace_retain(vaspace);
     *entry = PendingImport {_pendingImports, backing, memory, vaspace, accepted ? 0 : va};
     _pendingImports = entry;
-    return accepted;
+    return true;
 }
 
 bool NVAccelerator::drainImports() {
@@ -1002,8 +1171,8 @@ bool NVAccelerator::drainImports() {
 void NVAccelerator::releasePagingSlot(NVPagingSlot &slot) {
     if (_rmAdapter != nullptr && slot.rmMem != nullptr && !slot.cachedSysPin) {
         if (slot.accelMem != nullptr) {
-            if (slot.gpuVa != 0)
-                unmapImport(slot.accelMem, slot.rmMem, nullptr, slot.gpuVa);
+            if (slot.gpuVa && unmapImport(slot.accelMem, slot.rmMem, nullptr, slot.gpuVa))
+                slot.accelMem = nullptr;
             nvrm_kpi_free_memory(_rmAdapter, slot.rmMem);
         } else {
             nvrm_kpi_release_memory(_rmAdapter, slot.rmMem);
@@ -1075,6 +1244,12 @@ uint32_t NVAccelerator::collectRetiredPagingOpsLocked(NVPagingRetireOp *outOps, 
     return collected;
 }
 
+bool NVAccelerator::pagingIdleLocked() const {
+    return !_pagingRetireBatches &&
+           _pagingRetireHead == _pagingRetireTail &&
+           _pagingStagePutTotal == _pagingStageRetiredTotal;
+}
+
 void NVAccelerator::flushCompletedPagingOpsLocked() {
     NVPagingRetireOp batch[kPagingRetireBatch];
     for (;;) {
@@ -1082,9 +1257,11 @@ void NVAccelerator::flushCompletedPagingOpsLocked() {
         if (count == 0) {
             break;
         }
+        ++_pagingRetireBatches;
         IOLockUnlock(_pagingLock);
         releasePagingRetireEntries(batch, count);
         IOLockLock(_pagingLock);
+        --_pagingRetireBatches;
     }
 }
 
@@ -1234,6 +1411,7 @@ void NVAccelerator::releaseSysPagingPin(NVSysMemory *sysMem) {
     if (!sysMem->_pagingActivePins)
         return;
     --sysMem->_pagingActivePins;
+    --_sysPagingPins;
     const bool cached = sysMem->_pagingCached;
     if (sysMem->_pagingActivePins || (cached && !sysPagingOverBudgetLocked()))
         return;
@@ -1316,20 +1494,18 @@ bool NVAccelerator::evictSysPagingCacheEntry(NVSysMemory *sysMem, bool closeCach
     sysMem->_pagingTeardownOwner = current_thread();
     guard.unlock();
 
-    if (_rmAdapter != nullptr) {
-        if (oldVa != 0) {
-            unmapImport(sysMem, oldRm, nullptr, oldVa);
-        }
+    const bool transferred = _rmAdapter && oldVa && unmapImport(sysMem, oldRm, nullptr, oldVa);
+    if (_rmAdapter)
         nvrm_kpi_free_memory(_rmAdapter, oldRm);
-    }
-    sysMem->complete();
+    if (!transferred)
+        sysMem->complete();
 
     guard.lock();
     sysMem->_pagingTeardownOwner = nullptr;
     const bool detached = !sysMem->_pendingUnmaps;
     guard.unlock();
 
-    if (hadCacheRef)
+    if (hadCacheRef && !transferred)
         sysMem->release();
     return detached;
 }
@@ -1415,6 +1591,7 @@ bool NVAccelerator::getOrCacheSysPagingSlot(
         unlinkSysPagingLocked(sysMem);
         linkSysPagingLocked(sysMem, true);
         ++sysMem->_pagingActivePins;
+        ++_sysPagingPins;
         NVRMMemoryHandle *rm = sysMem->_pagingRmMem;
 #ifdef DEBUG
         __atomic_add_fetch(&_sysPagingCacheHits, 1ULL, __ATOMIC_RELAXED);
@@ -1485,6 +1662,7 @@ bool NVAccelerator::getOrCacheSysPagingSlot(
             unlinkSysPagingLocked(sysMem);
             linkSysPagingLocked(sysMem, true);
             ++sysMem->_pagingActivePins;
+            ++_sysPagingPins;
             outSlot->rmMem = sysMem->_pagingRmMem;
             outSlot->gpuVa = sysMem->_pagingGpuVa;
             outSlot->baseByteOff = 0;
@@ -1500,6 +1678,7 @@ bool NVAccelerator::getOrCacheSysPagingSlot(
             sysMem->retain();
             linkSysPagingLocked(sysMem, false);
             ++sysMem->_pagingActivePins;
+            ++_sysPagingPins;
             outSlot->rmMem = sysRm;
             outSlot->gpuVa = gpuVa;
             outSlot->baseByteOff = 0;
@@ -1513,10 +1692,12 @@ bool NVAccelerator::getOrCacheSysPagingSlot(
     IOLockUnlock(_sysPagingCacheLock);
 
     if (duplicateCached) {
-        unmapImport(sysMem, sysRm, nullptr, gpuVa);
+        const bool transferred = unmapImport(sysMem, sysRm, nullptr, gpuVa);
         nvrm_kpi_free_memory(_rmAdapter, sysRm);
-        sysMem->complete();
-        sysMem->release();
+        if (!transferred) {
+            sysMem->complete();
+            sysMem->release();
+        }
         return true;
     }
 
@@ -2810,8 +2991,8 @@ bool NVAccelerator::drainPagingForAccelMem(IOAccelMemory *mem) {
 
 bool NVAccelerator::drainAllPagingOps() { return drainPagingForTag(0, nullptr); }
 
-__attribute__((noinline)) void NVAccelerator::forEachActiveChannel(void (*fn)(NVChannel *)) {
-    if (_stampAllocLock == nullptr || fn == nullptr) {
+template <typename Visit> void NVAccelerator::forEachActiveChannel(Visit visit) {
+    if (!_stampAllocLock) {
         return;
     }
     static constexpr uint32_t kChannelBatch = 16U;
@@ -2819,16 +3000,16 @@ __attribute__((noinline)) void NVAccelerator::forEachActiveChannel(void (*fn)(NV
     for (uint32_t base = 0; base < kNVNumStamps; base += kChannelBatch) {
         uint32_t count = 0;
         const uint32_t end = (base + kChannelBatch < kNVNumStamps) ? (base + kChannelBatch) : kNVNumStamps;
-        IOLockLock(_stampAllocLock);
+        NVScopedLock guard(_stampAllocLock);
         for (uint32_t i = base; i < end; ++i) {
             if (_stampChannels[i] != nullptr) {
                 _stampChannels[i]->retain();
                 batch[count++] = _stampChannels[i];
             }
         }
-        IOLockUnlock(_stampAllocLock);
+        guard.unlock();
         for (uint32_t i = 0; i < count; ++i) {
-            fn(batch[i]);
+            visit(batch[i]);
             batch[i]->release();
         }
     }
@@ -2858,9 +3039,12 @@ __attribute__((noinline)) void NVAccelerator::drainStampChannelRegistry() {
 }
 
 void NVAccelerator::handleRcError() {
+    AccelLock accelLock(this);
     GpuUse use(this);
     if (!use)
         return;
+    // A new interrupt during this pass must remain pending for the next workloop action.
+    __atomic_store_n(&_recoveryPending, false, __ATOMIC_RELEASE);
     forEachActiveChannel([](NVChannel *ch) { ch->recoverIfFaulted(); });
     drainVideoSessions();
     if (_eventMachine != nullptr) {
@@ -2871,8 +3055,17 @@ void NVAccelerator::handleRcError() {
 
 void NVAccelerator::rmCompletionCallback(void *context, uint32_t engineMask) {
     auto *self = static_cast<NVAccelerator *>(context);
-    if (self && self->_eventMachine) {
+    if (!self)
+        return;
+    if (self->_eventMachine && (engineMask & (NVRM_EVENT_MASK_FIFO_COMPLETE | NVRM_EVENT_MASK_RC_ERROR))) {
         self->_eventMachine->onHardwareInterrupt(engineMask);
+    }
+    if (engineMask & NVRM_EVENT_MASK_RUNTIME_DISABLED) {
+        self->scheduleIdleDrain();
+        // Outstanding GPU and BAR1 votes still use the original runtime accounting mode.
+        NVScopedLock properties(self->_propertyLock);
+        self->setProperty("NVRuntimePower", kOSBooleanFalse);
+        self->publishPropertyMirror();
     }
 }
 
@@ -2893,6 +3086,7 @@ void NVAccelerator::publishPropertyMirror() {
         "NVZcullInfo",
         "NVChannelResetGen",
         "NVPMResumeGen",
+        "NVRuntimePower",
         "NVClassGpfifo",
         "NVClassEng3D",
         "NVClassCompute",
@@ -3002,6 +3196,7 @@ void NVAccelerator::applyAcceleratorProperties() {
         NVScopedLock properties(_propertyLock);
         publishResetGenerationLocked();
         setProperty("NVPMResumeGen", static_cast<uint64_t>(_pmResumeGen), 32);
+        setProperty("NVRuntimePower", nvrm_kpi_runtime_is_enabled(_rmAdapter) ? kOSBooleanTrue : kOSBooleanFalse);
     }
     setProperty("NVClassGpfifo", static_cast<uint64_t>(_gpuInfo.classes.clsGpfifo), 32);
     setProperty("NVClassEng3D", static_cast<uint64_t>(_gpuInfo.classes.clsEng3D), 32);
@@ -3110,6 +3305,109 @@ void NVAccelerator::pmPostResumeCallback(void *context, bool vramPreserved) {
     }
 }
 
+bool NVAccelerator::runtimeIdle(void *context, bool allowDrain) {
+    auto *self = static_cast<NVAccelerator *>(context);
+    if (!self || !self->_eventMachine)
+        return false;
+    const auto admissionIdle = [self] {
+        NVScopedLock guard(self->_stampAllocLock);
+        return !self->_stopping &&
+               self->_gpuUsers == 1 &&
+               !__atomic_load_n(&self->_pmQuiesced, __ATOMIC_ACQUIRE) &&
+               !__atomic_load_n(&self->_recoveryPending, __ATOMIC_ACQUIRE);
+    };
+    if (!admissionIdle())
+        return false;
+    {
+        NVScopedLock guard(self->_pagingLock);
+        if (!self->pagingIdleLocked()) {
+            guard.unlock();
+            if (allowDrain)
+                self->scheduleIdleDrain();
+            return false;
+        }
+    }
+    {
+        NVScopedLock guard(self->_sysPagingCacheLock);
+        const bool hasPendingImports = self->_pendingImports != nullptr;
+        if (hasPendingImports || self->_sysPagingPins) {
+            guard.unlock();
+            if (allowDrain && hasPendingImports)
+                self->scheduleIdleDrain();
+            return false;
+        }
+    }
+    {
+        NVScopedLock guard(self->_vramSlabLock);
+        if (!self->_vramSlabs || self->_pendingVram || self->_retiringBatches)
+            return false;
+        for (uint32_t i = 0; i < kMaxVramSlabs; ++i) {
+            const auto &slab = self->_vramSlabs[i];
+            if (slab.busy || slab.loading || slab.pagingPins)
+                return false;
+        }
+    }
+    {
+        NVScopedLock guard(self->_mappingLock);
+        if (self->_externalMapOperations || self->_bar1Resources || self->_deferredVideo)
+            return false;
+    }
+    // The serialized PM hook borrows the registry reference. A final release here could enter RM.
+    NVScopedLock guard(self->_stampAllocLock);
+    for (auto *channel : self->_stampChannels) {
+        if (!channel)
+            continue;
+        self->_idleChannel = channel;
+        guard.unlock();
+        const bool idle = channel->runtimeIdle();
+        guard.lock();
+        self->_idleChannel = nullptr;
+        IOLockWakeup(self->_stampAllocLock, &self->_idleChannel, false);
+        if (!idle)
+            return false;
+    }
+    guard.unlock();
+    return admissionIdle();
+}
+
+void NVAccelerator::scheduleIdleDrain() {
+    NVScopedLock guard(_stampAllocLock);
+    if (!_stopping && !__atomic_load_n(&_pmQuiesced, __ATOMIC_ACQUIRE) && !thread_call_enter(_idleDrainCall))
+        ++_idleDrainCalls;
+}
+
+void NVAccelerator::idleDrainAction(thread_call_param_t context, thread_call_param_t) {
+    static_cast<NVAccelerator *>(context)->idleDrainWorker();
+}
+
+void NVAccelerator::idleDrainWorker() {
+    bool drained = false;
+    {
+        AccelLock accelLock(this);
+        GpuUse use(this, false);
+        if (use) {
+            {
+                NVScopedLock guard(_pagingLock);
+                flushCompletedPagingOpsLocked();
+                drained = pagingIdleLocked();
+            }
+            if (_resumeCleanupPending) {
+                _resumeCleanupPending = false;
+                flushSysPagingCache(false);
+                trimVram(true);
+            }
+            drained &= drainImports();
+            drainVideoSessions();
+        }
+    }
+    // An incomplete stamp or unmap must wait for progress instead of requeueing itself.
+    if (drained)
+        pokeRuntimeIdle();
+    NVScopedLock guard(_stampAllocLock);
+    if (!--_idleDrainCalls && _stopping)
+        IOLockWakeup(_stampAllocLock, &_idleDrainCalls, false);
+}
+
 void NVAccelerator::advancePowerGeneration() {
     // Odd generations close userspace admission until the channels and their mappings are ready.
     ++_pmResumeGen;
@@ -3120,6 +3418,19 @@ void NVAccelerator::advancePowerGeneration() {
         publishPropertyMirror();
 }
 
+void NVAccelerator::closeAdmissionAndJoin(bool stopping) {
+    NVScopedLock guard(_stampAllocLock);
+    _stopping = stopping;
+    __atomic_store_n(&_pmQuiesced, true, __ATOMIC_SEQ_CST);
+    if (!stopping) {
+        guard.unlock();
+        advancePowerGeneration();
+        guard.lock();
+    }
+    while (_gpuUsers > 1 || (stopping && __atomic_load_n(&_runtimeUsers, __ATOMIC_SEQ_CST)))
+        IOLockSleep(_stampAllocLock, &_gpuUsers, THREAD_UNINT);
+}
+
 void NVAccelerator::handlePreSuspend() {
     if (!_pmLock) {
         return;
@@ -3128,25 +3439,23 @@ void NVAccelerator::handlePreSuspend() {
     if (__atomic_load_n(&_pmQuiesced, __ATOMIC_ACQUIRE)) {
         return;
     }
-    {
-        NVScopedLock stampGuard(_stampAllocLock);
-        __atomic_store_n(&_pmQuiesced, true, __ATOMIC_RELEASE);
-        stampGuard.unlock();
-        advancePowerGeneration();
-        stampGuard.lock();
-        while (_gpuUsers > 1)
-            IOLockSleep(_stampAllocLock, &_gpuUsers, THREAD_UNINT);
-    }
-
+    closeAdmissionAndJoin(false);
     setPtimerActive(false);
     redirectBar1Mappings(true);
     forEachActiveChannel([](NVChannel *ch) { ch->quiesceForSleep(); });
-    drainVideoSessions();
-    if (drainAllPagingOps()) {
-        flushSysPagingCache(false);
-        drainImports();
-        trimVram(true);
+    // Headless suspend has no accelerator lock. Keep the quiesced channels' backing pinned until resume.
+    if (!isAcceleratorLockedByCurrentThread())
+        return;
+    if (!drainVideoSessions())
+        NVGFX_LOG("NVAccelerator: suspend retaining video mappings after unconfirmed channel stop");
+    if (!drainAllPagingOps()) {
+        NVGFX_LOG("NVAccelerator: suspend retaining paging and import backing after incomplete DMA drain");
+        return;
     }
+    flushSysPagingCache(false);
+    if (!drainImports())
+        NVGFX_LOG("NVAccelerator: suspend retaining wired imports with outstanding GPU mappings");
+    trimVram(true);
 }
 
 void NVAccelerator::handlePostResume(bool vramPreserved) {
@@ -3154,26 +3463,31 @@ void NVAccelerator::handlePostResume(bool vramPreserved) {
         return;
     }
     NVScopedLock pmGuard(_pmLock);
-    if (!__atomic_load_n(&_pmQuiesced, __ATOMIC_ACQUIRE)) {
+    if (_stopping || !__atomic_load_n(&_pmQuiesced, __ATOMIC_ACQUIRE)) {
         return;
     }
     if (!vramPreserved)
         ++_vramLossGeneration;
-    drainImports();
     setPtimerActive(true);
     forEachActiveChannel([](NVChannel *ch) { ch->resumeFromSleep(); });
     redirectBar1Mappings(false);
     advancePowerGeneration();
     {
         NVScopedLock stampGuard(_stampAllocLock);
+        // The next close must join both the resume notifications and any admitted cleanup.
+        ++_gpuUsers;
+        _resumeCleanupPending = true;
         __atomic_store_n(&_pmQuiesced, false, __ATOMIC_RELEASE);
     }
-    drainVideoSessions();
-    trimVram(true);
+    pmGuard.unlock();
+    if (__atomic_load_n(&_recoveryPending, __ATOMIC_ACQUIRE))
+        scheduleRcRecovery();
+    scheduleIdleDrain();
     if (_eventMachine != nullptr) {
         _eventMachine->signalWaitingStamps();
     }
     signalStampsUpdated();
+    endGpuUse();
 }
 
 void NVAccelerator::systemWillSleep() {
@@ -3250,6 +3564,13 @@ bool NVAccelerator::gpuPtimerRangeToHostTicks(uint64_t startNs,
     uint64_t nowNs = 0;
     absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
     if (_ptimerCalibHostNs == 0 || nowNs - _ptimerCalibHostNs >= 1000000000ULL) {
+        guard.unlock();
+        GpuUse use(this, false);
+        if (!use)
+            return false;
+        guard.lock();
+        if (_ptimerSuspended)
+            return false;
         const uint64_t oldHost = _ptimerCalibHostNs;
         calibratePtimerLocked();
         if (_ptimerCalibHostNs == oldHost) {
@@ -3502,7 +3823,7 @@ bool NVAccelerator::submitSwapCopy(IOAccelEvent *ev, IOAccelResource2 *src, IOAc
 IODMACommand *NVAccelerator::createIODMACommand() {
     IOMapper *mapper = (_pciDevice != nullptr) ? IOMapper::copyMapperForDevice(_pciDevice) : nullptr;
     IODMACommand *cmd =
-        IODMACommand::withSpecification(kIODMACommandOutputHost64, 47, 0, IODMACommand::kMapped, 0, 4096, mapper);
+        IODMACommand::withSpecification(kIODMACommandOutputHost64, 47, 0, IODMACommand::kMapped, 0, 1, mapper);
     OSSafeReleaseNULL(mapper);
     return cmd;
 }

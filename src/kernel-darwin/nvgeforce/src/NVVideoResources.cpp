@@ -215,9 +215,10 @@ void NVVideoBuffer::reset() {
     }
     if (memory) {
         auto *rm = owner->getRmAdapter();
-        if (va && backing)
-            owner->unmapImport(backing, memory, space, va);
-        else if (va)
+        if (va && backing) {
+            if (owner->unmapImport(backing, memory, space, va))
+                backing = nullptr;
+        } else if (va)
             nvrm_kpi_unmap_gpu_va(rm, space, memory, va);
         if (vram)
             owner->accountVramFree(size);
