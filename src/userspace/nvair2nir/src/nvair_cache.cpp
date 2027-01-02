@@ -11,17 +11,24 @@
 #include "compiler/shader_enums.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <functional>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include <CommonCrypto/CommonDigest.h>
+#include <dispatch/dispatch.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 namespace nvair {
@@ -582,32 +589,65 @@ bool cache_load_record(const char *cache_dir, const uint8_t key[32], CacheRecord
         return false;
     }
     const std::string path = std::string(cache_dir) + "/" + hex_key(key) + ".nvsass";
-    std::ifstream in(path, std::ios::binary);
-    if (!in) {
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return false;
+    }
+    struct stat st {};
+    if (::fstat(fd, &st) != 0 || st.st_size < static_cast<off_t>(sizeof(DiskHeader)) ||
+        st.st_size > static_cast<off_t>(192u * 1024u * 1024u)) {
+        ::close(fd);
+        return false;
+    }
+    const size_t file_size = static_cast<size_t>(st.st_size);
+    uint8_t stack_buf[32768];
+    std::vector<uint8_t> heap_buf;
+    uint8_t *raw = stack_buf;
+    if (file_size > sizeof(stack_buf)) {
+        heap_buf.resize(file_size);
+        raw = heap_buf.data();
+    }
+    size_t got = 0u;
+    while (got < file_size) {
+        const ssize_t n = ::read(fd, raw + got, file_size - got);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            ::close(fd);
+            return false;
+        }
+        if (n == 0) {
+            break;
+        }
+        got += static_cast<size_t>(n);
+    }
+    ::close(fd);
+    if (got < file_size) {
         return false;
     }
 
     DiskHeader hdr {};
-    if (!in.read(reinterpret_cast<char *>(&hdr), sizeof(hdr))) {
+    std::memcpy(&hdr, raw, sizeof(hdr));
+    if (!valid_cache_header(hdr, true, file_size, key)) {
         return false;
     }
-    in.seekg(0, std::ios::end);
-    if (!in || !valid_cache_header(hdr, true, in.tellg(), key) || !in.seekg(sizeof(hdr)))
-        return false;
 
     unpack_disk_header(hdr, out_rec);
 
-    out_rec.code.resize(hdr.code_size);
-    if (!in.read(reinterpret_cast<char *>(out_rec.code.data()), hdr.code_size)) {
-        return false;
+    const uint8_t *code_ptr = raw + sizeof(hdr);
+    out_rec.code.assign(code_ptr, code_ptr + hdr.code_size);
+    const uint8_t *rodata_ptr = code_ptr + hdr.code_size;
+    if (hdr.rodata_size > 0) {
+        out_rec.rodata.assign(rodata_ptr, rodata_ptr + hdr.rodata_size);
+    } else {
+        out_rec.rodata.clear();
     }
-    out_rec.rodata.resize(hdr.rodata_size);
-    if (hdr.rodata_size > 0 && !in.read(reinterpret_cast<char *>(out_rec.rodata.data()), hdr.rodata_size)) {
-        return false;
-    }
-    out_rec.asm_str.resize(hdr.asm_size);
-    if (hdr.asm_size > 0 && !in.read(&out_rec.asm_str[0], hdr.asm_size)) {
-        return false;
+    const uint8_t *asm_ptr = rodata_ptr + hdr.rodata_size;
+    if (hdr.asm_size > 0) {
+        out_rec.asm_str.assign(reinterpret_cast<const char *>(asm_ptr), hdr.asm_size);
+    } else {
+        out_rec.asm_str.clear();
     }
     return true;
 }
@@ -634,33 +674,86 @@ bool cache_store_record(const char *cache_dir, const uint8_t key[32], const Cach
     if (!valid_cache_header(hdr, true, sizeof(hdr) + rec.code.size() + rec.rodata.size() + rec.asm_str.size(), key))
         return false;
 
-    {
-        std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
-        if (!out) {
-            return false;
+    const int fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0) {
+        return false;
+    }
+    struct iovec iov[4];
+    int iovcnt = 0;
+    iov[iovcnt++] = {&hdr, sizeof(hdr)};
+    if (!rec.code.empty()) {
+        iov[iovcnt++] = {const_cast<uint8_t *>(rec.code.data()), rec.code.size()};
+    }
+    if (!rec.rodata.empty()) {
+        iov[iovcnt++] = {const_cast<uint8_t *>(rec.rodata.data()), rec.rodata.size()};
+    }
+    if (!rec.asm_str.empty()) {
+        iov[iovcnt++] = {const_cast<char *>(rec.asm_str.data()), rec.asm_str.size()};
+    }
+    int idx = 0;
+    bool ok = true;
+    while (idx < iovcnt) {
+        const ssize_t n = ::writev(fd, iov + idx, iovcnt - idx);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            ok = false;
+            break;
         }
-        out.write(reinterpret_cast<const char *>(&hdr), sizeof(hdr));
-        if (!rec.code.empty()) {
-            out.write(reinterpret_cast<const char *>(rec.code.data()), static_cast<std::streamsize>(rec.code.size()));
+        size_t rem = static_cast<size_t>(n);
+        while (idx < iovcnt && rem >= iov[idx].iov_len) {
+            rem -= iov[idx].iov_len;
+            ++idx;
         }
-        if (!rec.rodata.empty()) {
-            out.write(reinterpret_cast<const char *>(rec.rodata.data()),
-                      static_cast<std::streamsize>(rec.rodata.size()));
-        }
-        if (!rec.asm_str.empty()) {
-            out.write(rec.asm_str.data(), static_cast<std::streamsize>(rec.asm_str.size()));
-        }
-        if (!out.good()) {
-            std::remove(tmp_path.c_str());
-            return false;
+        if (idx < iovcnt && rem > 0u) {
+            iov[idx].iov_base = static_cast<uint8_t *>(iov[idx].iov_base) + rem;
+            iov[idx].iov_len -= rem;
         }
     }
-
-    if (std::rename(tmp_path.c_str(), final_path.c_str()) != 0) {
-        std::remove(tmp_path.c_str());
+    const int close_rc = ::close(fd);
+    if (!ok || close_rc != 0 || ::rename(tmp_path.c_str(), final_path.c_str()) != 0) {
+        ::unlink(tmp_path.c_str());
         return false;
     }
     return true;
+}
+
+void cache_store_record_async(const char *cache_dir, const uint8_t key[32], const CacheRecord &rec) {
+    if (!cache_dir || !cache_dir[0] || !key) {
+        return;
+    }
+    static const bool s_sync = []() {
+        const char *e = std::getenv("NVMTL_SYNC_SHADER_CACHE");
+        return e && e[0] == '1';
+    }();
+    if (s_sync) {
+        (void)cache_store_record(cache_dir, key, rec);
+        return;
+    }
+    static dispatch_queue_t s_write_queue = []() {
+        dispatch_queue_attr_t attr =
+            dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
+        return dispatch_queue_create("com.lzhoang2801.nvair.cacheWrite", attr);
+    }();
+    static std::atomic<uint32_t> s_pending {0u};
+    constexpr uint32_t kMaxPendingWrites = 128u;
+    if (s_pending.fetch_add(1u, std::memory_order_acq_rel) >= kMaxPendingWrites) {
+        s_pending.fetch_sub(1u, std::memory_order_acq_rel);
+        return;
+    }
+    struct WriteTask {
+        std::string dir;
+        std::array<uint8_t, 32> key;
+        CacheRecord rec;
+    };
+    auto *task = new WriteTask {std::string(cache_dir), {}, rec};
+    std::memcpy(task->key.data(), key, 32);
+    dispatch_async_f(s_write_queue, task, [](void *ctx) {
+        std::unique_ptr<WriteTask> t(static_cast<WriteTask *>(ctx));
+        (void)cache_store_record(t->dir.c_str(), t->key.data(), t->rec);
+        s_pending.fetch_sub(1u, std::memory_order_acq_rel);
+    });
 }
 
 bool cache_serialize_record(const uint8_t key[32], const CacheRecord &rec, std::vector<uint8_t> &out_blob) {

@@ -594,6 +594,8 @@ bool cache_load_record(const char *cache_dir, const uint8_t key[32], CacheRecord
 
 bool cache_store_record(const char *cache_dir, const uint8_t key[32], const CacheRecord &rec);
 
+void cache_store_record_async(const char *cache_dir, const uint8_t key[32], const CacheRecord &rec);
+
 bool cache_serialize_record(const uint8_t key[32], const CacheRecord &rec, std::vector<uint8_t> &out_blob);
 
 bool cache_deserialize_record(

@@ -1,0 +1,76 @@
+From e3d0a98649e19d8ab2249cae2549bc69706042d9 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Anh=20T=C3=A0i?= <263092882+xnpty@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 06:45:10 +0700
+Subject: [PATCH 1/7] nak: fix inverted pred() WAW latency fallback and SM120
+ scoreboards
+
+- Return `a` instead of `b` in the unpredicated fallback of `pred()` in
+  `sm75_instr_latencies.rs` (shared by SM 75/80/86/89) and `lat_rs_gen.py`
+  (used to generate SM 120 `sm100.rs`).
+- Classify `Op::Ldcg` as `Decoupled`, include `RegLatencySM100::Imma` in
+  `SM120Latency::needs_scoreboards`, and pass `a_op_pred` instead of `false`
+  to `UpredLatencySM100::waw` in `sm120_instr_latencies.rs`.
+
+Base Mesa commit: 237a6ae3ac5b6217c9011d62b8f04e042ec51674
+---
+ src/nouveau/compiler/latencies/lat_rs_gen.py      | 2 +-
+ src/nouveau/compiler/nak/sm120_instr_latencies.rs | 5 +++--
+ src/nouveau/compiler/nak/sm75_instr_latencies.rs  | 2 +-
+ 3 files changed, 5 insertions(+), 4 deletions(-)
+
+diff --git a/src/nouveau/compiler/latencies/lat_rs_gen.py b/src/nouveau/compiler/latencies/lat_rs_gen.py
+index 5d35fff..06c0258 100644
+--- a/src/nouveau/compiler/latencies/lat_rs_gen.py
++++ b/src/nouveau/compiler/latencies/lat_rs_gen.py
+@@ -24,7 +24,7 @@ const fn pred(has_pred: bool, a: u32, b: u32) -> u32 {
+     if has_pred {
+         a + b
+     } else {
+-        b
++        a
+     }
+ }
+ 
+diff --git a/src/nouveau/compiler/nak/sm120_instr_latencies.rs b/src/nouveau/compiler/nak/sm120_instr_latencies.rs
+index 820fa91..0cd2402 100644
+--- a/src/nouveau/compiler/nak/sm120_instr_latencies.rs
++++ b/src/nouveau/compiler/nak/sm120_instr_latencies.rs
+@@ -144,7 +144,7 @@ fn op_reg_latency(op: &Op, reader: bool, op_reg_idx: usize) -> RegLatencySM100 {
+         Op::Tmml(_) => Decoupled,
+         Op::Txd(_) => Decoupled,
+         Op::Txq(_) => Decoupled,
+-        Op::Ldc(_) => Decoupled,
++        Op::Ldc(_) | Op::Ldcg(_) => Decoupled,
+         Op::ALd(_) => DecoupledAgu,
+         Op::ASt(_) => DecoupledAgu,
+         Op::Out(_) => DecoupledAgu,
+@@ -419,6 +419,7 @@ impl SM120Latency {
+                 op_reg_latency(op, false, 0),
+                 RegLatencySM100::Dmma
+                     | RegLatencySM100::Hmma
++                    | RegLatencySM100::Imma
+                     | RegLatencySM100::RedirectedFp64
+                     | RegLatencySM100::Branch
+                     | RegLatencySM100::Decoupled
+@@ -567,7 +568,7 @@ impl SM120Latency {
+             RegFile::UPred => {
+                 let write1_latency = op_upred_latency(a);
+                 let write2_latency = op_upred_latency(b);
+-                UpredLatencySM100::waw(write1_latency, write2_latency, false)
++                UpredLatencySM100::waw(write1_latency, write2_latency, a_op_pred)
+             }
+             _ => panic!("Not a register"),
+         }
+diff --git a/src/nouveau/compiler/nak/sm75_instr_latencies.rs b/src/nouveau/compiler/nak/sm75_instr_latencies.rs
+index a59ad5e..6a7db41 100644
+--- a/src/nouveau/compiler/nak/sm75_instr_latencies.rs
++++ b/src/nouveau/compiler/nak/sm75_instr_latencies.rs
+@@ -38,7 +38,7 @@ enum RegLatencySM75 {
+ }
+ 
+ pub const fn pred(has_pred: bool, a: u32, b: u32) -> u32 {
+-    if has_pred { a + b } else { b }
++    if has_pred { a + b } else { a }
+ }
+ 
+ impl RegLatencySM75 {

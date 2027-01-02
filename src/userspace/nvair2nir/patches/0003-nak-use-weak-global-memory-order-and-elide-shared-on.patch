@@ -1,0 +1,84 @@
+From 0f6d4b1547bc91222882cd09fa6cd2edf857f404 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Anh=20T=C3=A0i?= <263092882+xnpty@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 06:45:12 +0700
+Subject: [PATCH 3/7] nak: use weak global memory order and elide shared-only
+ MEMBAR
+
+- Emit weak `LDG.E`/`STG.E` for non-coherent, non-volatile global loads
+  and stores (override with `NVK_STRONG_GLOBAL_LOADS=1` /
+  `NVMTL_NAK_STRONG_STORES=1`).
+- Skip redundant `MEMBAR` on SM70+ workgroup barriers whose memory scope
+  is `<= SCOPE_WORKGROUP` and mode is strictly `nir_var_mem_shared`, since
+  `BAR.SYNC` already orders CTA shared memory.
+
+Base Mesa commit: 237a6ae3ac5b6217c9011d62b8f04e042ec51674
+---
+ src/nouveau/compiler/nak/from_nir.rs | 36 ++++++++++++++++++++++++++--
+ 1 file changed, 34 insertions(+), 2 deletions(-)
+
+diff --git a/src/nouveau/compiler/nak/from_nir.rs b/src/nouveau/compiler/nak/from_nir.rs
+index d864236..0f0213a 100644
+--- a/src/nouveau/compiler/nak/from_nir.rs
++++ b/src/nouveau/compiler/nak/from_nir.rs
+@@ -3363,8 +3363,18 @@ impl<'a> ShaderFromNir<'a> {
+                 let size_B =
+                     (intrin.def.bit_size() / 8) * intrin.def.num_components();
+                 assert!(u32::from(size_B) <= intrin.align());
++                // Plain global loads are L1-cached weak loads (LDG.E), matching NVIDIA's compiler.
++                // Coherent/volatile loads remain Strong(GPU); constant loads stay Constant.
++                static STRONG_LOADS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++                let strong_loads = *STRONG_LOADS.get_or_init(|| {
++                    std::env::var_os("NVK_STRONG_GLOBAL_LOADS").is_some_and(|v| v != "0")
++                });
+                 let order = if intrin.access() & ACCESS_CAN_REORDER != 0 {
+                     MemOrder::Constant
++                } else if !strong_loads
++                    && (intrin.access() & (ACCESS_COHERENT | ACCESS_VOLATILE)) == 0
++                {
++                    MemOrder::Weak
+                 } else {
+                     MemOrder::Strong(MemScope::GPU)
+                 };
+@@ -3726,7 +3736,16 @@ impl<'a> ShaderFromNir<'a> {
+                     }
+                     _ => panic!("Unhandled execution scope"),
+                 }
+-                if intrin.memory_scope() != SCOPE_NONE {
++                // Workgroup barrier whose memory side is pure shared memory at <= workgroup scope
++                // needs no MEMBAR on SM70+: BAR.SYNC orders shared accesses across the CTA.
++                let shared_only_wg_barrier = self.sm.sm() >= 70
++                    && intrin.execution_scope() == SCOPE_WORKGROUP
++                    && matches!(
++                        intrin.memory_scope(),
++                        SCOPE_INVOCATION | SCOPE_SUBGROUP | SCOPE_WORKGROUP
++                    )
++                    && (intrin.memory_modes() & !nir_var_mem_shared) == 0;
++                if intrin.memory_scope() != SCOPE_NONE && !shared_only_wg_barrier {
+                     let mem_scope = match intrin.memory_scope() {
+                         SCOPE_INVOCATION | SCOPE_SUBGROUP => MemScope::CTA,
+                         // A membar.gpu is very expensive so use .cta whenever
+@@ -3916,10 +3935,23 @@ impl<'a> ShaderFromNir<'a> {
+                 let size_B =
+                     (srcs[0].bit_size() / 8) * srcs[0].num_components();
+                 assert!(u32::from(size_B) <= intrin.align());
++                // Plain global stores are weak (STG.E), avoiding ~70-100 ns/CTA Strong(GPU)
++                // stalls on Shared (sysmem) buffers. Coherent/volatile stores stay Strong(GPU).
++                static STRONG_STORES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++                let strong_stores = *STRONG_STORES.get_or_init(|| {
++                    std::env::var_os("NVMTL_NAK_STRONG_STORES").is_some_and(|v| v != "0")
++                });
++                let store_order = if !strong_stores
++                    && (intrin.access() & (ACCESS_COHERENT | ACCESS_VOLATILE)) == 0
++                {
++                    MemOrder::Weak
++                } else {
++                    MemOrder::Strong(MemScope::GPU)
++                };
+                 let access = MemAccess {
+                     mem_type: MemType::from_size(size_B, false),
+                     space: MemSpace::Global(MemAddrType::A64),
+-                    order: MemOrder::Strong(MemScope::GPU),
++                    order: store_order,
+                     eviction_priority: self
+                         .get_eviction_priority(intrin.access()),
+                 };
