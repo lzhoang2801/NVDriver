@@ -33,6 +33,8 @@ Supported GSP-RM NVIDIA GPU architectures:
 - `-nvrmdbg` to enable debug logging (Debug builds)
 - `-nvnomtl` (or the per-GPU `disable-metal` property) to disable NVIDIA graphics acceleration
 - `nvrmbar1=max` or `nvrmbar1=<MiB>` (power of two) to resize BAR1 at boot (requires Resizable BAR and Above 4G Decoding in firmware)
+- `-nvrmrtd3` to enable notebook runtime D3cold on Turing displayless GPUs (Ampere and newer enable it automatically when supported)
+- `-nvrmnortd3` to disable notebook runtime D3cold and keep the GPU in P8 when idle
 
 #### Installation
 
