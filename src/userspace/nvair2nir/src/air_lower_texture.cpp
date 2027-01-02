@@ -307,9 +307,11 @@ static bool decode_texture_operands(const AirModule &mod,
         const bool cas = tc.atomic_op == nir_atomic_op_cmpxchg;
         if ((store && !take(in.texel, tc.texel_type, 4)) ||
             !take(in.coord, index, axes) ||
-            (tc.is_array && !take(in.layer, index)) ||
-            (axes > 1 && !take(in.offset, index, axes)))
+            (tc.is_array && !take(in.layer, index)))
             return false;
+        // Newer AIR adds a coordinate-width offset before the pointer, four-lane texel or scalar order.
+        if (axes > 1)
+            take(in.offset, index, axes);
         if (cas) {
             if (!pointer(type_at(next), kAddrSpacePrivate))
                 return false;
@@ -450,10 +452,10 @@ static bool decode_texture_operands(const AirModule &mod,
             if (flag->kind != ValueKind::ConstInt && flag->kind != ValueKind::ConstNull)
                 return false;
             const bool explicit_level = flag->kind == ValueKind::ConstInt && flag->int_val;
-            // Older AIR places the access control immediately after an explicit level.
-            if (!take(explicit_level ? in.level : in.bias, nir_type_float32) ||
-                (!take(in.minimum, nir_type_float32) && !explicit_level))
+            if (!take(explicit_level ? in.level : in.bias, nir_type_float32))
                 return false;
+            // Older AIR places the access control directly after the bias or level.
+            take(in.minimum, nir_type_float32);
         }
         if (has_controls && !take(control, nir_type_uint32))
             return false;
