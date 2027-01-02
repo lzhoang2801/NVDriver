@@ -97,9 +97,6 @@ static bool nvVP9SyncCode(NVVP9Bits &r) {
 }
 
 NVVP9Tracker::NVVP9Tracker() {
-    st.fc.setDefaults();
-    for (auto &c : st.ctx)
-        c = st.fc;
     st.lastFrameType = kNVVP9Key;
     for (auto &s : st.refSlot)
         s = -1;
@@ -218,10 +215,10 @@ bool NVVP9Tracker::parseUncompressed(const uint8_t *buf, size_t n, NVVP9Frame &f
     if (f.frameIsIntra || f.errorResilient) {
         setupPastIndependence();
         if (f.frameType == kNVVP9Key || f.errorResilient || f.resetFrameContext == 3) {
-            for (auto &c : st.ctx)
-                c = st.fc;
+            for (unsigned i = 0; i < 4; ++i)
+                st.saveContext(i);
         } else if (f.resetFrameContext == 2) {
-            st.ctx[f.contextIdx] = st.fc;
+            st.saveContext(f.contextIdx);
         }
         f.contextIdx = 0;
         // Past independence clears inter sign biases before the compressed header selects the reference mode.
@@ -286,7 +283,9 @@ bool NVVP9Tracker::parseUncompressed(const uint8_t *buf, size_t n, NVVP9Frame &f
     if (f.tileRowsLog2)
         f.tileRowsLog2 = static_cast<uint8_t>(f.tileRowsLog2 + r.bit());
     f.compressedBytes = r.read(16);
-    f.uncompressedBytes = static_cast<uint32_t>((r.position() + 7) >> 3);
+    if (r.read((8 - (r.position() & 7)) & 7))
+        return false;
+    f.uncompressedBytes = static_cast<uint32_t>(r.position() >> 3);
     if (!r.ok() || !f.compressedBytes || static_cast<uint64_t>(f.uncompressedBytes) + f.compressedBytes > n)
         return false;
     return true;
@@ -457,24 +456,22 @@ bool NVVP9Tracker::parseCompressed(const uint8_t *buf, size_t n, NVVP9Frame &f) 
 }
 
 static bool nvVP9ValidateTiles(const NVVP9Frame &f, const uint8_t *data, uint64_t length) {
-    const unsigned count = (1U << f.tileColsLog2) << f.tileRowsLog2;
     if (!data || !length || f.tileColsLog2 > 6 || f.tileRowsLog2 > 2)
         return false;
+    const unsigned count = (1U << f.tileColsLog2) << f.tileRowsLog2;
     uint64_t pos = 0;
     for (unsigned i = 0; i < count; ++i) {
-        if (i + 1 == count) {
-            if (pos >= length)
+        uint64_t size = length - pos;
+        if (i + 1 < count) {
+            if (size < 4)
                 return false;
-            break;
+            size = (static_cast<uint64_t>(data[pos]) << 24) |
+                   (static_cast<uint64_t>(data[pos + 1]) << 16) |
+                   (static_cast<uint64_t>(data[pos + 2]) << 8) |
+                   data[pos + 3];
+            pos += 4;
         }
-        if (length - pos < 4)
-            return false;
-        const uint64_t size = (static_cast<uint64_t>(data[pos]) << 24) |
-                              (static_cast<uint64_t>(data[pos + 1]) << 16) |
-                              (static_cast<uint64_t>(data[pos + 2]) << 8) |
-                              data[pos + 3];
-        pos += 4;
-        if (!size || size > length - pos)
+        if (!size || size > length - pos || (data[pos] & 0x80U))
             return false;
         pos += size;
     }
@@ -498,6 +495,7 @@ bool NVVP9Tracker::planFrame(const NVVP9Frame &f, NVVP9Plan &plan) const {
     if (slot >= kNVVP9Slots)
         return false;
     plan.slot = static_cast<uint8_t>(slot);
+    bool validScale = f.frameIsIntra;
     for (unsigned i = 0; i < 3; ++i) {
         if (f.frameIsIntra) {
             plan.refSlot[i] = plan.slot;
@@ -509,12 +507,13 @@ bool NVVP9Tracker::planFrame(const NVVP9Frame &f, NVVP9Plan &plan) const {
         if (s < 0 || static_cast<unsigned>(s) >= kNVVP9Slots)
             return false;
         const uint16_t rw = st.refWidth[f.refIdx[i]], rh = st.refHeight[f.refIdx[i]];
-        if (2 * f.width < rw || 2 * f.height < rh || f.width > 16 * rw || f.height > 16 * rh)
-            return false;
+        validScale |= nvVP9ValidRefScale(f.width, f.height, rw, rh);
         plan.refSlot[i] = static_cast<uint8_t>(s);
         plan.refWidth[i] = rw;
         plan.refHeight[i] = rh;
     }
+    if (!validScale)
+        return false;
     const bool sizeChanged = !st.started || f.width != st.lastWidth || f.height != st.lastHeight;
     plan.resolutionChange = sizeChanged;
     plan.clearSeg = sizeChanged || f.frameIsIntra || f.errorResilient;
@@ -549,7 +548,7 @@ void NVVP9Tracker::commit(const NVVP9Frame &f, const NVVP9Plan &plan) {
     st.lastFrameType = f.frameType;
     st.lastSlot = plan.slot;
     if (f.refreshContext && (f.errorResilient || f.parallel))
-        st.ctx[f.contextIdx] = st.fc;
+        st.saveContext(f.contextIdx);
 }
 
 bool NVVP9Tracker::parse(
@@ -562,6 +561,8 @@ bool NVVP9Tracker::parse(
         !parseUncompressed(buf, n, frame) ||
         frame.bitDepth != session.bitDepth ||
         (frame.profile == 0 ? frame.bitDepth != 8 : frame.bitDepth != 10))
+        return false;
+    if (!((st.ctxReady >> frame.contextIdx) & 1U))
         return false;
     st.fc = st.ctx[frame.contextIdx];
     if (!parseCompressed(buf + frame.uncompressedBytes, frame.compressedBytes, frame))

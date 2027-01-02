@@ -59,12 +59,15 @@ void NVVideoVp9Upload::pack(const NVVP9Picture &picture, const NVVP9Layout &l, u
     s.stream_len = streamLen;
     s.tileformat = 1;
     s.gob_height = 0;
-    unsigned short *ref[3] {&s.ref0_width, &s.ref1_width, &s.ref2_width};
-    for (unsigned i = 0; i < 3; ++i) {
-        ref[i][0] = static_cast<unsigned short>(plan.refWidth[i]);
-        ref[i][1] = static_cast<unsigned short>(plan.refHeight[i]);
-        ref[i][2] = ref[i][3] = stride;
-    }
+    s.ref0_width = plan.refWidth[0];
+    s.ref0_height = plan.refHeight[0];
+    s.ref0_stride[0] = s.ref0_stride[1] = stride;
+    s.ref1_width = plan.refWidth[1];
+    s.ref1_height = plan.refHeight[1];
+    s.ref1_stride[0] = s.ref1_stride[1] = stride;
+    s.ref2_width = plan.refWidth[2];
+    s.ref2_height = plan.refHeight[2];
+    s.ref2_stride[0] = s.ref2_stride[1] = stride;
     s.width = static_cast<unsigned short>(f.width);
     s.height = static_cast<unsigned short>(f.height);
     s.framestride[0] = s.framestride[1] = stride;

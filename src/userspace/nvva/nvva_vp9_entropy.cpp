@@ -496,7 +496,7 @@ static void nvVP9AdaptNonCoef(NVVP9Probs &p, const NVVP9Frame &f, const nvdec_vp
 void NVVP9Tracker::finish(const nvdec_vp9EntropyCounts_t &counts) {
     // Backward adaptation starts from the saved probabilities, before the compressed header.
     auto &fc = st.fc;
-    auto &saved = st.ctx[frame.contextIdx];
+    const auto &saved = st.ctx[frame.contextIdx];
     if (frame.frameIsIntra)
         memcpy(fc.coef, saved.coef, sizeof(fc.coef));
     else
@@ -504,5 +504,5 @@ void NVVP9Tracker::finish(const nvdec_vp9EntropyCounts_t &counts) {
     nvVP9AdaptCoef(fc, counts, !frame.frameIsIntra && frame.lastFrameType == kNVVP9Key ? 128 : 112);
     if (!frame.frameIsIntra)
         nvVP9AdaptNonCoef(fc, frame, counts);
-    saved = fc;
+    st.saveContext(frame.contextIdx);
 }

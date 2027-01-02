@@ -88,9 +88,11 @@ void NVVideoContext::releaseDecoder() {
 }
 
 NVVideoOutput *NVVideoDecoder::outputFor(const NVVideoPlanes &planes) {
+    // 8192x8192 10-bit 4:2:0 output occupies ~192 MiB packed, leaving headroom for pitch and extended pixels.
+    constexpr uint64_t kNVVideoMaxOutputBytes = 256ULL << 20;
     auto *mem = planes.resources[0].memory();
     const uint64_t bytes = planes.length();
-    if (!bytes || bytes > mem->getLength() || mem->getLength() > (128U << 20))
+    if (!bytes || bytes > mem->getLength() || mem->getLength() > kNVVideoMaxOutputBytes)
         return nullptr;
     NVVideoOutput *victim = nullptr;
     for (auto &entry : outputs) {

@@ -232,9 +232,6 @@ bool NVHevcDecodeState::validate(uint32_t bytes, bool first, uint32_t cls) {
 bool NVVp9DecodeState::validate(uint32_t bytes, bool first, uint32_t cls) {
     if (!picture.validBounds(bytes, nvVp9MinDimension(cls)))
         return false;
-    const auto &f = picture.frame;
-    if (nvVideoNeedsCfScratch(cls) && f.tileColsLog2 && (1U << f.tileColsLog2) * 4 > (f.width + 63U) / 64)
-        return false;
     streamBytes = bytes;
     if (first) {
         width = picture.sessionWidth;

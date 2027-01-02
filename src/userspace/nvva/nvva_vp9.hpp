@@ -67,7 +67,12 @@ struct NVVP9FrameState : NVVP9FilterState {
     uint32_t lastWidth, lastHeight;
     uint16_t refWidth[kNVVP9Refs], refHeight[kNVVP9Refs];
     int8_t refSlot[kNVVP9Refs];
-    uint8_t segPrev, mvPrev, lastSlot;
+    uint8_t segPrev, mvPrev, lastSlot, ctxReady;
+
+    void saveContext(unsigned idx) {
+        ctx[idx] = fc;
+        ctxReady |= 1U << idx;
+    }
 };
 
 class NVVP9Tracker {

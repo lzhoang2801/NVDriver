@@ -13,11 +13,14 @@
 #include <nvidia/video/nvdec_drv.h>
 #include "NVVideoABI.hpp"
 
-static constexpr uint32_t kNVVP9MaxDimension = 4096;
+static constexpr uint32_t kNVVP9MaxDimension = 8192;
 static constexpr uint32_t kNVVP9Slots = 10;
 static constexpr uint32_t kNVVP9MaxTileCols = 64;
 static constexpr uint32_t kNVVP9MaxTileRows = 4;
-static constexpr uint64_t kNVVP9MaxSessionBytes = 512ULL << 20;
+
+static inline bool nvVP9ValidRefScale(uint32_t w, uint32_t h, uint32_t rw, uint32_t rh) {
+    return 2 * w >= rw && 2 * h >= rh && w <= 16 * rw && h <= 16 * rh;
+}
 
 enum NVVP9FrameType : uint8_t { kNVVP9Key = 0, kNVVP9NonKey = 1 };
 struct NVVP9FrameParams {
@@ -69,7 +72,9 @@ struct NVVP9Picture {
             frame.height > sessionHeight ||
             (bitDepth != 8 && bitDepth != 10) ||
             plan.slot >= kNVVP9Slots ||
-            (plan.segRead |
+            (frame.frameType |
+             frame.intraOnly |
+             plan.segRead |
              plan.segWrite |
              plan.mvRead |
              plan.mvWrite |
@@ -82,14 +87,21 @@ struct NVVP9Picture {
             frame.txMode > 4 ||
             frame.refMode > 2)
             return false;
-        for (unsigned i = 0; i < 3; ++i)
+        const unsigned sbCols = (frame.width + 63U) / 64U;
+        const unsigned cols = 1U << frame.tileColsLog2;
+        if (sbCols > 64U * cols || (cols > 1U && 4U * cols > sbCols))
+            return false;
+        bool validScale = frame.frameType == kNVVP9Key || frame.intraOnly;
+        for (unsigned i = 0; i < 3; ++i) {
             if (plan.refSlot[i] >= kNVVP9Slots ||
                 plan.refWidth[i] < minimum ||
                 plan.refHeight[i] < minimum ||
                 plan.refWidth[i] > sessionWidth ||
                 plan.refHeight[i] > sessionHeight)
                 return false;
-        return true;
+            validScale |= nvVP9ValidRefScale(frame.width, frame.height, plan.refWidth[i], plan.refHeight[i]);
+        }
+        return validScale;
     }
 };
 static_assert(offsetof(NVVP9Picture, probs) + sizeof(nvdec_vp9EntropyProbs_t) == sizeof(NVVP9Picture));

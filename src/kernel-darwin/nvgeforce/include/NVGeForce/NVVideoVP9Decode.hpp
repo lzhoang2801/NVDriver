@@ -19,7 +19,7 @@
 static_assert(GIP_ASIC_VP9_CTB_SEG_SIZE == 32 &&
               GIP_ASIC_VERT_FILTER_RAM_SIZE == 16 &&
               GIP_ASIC_BSD_CTRL_RAM_SIZE == 4);
-static_assert(VP9_DBLK_TOP_BUF_SIZE(4096) == NVDEC_ALIGN((4096 / 64 + 2) * 2048));
+static_assert(VP9_DBLK_TOP_BUF_SIZE(kNVVP9MaxDimension) == NVDEC_ALIGN((kNVVP9MaxDimension / 64 + 2) * 2048));
 static_assert(kNVVP9MaxTileCols * kNVVP9MaxTileRows * 4 <= 0x1000);
 
 static inline uint64_t nvVP9Align(uint64_t n, uint64_t a) { return (n + a - 1) & ~(a - 1); }
@@ -62,7 +62,7 @@ struct NVVP9Layout {
                 nvVP9Align(48 * edges * max + 16 * edges * (max / 4), 256) + nvVP9Align(5776 * (max / 64), 256);
             const uint32_t units = alignedW / 64 + 2;
             bytes = nvVP9Align(filterOffset + filterBytes + nvVP9Align(128 * units, 256) + 512 * units, 65536);
-            return bytes <= kNVVP9MaxSessionBytes;
+            return true;
         }
         filterOffset = mvOffset[1] + mvBytes;
         const uint64_t top = static_cast<uint64_t>(VP9_DBLK_TOP_BUF_SIZE(static_cast<int>(alignedW)));
@@ -74,7 +74,7 @@ struct NVVP9Layout {
         intraOffset = filterOffset + filterBytes;
         intraBytes = nvVideoNeedsIntraTop(cls) ? nvVP9Align(static_cast<uint64_t>(alignedW) * 8 * bps, 4096) : 0;
         bytes = nvVP9Align(intraOffset + intraBytes, 65536);
-        return bytes <= kNVVP9MaxSessionBytes;
+        return true;
     }
 };
 
